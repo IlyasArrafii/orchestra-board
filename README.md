@@ -140,7 +140,7 @@ Git starts a new branch at the last commit, so the board checks the team's check
 
 Before a task's first start in a worktree of its own, the board writes a `**Worktree:**` line under its Branch line: the worker works only in the current folder (the task's worktree) and does not edit the team's checkout, named by its path. A task in the current checkout gets no such line. Rework leaves the spec above its review as it was: the board finds a task's earlier rounds by Orca's copy of the spec being the start of the file.
 
-A task can override it: New task's **Branch** field, or a `**Branch:**` line (`new`, `current`, or an existing branch with an Orca worktree). The board never merges, pushes or removes worktrees.
+A task can override it: New task's **Branch** field, or a `**Branch:**` line (`new`, `current`, or an existing branch with an Orca worktree). The board never merges or pushes; it removes a task's worktree only after Merged (see [When a card is Done](#when-a-card-is-done)).
 
 ## How cards move
 
@@ -151,11 +151,21 @@ A task can override it: New task's **Branch** field, or a `**Branch:**` line (`n
 | (a dependency is Done) | A card that waited for it starts by itself, with its assignee or the picker's choice. |
 | (the agent reports) | The task is completed and the card moves to Under Review. See [Reviews](#reviews). |
 | Under Review → In Progress | Your note is written as `Changes requested`, followed by a `Rework` line, and the same agent starts again on the spec. When it reports, the next review round starts. |
-| Under Review → Done | You pick the verdict: `Merged`, `Approved` (PR open) or `Closed`. Done is always your call. |
+| Under Review → Done | You pick the verdict: `Merged`, `Approved` (PR open) or `Closed`. Done is always your call. See [When a card is Done](#when-a-card-is-done). |
 | Backlog → Done | `Closed`. |
 | Anything else | Refused, with the reason (a waiting card says what it waits for). |
 
-Leads and inactive agents are never started. The board never stops a worker, merges or pushes.
+Leads and inactive agents are never started. The board never stops a worker that is working, merges or pushes.
+
+### When a card is Done
+
+Every work and review session starts with `--keep-open`, so its terminal stays after the agent reports: you can read it and carry on in it. The verdict decides what happens to them:
+
+- **Merged** closes every session of the card that is still open (`orca orchestration worker-release`): each round of the work and each review, in any Run, also the ones a lead agent started from its own session; the board finds them by task ID in `orca orchestration worker-list`. Then, when the task ran in a branch of its own and that branch has landed in the branch it was made from, it removes the task's worktree and deletes the branch (`orca worktree rm --delete-branch`). Landed means the base branch holds the task branch's commits, or every file the task branch changed has the same content in the base branch's checkout (a reviewed branch applied there as a patch while that checkout has uncommitted work). Otherwise the worktree and the branch stay, and the move's message says why: the branch is not merged and which file differs, or the worktree has uncommitted changes, which the board never removes.
+- **Closed** closes the sessions and keeps the worktree and the branch.
+- **Approved** (PR open) changes nothing.
+
+A Merged card that still has open sessions or its worktree (merged before the board cleaned up, or a cleanup that kept something) shows **Left over** in its details, with **Clean up**, which runs the same steps. A refresh never cleans up.
 
 ## Reviews
 
@@ -198,7 +208,7 @@ A refresh only reads. Everything that changes a card (a start, an assign, a prio
 
 The plugin is a `trusted-worker`: a Node process with your user's access. Capabilities: `workspace:read`, `workspace:write`, `agent:read`, `agent:launch` (Start session), `settings:own`, `storage:own` and `secrets:own`.
 
-It writes only inside the team folder: specs and review specs in `tasks/`, `team.json`, `agents/`, `teams/`, `state/`, `inbox/processed/` and `inbox/rejected/`, `CREATING-TASKS.md`, and `.trash/` for deleted prompts. One exception: Orca opens files of a workspace only, so when the team folder is outside every Orca workspace, **Open board** writes `Orchestra Board.orchestraboard` to `.orca-team` in the focused workspace. It runs `pwsh scripts/board.ps1` and the `orca` CLI (`terminal create`, `terminal list` and `terminal close` for its own terminal, `worktree list` and `worktree create` for a task's own branch, and `orchestration run-create`, `run-use`, `run-list`, `task-list`, `worker-start`, `check` and `reply` for its own Run). It calls `api.typesafe.ai` only when a Jev key is saved.
+It writes only inside the team folder: specs and review specs in `tasks/`, `team.json`, `agents/`, `teams/`, `state/`, `inbox/processed/` and `inbox/rejected/`, `CREATING-TASKS.md`, and `.trash/` for deleted prompts. One exception: Orca opens files of a workspace only, so when the team folder is outside every Orca workspace, **Open board** writes `Orchestra Board.orchestraboard` to `.orca-team` in the focused workspace. It runs `pwsh scripts/board.ps1` and the `orca` CLI (`terminal create`, `terminal list` and `terminal close` for its own terminal, `worktree list` and `worktree create` for a task's own branch and `worktree rm` once it is Merged, and `orchestration run-create`, `run-use`, `run-list`, `task-list`, `worker-start`, `check` and `reply` for its own Run, `worker-list` and `worker-release` for a Done card's sessions), and `git` (read-only, apart from deleting a Merged task's branch that Orca kept). It calls `api.typesafe.ai` only when a Jev key is saved.
 
 ## Development
 

@@ -37,6 +37,17 @@ export function reviewTasksOf(item: BoardItem, all: BoardItem[], renamed: Rename
 }
 
 /**
+ * Every Orca task of a card, in any Run: each round of its work and of each of its reviews (board.ps1 links them by
+ * task ID), and the starts the board recorded for those cards that the board has not linked yet.
+ */
+export function cardTaskIds(item: BoardItem, all: BoardItem[], runs: RecordedRun[]): string[] {
+  const cards = [item, ...reviewTasksOf(item, all)]
+  const keys = new Set(cards.map((card) => card.key))
+  const ids = [...cards.flatMap((card) => [card.taskId, ...card.olderTaskIds]), ...runs.filter((run) => keys.has(run.key)).map((run) => run.taskId)]
+  return [...new Set(ids.filter((id): id is string => Boolean(id)))]
+}
+
+/**
  * The latest round already carries the card's report in full, so the card's own copy leaves out the body
  * (as board.load does); the details read every report from the rounds.
  */

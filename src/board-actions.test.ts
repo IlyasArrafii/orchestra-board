@@ -2,14 +2,14 @@
 // board.ps1 runs for real against a stand-in `orca` that shows no tasks, as the board does right after a start,
 // before it sees the new Orca task. The worker's own orca calls go to an in-memory Orca (setOrcaRunner).
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
-import { readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type TerminalRow, type WorktreeRow } from './task-actions'
-import type { Agent, BoardResult, TeamState } from './protocol'
+import { readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
+import type { Agent, BoardItem, BoardResult, TeamState } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
@@ -31,6 +31,8 @@ type FakeOrca = {
   terminals: TerminalRow[]
   runs: Array<{ id: string; coordinator_handle: string | null }>
   failStart?: string
+  /** Orca's supervised workers in every Run (worker-list); worker-release marks one released. */
+  workers: WorkerRow[]
 }
 
 /** The board's Run and terminal, and worker-start making a task from the spec file (then failing when cut off). */
@@ -63,6 +65,27 @@ function fakeOrca(fake: FakeOrca): OrcaRunner {
       const branch = args[args.indexOf('--branch') + 1]
       fake.worktrees.push({ id: `repo1::${branch}`, repoId: 'repo1', path: `${fake.worktrees[0]?.path}-${branch.replace(/\//g, '-')}`, branch: `refs/heads/${branch}` })
       return { worktree: {} }
+    }
+    if (command === 'orchestration worker-list') return { workers: fake.workers.map((row) => ({ ...row })), scope: { source: 'all' } }
+    if (command === 'orchestration worker-release') {
+      for (const row of fake.workers) if (row.dispatchId === flag('--dispatch')) row.terminalState = 'released'
+      return { state: 'released' }
+    }
+    if (command === 'worktree rm') {
+      // As Orca does: the worktree goes, and its branch only when git calls it merged.
+      const row = fake.worktrees.find((entry) => `id:${entry.id}` === flag('--worktree'))
+      if (!row?.path) throw new Error(`No worktree ${flag('--worktree')}`)
+      const repo = fake.worktrees[0].path as string
+      git(repo, 'worktree', 'remove', row.path)
+      fake.worktrees = fake.worktrees.filter((entry) => entry !== row)
+      if (args.includes('--delete-branch')) {
+        try {
+          git(repo, 'branch', '-d', String(row.branch).replace(/^refs\/heads\//, ''))
+        } catch {
+          // Not merged as far as git can tell: kept.
+        }
+      }
+      return { removed: true }
     }
     if (command === 'orchestration worker-start') {
       // Long enough for a second request to arrive while this one runs.
@@ -99,6 +122,8 @@ type BoardOptions = {
   pickWait?: string[]
   /** FakeOrca.failStart from the start. */
   failStart?: string
+  /** FakeOrca.workers from the start. */
+  workers?: WorkerRow[]
 }
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { stdio: 'pipe' })
@@ -202,7 +227,8 @@ async function withBoard(
     worktrees: [home],
     terminals: options.terminals?.(repo) ?? [{ handle: 'term_board', connected: true, orphaned: false }],
     runs: [{ id: 'run_board', coordinator_handle: 'term_board' }],
-    failStart: options.failStart
+    failStart: options.failStart,
+    workers: [...(options.workers ?? [])]
   }
   setOrcaRunner(fakeOrca(fake))
   const host = boardHost(dir, options)
@@ -1167,3 +1193,129 @@ test('an inbox card whose dependencies are Done gets one launch and one toast fo
       inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n**Depends on:** Design the schema\n\nDocs.\n' }
     }
   ))
+
+const SHIP = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
+/** The spec after a rework, as appendReview leaves it: Orca's copy of round 2. */
+const SHIP_REWORKED = `${SHIP.trimEnd()}\n\n## Review\nChanges requested — 2026-11-09 09:00 UTC (user via Orchestra Board). Fix it.\nRework — 2026-11-09 09:00 UTC (user via Orchestra Board). Bagas restarted with the changes above.\n`
+const SHIP_REVIEW = '# Tris\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/bagas-ship-it.md (round 2)\n\nReview it.\n'
+const TRIS = { id: 'tris', name: 'Tris', role: 'Reviewer', agent: 'claude', active: true }
+const retained = (taskId: string): WorkerRow => ({ dispatchId: `ctx_${taskId}`, taskId, terminal: `term_${taskId}`, terminalState: 'retained' })
+const cleanupCalls = (fake: FakeOrca) => fake.calls.filter((call) => call === 'orchestration worker-release' || call === 'worktree rm')
+const workerState = (fake: FakeOrca) => Object.fromEntries(fake.workers.map((row) => [row.taskId, row.terminalState]))
+
+/**
+ * The worktree of orchestra/bagas-ship-it next to the team's checkout, made from main, with one commit that changes
+ * README.md; Orca lists it as made from main.
+ */
+function shipWorktree(repo: string, fake: FakeOrca): string {
+  const wt = `${repo}-ship-it`
+  git(repo, 'worktree', 'add', '-q', '-b', 'orchestra/bagas-ship-it', wt)
+  writeFileSync(join(wt, 'README.md'), '# Repo, shipped\n')
+  git(wt, 'commit', '-q', '-am', 'ship it')
+  fake.worktrees.push({ id: `repo1::${wt}`, repoId: 'repo1', path: wt, branch: 'refs/heads/orchestra/bagas-ship-it', baseRef: 'main' })
+  return wt
+}
+
+const hasShipBranch = (repo: string) => String(git(repo, 'branch', '--list', 'orchestra/bagas-ship-it')).trim() !== ''
+
+test("Merged closes every session of the card (each round, the lead's session, the review) and removes the worktree of its merged branch; Approved and a refresh change nothing", () => {
+  const tasks: OrcaTaskRow[] = [
+    // Round 1 was started by a lead agent from its own session, in another Run: the board has no record of it.
+    { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00', run_id: 'run_lead' } as OrcaTaskRow,
+    { id: 'task_2', spec: SHIP_REWORKED, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 09:00:00' },
+    { id: 'task_3', spec: SHIP_REVIEW, status: 'completed', task_title: 'Tris: Review — Ship it', created_at: '2026-11-09 10:00:00' },
+    { id: 'task_4', spec: `${HEAD}# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n`, status: 'completed', task_title: 'Bagas: Write docs', created_at: '2026-11-09 08:30:00' }
+  ]
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP_REWORKED, 'tris-review-ship-it.md': SHIP_REVIEW, 'bagas-write-docs.md': tasks[3].spec as string },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipWorktree(repo, fake)
+      git(repo, 'merge', '-q', '--no-edit', 'orchestra/bagas-ship-it')
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      const board = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.ok(board.ok)
+      const card = board.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')
+      assert.equal(card?.column, 'Under Review')
+      assert.deepEqual([card?.taskId, card?.olderTaskIds], ['task_2', ['task_1']])
+      await worker.request('board.load', { force: true })
+      assert.deepEqual(cleanupCalls(fake), [], 'a refresh only reads')
+
+      const approved = (await worker.request('task.move', { key: 'spec:bagas-write-docs', to: 'Done', verdict: 'Approved' })) as { message: string }
+      assert.match(approved.message, /^Wrote "Approved — .*" in tasks\/bagas-write-docs\.md\.$/)
+      assert.deepEqual(cleanupCalls(fake), [], 'Approved (a PR open) changes nothing')
+
+      const merged = (await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'Done', verdict: 'Merged' })) as { message: string }
+      assert.match(merged.message, /^Wrote "Merged — .*" in tasks\/bagas-ship-it\.md\. Closed 3 sessions of the task\. Removed the worktree and deleted the branch orchestra\/bagas-ship-it \(merged into main\)\.$/)
+      assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released', task_3: 'released', task_4: 'retained', task_other: 'retained' })
+      assert.ok(!hasShipBranch(repo), 'the branch is deleted')
+      assert.ok(!existsSync(wt), 'the worktree is removed')
+      assert.deepEqual(fake.worktrees.map((row) => row.path), [repo])
+      // The card is Done now; its details offer nothing more to clean up.
+      const detail = (await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }
+      assert.equal(detail.item.state, 'merged')
+      assert.equal(detail.item.cleanup ?? null, null)
+    },
+    { git: true, agents: [TRIS], workers: [retained('task_1'), retained('task_2'), retained('task_3'), retained('task_4'), retained('task_other')] }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test('Closed closes the sessions of the card and keeps its worktree and branch', () => {
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipWorktree(repo, fake)
+      git(repo, 'merge', '-q', '--no-edit', 'orchestra/bagas-ship-it')
+      fake.tasks.push(task)
+      boardSees(bin, [task])
+      await worker.request('board.load', { force: true })
+      const closed = (await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'Done', verdict: 'Closed' })) as { message: string }
+      assert.match(closed.message, /^Wrote "Closed — .*" in tasks\/bagas-ship-it\.md\. Closed 1 session of the task\.$/)
+      assert.deepEqual(workerState(fake), { task_1: 'released' })
+      assert.ok(!fake.calls.includes('worktree rm'))
+      assert.ok(hasShipBranch(repo) && existsSync(wt))
+    },
+    { git: true, workers: [retained('task_1')] }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test('a Merged card that still holds sessions or its worktree offers Clean up, which runs the same steps; a refresh never cleans up', () => {
+  const merged = `${SHIP.trimEnd()}\n\n## Review\nMerged — 2026-11-09 10:00 UTC (user via Orchestra Board).\n`
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': merged, 'bagas-later.md': `${HEAD}# Task: Later\n\n**Priority:** P3\n\nLater.\n` },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipWorktree(repo, fake)
+      fake.tasks.push(task)
+      boardSees(bin, [task])
+      const left = async () => ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item.cleanup ?? null
+      await worker.request('board.load', { force: true })
+      assert.deepEqual(await left(), { sessions: 1, worktree: wt })
+      await worker.request('board.load', { force: true })
+      assert.deepEqual(cleanupCalls(fake), [], 'neither a refresh nor the details clean up')
+      assert.equal(workerState(fake).task_1, 'retained')
+
+      await assert.rejects(() => worker.request('task.cleanup', { key: 'spec:bagas-later' }), /Only a Done card marked Merged is cleaned up; "Later" is/)
+      // Merged on the board, but the branch never reached main: the sessions close, the worktree stays.
+      const first = (await worker.request('task.cleanup', { key: 'spec:bagas-ship-it' })) as { message: string }
+      assert.equal(first.message, "Closed 1 session of the task. Kept the worktree and the branch orchestra/bagas-ship-it: it is not merged into main (README.md differs in main's checkout).")
+      assert.deepEqual(await left(), { sessions: 0, worktree: wt })
+
+      git(repo, 'merge', '-q', '--no-edit', 'orchestra/bagas-ship-it')
+      await worker.request('board.load', { force: true })
+      assert.ok(existsSync(wt) && hasShipBranch(repo), 'a refresh after the merge removes nothing')
+      const second = (await worker.request('task.cleanup', { key: 'spec:bagas-ship-it' })) as { message: string }
+      assert.equal(second.message, 'No session of the task was open. Removed the worktree and deleted the branch orchestra/bagas-ship-it (merged into main).')
+      assert.ok(!existsSync(wt) && !hasShipBranch(repo))
+      assert.equal(await left(), null)
+    },
+    { git: true, workers: [retained('task_1')] }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})

@@ -109,7 +109,15 @@ export type BoardItem = {
    * rounds), so the details can open a review whether or not it shows as a card.
    */
   reviewTasks?: BoardItem[]
+  /**
+   * Only `board.item`, for a Done card marked Merged: what it still holds (open sessions, its worktree), which
+   * Clean up (`task.cleanup`) closes and removes. Left out when nothing is left or Orca could not be read.
+   */
+  cleanup?: CleanupLeft | null
 }
+
+/** Open sessions of a card's tasks (work and reviews, every round) and the path of its own worktree, if any. */
+export type CleanupLeft = { sessions: number; worktree: string | null }
 
 export type Agent = {
   id: string
@@ -306,8 +314,16 @@ declare module 'orca' {
      */
     'task.fixLine': { input: { key: string; line: 'Assignee' | 'Reviewer' | 'Depends on'; value: string | null }; output: { key: string; message: string } }
     'task.priority': { input: { key: string; priority: Exclude<Priority, '-'> }; output: { key: string } }
-    /** Move a card to another column, as planMove allows. `agent` is who starts it when the card has no assignee. */
+    /**
+     * Move a card to another column, as planMove allows. `agent` is who starts it when the card has no assignee.
+     * Merged and Closed close the card's sessions; Merged also removes its worktree once its branch has landed.
+     */
     'task.move': { input: { key: string; to: Column; verdict?: Verdict; note?: string; agent?: string }; output: { message: string; started: boolean } }
+    /**
+     * A Done card marked Merged: closes its open sessions, and removes its worktree and branch once the branch has
+     * landed (the same steps as the Merged verdict). The message says what was done and what was kept.
+     */
+    'task.cleanup': { input: { key: string }; output: { message: string } }
     /** Start a review of the card's current round now; `reviewer` overrides Jev's pick. */
     'task.review': { input: { key: string; reviewer?: string }; output: { message: string } }
     /** Opens a working session with an agent: its CLI in a new terminal, told to write tasks to inbox/. */

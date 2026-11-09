@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { detectAgents } from './agents-detect'
 import { CardQueue, type CardLock } from './card-queue'
-import { cardDetail, checkDetailSize } from './card-detail'
+import { cardDetail, cardTaskIds, checkDetailSize } from './card-detail'
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, runBoard, statusBarView } from './board-source'
 import { awaitingPick, awaitingWorker, CheckoutWait, PickWait, unstarted } from './card-wait'
 import { DecisionEngine } from './decisions'
@@ -23,17 +23,21 @@ import {
   appendReview,
   assignSpec,
   briefTemplate,
+  cleanUpTask,
+  cleanupLeft,
   createReviewSpec,
   createSpec,
   createTaskWorktree,
   drainBoardInbox,
   ensureBoardHome,
+  gitCall,
   listRunTasks,
   readBoardHome,
   readRuns,
   readSpecBranch,
   repoBranches,
   recordRun,
+  runOrca,
   removeSpecLine,
   setPriority,
   setSpecBranch,
@@ -44,6 +48,7 @@ import {
   worktreeLine,
   worktreeSelector,
   type BoardHome,
+  type CleanupDeps,
   type OrcaTaskRow
 } from './task-actions'
 import { agentIdAfterSave, DEFAULT_BOARD, deleteAgent, deleteTeam, exportTeam, importTeam, normalizeAgent, readConfig, readTeamState, saveAgent, saveBoard, saveTeam } from './team-store'
@@ -423,6 +428,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     const folder = await teamFolder()
     const runs = folder ? await readRuns(folder) : []
     const answer = { item: await cardDetail(item, [...fullItems.values()], { repoRoot: folder ? dirname(folder) : null, runs, agents: teamState?.config.agents ?? [], renamed: teamState?.config.renamed }) }
+    // What a Merged card still holds, for Clean up. Reading it changes nothing.
+    if (folder && item.state === 'merged') {
+      answer.item.cleanup = await cleanupLeft(cleanupDeps(), { repoRoot: dirname(folder), taskIds: cardTaskIds(item, [...fullItems.values()], runs), branch: item.branch }).catch((error: unknown) => {
+        orca.log(`What "${item.title}" still holds was not read: ${errorMessage(error)}`)
+        return null
+      })
+    }
     try {
       checkDetailSize(answer)
     } catch (error) {
@@ -602,6 +614,26 @@ export default function activate(orca: OrcaWorkerApi): void {
       const message = errorMessage(error)
       if (message !== lastDrainError) orca.log(`Board inbox not read: ${message}`)
       lastDrainError = message
+    }
+  }
+
+  /** The orca CLI and git, as the cleanup after a Done verdict calls them. */
+  function cleanupDeps(): CleanupDeps {
+    const env = childEnv(process.env)
+    return { orca: (args, timeoutMs) => runOrca(args, env, timeoutMs), git: gitCall }
+  }
+
+  /**
+   * After a Merged or Closed verdict, and Clean up: closes the sessions of every task of the card, in any Run, and on
+   * Merged removes its worktree and branch once the branch has landed (cleanUpTask). Called under the card's lock.
+   * It never throws: the verdict is written already, so the message says what was not done.
+   */
+  async function cleanUpCard(folder: string, item: BoardItem, key: string, merged: boolean): Promise<string> {
+    try {
+      const taskIds = cardTaskIds(item, [...fullItems.values()], await readRuns(folder))
+      return await cleanUpTask(cleanupDeps(), { repoRoot: dirname(folder), taskIds, branch: await readSpecBranch(folder, key), merged })
+    } catch (error) {
+      return `The board could not clean up after the task: ${errorMessage(error)}`
     }
   }
 
@@ -1331,6 +1363,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
+  // A Merged card's details offer Clean up while it still holds sessions or its worktree: cards merged before the
+  // board cleaned up, and a cleanup that failed. A refresh never cleans up.
+  orca.panels.handle('task.cleanup', async (input) => {
+    const seen = await currentItem(String(input.key))
+    const refuse = (item: BoardItem) => {
+      if (item.state !== 'merged') throw codedError('invalid_params', `Only a Done card marked Merged is cleaned up; "${item.title}" is ${item.label}.`)
+    }
+    refuse(seen)
+    return cardCall(seen, 'cleanup', async (item, lock, folder) => {
+      refuse(item)
+      return { message: (await cleanUpCard(folder, item, lock.key, true)) || 'Nothing was left to clean up.' }
+    })
+  })
+
   orca.panels.handle('task.review', async (input) => {
     const seen = await currentItem(String(input.key))
     const chosen = input.reviewer ? String(input.reviewer) : undefined
@@ -1363,7 +1409,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         // Closing a card before its start: refused when a start got there first, as an assign is.
         if (item.state === 'not-started' || item.state === 'waiting') await refuseEditAfterStart(folder, lock, item)
         const line = await appendReview(folder, lock.key, verdict, note)
-        return { message: `Wrote "${line}" in ${item.specFile}.`, started: false }
+        // Approved leaves a PR open, so its sessions and worktree stay.
+        const after = verdict === 'Approved' ? '' : await cleanUpCard(folder, item, lock.key, verdict === 'Merged')
+        return { message: `Wrote "${line}" in ${item.specFile}.${after ? ` ${after}` : ''}`, started: false }
       }
       if (!note) throw codedError('invalid_params', 'Say what should change; the agent gets your note.')
       if (item.persona === '-') throw codedError('invalid_params', 'This card has no agent to send the changes to.')

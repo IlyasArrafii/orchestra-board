@@ -209,6 +209,8 @@ export function DetailDialog({
   const card: BoardItem = detail ? { ...item, brief: detail.brief, report: detail.report, rounds: detail.rounds, reviewTasks: detail.reviewTasks } : item
   const openReview = openReviewKey ? detail?.reviewTasks?.find((entry) => entry.key === openReviewKey) : undefined
   const branch = item.branch && item.branch !== 'new' && item.branch !== 'current' ? item.branch : null
+  // Only the details of a Merged card carry it, while that card still holds sessions or its worktree.
+  const cleanup = item.state === 'merged' ? detail?.cleanup : null
   const workers = agents.filter((entry) => entry.agent && entry.active)
   const fits = rankedFits(decision)
   const fitOf = (id: string) => decision?.fits?.[id]
@@ -462,6 +464,23 @@ export function DetailDialog({
                       {item.branch === 'new' || (!item.branch && snapshot.board.branch === 'new') ? 'new branch at start' : 'current checkout'}
                     </span>
                   )}
+                </Row>
+              )}
+              {cleanup && (
+                <Row label="Left over">
+                  <div className="space-y-1">
+                    <span className="block truncate text-xs text-muted-foreground" title={cleanup.worktree ?? undefined}>
+                      {[cleanup.sessions ? `${cleanup.sessions} open ${cleanup.sessions === 1 ? 'session' : 'sessions'}` : '', cleanup.worktree ? 'its worktree' : ''].filter(Boolean).join(' · ')}
+                    </span>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={busy !== null}
+                      title="Closes the open sessions; removes the worktree and its branch once the branch has landed"
+                      onClick={() => run('cleanup', () => request('task.cleanup', { key: item.key }), (result) => result.message ?? 'Cleaned up.')}>
+                      {busy === 'cleanup' && <Loader2 className="animate-spin" />} Clean up
+                    </Button>
+                  </div>
                 </Row>
               )}
               {item.dependsOn.length > 0 && (
