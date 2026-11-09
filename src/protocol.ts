@@ -36,7 +36,34 @@ export type BoardReport = {
   filesModified: string[]
 }
 
+/**
+ * The `## Review` lines of a spec, blank lines left out. A line indented with spaces continues the line above
+ * (a note written over several lines); board.ps1 keeps that indent, and never reads a verdict from such a line.
+ */
 export type BoardReview = { verdict: string | null; lines: string[] }
+
+/** A file a commit changed; `added` and `removed` are null for a binary file. */
+export type ChangedFile = { path: string; added: number | null; removed: number | null }
+export type RoundCommit = { hash: string; subject: string; committedAt: string; files: ChangedFile[] }
+
+/** One Orca task of a card: the first start is round 1, and each rework adds a round. */
+export type TaskRound = {
+  round: number
+  taskId: string
+  /** Orca's task title ("<agent name>: <title>"). */
+  title: string | null
+  status: string | null
+  createdAt: string | null
+  completedAt: string | null
+  report: BoardReport | null
+  /** Only `board.item`: the agent who did the round (from the board's run records or the task title), else the card's. */
+  persona?: string
+  /**
+   * Only `board.item`: the commits on the task's branch made while this round's task ran (the latest round
+   * started before the commit). Left out when there is no branch or git could not read it.
+   */
+  commits?: RoundCommit[]
+}
 
 /** One card: a spec file, a task started with an inline spec, or a spec joined to its task. */
 export type BoardItem = {
@@ -75,6 +102,13 @@ export type BoardItem = {
   reviewer: { key: string; persona: string; round: number; status: string | null } | null
   /** The task brief (the spec below its persona prompt). Only `board.item` sends it. */
   brief?: string
+  /** Every Orca task of the card, oldest first (`taskId` is the last one). Only `board.item` sends it. */
+  rounds?: TaskRound[]
+  /**
+   * Only `board.item`: the review tasks of this card, every round, oldest first, each in full (brief, report,
+   * rounds), so the details can open a review whether or not it shows as a card.
+   */
+  reviewTasks?: BoardItem[]
 }
 
 export type Agent = {

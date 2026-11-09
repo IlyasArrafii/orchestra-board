@@ -117,11 +117,21 @@ export async function setPriority(teamFolder: string, key: string, priority: Exc
 }
 
 
-/** Appends a verdict under `## Review` (adding the heading when missing), in the README's format. */
+/**
+ * Appends a verdict under `## Review` (adding the heading when missing), in the README's format:
+ * `<Verdict> — YYYY-MM-DD HH:MM UTC (user via Orchestra Board). note`. A note over several lines keeps its line
+ * breaks: the lines after the first are indented two spaces, which marks them as the note's continuation.
+ */
 export async function appendReview(teamFolder: string, key: string, verdict: string, note: string, now = new Date()): Promise<string> {
   const { file } = specPathOf(teamFolder, key)
   const text = (await readFile(file, 'utf8')).replace(/\r\n/g, '\n').trimEnd()
-  const line = `${verdict} — ${now.toISOString().slice(0, 10)} (user via Orchestra Board).${note.trim() ? ` ${note.trim().replace(/\s+/g, ' ')}` : ''}`
+  const [first = '', ...more] = note
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((part) => part.replace(/\s+$/, ''))
+    .filter((part) => part.trim())
+  const stamp = `${now.toISOString().slice(0, 16).replace('T', ' ')} UTC`
+  const line = `${verdict} — ${stamp} (user via Orchestra Board).${first ? ` ${first.trim().replace(/\s+/g, ' ')}` : ''}${more.map((part) => `\n  ${part}`).join('')}`
   const next = /^## Review\s*$/m.test(text) ? `${text}\n${line}\n` : `${text}\n\n## Review\n${line}\n`
   await writeFile(file, next, 'utf8')
   return line

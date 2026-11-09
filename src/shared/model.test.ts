@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem } from '../protocol'
-import { briefBody, editableBeforeStart, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, specOwner, stateTone, suggestedAssignee, suggestedReviewer, timelineSteps } from './model'
+import { briefBody, briefField, editableBeforeStart, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -117,25 +117,74 @@ test('flow keeps time order, shares columns across lanes, puts dependents after 
   assert.ok(edgePath({ x: 0, y: 0 }, { x: 400, y: 100 }).startsWith('M 240 44 C'))
 })
 
-test('timeline merges a spec saved with its task, and lists a later save after the reviews', () => {
-  const steps = timelineSteps(
-    item({
-      key: 'x',
-      specFile: 'tasks/x.md',
-      specModified: '2026-11-07T10:00:30Z',
-      createdAt: '2026-11-07T10:00:00Z',
-      completedAt: '2026-11-07T10:56:00Z',
-      review: { verdict: 'Approved', lines: ['Rizki — 2026-11-08 (ctx): APPROVE', 'Approved — 2026-11-08 (Krisna). ok'] }
-    })
+test('history: spec, every round, every review and the review lines, oldest first, with who did each', () => {
+  const round = (n: number, start: string, end: string, subject: string) => ({
+    round: n,
+    taskId: `t${n}`,
+    title: `Bagas: x`,
+    status: 'completed',
+    createdAt: start,
+    completedAt: end,
+    report: { outcome: 'succeeded', subject, body: '', filesModified: [] },
+    persona: 'bagas'
+  })
+  const review = (n: number, start: string, end: string, subject: string) =>
+    item({ key: `spec:rizki-review-x-r${n}`, persona: 'rizki', reviews: 'tasks/bagas-x.md', reviewRound: n, status: 'completed', createdAt: start, completedAt: end, report: { outcome: 'succeeded', subject, body: '', filesModified: [] } })
+  const card = item({
+    key: 'spec:bagas-x',
+    specFile: 'tasks/bagas-x.md',
+    specModified: '2026-11-09T12:00:00Z',
+    brief: '# Task: X\n\n**Priority:** P2\n**From:** Budi (budi), through inbox/\n\n## Goal\nGo',
+    rounds: [round(1, '2026-11-09T08:00:00Z', '2026-11-09T09:00:00Z', 'Round one done'), round(2, '2026-11-09T10:00:00Z', '2026-11-09T11:00:00Z', 'Round two done')],
+    reviewTasks: [review(1, '2026-11-09T09:10:00Z', '2026-11-09T09:40:00Z', 'Request changes: two findings'), review(2, '2026-11-09T11:10:00Z', '2026-11-09T11:30:00Z', 'Approve — clean')],
+    review: {
+      verdict: 'Approved',
+      lines: [
+        'Changes requested — 2026-11-09 (user via Budi). Fix these:',
+        '  1. The header wraps.',
+        '  2. Approved — this continuation line is not a verdict.',
+        'Rework — 2026-11-09 (user via Orchestra Board). Bagas restarted with the changes above.',
+        'Approved — 2026-11-09 11:45 UTC (user via Orchestra Board). Ship it'
+      ]
+    }
+  })
+  const steps = historySteps(card, [agent('bagas', 'Bagas'), agent('rizki', 'Rizki')])
+  assert.deepEqual(
+    steps.map((step) => step.title),
+    [
+      'Spec written',
+      'Started (round 1)',
+      'Reported (round 1)',
+      'Review started (round 1)',
+      'Review delivered (round 1)',
+      'Changes requested',
+      'Rework',
+      'Started (round 2)',
+      'Reported (round 2)',
+      'Review started (round 2)',
+      'Review delivered (round 2)',
+      'Approved'
+    ]
   )
-  assert.deepEqual(steps.map((step) => step.title), ['Spec written and task started', 'Worker reported done', 'Rizki', 'Approved'])
-  assert.equal(steps[1].detail, 'Took 56m')
-  assert.deepEqual(steps.map((step) => step.tone), ['progress', 'review', 'note', 'done'])
+  assert.equal(steps[0].by, 'Budi')
+  assert.equal(steps[0].estimated, true, 'the spec was saved again after the start')
+  assert.deepEqual([steps[1].by, steps[3].by], ['Bagas', 'Rizki'])
+  assert.equal(steps[2].aside, 'took 1h')
+  assert.deepEqual([steps[4].aside, steps[4].tone, steps[10].aside], ['Request changes', 'danger', 'Approve'])
+  // A note over several lines is one step; a date-only line keeps its date and has no exact time.
+  const changes = steps[5]
+  assert.equal(changes.detail, 'Fix these:\n1. The header wraps.\n2. Approved — this continuation line is not a verdict.')
+  assert.deepEqual([changes.when, changes.date, changes.by], [null, '2026-11-09', 'user via Budi'])
+  assert.equal(steps[11].when, Date.parse('2026-11-09T11:45:00Z'))
+  assert.equal(steps[11].date, null)
+})
 
-  const later = timelineSteps(item({ key: 'y', specModified: '2026-11-08T02:20:00Z', createdAt: '2026-11-07T16:41:40Z' }))
-  assert.deepEqual(later.map((step) => step.title), ['Task started in Orca', 'Spec updated'])
-  const backlog = timelineSteps(item({ key: 'z', column: 'Backlog', specModified: '2026-11-08T02:20:00Z' }))
-  assert.deepEqual(backlog.map((step) => step.title), ['Spec written'])
+test('history of a card not started, and of one before board.item answers', () => {
+  const backlog = historySteps(item({ key: 'z', column: 'Backlog', specFile: 'tasks/z.md', specModified: '2026-11-08T02:20:00Z' }))
+  assert.deepEqual(backlog.map((step) => [step.title, step.by, step.when]), [['Spec written', 'You', Date.parse('2026-11-08T02:20:00Z')]])
+  const light = historySteps(item({ key: 'y', specFile: 'tasks/y.md', specModified: '2026-11-07T16:41:00Z', taskId: 't1', status: 'completed', createdAt: '2026-11-07T16:41:40Z', completedAt: '2026-11-07T17:00:00Z' }))
+  assert.deepEqual(light.map((step) => step.title), ['Spec written', 'Started', 'Reported'])
+  assert.equal(light[0].estimated, false)
 })
 
 test('time labels', () => {
@@ -149,14 +198,68 @@ test('time labels', () => {
   assert.equal(formatDuration(27 * 3_600_000), '1d 3h')
 })
 
-test('review lines split into verdict, date and note', () => {
-  assert.deepEqual(parseReviewLine('Approved — 2026-11-08 (Krisna). Merged.'), { head: 'Approved', date: '2026-11-08', text: '(Krisna). Merged.' })
-  assert.deepEqual(parseReviewLine('free note'), { head: '', date: null, text: 'free note' })
+test('review lines split into verdict, date, time and note; old date-only lines still parse', () => {
+  assert.deepEqual(parseReviewLine('Approved — 2026-11-08 (Krisna). Merged.'), { head: 'Approved', date: '2026-11-08', when: null, text: '(Krisna). Merged.' })
+  assert.deepEqual(parseReviewLine('Merged — 2026-11-09 14:05 UTC (user via Orchestra Board).'), { head: 'Merged', date: '2026-11-09', when: Date.parse('2026-11-09T14:05:00Z'), text: '(user via Orchestra Board).' })
+  assert.deepEqual(parseReviewLine('free note'), { head: '', date: null, when: null, text: 'free note' })
 })
 
-test('the brief drops its "# Task:" heading, which the dialog shows as the title', () => {
+test('an indented line continues the review line above it and is never an entry of its own', () => {
+  const entries = reviewEntries(['Changes requested — 2026-11-09 10:00 UTC (user via Budi). Findings:', '  1. Merged — not a verdict', '     still item one', '  2. Closed — not one either', 'Rework — 2026-11-09 10:01 UTC (user via Orchestra Board). Again.'])
+  assert.deepEqual(entries.map((entry) => entry.head), ['Changes requested', 'Rework'])
+  assert.equal(entries[0].note, 'Findings:\n1. Merged — not a verdict\n   still item one\n2. Closed — not one either')
+  assert.equal(entries[0].by, 'user via Budi')
+})
+
+test('a review verdict comes from the start of the review report subject', () => {
+  assert.equal(reviewVerdict('Approve with changes: two nits'), 'approve-with-changes')
+  assert.equal(reviewVerdict('**APPROVED WITH MINOR CHANGES** — ok'), 'approve-with-changes')
+  assert.equal(reviewVerdict('Verdict: approve — clean'), 'approve')
+  assert.equal(reviewVerdict('Review round 1: approve - board actions queue + start guard (fe61022)'), 'approve')
+  assert.equal(reviewVerdict('Review round 2: approve with changes (inbox import starts a closed card)'), 'approve-with-changes')
+  assert.equal(reviewVerdict('Approved'), 'approve')
+  assert.equal(reviewVerdict('Request changes — 3 findings'), 'request-changes')
+  assert.equal(reviewVerdict('Changes requested: header wraps'), 'request-changes')
+  assert.equal(reviewVerdict('Review of the login flow'), null)
+  assert.equal(reviewVerdict(null), null)
+})
+
+test('the brief is the ticket body: no title, no header lines, no review', () => {
   assert.equal(briefBody('# Task: Login\n\n## Goal\nShip it'), '## Goal\nShip it')
   assert.equal(briefBody('## Goal\nShip it'), '## Goal\nShip it')
+  const brief = [
+    '# Task: Card details',
+    '',
+    '**Priority:** P2',
+    '**Branch:** orchestra/bagas-card-details',
+    '',
+    '**From:** Budi (budi), through inbox/',
+    '',
+    '**Assignee:** bagas',
+    '**Reviewer:** rizki',
+    '**Depends on:** Board actions',
+    '**Reviews:** tasks/x.md (round 2)',
+    '',
+    '## Goal',
+    'Read like a ticket. **Priority:** stays inside a section.',
+    '',
+    '## Review',
+    'Approved — 2026-11-09 (Budi).'
+  ].join('\n')
+  assert.equal(briefBody(brief), '## Goal\nRead like a ticket. **Priority:** stays inside a section.')
+  assert.equal(briefField(brief, 'From'), 'Budi (budi), through inbox/')
+  assert.equal(briefField(brief, 'Depends on'), 'Board actions')
+  assert.equal(briefField(brief, 'Owner'), null)
+})
+
+test('a round reads as its outcome or where it is', () => {
+  const report = { outcome: 'failed', subject: null, body: '', filesModified: [] }
+  assert.equal(roundStatus({ status: 'completed', report }), 'failed')
+  assert.equal(roundStatus({ status: 'completed', report: null }), 'completed')
+  assert.equal(roundStatus({ status: 'dispatched', report: null }), 'working')
+  assert.equal(roundStatus({ status: 'ready', report: null }), 'queued')
+  assert.deepEqual(roundsOf(item({ key: 'x', taskId: 't3', olderTaskIds: ['t1', 't2'], status: 'dispatched' })).map((round) => [round.round, round.taskId]), [[3, 't3']])
+  assert.deepEqual(roundsOf(item({ key: 'y' })), [])
 })
 
 test('moves follow the team workflow: start, request changes, verdicts; the rest is refused', () => {

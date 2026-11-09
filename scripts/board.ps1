@@ -143,9 +143,10 @@ function Read-Spec([System.IO.FileInfo]$File) {
     $reviews = $Matches[1]
     $reviewRound = if ($Matches[2]) { [int]$Matches[2] } else { 1 }
   }
-  # Assigned outside `if`: an `if` expression unrolls a one-element array into a plain string.
+  # Assigned outside `if`: an `if` expression unrolls a one-element array into a plain string. A line keeps its
+  # indent: an indented line continues the note of the line above, and Get-Verdict never reads it as a verdict.
   $reviewLines = @()
-  if ($null -ne $review) { $reviewLines = @($review.Split("`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+  if ($null -ne $review) { $reviewLines = @($review.Split("`n") | ForEach-Object { $_.TrimEnd() } | Where-Object { $_.Trim() }) }
   # Lines in the brief (below the first `---`, so never from a prompt): who should do and review it, what it
   # waits for, and where it runs. Several `**Depends on:**` lines, or one with `;` between tasks, add up.
   $separator = [regex]::Match($beforeReview, '(?m)^---\s*$')
@@ -178,6 +179,31 @@ function Get-TaskResult($Task) {
   $raw = "$($Task.result)".Trim()
   if (-not $raw.StartsWith('{')) { return $null }
   try { $raw | ConvertFrom-Json } catch { $null }
+}
+
+function Get-Report($Result) {
+  if (-not $Result) { return $null }
+  $body = "$($Result.body)"
+  if ($body.Length -gt $ReportBodyLimit) { $body = $body.Substring(0, $ReportBodyLimit) + "`n…" }
+  [pscustomobject]@{
+    outcome       = $Result.outcome
+    subject       = $Result.subject
+    body          = $body
+    filesModified = @($Result.filesModified | Where-Object { $_ })
+  }
+}
+
+# One Orca task of a card with its own report: round 1 is the first start, and each rework adds one.
+function New-Round($Task, [int]$Number) {
+  [pscustomobject]@{
+    round       = $Number
+    taskId      = $Task.id
+    title       = "$($Task.task_title)"
+    status      = $Task.status
+    createdAt   = Get-UtcIso $Task.created_at
+    completedAt = Get-UtcIso $Task.completed_at
+    report      = Get-Report (Get-TaskResult $Task)
+  }
 }
 
 function Test-Cancelled($Task) {
@@ -237,8 +263,8 @@ function New-Item-Record($Entry, $Spec) {
   $result = if ($task) { Get-TaskResult $task } else { $null }
   $deps = @()
   if ($task -and "$($task.deps)".Trim()) { try { $deps = @("$($task.deps)" | ConvertFrom-Json) } catch { $deps = @() } }
-  $body = "$($result.body)"
-  if ($body.Length -gt $ReportBodyLimit) { $body = $body.Substring(0, $ReportBodyLimit) + "`n…" }
+  $rounds = [System.Collections.Generic.List[object]]::new()
+  foreach ($roundTask in @($Entry.Rounds)) { $rounds.Add((New-Round $roundTask ($rounds.Count + 1))) }
 
   if ($Spec) {
     $persona = $Spec.Persona
@@ -279,14 +305,8 @@ function New-Item-Record($Entry, $Spec) {
     createdAt    = if ($task) { Get-UtcIso $task.created_at } else { $null }
     completedAt  = if ($task) { Get-UtcIso $task.completed_at } else { $null }
     time         = if ($task) { Get-UtcKey ($task.completed_at ?? $task.created_at) } else { Get-UtcKey $Spec.Modified }
-    report       = if ($result) {
-      [pscustomobject]@{
-        outcome       = $result.outcome
-        subject       = $result.subject
-        body          = $body
-        filesModified = @($result.filesModified | Where-Object { $_ })
-      }
-    } else { $null }
+    report       = Get-Report $result
+    rounds       = @($rounds)
     review       = if ($Spec -and $Spec.ReviewLines.Count) { [pscustomobject]@{ verdict = $Spec.Verdict; lines = @($Spec.ReviewLines) } } else { $null }
   }
 }
@@ -320,13 +340,14 @@ foreach ($file in @(Get-ChildItem -Path $TasksDir -Filter '*.md' -File -ErrorAct
     Task         = $latest.Task
     RunObjective = $latest.RunObjective
     Older        = @($sorted | Select-Object -SkipLast 1 | ForEach-Object { $_.Task.id })
+    Rounds       = @($sorted | ForEach-Object { $_.Task })
   }
   $items.Add((New-Item-Record $entry $spec))
 }
 
 # Tasks started with an inline --spec have no file, so they carry no Priority and no "## Review".
 foreach ($task in @($tasks | Where-Object { -not $_.Used })) {
-  $entry = [pscustomobject]@{ Task = $task.Task; RunObjective = $task.RunObjective; Older = @() }
+  $entry = [pscustomobject]@{ Task = $task.Task; RunObjective = $task.RunObjective; Older = @(); Rounds = @($task.Task) }
   $items.Add((New-Item-Record $entry $null))
 }
 

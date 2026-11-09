@@ -61,8 +61,14 @@ export function useBoard(): BoardState {
   return { snapshot, error, loading, loadedAt, load }
 }
 
-/** One card with its brief and full report (board.load leaves those out). */
-export function useCardDetail(key: string | null, version: number): BoardItem | null {
+/** What changes on a card when its work moves on; the details reload when it does. */
+export function cardSignature(item: BoardItem | null): string {
+  if (!item) return ''
+  return [item.taskId, item.status, item.completedAt, item.specModified, item.review?.lines.length ?? 0, item.reviewer?.key, item.reviewer?.status].join('|')
+}
+
+/** One card with its brief, reports, rounds and reviews (board.load leaves those out). */
+export function useCardDetail(key: string | null, version: number | string): BoardItem | null {
   const [item, setItem] = useState<BoardItem | null>(null)
   useEffect(() => {
     let live = true

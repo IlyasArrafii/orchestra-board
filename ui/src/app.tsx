@@ -18,7 +18,7 @@ import { NewTaskDialog } from '@/components/new-task-dialog'
 import { SessionDialog } from '@/components/session-dialog'
 import { SettingsView, type SettingsTab } from '@/components/settings/settings-view'
 import { messageOf, readStorage, request, writeStorage } from '@/lib/orca'
-import { useBoard, useCardDetail, useNow } from '@/lib/use-board'
+import { cardSignature, useBoard, useCardDetail, useNow } from '@/lib/use-board'
 import { cn } from '@/lib/utils'
 
 type View = 'board' | 'flow' | 'settings'
@@ -55,7 +55,6 @@ export function App() {
   const [sessionOpen, setSessionOpen] = useState(false)
   const [positions, setPositions] = useState<Record<string, Point>>({})
   const [jev, setJev] = useState<JevStatus | null>(null)
-  const detail = useCardDetail(selectedKey, detailVersion)
   const snapshot = board.snapshot
   const folder = snapshot?.teamFolder ?? null
   /** No agents and no cards yet: the board and Flow point to Settings instead of empty columns. */
@@ -82,6 +81,8 @@ export function App() {
   const items = useMemo(() => (snapshot ? filterItems(snapshot.items, { persona: prefs.persona, priority: prefs.priority, query }) : []), [snapshot, prefs.persona, prefs.priority, query])
   const personas = snapshot ? personasOf(snapshot.items, snapshot.agents) : []
   const selected = snapshot?.items.find((item) => item.key === selectedKey) ?? null
+  // The details load again when the card moves on (a new round, a report, a review, a verdict), not on every refresh.
+  const detail = useCardDetail(selectedKey, `${detailVersion}|${cardSignature(selected)}`)
 
   useEffect(() => {
     if (selectedKey && snapshot && !selected) setSelectedKey(null)

@@ -5,7 +5,7 @@ A Linear-style board for agent teams in [Orca](https://www.onorca.dev). Plan the
 - **Sessions:** start an agent from the board to brainstorm with you; the tasks you agree on come back as cards (see [Tasks from agents](#tasks-from-agents)).
 - **Board:** Backlog, In Progress, Under Review and Done, with drag and drop.
 - **Flow:** a canvas with one lane per agent, time from left to right, and dependency arrows.
-- **Card details:** the brief, activity, the worker's report, the reviewer's report and the review verdicts, plus status, assignee, priority and reviewer controls.
+- **Card details:** the brief as the ticket body, then three tabs: **Report** (every round of work with its report, its commits on the task branch and the files they changed), **Reviewer** (every review round with its verdict; Open review shows the whole review) and **History** (every step with its time and who did it), plus status, assignee, priority, reviewer and branch in the side panel.
 - **Agents started from the board:** `orca orchestration worker-start` with each agent's CLI, model and effort.
 - **Jev decisions (optional):** [TypeSafe](https://typesafe.ai)'s Jev picks the best agent for a task, rates how well every agent fits, and picks a reviewer who is not the implementer.
 - **Settings:** agents (CLI, model and effort detected from Orca), roles, teams, prompts, the Jev key and automation switches.
@@ -71,7 +71,7 @@ Settings → Agents → **Export JSON** saves the whole team (agents, teams, pro
 
 **Specs.** A spec is the team prompt, the agent prompt, a line with only `---`, then the brief. A spec with no assignee yet is `tasks/unassigned-<name>.md` and starts with the `---` line. The brief starts with `# Task: <title>` and an optional `**Priority:** P1|P2|P3` line. These lines in the brief are read too: `**Assignee:**` and `**Reviewer:**` (agent IDs or names, the lead's picks), `**Depends on:**` (task titles, `;` between them) and `**Branch:**` (`new`, `current` or a branch). Do not put a line with only `---` in a prompt; use `***`.
 
-**Verdicts.** Reviews are lines under `## Review` at the end of a spec. The board reads the last line that starts with `Approved`, `Merged`, `Closed`, `Changes requested`, `Interim` or `Rework`.
+**Verdicts.** Reviews are lines under `## Review` at the end of a spec, one per step: `<Verdict> — YYYY-MM-DD HH:MM UTC (who). note` (older lines with only a date still read). The board reads the last line that starts with `Approved`, `Merged`, `Closed`, `Changes requested`, `Interim` or `Rework`. A note over several lines continues on lines indented two spaces, such as a numbered list of findings; an indented line is never read as a verdict.
 
 ## Who picks the agents
 
@@ -152,7 +152,7 @@ A review never starts without you. When a worker reports, the bar under the head
 1. writes a read-only review spec, `tasks/<reviewer>-review-<name>.md` (`-r2`, `-r3` for later rounds), with the reviewer's prompts, a `**Reviews:** tasks/<spec>.md (round N)` line, the worker's report and the review's acceptance criteria;
 2. starts the reviewer in the task's worktree.
 
-The card shows "In review: <name>", then "Reviewed by <name>", and the review appears in its details. There, **Send back to <worker> with the review** opens the Changes requested move with a note that points to the review, so the worker runs again with it. **Review** in the details starts another review with any agent.
+The card shows "In review: <name>", then "Reviewed by <name>", and the review appears in the details under Reviewer, where Open review shows it in full. There, **Send back to <worker> with the review** opens the Changes requested move with a note that points to the review, so the worker runs again with it. **Review** in the details starts another review with any agent.
 
 ## Jev (TypeSafe)
 

@@ -77,11 +77,19 @@ test('priority and review lines', () =>
     await setPriority(dir, key, 'P1')
     let text = readFileSync(file, 'utf8')
     assert.ok(text.includes('# Task: Ship\n\n**Priority:** P1\n'))
-    const line = await appendReview(dir, key, 'Approved', 'PR #9 open', new Date('2026-11-08T14:00:00Z'))
-    assert.equal(line, 'Approved — 2026-11-08 (user via Orchestra Board). PR #9 open')
-    await appendReview(dir, key, 'Merged', '', new Date('2026-11-09T09:00:00Z'))
+    const line = await appendReview(dir, key, 'Approved', 'PR #9   open', new Date('2026-11-08T14:00:59Z'))
+    assert.equal(line, 'Approved — 2026-11-08 14:00 UTC (user via Orchestra Board). PR #9 open')
+    await appendReview(dir, key, 'Merged', '', new Date('2026-11-09T09:05:00Z'))
     text = readFileSync(file, 'utf8')
-    assert.ok(text.trimEnd().endsWith('## Review\nApproved — 2026-11-08 (user via Orchestra Board). PR #9 open\nMerged — 2026-11-09 (user via Orchestra Board).'))
+    assert.ok(text.trimEnd().endsWith('## Review\nApproved — 2026-11-08 14:00 UTC (user via Orchestra Board). PR #9 open\nMerged — 2026-11-09 09:05 UTC (user via Orchestra Board).'))
+  }))
+
+test('a note over several lines keeps its line breaks, indented under its verdict line', () =>
+  withFolder(async (dir) => {
+    const { key } = await createSpec(dir, config, { title: 'Wrap', priority: 'P2', agentId: 'bagas', brief: '## Goal\nGo' })
+    const line = await appendReview(dir, key, 'Changes requested', 'Fix these:\r\n1. The header wraps.\n\n2. Copy is missing.\n   - on the branch row\n', new Date('2026-11-09T10:30:00Z'))
+    assert.equal(line, 'Changes requested — 2026-11-09 10:30 UTC (user via Orchestra Board). Fix these:\n  1. The header wraps.\n  2. Copy is missing.\n     - on the branch row')
+    assert.ok(readFileSync(join(dir, 'tasks', 'bagas-wrap.md'), 'utf8').endsWith(`## Review\n${line}\n`))
   }))
 
 test('the orca CLI next to the app comes first, never the app itself', () => {

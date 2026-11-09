@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { detectAgents } from './agents-detect'
 import { CardQueue, type CardLock } from './card-queue'
+import { cardDetail } from './card-detail'
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, runBoard, statusBarView } from './board-source'
 import { DecisionEngine } from './decisions'
 import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt } from './inbox'
@@ -352,9 +353,14 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('board.load', (input) => load(Boolean(input?.force)))
 
+  // The card with each round's agent and commits and its review tasks; the board view never loads these.
   orca.panels.handle('board.item', async (input) => {
     if (!fullItems.size) await load(false)
-    return { item: fullItems.get(String(input?.key ?? '')) ?? null }
+    const item = fullItems.get(String(input?.key ?? ''))
+    if (!item) return { item: null }
+    const folder = await teamFolder()
+    const runs = folder ? await readRuns(folder) : []
+    return { item: await cardDetail(item, [...fullItems.values()], { repoRoot: folder ? dirname(folder) : null, runs, agents: teamState?.config.agents ?? [] }) }
   })
 
   orca.panels.handle('board.openSpec', async (input) => {

@@ -1,0 +1,64 @@
+import { assert, test } from 'orca/testing'
+import { cardDetail, roundPersona } from './card-detail'
+import type { GitRunner } from './git-history'
+import type { Agent, BoardItem, TaskRound } from './protocol'
+import type { RecordedRun } from './task-actions'
+
+const agent = (id: string, name: string): Agent => ({ id, name, role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000', note: '' })
+const agents = [agent('bagas', 'Bagas'), agent('dewi-lestari', 'Dewi Lestari'), agent('rizki', 'Rizki')]
+
+function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
+  return {
+    column: 'Under Review', state: 'not-reviewed', label: '', priority: 'P2', persona: 'bagas', name: patch.key, title: patch.key, specFile: null, specModified: null,
+    taskId: null, olderTaskIds: [], runId: null, runObjective: null, status: 'completed', deps: [], createdAt: null, completedAt: null, time: '', report: null,
+    review: null, proposedAssignee: null, proposedReviewer: null, dependsOn: [], waitingFor: [], branch: null, reviews: null, reviewRound: null, reviewer: null,
+    ...patch
+  }
+}
+
+const round = (n: number, title: string, createdAt: string): TaskRound => ({ round: n, taskId: `t${n}`, title, status: 'completed', createdAt, completedAt: null, report: null })
+const run = (taskId: string, agentId: string): RecordedRun => ({ runId: 'r', taskId, dispatchId: '', key: 'spec:x', agent: agentId, kind: 'work', startedAt: '' })
+
+test("a round's agent: the board's run record, else the agent its Orca title names, else the card's", () => {
+  assert.equal(roundPersona(round(1, 'Bagas: x', ''), [run('t1', 'rizki')], agents, 'bagas'), 'rizki')
+  assert.equal(roundPersona(round(1, 'Dewi Lestari: x', ''), [], agents, 'bagas'), 'dewi-lestari')
+  assert.equal(roundPersona(round(1, 'Somebody: x', ''), [], agents, 'bagas'), 'bagas')
+  assert.equal(roundPersona(round(1, 'no prefix', ''), [], agents, 'bagas'), 'bagas')
+})
+
+test('board.item adds who did each round, the commits of each round and every review of the card', async () => {
+  const calls: string[][] = []
+  const fakeGit: GitRunner = async (args) => {
+    calls.push(args)
+    if (args[0] === 'rev-parse') return 'tip\n'
+    if (args[0] === 'merge-base') return 'base\n'
+    if (args[0] === 'log') return '\u001ec2\u001f2026-11-09T10:30:00Z\u001fSecond\n\n1\t1\ta.ts\n\u001ec1\u001f2026-11-09T08:30:00Z\u001fFirst\n\n4\t0\ta.ts\n'
+    throw new Error(`unexpected git ${args.join(' ')}`)
+  }
+  const card = item({
+    key: 'spec:bagas-x',
+    specFile: 'tasks/bagas-x.md',
+    branch: 'orchestra/bagas-x',
+    rounds: [round(1, 'Bagas: X', '2026-11-09T08:00:00Z'), round(2, 'Bagas: X', '2026-11-09T10:00:00Z')]
+  })
+  const second = item({ key: 'spec:rizki-review-x-r2', persona: 'rizki', reviews: 'tasks/bagas-x.md', reviewRound: 2, rounds: [round(1, 'Rizki: Review — X', '2026-11-09T11:00:00Z')] })
+  const first = item({ key: 'spec:rizki-review-x', persona: 'rizki', reviews: 'tasks/bagas-x.md', reviewRound: 1 })
+  const other = item({ key: 'spec:rizki-review-y', persona: 'rizki', reviews: 'tasks/bagas-y.md', reviewRound: 1 })
+  const detail = await cardDetail(card, [card, second, other, first], { repoRoot: 'C:/repo', runs: [], agents, git: fakeGit })
+
+  assert.deepEqual(detail.rounds?.map((entry) => [entry.persona, entry.commits?.map((c) => c.hash)]), [['bagas', ['c1']], ['bagas', ['c2']]])
+  assert.ok(calls.some((args) => args[0] === 'log' && args.includes('base..tip')), 'the log reads from the fork point to the tip')
+  assert.deepEqual(detail.reviewTasks?.map((entry) => entry.key), ['spec:rizki-review-x', 'spec:rizki-review-x-r2'])
+  assert.equal(detail.reviewTasks?.[1].rounds?.[0].persona, 'rizki')
+
+  // A review is read-only: no git for it, and it has no reviews of its own.
+  const calledBefore = calls.length
+  const asReview = await cardDetail(second, [card, second], { repoRoot: 'C:/repo', runs: [], agents, git: fakeGit })
+  assert.equal(calls.length, calledBefore)
+  assert.deepEqual(asReview.reviewTasks, [])
+  assert.equal(asReview.rounds?.[0].commits, undefined)
+
+  // No branch of its own: the rounds keep no commits, so the details list the report's files instead.
+  const current = await cardDetail({ ...card, branch: 'current' }, [card], { repoRoot: 'C:/repo', runs: [], agents, git: fakeGit })
+  assert.deepEqual(current.rounds?.map((entry) => entry.commits), [undefined, undefined])
+})

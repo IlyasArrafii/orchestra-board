@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardSnapshot, Column, Decision, FitScore, ItemState, Verdict } from '../protocol'
+import type { Agent, BoardItem, BoardSnapshot, Column, Decision, FitScore, ItemState, TaskRound, Verdict } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -110,11 +110,61 @@ export function formatDuration(ms: number): string {
   return restHours ? `${days}d ${restHours}h` : `${days}d`
 }
 
-/** "Approved — 2026-11-08 (Lead). note" → head, date and the rest. */
-export function parseReviewLine(line: string): { head: string; date: string | null; text: string } {
-  const match = /^(.+?)\s+—\s+(\d{4}-\d{2}-\d{2})?\s*(.*)$/.exec(line)
-  if (!match) return { head: '', date: null, text: line }
-  return { head: match[1], date: match[2] ?? null, text: match[3] }
+/**
+ * "Approved — 2026-11-08 14:05 UTC (Lead). note" → head, date, the time when the line has one, and the rest.
+ * Lines written before times were added carry only a date; `when` is then null.
+ */
+export function parseReviewLine(line: string): { head: string; date: string | null; when: number | null; text: string } {
+  const match = /^(.+?)\s+—\s+(?:(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2})(?::\d{2})?(?:\s*(?:UTC|Z))?)?)?\s*(.*)$/s.exec(line)
+  if (!match) return { head: '', date: null, when: null, text: line }
+  const [, head, date, time, text] = match
+  const when = date && time ? Date.parse(`${date}T${time}:00Z`) : Number.NaN
+  return { head, date: date ?? null, when: Number.isNaN(when) ? null : when, text }
+}
+
+/** One `## Review` entry: a line and the indented lines under it, which continue its note. */
+export type ReviewEntry = { head: string; date: string | null; when: number | null; by: string | null; note: string }
+
+/**
+ * The `## Review` lines as entries. An indented line continues the entry above (its note keeps the line breaks,
+ * minus the two-space indent), so a numbered list of findings stays one entry. "(Krisna). note" gives the author.
+ */
+export function reviewEntries(lines: string[]): ReviewEntry[] {
+  const entries: ReviewEntry[] = []
+  for (const raw of lines) {
+    const line = raw.replace(/\s+$/, '')
+    if (!line.trim()) continue
+    const last = entries[entries.length - 1]
+    if (/^\s/.test(line) && last) {
+      const continued = line.replace(/^ {1,2}|^\t/, '')
+      last.note = last.note ? `${last.note}\n${continued}` : continued.trim()
+      continue
+    }
+    const parsed = parseReviewLine(line.trim())
+    const author = /^\(([^)]*)\)\.?\s*(.*)$/s.exec(parsed.text)
+    entries.push({ head: parsed.head, date: parsed.date, when: parsed.when, by: author ? author[1].trim() || null : null, note: (author ? author[2] : parsed.text).trim() })
+  }
+  return entries
+}
+
+/** The verdict a review report's subject starts with ("Approve with changes: …", "REQUEST CHANGES — …"). */
+export type ReviewVerdict = 'approve' | 'approve-with-changes' | 'request-changes'
+
+export function reviewVerdict(subject: string | null | undefined): ReviewVerdict | null {
+  const text = (subject ?? '')
+    .toLowerCase()
+    .replace(/^[\s*_`#>[\]-]+/, '')
+    .replace(/^(?:verdict|review(?:\s+(?:round|r)\s*\d+)?)\s*[:—–-]\s*/, '')
+  if (/^approved?\s+(?:with|w\/)\s+(?:\w+\s+)?changes\b/.test(text)) return 'approve-with-changes'
+  if (/^approved?\b/.test(text)) return 'approve'
+  if (/^(?:request(?:s|ed|ing)?\s+changes|changes\s+requested)\b/.test(text)) return 'request-changes'
+  return null
+}
+
+export const VERDICT_LABEL: Record<ReviewVerdict, string> = {
+  approve: 'Approve',
+  'approve-with-changes': 'Approve with changes',
+  'request-changes': 'Request changes'
 }
 
 /**
@@ -245,60 +295,159 @@ export function slugify(text: string, max = 48): string {
   return /^[a-z]/.test(slug) ? slug : slug ? `t-${slug}` : ''
 }
 
-/** The brief opens with "# Task: <title>", which the dialog already shows as its heading. */
+/** The spec's lines the details show in the side panel (or not at all), never in the description. */
+const HEADER_LINE = /^\*\*(?:Priority|Branch|From|Assignee|Reviewer|Depends on|Reviews):\*\*/i
+
+/**
+ * The brief as the ticket body: without its "# Task:" heading (the dialog's title), the header lines above its
+ * first section (Priority, Branch, From, Assignee, Reviewer, Depends on, Reviews) and the `## Review` section.
+ */
 export function briefBody(brief: string): string {
-  return brief.replace(/^\s*#\s+Task:[^\n]*\n?/, '').trimStart()
+  const text = brief.replace(/\r\n/g, '\n').replace(/^\s*#\s+Task:[^\n]*\n?/, '')
+  const review = /^## Review\s*$/m.exec(text)
+  const lines = (review ? text.slice(0, review.index) : text).split('\n')
+  const firstSection = lines.findIndex((line) => /^#{1,6}\s/.test(line))
+  return lines
+    .filter((line, index) => !((firstSection < 0 || index < firstSection) && HEADER_LINE.test(line.trim())))
+    .join('\n')
+    .trim()
+}
+
+/** A `**Name:**` line of the brief; null without one. */
+export function briefField(brief: string | undefined, name: string): string | null {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`^\\*\\*${escaped}:\\*\\*\\s*(.+?)\\s*$`, 'im').exec(brief ?? '')?.[1] ?? null
+}
+
+/** How a round ended, or where it is: "succeeded", "failed", "working", … */
+export function roundStatus(round: Pick<TaskRound, 'status' | 'report'>): string {
+  switch (round.status) {
+    case 'completed':
+      return round.report?.outcome ?? 'completed'
+    case 'dispatched':
+      return 'working'
+    case 'pending':
+    case 'ready':
+      return 'queued'
+    default:
+      return round.status ?? 'unknown'
+  }
+}
+
+/** The card's rounds, oldest first; before `board.item` answers, the latest one from the card itself. */
+export function roundsOf(item: BoardItem): TaskRound[] {
+  if (item.rounds?.length) return item.rounds
+  if (!item.taskId) return []
+  return [{ round: item.olderTaskIds.length + 1, taskId: item.taskId, title: null, status: item.status, createdAt: item.createdAt, completedAt: item.completedAt, report: item.report, persona: item.persona }]
 }
 
 export type StepTone = 'backlog' | 'progress' | 'review' | 'done' | 'danger' | 'note'
-export type Step = { title: string; when: number | null; date: string | null; detail: string; tone: StepTone }
+/**
+ * One History step. `when` is the exact time; a review line written with only a date has `when` null and `date`.
+ * `estimated`: the spec was saved again after the task started, so its first save is not known; `when` is the first start.
+ */
+export type Step = { title: string; aside: string; when: number | null; date: string | null; by: string | null; detail: string; tone: StepTone; estimated?: boolean }
 
-function reviewTone(head: string): StepTone {
+function lineTone(head: string): StepTone {
   if (/^(Approved|Merged|Closed)/.test(head)) return 'done'
   if (/^Changes requested/.test(head)) return 'danger'
-  if (/^Interim/.test(head)) return 'review'
+  if (/^(Interim|Rework)/.test(head)) return 'review'
   return 'note'
 }
 
-/**
- * The card's history, oldest first. A spec saved within two minutes of its task starting is one step;
- * a spec saved later (usually to append a review) comes after the reviews as "Spec updated".
- */
-export function timelineSteps(item: BoardItem): Step[] {
-  const steps: Step[] = []
-  const specSaved = parseUtc(item.specModified)
-  const created = parseUtc(item.createdAt)
-  const finished = parseUtc(item.completedAt)
-  const together = specSaved !== null && created !== null && Math.abs(specSaved - created) <= SAME_MOMENT_MS
-  const specLater = specSaved !== null && created !== null && !together && specSaved > created
+const VERDICT_TONE: Record<ReviewVerdict, StepTone> = { approve: 'done', 'approve-with-changes': 'review', 'request-changes': 'danger' }
+const DAY_MS = 86_400_000
+const dayStart = (date: string) => Date.parse(`${date}T00:00:00Z`)
 
-  if (specSaved !== null && created === null) steps.push({ title: 'Spec written', when: specSaved, date: null, detail: '', tone: 'backlog' })
-  if (specSaved !== null && created !== null && !together && !specLater) {
-    steps.push({ title: 'Spec written', when: specSaved, date: null, detail: '', tone: 'backlog' })
+/** Who wrote the spec: its `**From:**` line ("Budi (budi), through inbox/" → Budi), the board for a review, else you. */
+function specAuthor(item: BoardItem): string | null {
+  const from = briefField(item.brief, 'From')
+  if (from) return from.split(/,| through /)[0].replace(/\s*\([^)]*\)\s*$/, '').trim() || from
+  if (item.reviews) return 'Orchestra Board'
+  return item.specFile ? 'You' : null
+}
+
+type Keyed = Step & { key: number }
+
+/**
+ * Everything done on a card, oldest first: the spec written, each round started and reported, each review
+ * started and delivered, and the `## Review` lines (Changes requested, Rework, Approved, …) with their notes.
+ * A line with only a date sits where it was written: a Changes requested or Rework line just before the round
+ * it started, any other line after the last step of its day; never before the line above it.
+ */
+export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
+  const timed: Keyed[] = []
+  const rounds = roundsOf(item)
+  const name = (persona: string | undefined) => personaName(persona ?? item.persona, agents)
+  const starts = rounds.map((round) => parseUtc(round.createdAt))
+  const firstStart = starts.find((start) => start !== null) ?? null
+  const specSaved = parseUtc(item.specModified)
+  const several = rounds.length > 1
+
+  if (specSaved !== null || firstStart !== null) {
+    const estimated = specSaved === null || (firstStart !== null && specSaved > firstStart + SAME_MOMENT_MS)
+    const at = estimated ? (firstStart as number) : Math.min(specSaved as number, firstStart ?? Infinity)
+    timed.push({ key: at - 1, title: 'Spec written', aside: '', when: at, date: null, by: specAuthor(item), detail: '', tone: 'backlog', estimated })
   }
-  if (item.olderTaskIds.length) {
-    steps.push({ title: `Started ${item.olderTaskIds.length + 1} times`, when: null, date: null, detail: `Earlier tasks: ${item.olderTaskIds.join(', ')}`, tone: 'note' })
-  }
-  if (created !== null) {
-    steps.push({ title: together ? 'Spec written and task started' : 'Task started in Orca', when: created, date: null, detail: '', tone: 'progress' })
-  }
-  if (finished !== null) {
-    const failed = item.status === 'failed'
-    steps.push({
-      title: failed ? 'Worker reported failure' : 'Worker reported done',
+  rounds.forEach((round, index) => {
+    const label = several || round.round > 1 ? ` (round ${round.round})` : ''
+    const started = starts[index]
+    const finished = parseUtc(round.completedAt)
+    if (started !== null) timed.push({ key: started, title: `Started${label}`, aside: '', when: started, date: null, by: name(round.persona), detail: '', tone: 'progress' })
+    if (finished === null) return
+    const failed = round.status === 'failed' || round.report?.outcome === 'failed'
+    timed.push({
+      key: finished,
+      title: `${failed ? 'Reported failure' : 'Reported'}${label}`,
+      aside: started !== null ? `took ${formatDuration(finished - started)}` : '',
       when: finished,
       date: null,
-      detail: created !== null ? `Took ${formatDuration(finished - created)}` : '',
+      by: name(round.persona),
+      detail: round.report?.subject ?? '',
       tone: failed ? 'danger' : 'review'
     })
+  })
+  for (const review of item.reviewTasks ?? []) {
+    const label = review.reviewRound ? ` (round ${review.reviewRound})` : ''
+    const started = parseUtc(review.createdAt)
+    const finished = parseUtc(review.completedAt)
+    if (started !== null) timed.push({ key: started, title: `Review started${label}`, aside: '', when: started, date: null, by: name(review.persona), detail: '', tone: 'review' })
+    if (finished === null) continue
+    const verdict = reviewVerdict(review.report?.subject)
+    const stopped = review.status === 'failed'
+    timed.push({
+      key: finished,
+      title: `${stopped ? 'Review stopped' : 'Review delivered'}${label}`,
+      aside: verdict ? VERDICT_LABEL[verdict] : '',
+      when: finished,
+      date: null,
+      by: name(review.persona),
+      detail: review.report?.subject ?? '',
+      tone: stopped ? 'danger' : verdict ? VERDICT_TONE[verdict] : 'review'
+    })
   }
-  for (const line of item.review?.lines ?? []) {
-    const parsed = parseReviewLine(line)
-    if (!parsed.head) continue
-    steps.push({ title: parsed.head, when: null, date: parsed.date, detail: parsed.text, tone: reviewTone(parsed.head) })
+
+  const keys = timed.map((step) => step.key)
+  const lastKey = keys.length ? Math.max(...keys) : 0
+  const lines: Keyed[] = []
+  let previous = -Infinity
+  let reworks = 0
+  for (const entry of reviewEntries(item.review?.lines ?? [])) {
+    if (!entry.head) continue
+    let key: number
+    if (entry.when !== null) key = entry.when
+    else if (entry.date) {
+      const nextStart = /^(Changes requested|Rework)/.test(entry.head) ? starts[reworks + 1] : null
+      const sameDay = keys.filter((at) => at < dayStart(entry.date as string) + DAY_MS)
+      key = nextStart != null ? nextStart - 1 : sameDay.length ? Math.max(...sameDay) + 1 : dayStart(entry.date)
+    } else key = previous === -Infinity ? lastKey + 1 : previous
+    key = Math.max(key, previous)
+    previous = key
+    if (/^Rework/.test(entry.head)) reworks += 1
+    lines.push({ key, title: entry.head, aside: '', when: entry.when, date: entry.when === null ? entry.date : null, by: entry.by, detail: entry.note, tone: lineTone(entry.head) })
   }
-  if (specLater) steps.push({ title: 'Spec updated', when: specSaved, date: null, detail: '', tone: 'note' })
-  return steps
+  // The sort is stable: a line keeps its place after a step of the same moment, and the lines their written order.
+  return [...timed, ...lines].sort((a, b) => a.key - b.key).map(({ key: _key, ...step }) => step)
 }
 
 export type FlowDims = { nodeW: number; nodeH: number; gapX: number; laneGap: number; gutter: number; pad: number }

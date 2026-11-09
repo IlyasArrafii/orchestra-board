@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import type { BoardCounts, BoardItem, BoardResult, BoardSnapshot, Column } from './protocol'
+import type { BoardCounts, BoardItem, BoardResult, BoardSnapshot, Column, TaskRound } from './protocol'
 import { isEmptyTeam } from './shared/model'
 
 /** What board.ps1 -Json prints; the worker adds agents, teams and decisions to make a BoardSnapshot. */
@@ -87,13 +87,19 @@ export function parseSnapshot(stdout: string): ScriptSnapshot {
     item.proposedAssignee ??= null
     item.proposedReviewer ??= null
     item.branch ??= null
+    item.review = item.review ? { ...item.review, lines: list(item.review.lines) } : null
+    const rounds: unknown = item.rounds
+    item.rounds = (Array.isArray(rounds) ? rounds : rounds ? [rounds] : []) as TaskRound[]
+    for (const round of item.rounds) {
+      if (round.report) round.report.filesModified = list(round.report.filesModified)
+    }
   }
   return snapshot
 }
 
-/** board.load answers at most 1 MiB, so it leaves out each card's brief and report body; board.item sends them. */
+/** board.load answers at most 1 MiB, so it leaves out each card's brief, report body and rounds; board.item sends them. */
 export function lightItem(item: BoardItem): BoardItem {
-  const { brief: _brief, ...rest } = item
+  const { brief: _brief, rounds: _rounds, reviewTasks: _reviews, ...rest } = item
   return { ...rest, report: item.report ? { ...item.report, body: '' } : null }
 }
 
