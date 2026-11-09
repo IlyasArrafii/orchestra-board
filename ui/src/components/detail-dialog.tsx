@@ -228,7 +228,7 @@ export function DetailDialog({
   // A finished review can go back to the implementer as the note of a Changes requested round.
   const reviewDone = !isReview && item.column === 'Under Review' && item.persona !== '-' && item.reviewer?.status === 'completed'
   const reviewNote = `Address the review in ${reviewCard?.specFile ?? 'the review spec'}${reviewCard?.report?.subject ? `: ${reviewCard.report.subject}` : ''}.`
-  const reviewerState = (status: string | null) => (status === 'completed' ? 'reported' : status === 'failed' ? 'stopped' : 'reviewing')
+  const reviewerState = (status: string | null) => (status === 'completed' ? 'reported' : status === 'failed' ? 'stopped' : status ? 'reviewing' : 'not started')
   // The review of the current round opens inside these details (a review is never a card of its own), as soon as the details have it.
   const showReviewer = (key: string) => {
     setOpenReviewKey(key)
@@ -406,7 +406,7 @@ export function DetailDialog({
                         <span className="shrink-0 text-muted-foreground">· Jev's pick</span>
                       </span>
                     ) : (
-                      <span className="text-xs text-muted-foreground">The board asks you when the work is reported</span>
+                      <span className="text-xs text-muted-foreground">{snapshot.board.reviews === 'auto' ? 'Starts when the work is reported, or the board asks you' : 'The board asks you when the work is reported'}</span>
                     )}
                     {canReview && reviewers.length > 0 && (
                       <div className="flex items-center gap-1.5">
@@ -427,7 +427,7 @@ export function DetailDialog({
                           variant="outline"
                           size="xs"
                           className="h-7"
-                          title={item.reviewer ? 'Start another review with this agent' : 'Start the review now'}
+                          title={item.reviewer ? "Start this agent's review of this round: the review spec it already has, else a new one" : 'Start the review now'}
                           disabled={busy !== null || !chosenReviewer}
                           onClick={() =>
                             run(

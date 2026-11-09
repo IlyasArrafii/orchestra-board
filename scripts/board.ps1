@@ -130,6 +130,12 @@ function Get-Verdict([string]$Text) {
   $verdict
 }
 
+# The card and round a review spec (or Orca's copy of one) reviews, from its `**Reviews:**` line; no round is round 1.
+function Get-ReviewsRound([string]$Text) {
+  if ($Text -notmatch '(?m)^\*\*Reviews:\*\*\s*(tasks/[^\s]+\.md)(?:\s*\(round\s*(\d+)\))?') { return $null }
+  [pscustomobject]@{ Reviews = $Matches[1]; Round = if ($Matches[2]) { [int]$Matches[2] } else { 1 } }
+}
+
 function Read-Spec([System.IO.FileInfo]$File) {
   $text = (Get-Content -Raw -Encoding utf8 $File.FullName) -replace "`r`n", "`n"
   # The owner is the longest agent ID the file name starts with, since IDs may hold dashes ("dewi-lestari").
@@ -148,9 +154,10 @@ function Read-Spec([System.IO.FileInfo]$File) {
   # A review spec written by Orchestra Board names the card it reviews and the round.
   $reviews = $null
   $reviewRound = $null
-  if ($beforeReview -match '(?m)^\*\*Reviews:\*\*\s*(tasks/[^\s]+\.md)(?:\s*\(round\s*(\d+)\))?') {
-    $reviews = $Matches[1]
-    $reviewRound = if ($Matches[2]) { [int]$Matches[2] } else { 1 }
+  $reviewed = Get-ReviewsRound $beforeReview
+  if ($reviewed) {
+    $reviews = $reviewed.Reviews
+    $reviewRound = $reviewed.Round
   }
   # Assigned outside `if`: an `if` expression unrolls a one-element array into a plain string. A line keeps its
   # indent: an indented line continues the note of the line above, and Get-Verdict never reads it as a verdict.
@@ -362,8 +369,11 @@ foreach ($file in @(Get-ChildItem -Path $TasksDir -Filter '*.md' -File -ErrorAct
   $spec = Read-Spec $file
   # Orca keeps the spec as it was at start; reviews are only appended ("## Review"), so the file starts with it.
   $hits = @($tasks | Where-Object { $_.Spec -and $spec.Text.StartsWith($_.Spec, [StringComparison]::Ordinal) })
-  # Fallback for a spec edited after start, e.g. a changed Priority line.
-  if (-not $hits -and $spec.Heading) { $hits = @($tasks | Where-Object { ($_.Spec -split "`n") -ccontains $spec.Heading }) }
+  # Fallback for a spec edited after start, e.g. a changed Priority line. Not for a review spec: every review of a
+  # card has the same heading, and nothing edits a review spec after its start, so it links by its start only.
+  if (-not $hits -and $spec.Heading -and -not $spec.Reviews) {
+    $hits = @($tasks | Where-Object { ($_.Spec -split "`n") -ccontains $spec.Heading })
+  }
   $hits | ForEach-Object { $_.Used = $true }
   $sorted = @($hits | Sort-Object { Get-UtcKey $_.Task.created_at })
   $latest = $sorted | Select-Object -Last 1
@@ -384,18 +394,28 @@ foreach ($task in @($tasks | Where-Object { -not $_.Used })) {
 
 # Link each review card to the card it reviews (a spec named by its agent's old ID still reaches it). A review
 # counts for the card's current round (one round per task run); while it runs the card reads "In review: <name>",
-# once it is back "Reviewed by <name>".
+# once it is back "Reviewed by <name>". A review spec no Orca task runs yet (a start cut off by a reload) leaves the
+# card not reviewed: the board starts that spec.
 foreach ($reviewItem in @($items | Where-Object { $_.reviews })) {
   $original = Find-SpecItem $reviewItem.reviews
   if (-not $original) { continue }
   $round = if ($original.taskId) { @($original.olderTaskIds).Count + 1 } else { 1 }
   if ($reviewItem.reviewRound -ne $round) { continue }
+  # A started review wins over one not started; among the same kind, the later spec name.
   $previous = $original.reviewer
-  if ($previous -and $previous.key -gt $reviewItem.key) { continue }
+  if ($previous) {
+    $previousStarted = [bool]$previous.status
+    $started = [bool]$reviewItem.taskId
+    if ($previousStarted -and -not $started) { continue }
+    if ($previousStarted -eq $started -and $previous.key -gt $reviewItem.key) { continue }
+  }
   $original.reviewer = [pscustomobject]@{ key = $reviewItem.key; persona = $reviewItem.persona; round = $round; status = $reviewItem.status }
   if ($original.column -eq 'Under Review' -and $original.state -in 'not-reviewed', 'reviewing', 'reviewed') {
     $name = if ($AgentNames[$reviewItem.persona]) { $AgentNames[$reviewItem.persona] } else { $reviewItem.persona }
-    if ($reviewItem.status -eq 'completed') {
+    if (-not $reviewItem.taskId) {
+      $original.state = 'not-reviewed'
+      $original.label = "Review not started: $name"
+    } elseif ($reviewItem.status -eq 'completed') {
       $original.state = 'reviewed'
       $original.label = "Reviewed by $name"
     } else {

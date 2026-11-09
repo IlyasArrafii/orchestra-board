@@ -31,6 +31,8 @@ import {
   recordRun,
   refuseUncommitted,
   removeSpecLine,
+  reviewLink,
+  reviewsRound,
   setOrcaRunner,
   setPriority,
   setSpecBranch,
@@ -57,7 +59,7 @@ const config: TeamConfig = {
     { id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', team: 'core', agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' },
     { id: 'rizki', name: 'Rizki', role: 'Principal', team: null, agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' }
   ],
-  board: { picker: 'jev', lead: null, branch: 'new', commands: false },
+  board: { picker: 'jev', lead: null, branch: 'new', commands: false, reviews: 'auto' },
   renamed: {}
 }
 
@@ -1199,3 +1201,24 @@ test('an applied branch whose worktree Orca removed after the board stopped wait
     assert.equal(await cleanupLeft(after, { repoRoot: repo, taskIds: [], branch: 'orchestra/ship', merged: true }), null)
     assert.deepEqual(readdirSync(join(team, 'state')), [], 'the landing patch is gone from state/')
   }))
+
+test("a review names its card's round; after the implementer's rename its old file still reaches the card", () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-reviews-'))
+  try {
+    mkdirSync(join(dir, 'tasks'))
+    writeFileSync(join(dir, 'tasks', 'bagus-ship-it.md'), '# Task: Ship it\n')
+    const review = '# Task: Review — Ship it\n\n**Reviews:** tasks/bagas-ship-it.md (round 2)\n\n## Review\n**Reviews:** tasks/other.md\n'
+    const linked = reviewLink(dir, { bagas: 'bagus' })
+    assert.ok(reviewsRound(review, 'tasks/bagus-ship-it.md', 2, linked))
+    assert.ok(!reviewsRound(review, 'tasks/bagus-ship-it.md', 1, linked), 'another round')
+    assert.ok(!reviewsRound(review, 'tasks/bagus-ship-it.md', 2), 'without the rename map, only the file it names')
+    assert.ok(reviewsRound(review, 'tasks/bagas-ship-it.md', 2))
+    assert.ok(!reviewsRound(review, 'tasks/other.md', 1, linked), 'a line under ## Review is not read')
+    assert.ok(!reviewsRound('# Task: Ship it\n', 'tasks/bagus-ship-it.md', 1, linked), 'not a review')
+    // While the old file is there, the link is that file, as board.ps1 resolves it.
+    writeFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), '# Task: Ship it\n')
+    assert.ok(!reviewsRound(review, 'tasks/bagus-ship-it.md', 2, linked))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

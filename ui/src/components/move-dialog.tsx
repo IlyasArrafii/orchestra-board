@@ -59,7 +59,7 @@ export function MoveDialog({
       ? {
           title: assignee ? `Start ${assignee} now?` : 'Who does this task?',
           body: assignee
-            ? `The board starts ${assignee} in Orca on this spec right away. When ${assignee} reports, the card moves to Under Review and the board asks you who reviews it.`
+            ? `The board starts ${assignee} in Orca on this spec right away. When ${assignee} reports, the card moves to Under Review and its review starts (or the board asks you who reviews it).`
             : `No one is assigned yet. Pick the agent; the board assigns the task and starts them right away.`,
           notePlaceholder: '',
           action: assignee ? `Start ${assignee}` : chosen ? `Assign and start ${chosen}` : 'Assign and start'

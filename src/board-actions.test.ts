@@ -33,6 +33,8 @@ type FakeOrca = {
   failStart?: string
   /** Orca's supervised workers in every Run (worker-list); worker-release marks one released. */
   workers: WorkerRow[]
+  /** Every `orchestration send` (a message on a worker's dispatch), as its arguments. */
+  sent: string[][]
 }
 
 /** The board's Run and terminal, and worker-start making a task from the spec file (then failing when cut off). */
@@ -60,6 +62,10 @@ function fakeOrca(fake: FakeOrca): OrcaRunner {
     }
     if (command === 'orchestration task-list') return { tasks: fake.tasks.map((task) => ({ ...task })) }
     if (command === 'orchestration check') return { messages: [] }
+    if (command === 'orchestration send') {
+      fake.sent.push(args)
+      return { message: { id: `msg_${fake.sent.length}` } }
+    }
     if (command === 'worktree list') return { worktrees: fake.worktrees.map((row) => ({ ...row })) }
     if (command === 'worktree create') {
       const branch = args[args.indexOf('--branch') + 1]
@@ -124,6 +130,8 @@ type BoardOptions = {
   failStart?: string
   /** FakeOrca.workers from the start. */
   workers?: WorkerRow[]
+  /** Reviews the plugin's storage holds as waiting to start, by card key (a start cut off before the worker started). */
+  reviewWait?: Record<string, { round: number; reviewer: string; since?: string }>
 }
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { stdio: 'pipe' })
@@ -132,7 +140,10 @@ function boardHost(dir: string, options: BoardOptions = {}) {
   return mockHost({
     settings: { teamFolder: dir, refreshSeconds: 3600, ...options.settings },
     secrets: options.secrets,
-    storage: options.pickWait ? { pickWait: { [dir]: options.pickWait } } : undefined,
+    storage: {
+      ...(options.pickWait ? { pickWait: { [dir]: options.pickWait } } : {}),
+      ...(options.reviewWait ? { reviewWait: { [dir]: options.reviewWait } } : {})
+    },
     results: {
       'workspace.list': { workspaces: [{ id: 'ws1', kind: 'folder', name: 'repo', path: dirname(dir), branch: null, hostId: null }], truncated: false },
       'workspace.readContext': null,
@@ -228,7 +239,8 @@ async function withBoard(
     terminals: options.terminals?.(repo) ?? [{ handle: 'term_board', connected: true, orphaned: false }],
     runs: [{ id: 'run_board', coordinator_handle: 'term_board' }],
     failStart: options.failStart,
-    workers: [...(options.workers ?? [])]
+    workers: [...(options.workers ?? [])],
+    sent: []
   }
   setOrcaRunner(fakeOrca(fake))
   const host = boardHost(dir, options)
@@ -1362,3 +1374,425 @@ Closed — 2026-11-09 10:00 UTC (user via Orchestra Board).
     { git: true, workers: [retained('task_1')] }
   ).finally(() => rmSync(wt, { recursive: true, force: true }))
 })
+
+// Reviews: a reported card of Bagas's whose spec names Tris as reviewer, on its own branch.
+const SHIPPED = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** tris\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
+const reviewSpec = (round: number) => `# Tris\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/bagas-ship-it.md (round ${round})\n\n## Goal\nReview it.\n`
+const shippedTask = (id: string, at: string): OrcaTaskRow => ({ id, spec: SHIPPED, status: 'completed', task_title: 'Ship it', created_at: at })
+const reviewStarted = (worker: { posts: readonly { event: string; payload?: unknown }[] }) => notices(worker).filter((message) => message.startsWith('Review started'))
+/** The reviews the plugin's storage keeps waiting for the team folder, without the time each start began (checked to be there). */
+const waitingReviews = (host: ReturnType<typeof boardHost>, dir: string) => {
+  const stored = (host.data().storage.reviewWait as Record<string, Record<string, { round: number; reviewer: string; since?: string }>> | undefined)?.[dir] ?? {}
+  return Object.fromEntries(
+    Object.entries(stored).map(([key, { since, ...review }]) => {
+      assert.ok(since && Number.isFinite(Date.parse(since)), `${key} keeps when its start began`)
+      return [key, review]
+    })
+  )
+}
+const shipItCard = async (worker: Awaited<ReturnType<typeof mountWorker>>) => {
+  const result = (await worker.request('board.load', { force: true })) as BoardResult
+  assert.ok(result.ok)
+  return result.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')
+}
+
+test('with reviews automatic, a report starts one review by the picked reviewer in the task branch, says so, and the card shows the reviewer', () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED },
+    async ({ dir, bin, fake, worker }) => {
+      const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await worker.request('board.load', { force: true })
+      assert.deepEqual(await waitFor(() => (reviewStarted(worker).length ? reviewStarted(worker) : undefined)), ['Review started: Tris reviews "Ship it".'])
+      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
+      const start = fake.starts[0]
+      assert.equal(start[start.indexOf('--worktree') + 1], 'branch:orchestra/bagas-ship-it')
+      // The reviewer starts in the task's worktree, where the team folder is not: the spec names it by its full path.
+      const review = readFileSync(join(dir, 'tasks', 'tris-review-ship-it.md'), 'utf8')
+      assert.ok(review.includes(`\`${join(dir, 'tasks/bagas-ship-it.md')}\` (read-only`), review)
+      assert.ok(!review.includes('.orca-team/tasks/'))
+
+      boardSees(bin, fake.tasks)
+      const card = await shipItCard(worker)
+      assert.equal(card?.reviewer?.persona, 'tris')
+      assert.equal(card?.state, 'reviewing')
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      await worker.request('board.load', { force: true })
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      assert.equal(fake.starts.length, 1)
+      assert.equal(reviewStarted(worker).length, 1)
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-ship-it.md', 'tris-review-ship-it.md'])
+    },
+    { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
+  ))
+
+test('with reviews ask, a report waits for you; switching to automatically starts its review', () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED },
+    async ({ dir, bin, fake, worker }) => {
+      const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await worker.request('board.load', { force: true })
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+      await worker.request('board.load', { force: true })
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      assert.equal(fake.starts.length, 0)
+      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-ship-it.md'])
+      assert.equal((await shipItCard(worker))?.state, 'not-reviewed')
+
+      const state = (await worker.request('team.saveBoard', { board: { picker: 'lead', lead: 'bagas', branch: 'current', commands: true, reviews: 'auto' } })) as TeamState
+      assert.equal(state.config.board.reviews, 'auto')
+      await refreshUntil(worker, () => (reviewStarted(worker).length ? true : undefined))
+      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
+    },
+    { board: { picker: 'lead', lead: 'bagas', reviews: 'ask' }, agents: [TRIS] }
+  ))
+
+test('with you as picker, a report waits for you though its spec names a reviewer', () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED },
+    async ({ bin, fake, worker }) => {
+      const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await worker.request('board.load', { force: true })
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+      await worker.request('board.load', { force: true })
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      assert.equal(fake.starts.length, 0)
+      assert.equal((await shipItCard(worker))?.state, 'not-reviewed')
+    },
+    { agents: [TRIS] }
+  ))
+
+test('a restart after the review spec is written and before the reviewer starts ends with one review spec and one review task', () => {
+  const gate = deferred()
+  return withBoard(
+    { 'bagas-ship-it.md': SHIPPED },
+    async ({ dir, bin, fake, worker, host }) => {
+      const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      fake.holds['orchestration worker-start'] = gate.promise
+      await worker.request('board.load', { force: true })
+      await waitFor(() => fake.starts.length === 1 || undefined)
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-ship-it.md', 'tris-review-ship-it.md'])
+      assert.deepEqual(waitingReviews(host, dir), { 'spec:bagas-ship-it': { round: 1, reviewer: 'tris' } })
+      // The worker stops (a reload) while Orca has not made the task; the launch then fails before it does.
+      fake.failStart = 'The request was cut off: the plugin reloaded.'
+      await worker.deactivate()
+      gate.resolve()
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      assert.equal(fake.tasks.length, 1, 'no review task yet')
+      delete fake.holds['orchestration worker-start']
+      fake.failStart = undefined
+
+      const reloaded = await mountWorker(workerModule, { host })
+      try {
+        assert.deepEqual(await waitFor(() => (reviewStarted(reloaded).length ? reviewStarted(reloaded) : undefined)), ['Review started: Tris reviews "Ship it".'])
+        assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md', 'tris-review-ship-it.md'])
+        assert.deepEqual(fake.tasks.map((task) => task.id), ['task_1', 'task_2'])
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-ship-it.md', 'tris-review-ship-it.md'])
+        assert.deepEqual(host.data().storage.reviewWait, {})
+        boardSees(bin, fake.tasks)
+        assert.equal((await shipItCard(reloaded))?.state, 'reviewing')
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+        await reloaded.request('board.load', { force: true })
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+        assert.equal(fake.tasks.length, 2)
+        assert.equal(reviewStarted(reloaded).length, 1)
+      } finally {
+        await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
+    },
+    { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
+  )
+})
+
+test('Start review on a round whose review spec exists starts that spec; the same reviewer again is refused, and so is the implementer', () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': reviewSpec(1) },
+    async ({ dir, bin, fake, worker }) => {
+      const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      const card = await shipItCard(worker)
+      assert.equal(card?.state, 'not-reviewed')
+      assert.equal(card?.label, 'Review not started: Tris')
+      await assert.rejects(() => worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer: 'bagas' }), /cannot review their own work/)
+      const reply = (await worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer: 'tris' })) as { message: string }
+      assert.equal(reply.message, 'Tris is reviewing it (Orca task task_2), from the review spec this round already had.')
+      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-ship-it.md', 'tris-review-ship-it.md'])
+      await assert.rejects(() => worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer: 'tris' }), /Tris already reviews round 1 of "Ship it" \(Orca task task_2/)
+      assert.equal(fake.starts.length, 1)
+    },
+    { agents: [TRIS] }
+  ))
+
+test("a round-2 review spec that never started is started, though round 1's review has the same title", () => {
+  const reworked = `${SHIPPED}\n## Review\nChanges requested — 2026-11-09 (user via Orchestra Board).\nRework — 2026-11-09 (user via Orchestra Board).\n`
+  return withBoard(
+    { 'bagas-ship-it.md': reworked, 'tris-review-ship-it.md': reviewSpec(1), 'tris-review-ship-it-2.md': reviewSpec(2) },
+    async ({ dir, bin, fake, worker }) => {
+      const review1: OrcaTaskRow = { id: 'task_2', spec: reviewSpec(1), status: 'completed', task_title: 'Review — Ship it', created_at: '2026-11-09 08:30:00' }
+      fake.tasks.push(shippedTask('task_1', '2026-11-09 08:00:00'), review1, shippedTask('task_3', '2026-11-09 09:00:00'))
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      await waitFor(() => reviewStarted(worker).length || undefined)
+      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it-2.md'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-ship-it.md', 'tris-review-ship-it-2.md', 'tris-review-ship-it.md'])
+    },
+    { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
+  )
+})
+
+const RIZKI = { id: 'rizki', name: 'Rizki', role: 'Reviewer', agent: 'claude', active: true }
+
+/**
+ * Round 1 of Ship it has Tris's review (`reviewStatus`); a person starts `reviewer`'s review, and a reload cuts that
+ * start off after its spec (`spec`) is ready and before Orca made the task. After the reload exactly one new review
+ * task starts for `reviewer`, from that spec, no spec is written, and reviewWait ends empty; the same reviewer again
+ * is then refused, and writes nothing.
+ */
+function reviewCutOff(reviewStatus: 'completed' | 'failed', reviewer: string, spec: string, agents: Array<typeof TRIS>): Promise<void> {
+  const gate = deferred()
+  const name = agents.find((agent) => agent.id === reviewer)?.name
+  const files = [...new Set(['bagas-ship-it.md', 'tris-review-ship-it.md', spec])].sort()
+  return withBoard(
+    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': reviewSpec(1) },
+    async ({ dir, bin, fake, worker, host }) => {
+      const review1: OrcaTaskRow = { id: 'task_2', spec: reviewSpec(1), status: reviewStatus, task_title: 'Review — Ship it', created_at: '2026-11-09 08:30:00' }
+      fake.tasks.push(shippedTask('task_1', '2026-11-09 08:00:00'), review1)
+      boardSees(bin, fake.tasks)
+      assert.equal((await shipItCard(worker))?.reviewer?.status, reviewStatus)
+      fake.holds['orchestration worker-start'] = gate.promise
+      const first = worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer }).then(
+        () => 'started',
+        (error: Error) => error.message
+      )
+      await waitFor(() => fake.starts.length === 1 || undefined)
+      assert.equal(specArg(fake.starts[0]), spec)
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), files)
+      // A refresh while the start runs keeps the review waiting, though the round has a review already.
+      await worker.request('board.load', { force: true })
+      assert.deepEqual(waitingReviews(host, dir), { 'spec:bagas-ship-it': { round: 1, reviewer } })
+      // A reload: the worker stops, and the launch in flight fails before Orca makes the task.
+      fake.failStart = 'The request was cut off: the plugin reloaded.'
+      await worker.deactivate()
+      gate.resolve()
+      assert.match(await first, /cut off/)
+      delete fake.holds['orchestration worker-start']
+      fake.failStart = undefined
+      assert.equal(fake.tasks.length, 2, 'no review task yet')
+
+      const reloaded = await mountWorker(workerModule, { host })
+      try {
+        assert.deepEqual(await waitFor(() => (reviewStarted(reloaded).length ? reviewStarted(reloaded) : undefined)), [`Review started: ${name} reviews "Ship it".`])
+        for (let pass = 0; pass < 2; pass += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 1500))
+          await reloaded.request('board.load', { force: true })
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+        assert.deepEqual(fake.starts.map(specArg), [spec, spec], 'one new start, of the spec already there')
+        assert.deepEqual(fake.tasks.map((task) => task.id), ['task_1', 'task_2', 'task_3'])
+        assert.equal(fake.tasks[2].spec, readFileSync(join(dir, 'tasks', spec), 'utf8'))
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), files, 'no new spec')
+        assert.deepEqual(host.data().storage.reviewWait, {})
+
+        await assert.rejects(() => reloaded.request('task.review', { key: 'spec:bagas-ship-it', reviewer }), (error) => (error as Error).message.startsWith(`${name} already reviews round 1 of "Ship it" (Orca task task_3`))
+        assert.equal(fake.starts.length, 2)
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), files)
+      } finally {
+        await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
+    },
+    { board: { picker: 'lead', lead: 'bagas' }, agents }
+  )
+}
+
+test("another reviewer's start after a done review, cut off by a reload after its spec is written, starts that spec once after the reload", () =>
+  reviewCutOff('completed', 'rizki', 'rizki-review-ship-it.md', [TRIS, RIZKI]))
+
+test("the same reviewer's retry after a failed review starts its failed spec again, writes none, and a reload cutting it off starts it once", () =>
+  reviewCutOff('failed', 'tris', 'tris-review-ship-it.md', [TRIS]))
+
+/**
+ * Round 1 of Ship it has Tris's review (`reviewStatus`: done, or still running) that started over 10 minutes ago;
+ * then Bagas is renamed Bagus (bagas → bagus), with reviews automatic. The started review spec still names
+ * tasks/bagas-ship-it.md and reaches the card through team.json `renamed`: nothing is launched, the card shows Tris's
+ * review, the review task makes no card of its own, and Start review with Tris is refused as already reviewing.
+ */
+function renameUnderReview(reviewStatus: 'completed' | 'dispatched', label: string): Promise<void> {
+  const review = reviewSpec(1)
+  return withBoard(
+    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': review },
+    async ({ dir, bin, fake, worker }) => {
+      const review1: OrcaTaskRow = { id: 'task_2', spec: review, status: reviewStatus, task_title: 'Review — Ship it', created_at: '2026-11-09 08:30:00' }
+      fake.tasks.push(shippedTask('task_1', '2026-11-09 08:00:00'), review1)
+      boardSees(bin, fake.tasks)
+      assert.equal((await shipItCard(worker))?.label, label)
+
+      const team = (await worker.request('team.load')) as TeamState
+      const bagas = team.config.agents.find((agent) => agent.id === 'bagas') as Agent
+      const state = (await worker.request('team.saveAgent', { agent: { ...bagas, name: 'Bagus' }, prompt: '# Bagas\nYou build.\n', create: false })) as TeamState
+      assert.deepEqual(state.config.renamed, { bagas: 'bagus' })
+      assert.equal(readFileSync(join(dir, 'tasks', 'tris-review-ship-it.md'), 'utf8'), review, 'a started review spec stays as Orca copied it')
+
+      let loaded: BoardResult | undefined
+      for (let pass = 0; pass < 3; pass += 1) {
+        loaded = (await worker.request('board.load', { force: true })) as BoardResult
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+      }
+      assert.ok(loaded?.ok)
+      assert.equal(fake.starts.length, 0, 'nothing is launched')
+      assert.deepEqual(reviewStarted(worker), [])
+      const card = loaded.snapshot.items.find((item) => item.key === 'spec:bagus-ship-it')
+      assert.equal(card?.label, label)
+      assert.equal(card?.reviewer?.persona, 'tris')
+      assert.deepEqual(loaded.snapshot.items.filter((item) => item.key.startsWith('task:')).map((item) => item.key), [], 'the review task has no card of its own')
+
+      await assert.rejects(() => worker.request('task.review', { key: 'spec:bagus-ship-it', reviewer: 'tris' }), /Tris already reviews round 1 of "Ship it" \(Orca task task_2/)
+      assert.equal(fake.starts.length, 0)
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagus-ship-it.md', 'tris-review-ship-it.md'], 'no new spec')
+    },
+    { board: { picker: 'lead', lead: 'tris', reviews: 'auto' }, agents: [TRIS] }
+  )
+}
+
+test("renaming the implementer after the round's review is done starts no second review", () => renameUnderReview('completed', 'Reviewed by Tris'))
+
+test("renaming the implementer while the round's review runs starts no second review", () => renameUnderReview('dispatched', 'In review: Tris'))
+
+test("after a rename, Start review again of a failed review started before it launches that spec, and tells the reviewer the task spec's new path", () => {
+  const review = reviewSpec(1)
+  return withBoard(
+    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': review },
+    async ({ dir, bin, fake, worker }) => {
+      const review1: OrcaTaskRow = { id: 'task_2', spec: review, status: 'failed', task_title: 'Review — Ship it', created_at: '2026-11-09 08:30:00' }
+      fake.tasks.push(shippedTask('task_1', '2026-11-09 08:00:00'), review1)
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      const team = (await worker.request('team.load')) as TeamState
+      const bagas = team.config.agents.find((agent) => agent.id === 'bagas') as Agent
+      await worker.request('team.saveAgent', { agent: { ...bagas, name: 'Bagus' }, prompt: '# Bagas\nYou build.\n', create: false })
+      await worker.request('board.load', { force: true })
+
+      const reply = (await worker.request('task.review', { key: 'spec:bagus-ship-it', reviewer: 'tris' })) as { message: string }
+      assert.match(reply.message, /^Tris is reviewing it \(Orca task task_3\)/)
+      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
+      assert.equal(fake.tasks[2].spec, review, 'Orca copies the spec as it was')
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagus-ship-it.md', 'tris-review-ship-it.md'], 'no new spec')
+      assert.equal(fake.sent.length, 1)
+      const sent = fake.sent[0]
+      assert.equal(sent[sent.indexOf('--to') + 1], 'dispatch:ctx_task_3')
+      const body = sent[sent.indexOf('--body') + 1]
+      assert.ok(body.includes(`\`${join(dir, 'tasks/bagus-ship-it.md')}\``), body)
+      assert.ok(body.includes('The path in your spec is out of date.'), body)
+    },
+    { board: { picker: 'lead', lead: 'tris', reviews: 'ask' }, agents: [TRIS] }
+  )
+})
+
+test("after a rename, a review spec the board wrote but never started is started once, and the reviewer is told the task spec's new path", () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED },
+    async ({ dir, bin, fake, worker }) => {
+      const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await worker.request('board.load', { force: true })
+      await waitFor(() => notices(worker).find((message) => message.startsWith('The review of "Ship it" did not start')))
+      const oldPath = join(dir, 'tasks', 'bagas-ship-it.md')
+      assert.ok(readFileSync(join(dir, 'tasks', 'tris-review-ship-it.md'), 'utf8').includes(oldPath))
+      await worker.request('board.load', { force: true })
+
+      const team = (await worker.request('team.load')) as TeamState
+      const bagas = team.config.agents.find((agent) => agent.id === 'bagas') as Agent
+      await worker.request('team.saveAgent', { agent: { ...bagas, name: 'Bagus' }, prompt: '# Bagas\nYou build.\n', create: false })
+      const moved = readFileSync(join(dir, 'tasks', 'tris-review-ship-it.md'), 'utf8')
+      assert.match(moved, /^\*\*Reviews:\*\* tasks\/bagus-ship-it\.md \(round 1\)$/m, 'a rename rewrites the line of a spec not started')
+      assert.ok(moved.includes(oldPath), 'but not the absolute path')
+
+      fake.failStart = undefined
+      const failed = fake.starts.length
+      await worker.request('board.load', { force: true })
+      await waitFor(() => fake.tasks.find((task) => task.id === 'task_2'))
+      for (let pass = 0; pass < 2; pass += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+        await worker.request('board.load', { force: true })
+      }
+      assert.deepEqual(fake.starts.slice(failed).map(specArg), ['tris-review-ship-it.md'], 'one start, of the spec already there')
+      assert.deepEqual(fake.tasks.map((task) => task.id), ['task_1', 'task_2'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagus-ship-it.md', 'tris-review-ship-it.md'], 'no new spec')
+      assert.equal(fake.sent.length, 1)
+      const sent = fake.sent[0]
+      assert.equal(sent[sent.indexOf('--to') + 1], 'dispatch:ctx_task_2')
+      const body = sent[sent.indexOf('--body') + 1]
+      assert.ok(body.includes(`\`${join(dir, 'tasks', 'bagus-ship-it.md')}\``), body)
+    },
+    { board: { picker: 'lead', lead: 'tris' }, agents: [TRIS], failStart: 'Orca could not open a terminal.' }
+  ))
+
+test('a waiting review whose reviewer started before a reload and failed since is not started again by itself', () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': reviewSpec(1) },
+    async ({ dir, bin, fake, worker, host }) => {
+      // The start began at 08:29:59, Orca made task_2 at 08:30:00, and a reload cut the request off before it ended.
+      const review1: OrcaTaskRow = { id: 'task_2', spec: reviewSpec(1), status: 'failed', task_title: 'Review — Ship it', created_at: '2026-11-09 08:30:00' }
+      fake.tasks.push(shippedTask('task_1', '2026-11-09 08:00:00'), review1)
+      boardSees(bin, fake.tasks)
+      for (let pass = 0; pass < 3; pass += 1) {
+        await worker.request('board.load', { force: true })
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+      }
+      assert.equal(fake.starts.length, 0)
+      assert.deepEqual(reviewStarted(worker), [])
+      assert.deepEqual(host.data().storage.reviewWait, {})
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-ship-it.md', 'tris-review-ship-it.md'])
+    },
+    { board: { picker: 'lead', lead: 'tris' }, agents: [TRIS], reviewWait: { 'spec:bagas-ship-it': { round: 1, reviewer: 'tris', since: '2026-11-09T08:29:59.400Z' } } }
+  ))
+
+test('an automatic review whose start fails keeps its card in the decisions bar; a later Start review takes it out', () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED },
+    async ({ bin, fake, worker }) => {
+      const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await worker.request('board.load', { force: true })
+      const warning = await waitFor(() => notices(worker).find((message) => message.startsWith('The review of "Ship it" did not start')))
+      assert.match(warning, /Orca could not open a terminal/)
+      // The board as it is now, without a refresh (whose pass would try the review again).
+      let failed: BoardResult | undefined
+      for (let pass = 0; pass < 20; pass += 1) {
+        failed = (await worker.request('board.load', {})) as BoardResult
+        if (failed.ok && failed.snapshot.reviewFailed.length) break
+        await new Promise((resolve) => setTimeout(resolve, 250))
+      }
+      assert.ok(failed?.ok)
+      assert.deepEqual(failed.snapshot.reviewFailed, ['spec:bagas-ship-it'])
+      assert.equal(fake.tasks.length, 1)
+
+      fake.failStart = undefined
+      const reply = (await worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer: 'tris' })) as { message: string }
+      assert.match(reply.message, /^Tris is reviewing it/)
+      boardSees(bin, fake.tasks)
+      let cleared: BoardResult | undefined
+      for (let pass = 0; pass < 20; pass += 1) {
+        cleared = (await worker.request('board.load', { force: true })) as BoardResult
+        if (cleared.ok && cleared.snapshot.reviewFailed.length === 0) break
+        await new Promise((resolve) => setTimeout(resolve, 500))
+      }
+      assert.ok(cleared?.ok)
+      assert.deepEqual(cleared.snapshot.reviewFailed, [])
+      assert.equal(cleared.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')?.state, 'reviewing')
+      assert.equal(fake.tasks.length, 2)
+    },
+    { board: { picker: 'lead', lead: 'tris' }, agents: [TRIS], failStart: 'Orca could not open a terminal.' }
+  ))

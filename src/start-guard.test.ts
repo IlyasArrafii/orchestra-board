@@ -31,6 +31,13 @@ test('tasksOfSpec links tasks as board.ps1 does: Orca\'s copy starts the file, e
   assert.deepEqual(tasksOfSpec([other, { id: 'd', spec: null }], SPEC), [])
 })
 
+test("a review spec links only to Orca's copies of itself, not to another review of the card with the same # Task: line", () => {
+  const review = (reviewer: string) => `# ${reviewer}\n\n---\n\n# Task: Review — Build the API\n\n**Priority:** P1\n**Reviews:** tasks/bagas-build-the-api.md (round 1)\n\nReview it.\n`
+  const tris: OrcaTaskRow = { id: 'a', spec: review('Tris'), status: 'completed' }
+  assert.deepEqual(tasksOfSpec([tris], review('Rizki')), [])
+  assert.deepEqual(tasksOfSpec([tris], review('Tris')).map((task) => task.id), ['a'])
+})
+
 test('a card that never ran: any task of its spec, its own task, or a start in the last 10 minutes refuses', () => {
   assert.equal(earlierStart(check({})), null)
   assert.equal(earlierStart(check({ item: { taskId: 'task_9' } })), 'Orca task task_9')

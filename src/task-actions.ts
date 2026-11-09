@@ -3,12 +3,12 @@
 // brief"; one with no assignee yet is tasks/unassigned-<name>.md and starts with the `---` line. Node only.
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { safeBranch } from './git-history'
 import type { Agent, CleanupLeft, Priority, TeamConfig } from './protocol'
-import { findAgent, slugify, specOwner } from './shared/model'
+import { currentAgentId, findAgent, linkedSpecFile, slugify, specOwner, type RenameMap } from './shared/model'
 
 export const UNASSIGNED = 'unassigned'
 const SPEC_KEY = /^spec:([a-z0-9][a-z0-9-]*)$/
@@ -536,6 +536,12 @@ export type InboxMessage = { id: string; type: string; subject?: string; body?: 
 export const NO_COORDINATOR_REPLY =
   'No one is watching this inbox: Orchestra Board started you and only reads task status. Decide from the spec and your prompt. If you cannot go on without a person, stop and finish with worker_done, outcome failed, saying exactly what you need; the user sees it on the board.'
 
+/** Sends a started worker a message on its dispatch, from the board's terminal: something its spec copy cannot say. */
+export async function sendDispatchNote(env: NodeJS.ProcessEnv, home: BoardHome, dispatchId: string, note: { subject: string; body: string }): Promise<void> {
+  if (!dispatchId) fail('Orca named no dispatch for the worker.')
+  await runOrca(['orchestration', 'send', '--to', `dispatch:${dispatchId}`, '--type', 'dispatch', '--subject', note.subject, '--body', note.body, '--run', home.runId, '--from', home.terminal], env)
+}
+
 /** A row of `orca orchestration task-list --full`: `spec` is Orca's copy of the spec as it was at start. */
 export type OrcaTaskRow = { id: string; status?: string; spec?: string | null; task_title?: string; created_at?: string | null }
 
@@ -602,6 +608,50 @@ export async function renameRunRecords(teamFolder: string, renamed: Map<string, 
   if (changed) await writeFile(runsFile(teamFolder), `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, 'utf8')
 }
 
+/** A review spec's `**Reviews:**` line: the card's spec file, and the round (none: round 1). */
+export const REVIEWS_LINE = /^\*\*Reviews:\*\*\s*(tasks\/\S+\.md)(?:\s*\(round\s*(\d+)\))?/m
+
+/** The text above a spec's `## Review` (the part the board reads its lines from), with LF line ends. */
+export const aboveReview = (text: string) => text.replace(/\r\n/g, '\n').split(/^## Review\s*$/m)[0]
+
+/**
+ * Whether a spec text (a file, or Orca's copy of one) is the review of this spec and round, as board.ps1 reads its
+ * `**Reviews:**` line: above any `## Review`, and no round means round 1. `linked` turns the file the line names
+ * into the card's spec file now (reviewLink: a started review keeps naming the implementer's old ID after a rename).
+ */
+export function reviewsRound(text: string, specFile: string, round: number, linked: (file: string) => string | null = (file) => file): boolean {
+  const match = REVIEWS_LINE.exec(aboveReview(text))
+  return Boolean(match && linked(match[1]) === specFile && Number(match[2] ?? 1) === round)
+}
+
+/** Where a `**Reviews:**` link leads in the team folder, as board.ps1 resolves it (linkedSpecFile through `renamed`). */
+export function reviewLink(teamFolder: string, renamed: RenameMap): (file: string) => string | null {
+  return (file) => linkedSpecFile(file, (name) => existsSync(join(teamFolder, name)), renamed)
+}
+
+/** A review spec on disk: its key, its text, and the agent it belongs to (its file name's prefix, after renames). */
+export type ReviewSpec = { key: string; text: string; reviewer: string | null }
+
+/**
+ * The review specs in tasks/ that review this spec and round (reviewsRound). Read from disk, not the board, so a
+ * spec written by a request a reload cut off counts at once.
+ */
+export async function roundReviewSpecs(teamFolder: string, config: TeamConfig, specFile: string, round: number): Promise<ReviewSpec[]> {
+  const dir = join(teamFolder, 'tasks')
+  const names = existsSync(dir) ? (await readdir(dir)).filter((name) => name.endsWith('.md')) : []
+  const ids = [...config.agents.map((agent) => agent.id), ...Object.keys(config.renamed)]
+  const linked = reviewLink(teamFolder, config.renamed)
+  const found: ReviewSpec[] = []
+  for (const file of names.sort()) {
+    const text = await readFile(join(dir, file), 'utf8').catch(() => '')
+    if (!reviewsRound(text, specFile, round, linked)) continue
+    const name = file.slice(0, -3)
+    const owner = specOwner(name, ids)
+    found.push({ key: `spec:${name}`, text, reviewer: owner ? currentAgentId(owner, config.agents, config.renamed) : null })
+  }
+  return found
+}
+
 export type ReviewTarget = {
   name: string
   specFile: string
@@ -629,6 +679,8 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
   const title = `Review — ${target.title}`
   const report = target.report
   const body = report?.body ? report.body.slice(0, REPORT_EXCERPT) + (report.body.length > REPORT_EXCERPT ? '\n…' : '') : ''
+  // The reviewer starts in the task's worktree, which has no team folder (it is gitignored): the path is absolute.
+  const taskSpec = join(teamFolder, target.specFile)
   const lines = [
     `# Task: ${title}`,
     '',
@@ -636,10 +688,10 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
     `**Reviews:** ${target.specFile} (round ${target.round})`,
     '',
     '## Goal',
-    `Review the work done for \`${basename(teamFolder)}/${target.specFile}\` and give a verdict: approve, approve with changes, or request changes.`,
+    `Review the work done for the task spec \`${taskSpec}\` and give a verdict: approve, approve with changes, or request changes.`,
     '',
     '## Context',
-    `- The task spec, with its acceptance criteria: \`${basename(teamFolder)}/${target.specFile}\`. Review against those criteria.`,
+    `- The task spec, with its acceptance criteria: \`${taskSpec}\` (read-only: it is in the team folder, outside your worktree; read it there, do not edit it). Review against those criteria.`,
     `- Implementer: ${implementer ? `${implementer.name} (${implementer.role})` : 'unknown'}${target.taskId ? `; Orca task ${target.taskId}` : ''}.`,
     report?.subject ? `- The worker's report: **${report.subject}**` : '- The worker left no report subject.',
     ...(body ? ['', ...body.replace(/^---\s*$/gm, '***').split('\n').map((line) => `> ${line}`), ''] : []),

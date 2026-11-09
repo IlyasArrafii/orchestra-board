@@ -117,7 +117,7 @@ function CommandsSection({ state, folder, policy }: { state: TeamState; folder: 
   )
 }
 
-/** Who picks the worker of a new task and suggests its reviewer. Reviews always ask you to confirm. */
+/** Who picks the worker of a new task and its reviewer, and whether the board starts reviews by itself. */
 function PickerSection({ state, onState, jevReady }: { state: TeamState; onState: (state: TeamState) => void; jevReady: boolean }) {
   const { busy, save } = useBoardPolicy(state, onState)
   const board = state.config.board
@@ -184,7 +184,31 @@ function PickerSection({ state, onState, jevReady }: { state: TeamState; onState
           detail="The board asks you who does each task. Jev's suggestion is shown when a key is saved."
         />
       </div>
-      <p className="text-[11px] text-muted-foreground">Reviewers are always yours to confirm: when work is reported the board shows its suggestion and asks. CREATING-TASKS.md tells session agents which lines to write.</p>
+      <p className="text-[11px] text-muted-foreground">CREATING-TASKS.md tells session agents which lines to write.</p>
+      <Label id="reviews-label" className="mt-4">
+        Start reviews
+      </Label>
+      <div className="divide-y overflow-hidden rounded-lg border" role="radiogroup" aria-labelledby="reviews-label">
+        <Choice
+          name="reviews"
+          value="auto"
+          checked={board.reviews === 'auto'}
+          disabled={busy}
+          onPick={() => void save({ reviews: 'auto' })}
+          title="Automatically"
+          detail="When the worker reports, the board starts the review with the picker's reviewer: the task's **Reviewer:** line, else (with Jev) Jev's pick or a good fit. Without a clear reviewer, or when you pick the agents, the board asks you."
+        />
+        <Choice
+          name="reviews"
+          value="ask"
+          checked={board.reviews === 'ask'}
+          disabled={busy}
+          onPick={() => void save({ reviews: 'ask' })}
+          title="Ask me"
+          detail="When the worker reports, the board shows its suggestion and asks you who reviews."
+        />
+      </div>
+      <p className="text-[11px] text-muted-foreground">The implementer never reviews their own work. The verdict stays yours: Approve, Send back or Merged, with the reviewer's verdict as the suggestion.</p>
     </div>
   )
 }
@@ -565,7 +589,7 @@ function BoardPanel({ folder, state, onState, onFolderChanged, onResetLayout }: 
             <li>Tasks from agents: a session (Start session, or any CLI that follows CREATING-TASKS.md) writes one file per task to inbox/. Each becomes a card; the picker in Decisions chooses its worker and the board starts it. Without a clear choice, the board asks you.</li>
             <li>Backlog → In Progress starts the assignee in Orca. With no assignee, you pick one, with a suggestion.</li>
             <li>A task with **Depends on:** waits in Backlog and starts by itself once what it waits for is Done.</li>
-            <li>When the agent reports, the card goes to Under Review and the board asks you who reviews it, never the implementer.</li>
+            <li>When the agent reports, the card goes to Under Review and its review starts with the picker's reviewer (or the board asks you who reviews it: Decisions → Start reviews), never the implementer.</li>
             <li>You decide Done (merged, PR open or closed), or send it back to In Progress with changes or with the review.</li>
           </ul>
         </div>

@@ -3,7 +3,7 @@
 // request can be cut off after Orca made the task but before the board recorded it, so the answer comes from
 // Orca's task list for the board Run and from state/orchestra-runs.json, not from the card alone.
 import type { BoardItem } from './protocol'
-import type { OrcaTaskRow, RecordedRun } from './task-actions'
+import { aboveReview, REVIEWS_LINE, type OrcaTaskRow, type RecordedRun } from './task-actions'
 
 /** A start recorded this recently counts as "started", whatever the board shows yet. */
 export const RECENT_START_MS = 10 * 60_000
@@ -20,15 +20,20 @@ export function orcaTime(value: string | null | undefined): number | null {
 
 const normalize = (text: string) => text.replace(/\r\n/g, '\n')
 
+/** A review spec: its `**Reviews:**` line, above any `## Review`, names the card it reviews. */
+const isReviewSpec = (text: string) => REVIEWS_LINE.test(aboveReview(text))
+
 /**
  * The tasks started on this spec, linked the way board.ps1 links them: Orca's copy is the start of the file
  * (only a review is appended later); failing that, Orca's copy has the file's `# Task:` line (an edited spec).
+ * A review spec links by its start only: every review of a card has the same `# Task:` line, and nothing edits a
+ * review spec after its start.
  */
 export function tasksOfSpec(tasks: OrcaTaskRow[], specText: string): OrcaTaskRow[] {
   const text = normalize(specText)
   const copies = tasks.filter((task) => task.spec && normalize(task.spec).trimEnd())
   const exact = copies.filter((task) => text.startsWith(normalize(task.spec as string).trimEnd()))
-  if (exact.length) return exact
+  if (exact.length || isReviewSpec(text)) return exact
   const heading = /^# Task:.*$/m.exec(text)?.[0].trimEnd()
   return heading ? copies.filter((task) => normalize(task.spec as string).split('\n').includes(heading)) : []
 }

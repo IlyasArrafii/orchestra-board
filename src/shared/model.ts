@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardSnapshot, CardIssue, CardProblem, Column, Decision, FitScore, ItemState, TaskRound, Verdict } from '../protocol'
+import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CardProblem, Column, Decision, FitScore, ItemState, TaskRound, Verdict } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -467,12 +467,38 @@ export function cardsNaming(id: string, items: BoardItem[], agents: Agent[], ren
   return count
 }
 
-/** A card that waits for a reviewer: the worker reported, and no review of this round exists yet. */
+/**
+ * A card that waits for a reviewer: the worker reported, and no review of this round started yet. A review spec
+ * written for the round that no Orca task runs (a start cut off by a reload) still waits: its start reuses that spec.
+ */
 export function needsReviewer(item: BoardItem): boolean {
   if (item.column !== 'Under Review' || !item.specFile || item.reviews) return false
   if (item.state !== 'not-reviewed' || item.status !== 'completed') return false
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
-  return !(item.reviewer && item.reviewer.round === round)
+  return !(item.reviewer && item.reviewer.round === round && item.reviewer.status)
+}
+
+/** The Good and Strong fits: a fallback reviewer the board starts without asking must fit at least that well. */
+const CLEAR_FIT_SCORE = 1.5
+/** Jev's pick is applied without asking you (an assignee, or a reviewer the board starts) only when it is this clear. */
+export const JEV_CLEAR_PROBABILITY = 0.6
+export const JEV_CLEAR_CONFIDENCE = 0.5
+
+/**
+ * The reviewer the board starts by itself when the worker reports (reviews `auto`), never the implementer: the
+ * spec's `**Reviewer:**` line, else, when Jev picks, Jev's reviewer when it is clear (as an assignee must be), else
+ * the best Good or Strong fit. Null when there
+ * is no clear one: reviews `ask`, you pick (picker `me`), the lead named nobody, or nobody fits. The board then asks you.
+ */
+export function automaticReviewer(item: BoardItem, board: Pick<BoardPolicy, 'picker' | 'reviews'>, agents: Agent[], decision: Decision | undefined, renamed: RenameMap = {}): string | null {
+  if (board.reviews !== 'auto' || board.picker === 'me') return null
+  const named = resolveAgentRef(item.proposedReviewer, agents, renamed)
+  if (named) return named.id !== item.persona ? named.id : null
+  if (board.picker !== 'jev') return null
+  const startableOther = (id: string | null | undefined) => Boolean(id && id !== item.persona && agents.some((agent) => agent.id === id && startable(agent)))
+  const jev = decision?.reviewer
+  if (jev && startableOther(jev.agent) && jev.probability >= JEV_CLEAR_PROBABILITY && jev.confidence >= JEV_CLEAR_CONFIDENCE) return jev.agent as string
+  return rankedFits(decision).find((fit) => fit.score >= CLEAR_FIT_SCORE && startableOther(fit.agent))?.agent ?? null
 }
 
 /** Who should review a card, as the team's picker suggests: the lead's `**Reviewer:**`, else Jev's pick, else the best other fit. */

@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem } from '../protocol'
-import { boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
+import { automaticReviewer, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -455,7 +455,9 @@ test('agent references, waiting cards, and who the board suggests for work and r
 
   const reported = item({ key: 'r', column: 'Under Review', state: 'not-reviewed', status: 'completed', specFile: 'tasks/r.md', taskId: 't', persona: 'bagas' })
   assert.equal(needsReviewer(reported), true)
-  assert.equal(needsReviewer({ ...reported, reviewer: { key: 'k', persona: 'rizki', round: 1, status: null } }), false)
+  assert.equal(needsReviewer({ ...reported, reviewer: { key: 'k', persona: 'rizki', round: 1, status: 'dispatched' } }), false)
+  assert.equal(needsReviewer({ ...reported, reviewer: { key: 'k', persona: 'rizki', round: 1, status: null } }), true, 'a review spec no Orca task runs yet still waits')
+  assert.equal(needsReviewer({ ...reported, reviewer: { key: 'k', persona: 'rizki', round: 0, status: 'completed' } }), true, 'an earlier round')
   assert.equal(needsReviewer({ ...reported, reviews: 'tasks/x.md' }), false, 'a review card needs no reviewer')
   assert.equal(suggestedReviewer({ ...reported, proposedReviewer: 'Rizki' }, team, undefined), 'rizki')
   assert.equal(suggestedReviewer({ ...reported, proposedReviewer: 'bagas' }, team, undefined), null, 'never the implementer')
@@ -465,6 +467,40 @@ test('agent references, waiting cards, and who the board suggests for work and r
   assert.equal(suggestedAssignee(open, team, decision), 'bagas', "the task's own line comes before Jev")
   assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, decision), 'rizki')
   assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, undefined), null)
+})
+
+test('the reviewer the board starts by itself is clear and never the implementer; otherwise it asks you', () => {
+  const team: Agent[] = [
+    { id: 'bagas', name: 'Bagas', role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
+    { id: 'rizki', name: 'Rizki', role: 'Reviewer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
+    { id: 'dewi', name: 'Dewi', role: 'QA', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' }
+  ]
+  const reported = item({ key: 'r', column: 'Under Review', state: 'not-reviewed', status: 'completed', specFile: 'tasks/r.md', taskId: 't', persona: 'bagas' })
+  const fit = (score: number) => ({ level: score >= 1.5 ? ('Good fit' as const) : ('Poor fit' as const), score, confidence: 0.8 })
+  const decision = (reviewer: string | null, fits: Record<string, number>) => ({
+    model: 'm',
+    assessedAt: 0,
+    suggested: { agent: 'bagas', probability: 0.9, confidence: 0.9, probabilities: {} },
+    fits: Object.fromEntries(Object.entries(fits).map(([agent, score]) => [agent, fit(score)])),
+    fit: null,
+    reviewer: reviewer ? { agent: reviewer, probability: 0.8, confidence: 0.8 } : null,
+    priority: { suggested: 'P2' as const, score: 0.5, confidence: 0.5 }
+  })
+  const unsure = (probability: number, confidence: number) => ({ ...decision('dewi', { rizki: 3 }), reviewer: { agent: 'dewi', probability, confidence } })
+  const auto = { picker: 'jev' as const, reviews: 'auto' as const }
+  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Rizki' }, auto, team, undefined), 'rizki', "the spec's Reviewer line first")
+  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'bagas' }, auto, team, decision('rizki', {})), null, 'a Reviewer line naming the implementer starts nothing')
+  assert.equal(automaticReviewer(reported, auto, team, decision('dewi', { rizki: 3 })), 'dewi', "Jev's reviewer")
+  assert.equal(automaticReviewer(reported, auto, team, unsure(0.6, 0.5)), 'dewi', "Jev's reviewer at the assignee thresholds")
+  assert.equal(automaticReviewer(reported, auto, team, unsure(0.59, 0.9)), 'rizki', "Jev's reviewer below the probability threshold: the best clear fit")
+  assert.equal(automaticReviewer(reported, auto, team, unsure(0.9, 0.49)), 'rizki', "Jev's reviewer below the confidence threshold: the best clear fit")
+  assert.equal(automaticReviewer(reported, auto, team, decision('bagas', { bagas: 3, rizki: 2 })), 'rizki', 'the implementer is skipped for the best other clear fit')
+  assert.equal(automaticReviewer(reported, auto, team, decision(null, { bagas: 3, rizki: 1 })), null, 'no clear fit: you are asked')
+  assert.equal(automaticReviewer(reported, auto, team, undefined), null, 'no Jev decision yet')
+  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Rizki' }, { picker: 'lead', reviews: 'auto' }, team, undefined), 'rizki')
+  assert.equal(automaticReviewer(reported, { picker: 'lead', reviews: 'auto' }, team, decision('rizki', { rizki: 3 })), null, 'the lead named nobody')
+  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Rizki' }, { picker: 'me', reviews: 'auto' }, team, decision('rizki', {})), null, 'you pick')
+  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Rizki' }, { picker: 'jev', reviews: 'ask' }, team, decision('rizki', {})), null, 'reviews ask')
 })
 
 const team: Agent[] = [

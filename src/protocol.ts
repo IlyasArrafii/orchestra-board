@@ -142,11 +142,13 @@ export type Team = { id: string; name: string; description: string }
 export type Picker = 'jev' | 'lead' | 'me'
 /** Where a task runs: a new branch and worktree of its own (child of the team's branch), or the current checkout. */
 export type BranchMode = 'new' | 'current'
+/** When a worker reports: the board starts the review with the picked reviewer (`auto`), or asks you who reviews (`ask`). */
+export type ReviewMode = 'auto' | 'ask'
 /**
  * The team's rules, in team.json `board`. When the picker cannot decide, the board asks you. `commands`: the
  * board keeps the `orchestra-board` command (a Claude Code skill and .orca-team/ORCHESTRA.md) in the repository.
  */
-export type BoardPolicy = { picker: Picker; lead: string | null; branch: BranchMode; commands: boolean }
+export type BoardPolicy = { picker: Picker; lead: string | null; branch: BranchMode; commands: boolean; reviews: ReviewMode }
 
 /**
  * `renamed`: old agent ID → the ID the agent has now, written when an agent is renamed (chained on repeated renames,
@@ -195,6 +197,8 @@ export type BoardSnapshot = {
   problems: CardProblem[]
   /** Current Jev decisions by card key; stale ones (spec, brief or agents changed) are left out. */
   decisions: Record<string, Decision>
+  /** Keys of the cards whose automatic review did not start: they wait for you in the decisions bar. */
+  reviewFailed: string[]
 }
 
 export type BoardCounts = Record<Column, number>

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { AlertTriangle, Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, BoardSnapshot, CardIssue, CardProblem } from '@protocol'
-import { dependencyCard, needsReviewer, personaName, suggestedAssignee, suggestedReviewer } from '@shared/model'
+import { automaticReviewer, dependencyCard, needsReviewer, personaName, suggestedAssignee, suggestedReviewer } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { messageOf, request } from '@/lib/orca'
@@ -31,14 +31,24 @@ export function problemSummary(problems: CardProblem[]): string[] {
 }
 
 /**
- * The board's open questions to you: work that reported and needs a reviewer, tasks with no assignee, and cards the
- * team check flagged. The team's picker (Jev, the lead, or nobody) only suggests; you confirm, so nothing starts
- * without you here, and the check never edits a spec by itself.
+ * Reported cards whose review waits for you: with reviews `auto`, the board starts the others itself (a clear
+ * reviewer, see automaticReviewer), so they are not asked about, unless that start failed (reviewFailed).
+ */
+export function cardsNeedingReviewer(snapshot: BoardSnapshot): BoardItem[] {
+  return snapshot.items.filter(
+    (item) => needsReviewer(item) && (snapshot.reviewFailed.includes(item.key) || !automaticReviewer(item, snapshot.board, snapshot.agents, snapshot.decisions[item.key], snapshot.renamed))
+  )
+}
+
+/**
+ * The board's open questions to you: work that reported and needs a reviewer the board does not start itself, tasks
+ * with no assignee, and cards the team check flagged. Here the team's picker (Jev, the lead, or nobody) only
+ * suggests; you confirm, so nothing starts without you here, and the check never edits a spec by itself.
  */
 export function DecisionsBar({ snapshot, onChanged }: { snapshot: BoardSnapshot; onChanged: () => Promise<void> }) {
   const [open, setOpen] = useState<'assign' | 'review' | 'fix' | null>(null)
   const unassigned = unassignedCards(snapshot.items)
-  const reviews = snapshot.items.filter(needsReviewer)
+  const reviews = cardsNeedingReviewer(snapshot)
   const problems = snapshot.problems
   if (!unassigned.length && !reviews.length && !problems.length && !open) return null
   return (

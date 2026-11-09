@@ -10,15 +10,15 @@ import { detectAgents } from './agents-detect'
 import { CardQueue, type CardLock } from './card-queue'
 import { cardDetail, cardTaskIds, checkDetailSize, saveCardHistory } from './card-detail'
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, runBoard, statusBarView } from './board-source'
-import { awaitingPick, awaitingWorker, CheckoutWait, PickWait, unstarted } from './card-wait'
+import { awaitingPick, awaitingWorker, CheckoutWait, PickWait, ReviewWait, reviewWaits, roundOf, unstarted, type PendingReview } from './card-wait'
 import { DecisionEngine } from './decisions'
 import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt } from './inbox'
 import { DEFAULT_MODEL } from './jev'
-import { earlierStart } from './start-guard'
+import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
-import type { BoardItem, BoardResult, BoardSnapshot, DetectedAgent, TeamConfig, TeamState } from './protocol'
+import type { BoardItem, BoardResult, BoardSnapshot, Decision, DetectedAgent, TeamConfig, TeamState } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { cardsNaming, currentAgentId, editableBeforeStart, findAgent, planMove, rankedFits, resolveAgentRef, teamProblems } from './shared/model'
+import { automaticReviewer, cardsNaming, currentAgentId, editableBeforeStart, findAgent, JEV_CLEAR_CONFIDENCE, JEV_CLEAR_PROBABILITY, needsReviewer, planMove, rankedFits, resolveAgentRef, teamProblems } from './shared/model'
 import {
   appendReview,
   assignSpec,
@@ -39,6 +39,11 @@ import {
   recordRun,
   runOrca,
   removeSpecLine,
+  aboveReview,
+  reviewLink,
+  reviewsRound,
+  sendDispatchNote,
+  roundReviewSpecs,
   setPriority,
   setSpecBranch,
   setSpecLine,
@@ -66,9 +71,6 @@ const TOKEN_SECRET = 'jevToken'
 const SPEC_FILE = /^tasks\/[^/\\]+\.md$/
 const WATCHED = ['tasks', 'agents', 'teams', INBOX_DIR]
 const DETECT_CACHE_MS = 10 * 60_000
-/** Jev's pick is applied (new task, or a start with no assignee) only when it is this clear. */
-const JEV_ASSIGN_PROBABILITY = 0.6
-const JEV_ASSIGN_CONFIDENCE = 0.5
 /** How long the picker waits for Jev: a person's Start may be queued behind the pick. */
 const JEV_PICK_TIMEOUT_MS = 30_000
 /** After automatic starts refused for uncommitted work in the team's checkout (see startReady). */
@@ -127,6 +129,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     changed: () => {
       void republish()
       void pickDecided()
+      void reviewDecided()
     },
     status: (status) => orca.panels.post('jev.changed', status)
   })
@@ -135,6 +138,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   const checkoutWait = new CheckoutWait(orca.storage as never, (message) => orca.log(message))
   /** Inbox cards whose worker the team's picker has not chosen yet (see retryPicks), kept across reloads. */
   const pickWait = new PickWait(orca.storage as never, (message) => orca.log(message))
+  /** Reviews picked whose reviewer has not started yet (see startReview), kept across reloads. */
+  const reviewWait = new ReviewWait(orca.storage as never, (message) => orca.log(message))
+  /**
+   * The last error each card's automatic review reported (see startReviews): a review that fails the same way every
+   * pass says so once, and the card waits for you in the decisions bar (the snapshot's reviewFailed).
+   */
+  const reviewErrors = new Map<string, string>()
 
   /**
    * The files the team folder keeps for agents: CREATING-TASKS.md, sessions/, session.ps1, ORCHESTRA.md (the
@@ -246,7 +256,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       board: state.config.board,
       renamed: state.config.renamed,
       problems: teamProblems(items, state.config.agents, state.config.renamed, state.prompts.agents),
-      decisions: engine.current()
+      decisions: engine.current(),
+      reviewFailed: [...reviewErrors.keys()].filter((key) => fullItems.has(key))
     }
   }
 
@@ -266,7 +277,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   function post(result: BoardResult): void {
     const next = result.ok
-      ? `${result.snapshot.teamFolder}\n${boardSignature(result.snapshot.items)}\n${JSON.stringify(result.snapshot.decisions)}\n${JSON.stringify(result.snapshot.agents)}\n${JSON.stringify(result.snapshot.board)}\n${JSON.stringify(result.snapshot.renamed)}\n${JSON.stringify(result.snapshot.problems)}`
+      ? `${result.snapshot.teamFolder}\n${boardSignature(result.snapshot.items)}\n${JSON.stringify(result.snapshot.decisions)}\n${JSON.stringify(result.snapshot.agents)}\n${JSON.stringify(result.snapshot.board)}\n${JSON.stringify(result.snapshot.renamed)}\n${JSON.stringify(result.snapshot.problems)}\n${JSON.stringify(result.snapshot.reviewFailed)}`
       : `error:${result.error}`
     if (next === signature) return
     signature = next
@@ -353,6 +364,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (retryTried) {
           retryTried = false
           pickTried.clear()
+          reviewTried.clear()
         }
         const folder = await teamFolder()
         if (!folder || stopped) return
@@ -360,6 +372,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         await importInbox(folder)
         await retryPicks(folder)
         await startReady(folder)
+        await startReviews(folder)
       } while (again && !stopped)
     })()
       .catch((error) => orca.log(`Board work after a refresh failed: ${errorMessage(error)}`))
@@ -796,7 +809,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     key: string,
     kind: 'work' | 'review',
     title: string,
-    options: { worktree?: string; home?: BoardHome; start?: 'start' | 'rework' } = {}
+    options: { worktree?: string; home?: BoardHome; start?: 'start' | 'rework'; note?: { subject: string; body: string } } = {}
   ): Promise<{ name: string; taskId: string }> {
     refuseIfStopped(title)
     const config = await readConfig(folder)
@@ -807,6 +820,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     const where = options.worktree ?? (await taskWorktree(folder, key, config, options.start ?? 'start'))
     refuseIfStopped(title)
     const started = await startWorker(childEnv(process.env), { agent, specPath: specPathOf(folder, key).file, title, worktree: where, home })
+    if (options.note) {
+      // The worker runs already: a note that does not reach it is said, not a failed start. It goes before recordRun,
+      // whose write can reload the plugin, and nothing sends it again.
+      await sendDispatchNote(childEnv(process.env), home, started.dispatchId, options.note).catch((error: unknown) =>
+        notice(`${agent.name} started on "${title}", but did not get this note: ${options.note?.body} (${errorMessage(error)})`, 'warning')
+      )
+    }
     await recordRun(folder, { ...started, key, agent: agent.id, kind, worktree: where })
     return { name: agent.name, taskId: started.taskId }
   }
@@ -847,7 +867,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { decision, error } = ask ? await engine.decide(key, AbortSignal.timeout(JEV_PICK_TIMEOUT_MS)) : { decision: engine.current()[key] ?? null, error: 'no current decision' }
     if (!decision) return { agent: null, why: `Jev could not decide: ${error ?? 'no decision'}` }
     const pick = decision.suggested
-    if (pick.agent && pick.probability >= JEV_ASSIGN_PROBABILITY && pick.confidence >= JEV_ASSIGN_CONFIDENCE) return { agent: pick.agent, why: 'Jev picked it' }
+    if (pick.agent && pick.probability >= JEV_CLEAR_PROBABILITY && pick.confidence >= JEV_CLEAR_CONFIDENCE) return { agent: pick.agent, why: 'Jev picked it' }
     const best = rankedFits(decision)[0]
     if (best && best.score >= 1.5) return { agent: best.agent, why: `the best fit (${best.level})` }
     return { agent: null, why: 'Jev found no clear fit for this task' }
@@ -1107,9 +1127,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Who reviews a card: the chosen reviewer, else Jev's pick, else the best fit; never the implementer. */
   async function pickReviewer(item: BoardItem, config: TeamConfig, chosen?: string): Promise<string> {
     if (chosen) {
-      const id = currentAgentId(chosen, config.agents, config.renamed)
-      if (id === item.persona) throw codedError('invalid_params', 'The implementer cannot review their own work.')
-      return id
+      const named = resolveAgentRef(chosen, config.agents, config.renamed)
+      if (!named) throw codedError('invalid_params', `"${chosen}" is not an active agent with a CLI.`)
+      if (named.id === item.persona) throw codedError('invalid_params', 'The implementer cannot review their own work.')
+      return named.id
     }
     const named = resolveAgentRef(item.proposedReviewer, config.agents, config.renamed)
     if (named && named.id !== item.persona) return named.id
@@ -1121,29 +1142,110 @@ export default function activate(orca: OrcaWorkerApi): void {
     throw codedError('invalid_params', error ? `Jev could not pick a reviewer: ${error}` : 'No other active agent can review this. Pick a reviewer.')
   }
 
-  const roundOf = (item: BoardItem) => (item.taskId ? item.olderTaskIds.length + 1 : 1)
+  /** A refusal because the reviewer already reviews this round; the board's own pass only logs it. */
+  function reviewedError(message: string): Error {
+    return Object.assign(codedError('invalid_params', message), { reviewed: true })
+  }
 
   /**
-   * Writes a review spec for the card's current round and starts the reviewer on it. Called under the card's lock
-   * with the card as it is now, so a review spec written by an earlier request shows as the round's reviewer.
+   * Starts the review of the card's current round, under the card's lock with the card as it is now. A round's review
+   * spec is written once per reviewer: when the reviewer has one for the round that no Orca task runs (a start cut off
+   * by a reload or a restart) or whose tasks all failed, that spec is started (again); a spec of the round no task ran
+   * yet is given to the reviewer first when it is someone else's. Whether a spec runs is asked as for a card's start
+   * (earlierStart: Orca's task list, then the runs started lately), so a launch cut off after Orca made the task is
+   * not repeated.
+   *
+   * `chosen`: the person's reviewer; refused when that reviewer already reviews this round (unless their review
+   * stopped), and another reviewer starts another review. `pending`: a review in reviewWait (a start cut off); nothing
+   * starts (null) when its reviewer already reviews this round, or has a task of the round made since that start
+   * began (it failed since: a failed review starts again only when a person asks). Without either, a round with a
+   * review is left alone (null), and `pick` names the reviewer, told the reviewer of the round's spec not started yet
+   * (null: nothing starts). The review waits in reviewWait from before its spec is written until its reviewer started.
    */
-  async function requestReview(item: BoardItem, chosen?: string): Promise<string> {
+  async function startReview(
+    folder: string,
+    lock: CardLock,
+    item: BoardItem,
+    chosen: string | undefined,
+    pick: (config: TeamConfig, open: string | null) => Promise<string | null>,
+    pending?: PendingReview
+  ): Promise<{ name: string; taskId: string; reused: boolean } | null> {
     if (!item.specFile || item.reviews) throw codedError('invalid_params', 'Only a task card with a spec file can be reviewed.')
     if (item.column !== 'Under Review') throw codedError('invalid_params', 'Only cards in Under Review can be reviewed.')
+    // A card read before a rename of its implementer moved its spec: its round's review spec is not found under the
+    // old file, so a second one would be written.
+    await readCardSpec(folder, lock, item)
     const round = roundOf(item)
-    if (!chosen && item.reviewer && item.reviewer.round === round) {
-      throw codedError('invalid_params', 'This round already has a review. Pick a reviewer to ask for another one.')
-    }
+    const config = await readConfig(folder)
+    const chosenId = chosen ? await pickReviewer(item, config, chosen) : null
+    const pendingId = !chosenId && pending ? await pickReviewer(item, config, pending.reviewer) : null
+    const home = await boardHome(folder)
+    let tasks: OrcaTaskRow[]
     try {
-      const folder = await requireFolder()
-      const config = await readConfig(folder)
-      const reviewerId = await pickReviewer(item, config, chosen)
+      tasks = await listRunTasks(childEnv(process.env), home.runId)
+    } catch (error) {
+      throw codedError('action_failed', `Orca's task list could not be read, so the board cannot tell whether "${item.title}" is under review already: ${errorMessage(error)}`)
+    }
+    // Only this round's review tasks (a review spec links to a task by its start only; see tasksOfSpec). A review
+    // started before the implementer's rename names the card's old file: it still reaches the card (reviewLink).
+    const linked = reviewLink(folder, config.renamed)
+    tasks = tasks.filter((task) => task.spec && reviewsRound(task.spec, item.specFile as string, round, linked))
+    const runs = await readRuns(folder)
+    const now = Date.now()
+    const specs = (await roundReviewSpecs(folder, config, item.specFile, round)).map((spec) => {
+      const shown = fullItems.get(spec.key)
+      const own = tasksOfSpec(tasks, spec.text)
+      // Orca's own tasks of the spec, when it has any, are newer than the board's last read (a failed review started again).
+      const started = earlierStart({ kind: 'start', item: { taskId: own.length ? null : (shown?.taskId ?? null) }, specText: spec.text, keys: [spec.key], runs, tasks, now })
+      const stoppedOnly = own.length ? own.every((task) => task.status === 'failed') : shown?.status === 'failed'
+      return { ...spec, own, started, stopped: Boolean(started) && stoppedOnly }
+    })
+    const name = (id: string) => config.agents.find((agent) => agent.id === id)?.name ?? id
+    // This reviewer's review of the round that runs or is done (not one whose tasks all failed).
+    const reviewing = (id: string) => specs.find((spec) => spec.started && !spec.stopped && spec.reviewer === id)
+    if (chosenId) {
+      const running = reviewing(chosenId)
+      if (running) throw reviewedError(`${name(chosenId)} already reviews round ${round} of "${item.title}" (${running.started}). Pick another reviewer to ask for another review.`)
+    } else if (pendingId) {
+      if (reviewing(pendingId)) return null
+      // Orca's times have whole seconds.
+      const since = Math.floor((orcaTime(pending?.since) ?? Infinity) / 1000) * 1000
+      if (specs.some((spec) => spec.reviewer === pendingId && spec.own.some((task) => (orcaTime(task.created_at) ?? -Infinity) >= since))) return null
+    } else if (specs.some((spec) => spec.started)) {
+      return null
+    }
+    const unstartedSpecs = specs.filter((spec) => !spec.started)
+    const openReviewer = unstartedSpecs.map((spec) => resolveAgentRef(spec.reviewer, config.agents, config.renamed)).find((agent) => agent && agent.id !== item.persona)?.id ?? null
+    const reviewerId = chosenId ?? pendingId ?? (await pick(config, openReviewer))
+    if (!reviewerId) return null
+    if (reviewerId === item.persona) throw codedError('invalid_params', 'The implementer cannot review their own work.')
+    // The reviewer's own spec of the round that no task runs (not started, or all its tasks failed), else one nobody
+    // started. A started spec is never given to someone else: Orca's copies link to it by its start.
+    const reuse = specs.find((spec) => spec.reviewer === reviewerId && (!spec.started || spec.stopped)) ?? unstartedSpecs[0]
+    refuseIfStopped(item.title)
+    await reviewWait.set(folder, lock.key, { round, reviewer: reviewerId, since: new Date().toISOString() })
+    let review: { key: string; title: string }
+    let note: { subject: string; body: string } | undefined
+    if (reuse) {
+      const key = reuse.reviewer === reviewerId ? reuse.key : (await assignSpec(folder, config, reuse.key, reviewerId)).key
+      review = { key, title: /^# Task:\s*(.+?)\s*$/m.exec(reuse.text)?.[1] ?? `Review — ${item.title}` }
+      // Orca copies the spec as it is, and its path to the task spec can be out of date: a rename of the implementer
+      // moved the task spec (a rename rewrites only the **Reviews:** line of a spec not started), or the spec predates
+      // absolute paths. Decide by the path the reviewer reads, not by that line.
+      const taskSpec = join(folder, item.specFile)
+      if (!aboveReview(reuse.text).includes(taskSpec)) {
+        note = {
+          subject: 'Where the task spec is',
+          body: `Read the task spec this review names at \`${taskSpec}\` (read-only: it is in the team folder, outside your worktree; do not edit it). The path in your spec is out of date.`
+        }
+      }
+    } else {
       const full = fullItems.get(item.key) ?? item
-      const spec = await createReviewSpec(
+      review = await createReviewSpec(
         folder,
         config,
         {
-          name: item.specFile.replace(/^tasks\//, '').replace(/\.md$/, ''),
+          name: specPathOf(folder, lock.key).name,
           specFile: item.specFile,
           title: item.title,
           priority: item.priority,
@@ -1154,18 +1256,110 @@ export default function activate(orca: OrcaWorkerApi): void {
         },
         reviewerId
       )
-      // The reviewer reads the work where it was done: the task's own branch, or the team's checkout.
-      const started = await launch(folder, reviewerId, spec.key, 'review', spec.title, { worktree: worktreeSelector(await readSpecBranch(folder, item.key), dirname(folder)) })
-      return `${started.name} is reviewing it (Orca task ${started.taskId}).`
+    }
+    // The reviewer reads the work where it was done: the task's own branch, or the team's checkout.
+    const started = await launch(folder, reviewerId, review.key, 'review', review.title, { home, worktree: worktreeSelector(await readSpecBranch(folder, lock.key), dirname(folder)), note })
+    await reviewWait.delete(folder, lock.key)
+    return { ...started, reused: Boolean(reuse) }
+  }
+
+  /** Card rounds (`<key>#<round>`) whose automatic review a pass tried: tried again after the board's timer or a person's refresh. */
+  const reviewTried = new Set<string>()
+
+  /** The reviewer the board starts by itself for a card (see automaticReviewer), by the team's rules and Jev's current decision. */
+  function boardReviewer(item: BoardItem, config: TeamConfig, decided: Record<string, Decision>): string | null {
+    return automaticReviewer(item, config.board, config.agents, decided[item.key], config.renamed)
+  }
+
+  /**
+   * After each refresh: reviews start by themselves. A card whose worker reported and whose round has no review gets
+   * one, through the card queue, when the team's rules name a clear reviewer (reviews `auto`; see automaticReviewer).
+   * Without one the card waits for you in the decisions bar; when Jev picks and has no decision for the card yet, Jev
+   * is asked, and its answer runs a pass (reviewDecided). A review in reviewWait (a start a reload or a restart cut
+   * off, the board's or a person's) is finished with its reviewer, whatever the setting, and starts the spec already
+   * written.
+   */
+  async function startReviews(folder: string): Promise<void> {
+    await reviewWait.settle(folder, fullItems)
+    const pending = await reviewWait.entries(folder)
+    const failedBefore = JSON.stringify([...reviewErrors.keys()])
+    for (const key of [...reviewErrors.keys()]) {
+      const item = fullItems.get(key)
+      if (!item || !(needsReviewer(item) || reviewWaits(item, pending[key]))) reviewErrors.delete(key)
+    }
+    const config = await readConfig(folder)
+    const decided = engine.current()
+    const ask: string[] = []
+    const started: string[] = []
+    for (const seen of [...fullItems.values()]) {
+      if (stopped) break
+      const tried = `${seen.key}#${roundOf(seen)}`
+      const entry = reviewWaits(seen, pending[seen.key]) ? pending[seen.key] : undefined
+      // A person's review already queued on the card decides; this pass leaves the card to it.
+      if (!(entry || needsReviewer(seen)) || reviewTried.has(tried) || cards.busy(seen.key, 'review')) continue
+      if (!entry && !boardReviewer(seen, config, decided)) {
+        if (config.board.reviews === 'auto' && config.board.picker === 'jev' && !decided[seen.key]) ask.push(seen.key)
+        continue
+      }
+      reviewTried.add(tried)
+      try {
+        // A waiting review decides by its reviewer only (startReview's `pending`); a card without one, by the team's rules.
+        const done = await onCard(seen.key, 'review', seen, (item, lock) =>
+          entry && reviewWaits(item, entry)
+            ? startReview(folder, lock, item, undefined, async () => null, entry)
+            : needsReviewer(item)
+              ? startReview(folder, lock, item, undefined, async (_config, open) => open ?? boardReviewer(item, config, decided))
+              : Promise.resolve(null)
+        )
+        if (!done) {
+          await reviewWait.delete(folder, seen.key)
+          continue
+        }
+        reviewErrors.delete(seen.key)
+        started.push(`${done.name} reviews "${seen.title}"`)
+      } catch (error) {
+        const text = errorMessage(error)
+        // Reviewed already, or the card changed since this pass read it (the next pass reads it again).
+        const flags = error as { reviewed?: boolean; changed?: boolean }
+        if (stopped || flags.reviewed || flags.changed || reviewErrors.get(seen.key) === text) {
+          orca.log(text)
+          continue
+        }
+        reviewErrors.set(seen.key, text)
+        notice(`The review of "${seen.title}" did not start: ${text}`, 'warning')
+      }
+    }
+    if (ask.length) void engine.enqueueKeys(ask)
+    if (started.length) {
+      notice(`Review started: ${started.join('; ')}.`, 'success')
+      void load(true)
+    } else if (JSON.stringify([...reviewErrors.keys()]) !== failedBefore) {
+      // A card whose automatic review failed waits for you in the decisions bar now (or no longer).
+      await republish()
+    }
+  }
+
+  /** A new Jev decision may name the reviewer a reported card waits for: a pass then starts it without a refresh. */
+  async function reviewDecided(): Promise<void> {
+    try {
+      if (!cache?.ok || stopped) return
+      const folder = await teamFolder()
+      if (!folder) return
+      const config = await readConfig(folder)
+      if (config.board.reviews !== 'auto' || config.board.picker !== 'jev') return
+      const decided = engine.current()
+      for (const item of fullItems.values()) {
+        if (needsReviewer(item) && !reviewTried.has(`${item.key}#${roundOf(item)}`) && boardReviewer(item, config, decided)) return boardPass()
+      }
     } catch (error) {
-      throw asHostError(error)
+      orca.log(`The cards waiting for a reviewer were not checked after Jev's answer: ${errorMessage(error)}`)
     }
   }
 
   /**
    * After each refresh: a card whose dependencies are all Done (board.ps1 no longer marks it waiting) starts by
    * itself. Its assignee does it; without one the team's picker decides, and when it cannot, a person picks.
-   * Reviews never start by themselves: the board asks you who reviews (the editor's review prompt).
+   * Reviews start after this, in their own pass (startReviews).
    * An automatic start refused for uncommitted work in the team's checkout (an inbox card's or a ready card's) is
    * tried again after each refresh, once the checkout is clean or the card runs in the current checkout. The board
    * remembers such a card in the plugin storage (CheckoutWait), so a reload in between does not lose it.
@@ -1270,7 +1464,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         await load(true)
         const { decision, error } = await engine.assess(lock.key)
         const pick = decision?.suggested
-        if (pick?.agent && pick.probability >= JEV_ASSIGN_PROBABILITY && decision && decision.suggested.confidence >= JEV_ASSIGN_CONFIDENCE) {
+        if (pick?.agent && pick.probability >= JEV_CLEAR_PROBABILITY && decision && decision.suggested.confidence >= JEV_CLEAR_CONFIDENCE) {
           const item = fullItems.get(lock.key)
           if (item) await refuseEditAfterStart(folder, lock, item)
           await renameCard(folder, lock, (await assignSpec(folder, config, lock.key, pick.agent)).key)
@@ -1385,7 +1579,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('task.review', async (input) => {
     const seen = await currentItem(String(input.key))
     const chosen = input.reviewer ? String(input.reviewer) : undefined
-    return { message: await cardCall(seen, 'review', (item) => requestReview(item, chosen)) }
+    return {
+      message: await cardCall(seen, 'review', async (item, lock, folder) => {
+        const done = await startReview(folder, lock, item, chosen, async (config, open) => open ?? (await pickReviewer(item, config)))
+        if (!done) throw reviewedError('This round already has a review. Pick a reviewer to ask for another one.')
+        return `${done.name} is reviewing it (Orca task ${done.taskId})${done.reused ? ', from the review spec this round already had' : ''}.`
+      })
+    }
   })
 
   orca.panels.handle('task.move', async (input) => {
