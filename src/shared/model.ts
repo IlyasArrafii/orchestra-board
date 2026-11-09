@@ -504,14 +504,17 @@ export function idFromName(name: string, taken: string[]): string {
 /**
  * The ID an agent has after a save. The ID names its files (agents/<id>.md, tasks/<id>-*.md), so it follows
  * the name: a new agent gets one from its name, and a renamed agent gets a new one, unless the old ID already
- * fits the name ("dewi-lestari" or "dewi-lestari-2" for "Dewi Lestari").
+ * fits the name ("dewi-lestari" or "dewi-lestari-2" for "Dewi Lestari"). The old IDs in `renamed` are taken too:
+ * started specs and their review and dependency links still reach an agent through them, so only the agent an old
+ * ID leads to may take it back.
  */
-export function nextAgentId(ids: string[], currentId: string | null, name: string): string {
+export function nextAgentId(ids: string[], currentId: string | null, name: string, renamed: RenameMap = {}): string {
   const others = ids.filter((id) => id !== currentId)
   if (!name.trim()) return currentId ?? ''
   const slug = idForm(name) || 'agent'
   if (currentId && (currentId === slug || new RegExp(`^${slug}-\\d+$`).test(currentId)) && !others.includes(currentId)) return currentId
-  return idFromName(name, others)
+  const formerIds = Object.keys(renamed).filter((old) => renamed[old] !== currentId)
+  return idFromName(name, [...others, ...formerIds])
 }
 
 /** The agent a spec file name belongs to: the longest agent ID it starts with, since IDs may hold dashes. */

@@ -107,7 +107,8 @@ function parseConfig(raw: unknown): TeamConfig {
 
 /**
  * team.json `renamed` (old ID -> current ID) as the board keeps it: only entries that lead to an agent, and none for
- * an ID an agent has (that agent is meant), so a deleted agent's entries go and a new agent may take an old ID.
+ * an ID an agent has (that agent is meant), so a deleted agent's entries go. An ID made from a name never takes an
+ * old ID (nextAgentId), except by the agent it leads to; one given outright or imported may.
  */
 export function normalizeRenamed(input: unknown, agents: Pick<Agent, 'id'>[]): Record<string, string> {
   const ids = new Set(agents.map((agent) => agent.id))
@@ -245,8 +246,8 @@ function fail(errors: string[]): never {
 export function agentIdAfterSave(config: TeamConfig, input: Partial<Agent>, create: boolean): string {
   const requested = text(input.id, 32).toLowerCase()
   const ids = config.agents.map((agent) => agent.id)
-  if (create) return requested || nextAgentId(ids, null, text(input.name, 60))
-  return ids.includes(requested) ? nextAgentId(ids, requested, text(input.name, 60)) : requested
+  if (create) return requested || nextAgentId(ids, null, text(input.name, 60), config.renamed)
+  return ids.includes(requested) ? nextAgentId(ids, requested, text(input.name, 60), config.renamed) : requested
 }
 
 type AgentName = { id: string; name: string }
@@ -352,38 +353,64 @@ async function renameInSpecs(
 }
 
 /**
- * Moves an agent to a new ID: its specs (<old>-*.md become <new>-*.md), the `**Reviews:**` links that point at them
+ * The spec moves of an agent going from `oldId` to `newId` (<old>-<rest> → <new>-<rest>, by spec name). Refused when
+ * a target file already exists: a suffixed name would no longer be what the rename map resolves an old link to.
+ */
+async function planSpecMoves(teamFolder: string, oldId: string, newId: string, ids: string[]): Promise<Map<string, string>> {
+  const tasks = join(teamFolder, 'tasks')
+  const moves = new Map<string, string>()
+  if (!existsSync(tasks)) return moves
+  const files = new Set((await readdir(tasks)).filter((file) => file.endsWith('.md')))
+  for (const file of files) {
+    const name = file.slice(0, -3)
+    if (specOwner(name, ids) === oldId) moves.set(name, `${newId}-${name.slice(oldId.length + 1)}`)
+  }
+  const clashes = [...moves].filter(([, next]) => files.has(`${next}.md`))
+  if (clashes.length) {
+    const list = clashes.map(([name, next]) => `tasks/${name}.md → tasks/${next}.md`).join(', ')
+    fail([`Renaming ${oldId} to ${newId} would move a spec onto a file that already exists (${list}). Rename or remove that file first, or choose another name.`])
+  }
+  return moves
+}
+
+/**
+ * Moves an agent to a new ID: its specs (`moves`, from planSpecMoves), the `**Reviews:**` links that point at them
  * in the specs not started yet (`notStarted`, by spec name before the move), and the board's run records. A spec in
  * Orca keeps its text, as renameInSpecs leaves it: its old link still reaches the card through team.json `renamed`
  * (linkedSpecFile, board.ps1). The prompt file is moved by saveAgent.
+ * The link rewrite is best effort, as in renameInSpecs: a spec that cannot be read or written is logged and skipped,
+ * so the run records still move; its old link keeps reaching the card through `renamed`.
  */
-async function moveAgentSpecs(teamFolder: string, oldId: string, newId: string, ids: string[], notStarted: ReadonlySet<string>): Promise<void> {
+async function moveAgentSpecs(
+  teamFolder: string,
+  oldId: string,
+  newId: string,
+  moves: ReadonlyMap<string, string>,
+  notStarted: ReadonlySet<string>,
+  log: (message: string) => void
+): Promise<void> {
+  if (!moves.size) return
   const tasks = join(teamFolder, 'tasks')
-  if (!existsSync(tasks)) return
-  const renamed = new Map<string, string>()
-  for (const file of await readdir(tasks)) {
-    if (!file.endsWith('.md')) continue
-    const name = file.slice(0, -3)
-    if (specOwner(name, ids) !== oldId) continue
-    const rest = name.slice(oldId.length + 1)
-    let next = `${newId}-${rest}`
-    for (let n = 2; existsSync(join(tasks, `${next}.md`)); n += 1) next = `${newId}-${rest}-${n}`
-    await rename(join(tasks, file), join(tasks, `${next}.md`))
-    renamed.set(name, next)
-  }
-  if (!renamed.size) return
+  for (const [name, next] of moves) await rename(join(tasks, `${name}.md`), join(tasks, `${next}.md`))
   const started = new Set((await readRuns(teamFolder)).map((run) => run.key))
-  const formerName = new Map([...renamed].map(([from, to]) => [to, from]))
+  const formerName = new Map([...moves].map(([from, to]) => [to, from]))
   for (const file of await readdir(tasks)) {
     if (!file.endsWith('.md')) continue
     const name = formerName.get(file.slice(0, -3)) ?? file.slice(0, -3)
     if (!notStarted.has(name) || started.has(`spec:${name}`)) continue
     const path = join(tasks, file)
-    const before = await readFile(path, 'utf8')
-    const after = before.replace(/^(\*\*Reviews:\*\*\s*tasks\/)([^\s]+)\.md/gm, (whole, lead: string, target: string) => (renamed.has(target) ? `${lead}${renamed.get(target)}.md` : whole))
-    if (after !== before) await writeFile(path, after, 'utf8')
+    try {
+      const before = await readFile(path, 'utf8')
+      const after = before.replace(/^(\*\*Reviews:\*\*\s*tasks\/)([^\s]+)\.md/gm, (whole, lead: string, target: string) => {
+        const next = moves.get(target)
+        return next === undefined ? whole : `${lead}${next}.md`
+      })
+      if (after !== before) await writeFile(path, after, 'utf8')
+    } catch (error) {
+      log(`Rename ${oldId} → ${newId}: tasks/${file} keeps its old Reviews link (${errorText(error)}).`)
+    }
   }
-  await renameRunRecords(teamFolder, renamed, oldId, newId)
+  await renameRunRecords(teamFolder, new Map(moves), oldId, newId)
 }
 
 /**
@@ -423,6 +450,8 @@ export async function saveAgent(
   const movesId = current !== null && current !== agent.id
   const renamed = previous !== null && (movesId || previous.name !== agent.name)
   const from = previous ? { ids: [previous.id, ...renamedFrom(previous.id, config.renamed)], name: previous.name } : null
+  // Planned before anything is written, so a rename that would move a spec onto an existing file changes nothing.
+  const moves = current && movesId ? await planSpecMoves(teamFolder, current, agent.id, [...ids, agent.id]) : new Map<string, string>()
   if (current && movesId) {
     if (config.board.lead === current) config.board = { ...config.board, lead: agent.id }
     config.renamed = followRename(config.renamed, current, agent.id)
@@ -437,7 +466,7 @@ export async function saveAgent(
     )
   }
   if (current && movesId) {
-    await moveAgentSpecs(teamFolder, current, agent.id, [...ids, agent.id], notStarted)
+    await moveAgentSpecs(teamFolder, current, agent.id, moves, notStarted, log)
     const old = promptFile(teamFolder, 'agents', current)
     if (existsSync(old)) await rm(old)
   }

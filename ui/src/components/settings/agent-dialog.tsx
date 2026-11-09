@@ -91,7 +91,8 @@ export function AgentDialog({
   const id = nextAgentId(
     state.config.agents.map((entry) => entry.id),
     agent?.id ?? null,
-    name
+    name,
+    state.config.renamed
   )
   const renaming = Boolean(agent && id && id !== agent.id)
   const specs = agent ? state.specCounts[agent.id] ?? 0 : 0
