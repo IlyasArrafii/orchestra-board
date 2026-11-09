@@ -158,7 +158,7 @@ A review never starts without you. When a worker reports, the bar under the head
 1. writes a read-only review spec, `tasks/<reviewer>-review-<name>.md` (`-r2`, `-r3` for later rounds), with the reviewer's prompts, a `**Reviews:** tasks/<spec>.md (round N)` line, the worker's report and the review's acceptance criteria;
 2. starts the reviewer in the task's worktree.
 
-The card shows "In review: <name>", then "Reviewed by <name>", and the review appears in the details under Reviewer, where Open review shows it in full. There, **Send back to <worker> with the review** opens the Changes requested move with a note that points to the review, so the worker runs again with it. **Review** in the details starts another review with any agent.
+The card shows "In review: <name>", then "Reviewed by <name>", and the review appears in the details under Reviewer, where Open review shows it in full. A review is not a card of its own: the board shows one card per task, and the column counts and filters count tasks only. Searching for a review's title or Orca task ID finds its task and opens the review inside it. A review whose task is no longer on the board (its spec was removed or renamed) still shows as a card. There, **Send back to <worker> with the review** opens the Changes requested move with a note that points to the review, so the worker runs again with it. **Review** in the details starts another review with any agent.
 
 ## Jev (TypeSafe)
 

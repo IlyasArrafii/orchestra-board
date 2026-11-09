@@ -32,15 +32,66 @@ export function stateTone(state: ItemState): Tone {
   return ''
 }
 
+function matchesQuery(item: BoardItem, query: string): boolean {
+  return [item.title, item.name, item.key, item.taskId, item.label, item.runObjective, item.report?.subject].some(
+    (field) => typeof field === 'string' && field.toLowerCase().includes(query)
+  )
+}
+
 export function filterItems(items: BoardItem[], filters: Filters): BoardItem[] {
   const query = filters.query.trim().toLowerCase()
   return items.filter((item) => {
     if (filters.persona !== 'all' && item.persona !== filters.persona) return false
     if (filters.priority !== 'all' && item.priority !== filters.priority) return false
-    if (!query) return true
-    return [item.title, item.name, item.key, item.taskId, item.label, item.runObjective, item.report?.subject]
-      .some((field) => typeof field === 'string' && field.toLowerCase().includes(query))
+    return !query || matchesQuery(item, query)
   })
+}
+
+/** Task cards by spec file: the cards a review can belong to (a review of a review is not one). */
+function tasksBySpec(items: BoardItem[]): Map<string, BoardItem> {
+  const map = new Map<string, BoardItem>()
+  for (const item of items) {
+    if (item.specFile && !item.reviews && !map.has(item.specFile)) map.set(item.specFile, item)
+  }
+  return map
+}
+
+/**
+ * The task a review belongs to, when that task is on the board: the card whose spec its `**Reviews:**` line
+ * names, as board.ps1 and the details link them. Null for a task, and for a review whose task is gone (its spec
+ * was removed or renamed), which stays a card of its own. Consults on a task are to join the same way.
+ */
+export function ownerOf(item: BoardItem, items: BoardItem[], bySpec: Map<string, BoardItem> = tasksBySpec(items)): BoardItem | null {
+  if (!item.reviews || item.reviews === item.specFile) return null
+  return bySpec.get(item.reviews) ?? null
+}
+
+/** The cards the board counts: every item but the reviews that live inside their task. */
+export function taskItems(items: BoardItem[]): BoardItem[] {
+  const bySpec = tasksBySpec(items)
+  return items.filter((item) => !ownerOf(item, items, bySpec))
+}
+
+/** `foundBy`: card key → the review the search found the card by, when the card itself does not match. */
+export type BoardCards = { cards: BoardItem[]; foundBy: Record<string, string> }
+
+/**
+ * The cards the Board and Flow show for the filters: tasks only. The assignee and priority filters look at the
+ * task; the search also finds a task by the title, task ID or report of one of its reviews.
+ */
+export function boardCards(items: BoardItem[], filters: Filters): BoardCards {
+  const query = filters.query.trim().toLowerCase()
+  const bySpec = tasksBySpec(items)
+  const tasks = items.filter((item) => !ownerOf(item, items, bySpec))
+  const foundBy: Record<string, string> = {}
+  if (query) {
+    for (const item of items) {
+      const owner = ownerOf(item, items, bySpec)
+      if (owner && !(owner.key in foundBy) && !matchesQuery(owner, query) && matchesQuery(item, query)) foundBy[owner.key] = item.key
+    }
+  }
+  const cards = filterItems(tasks, { ...filters, query: '' }).filter((item) => !query || item.key in foundBy || matchesQuery(item, query))
+  return { cards, foundBy }
 }
 
 /** Same order as board.ps1: Done newest first, the rest by priority then oldest first. */
@@ -127,11 +178,13 @@ export type ReviewEntry = { head: string; date: string | null; when: number | nu
 
 /** The words board.ps1 reads as a review line's verdict (scripts/board.ps1, Get-Verdict). */
 const REVIEW_HEAD = /^(Approved|Merged|Closed|Changes requested|Interim|Rework)\b/
+/** A list item ("- …", "* …", "2. …", "2) …"): a finding under the line above, never a review line of its own. */
+const LIST_ITEM = /^(?:[-*+]|\d+[.)])\s/
 
 /**
  * The `## Review` lines as entries. An indented line continues the entry above (its note keeps the line breaks,
- * minus the two-space indent), so a numbered list of findings stays one entry. So does an unindented line that
- * neither starts with a verdict word nor carries a date, such as a list written without the indent.
+ * minus the two-space indent), so a numbered list of findings stays one entry. So does an unindented list item,
+ * even one with a dash and a date, and any other line that neither starts with a verdict word nor carries a date.
  * "(Krisna). note" gives the author.
  */
 export function reviewEntries(lines: string[]): ReviewEntry[] {
@@ -141,7 +194,7 @@ export function reviewEntries(lines: string[]): ReviewEntry[] {
     if (!line.trim()) continue
     const last = entries[entries.length - 1]
     const parsed = parseReviewLine(line.trim())
-    const startsEntry = !/^\s/.test(line) && parsed.head !== '' && (parsed.date !== null || REVIEW_HEAD.test(line))
+    const startsEntry = !/^\s/.test(line) && !LIST_ITEM.test(line) && parsed.head !== '' && (parsed.date !== null || REVIEW_HEAD.test(line))
     if (last && !startsEntry) {
       const continued = line.replace(/^ {1,2}|^\t/, '')
       last.note = last.note ? `${last.note}\n${continued}` : continued.trim()
@@ -163,7 +216,8 @@ export function reviewVerdict(subject: string | null | undefined): ReviewVerdict
     .replace(/^(?:verdict|review(?:\s+(?:round|r)\s*\d+)?)\s*[:—–-]\s*/, '')
   // Words may be joined by spaces, hyphens or commas ("approve-with-changes", "Approve, with changes"). The
   // approve-with-changes check runs before approve, which would match its first word.
-  if (/^approved?[\s,-]+(?:with|w\/)[\s,-]+(?:\w+[\s,-]+)?changes\b/.test(text)) return 'approve-with-changes'
+  // "With no changes" (or zero) is a plain approve.
+  if (/^approved?[\s,-]+(?:with|w\/)[\s,-]+(?:(?!no\b|zero\b|0\b)\w+[\s,-]+)?changes\b/.test(text)) return 'approve-with-changes'
   if (/^approved?\b/.test(text)) return 'approve'
   if (/^(?:request(?:s|ed|ing)?[\s,-]+changes|changes[\s,-]+requested)\b/.test(text)) return 'request-changes'
   return null
@@ -304,11 +358,11 @@ export function slugify(text: string, max = 48): string {
 }
 
 /** The spec's lines the details show in the side panel (or not at all), never in the description. */
-const HEADER_LINE = /^\*\*(?:Priority|Branch|From|Assignee|Reviewer|Depends on|Reviews):\*\*/i
+const HEADER_LINE = /^\*\*(?:Priority|Branch|Worktree|From|Assignee|Reviewer|Depends on|Reviews):\*\*/i
 
 /**
  * The brief as the ticket body: without its "# Task:" heading (the dialog's title), the header lines above its
- * first section (Priority, Branch, From, Assignee, Reviewer, Depends on, Reviews) and the `## Review` section.
+ * first section (Priority, Branch, Worktree, From, Assignee, Reviewer, Depends on, Reviews) and the `## Review` section.
  */
 export function briefBody(brief: string): string {
   const text = brief.replace(/\r\n/g, '\n').replace(/^\s*#\s+Task:[^\n]*\n?/, '')

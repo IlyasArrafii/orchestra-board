@@ -162,6 +162,7 @@ function LinkCard({ item, onOpen }: { item: BoardItem; onOpen: (key: string) => 
 
 export function DetailDialog({
   item,
+  reviewKey = null,
   detail,
   detailError,
   snapshot,
@@ -172,6 +173,8 @@ export function DetailDialog({
   onChanged
 }: {
   item: BoardItem | null
+  /** A review of this task to open first (a review searched for or linked to); it shows once the details load. */
+  reviewKey?: string | null
   detail: BoardItem | null
   /** Why `detail` could not load; the description and tabs show it instead of Loading. */
   detailError: string | null
@@ -186,9 +189,9 @@ export function DetailDialog({
   const openSpecRef = useRef<HTMLButtonElement>(null)
   const [reviewerChoice, setReviewerChoice] = useState<string | undefined>()
   /** The review opened from the Reviewer tab; the left column shows it until Back. */
-  const [openReviewKey, setOpenReviewKey] = useState<string | null>(null)
+  const [openReviewKey, setOpenReviewKey] = useState<string | null>(reviewKey)
   /** The open tab lives here, so Back from an opened review returns to the Reviewer tab. */
-  const [tab, setTab] = useState('report')
+  const [tab, setTab] = useState(reviewKey ? 'reviewer' : 'report')
   if (!item) return null
   const agents = snapshot.agents
   const decision = snapshot.decisions[item.key]
@@ -221,13 +224,10 @@ export function DetailDialog({
   const reviewDone = !isReview && item.column === 'Under Review' && item.persona !== '-' && item.reviewer?.status === 'completed'
   const reviewNote = `Address the review in ${reviewCard?.specFile ?? 'the review spec'}${reviewCard?.report?.subject ? `: ${reviewCard.report.subject}` : ''}.`
   const reviewerState = (status: string | null) => (status === 'completed' ? 'reported' : status === 'failed' ? 'stopped' : 'reviewing')
-  // The review of the current round opens inside these details; one the details do not have yet opens as its card, if it has one.
+  // The review of the current round opens inside these details (a review is never a card of its own), as soon as the details have it.
   const showReviewer = (key: string) => {
-    if (detail?.reviewTasks?.some((entry) => entry.key === key)) {
-      setOpenReviewKey(key)
-      setTab('reviewer')
-    }
-    else if (snapshot.items.some((entry) => entry.key === key)) onOpen(key)
+    setOpenReviewKey(key)
+    setTab('reviewer')
   }
   const lockedReason = editable.ok ? null : editable.reason
 

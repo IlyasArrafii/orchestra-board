@@ -30,6 +30,14 @@
   --status-progress: #5e6ad2;
   --status-review: #d9a020;
   --status-done: #4cb782;
+  /* Scrollbars: a thumb from the theme on a transparent track. */
+  --scrollbar-thumb: color-mix(in srgb, var(--muted-foreground) 45%, transparent);
+  /* Native controls and scrollbars follow the theme; Orca puts `light` or `dark` on <html>, and the fallbacks above are dark. */
+  color-scheme: dark;
+}
+
+:root.light {
+  color-scheme: light;
 }
 
 @theme inline {
@@ -75,6 +83,37 @@
   body {
     @apply bg-background font-sans text-[13px] text-foreground antialiased;
     overflow: hidden;
+  }
+  /*
+   * Every scroll area gets a thin bar in the theme's colours instead of Windows' classic one with arrow buttons.
+   * Chromium (Orca's frame) draws small arrows on Windows even with `scrollbar-width: thin`, and ignores the
+   * ::-webkit-scrollbar rules once the standard properties are set, so it gets only the rules below, which have
+   * no buttons; other engines get the standard properties.
+   */
+  @supports not selector(::-webkit-scrollbar) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: var(--scrollbar-thumb) transparent;
+    }
+  }
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    border: 2px solid transparent;
+    border-radius: 9999px;
+    background: var(--scrollbar-thumb) padding-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--muted-foreground) padding-box;
+  }
+  ::-webkit-scrollbar-button {
+    display: none;
   }
   /* Tailwind's preflight gives buttons the default cursor; every enabled control shows it can be used. */
   button:not(:disabled),

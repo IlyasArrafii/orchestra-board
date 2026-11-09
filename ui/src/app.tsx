@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { MessagesSquare, Plus, RefreshCw, Search, Settings, SquareKanban } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, Column, JevStatus } from '@protocol'
-import { filterItems, isEmptyTeam, personaName, personasOf, planMove, relativeTime, type Point } from '@shared/model'
+import { boardCards, isEmptyTeam, ownerOf, personaName, personasOf, planMove, relativeTime, taskItems, type Point } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -49,6 +49,8 @@ export function App() {
   const [prefs, setPrefs] = usePrefs()
   const [query, setQuery] = useState('')
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
+  /** The review that opens inside the selected task's details, when a review was asked for. */
+  const [reviewKey, setReviewKey] = useState<string | null>(null)
   const [detailVersion, setDetailVersion] = useState(0)
   const [pending, setPending] = useState<PendingMove | null>(null)
   const [creating, setCreating] = useState(false)
@@ -78,8 +80,12 @@ export function App() {
     writeStorage('flowPositions', next)
   }
 
-  const items = useMemo(() => (snapshot ? filterItems(snapshot.items, { persona: prefs.persona, priority: prefs.priority, query }) : []), [snapshot, prefs.persona, prefs.priority, query])
-  const personas = snapshot ? personasOf(snapshot.items, snapshot.agents) : []
+  // One card per task: a review opens inside its task, so the views, the counts and the filters see tasks only.
+  const { cards: items, foundBy } = useMemo(
+    () => (snapshot ? boardCards(snapshot.items, { persona: prefs.persona, priority: prefs.priority, query }) : { cards: [], foundBy: {} }),
+    [snapshot, prefs.persona, prefs.priority, query]
+  )
+  const personas = snapshot ? personasOf(taskItems(snapshot.items), snapshot.agents) : []
   const selected = snapshot?.items.find((item) => item.key === selectedKey) ?? null
   // The details load again when the card moves on (a new round, a report, a review, a verdict), not on every refresh.
   const { item: detail, error: detailError } = useCardDetail(selectedKey, `${detailVersion}|${cardSignature(selected)}`)
@@ -87,6 +93,20 @@ export function App() {
   useEffect(() => {
     if (selectedKey && snapshot && !selected) setSelectedKey(null)
   }, [selectedKey, snapshot, selected])
+
+  /** Opens a card; a review whose task is on the board opens inside that task's details. */
+  const openCard = (key: string) => {
+    const target = snapshot?.items.find((item) => item.key === key)
+    const owner = target && snapshot ? ownerOf(target, snapshot.items) : null
+    setSelectedKey(owner ? owner.key : key)
+    setReviewKey(owner ? key : null)
+  }
+  /** A card the search found by one of its reviews opens on that review. */
+  const openFound = (key: string) => openCard(foundBy[key] ?? key)
+  const closeCard = () => {
+    setSelectedKey(null)
+    setReviewKey(null)
+  }
 
   const requestMove = (item: BoardItem, to: Column, note?: string) => {
     const plan = planMove(item, to)
@@ -220,21 +240,22 @@ export function App() {
         ) : !snapshot ? (
           <div className="grid h-full place-items-center text-sm text-muted-foreground">{board.error ? 'No board yet.' : 'Loading the board…'}</div>
         ) : prefs.view === 'flow' ? (
-          <FlowView items={items} snapshot={snapshot} now={now} selectedKey={selectedKey} positions={positions} onPositions={savePositions} onOpen={setSelectedKey} />
+          <FlowView items={items} snapshot={snapshot} now={now} selectedKey={selectedKey} positions={positions} onPositions={savePositions} onOpen={openFound} />
         ) : (
-          <BoardView items={items} snapshot={snapshot} now={now} selectedKey={selectedKey} showAllDone={prefs.showAllDone} onShowAllDone={(showAllDone) => setPrefs({ showAllDone })} onOpen={setSelectedKey} onMove={requestMove} />
+          <BoardView items={items} snapshot={snapshot} now={now} selectedKey={selectedKey} showAllDone={prefs.showAllDone} onShowAllDone={(showAllDone) => setPrefs({ showAllDone })} onOpen={openFound} onMove={requestMove} />
         )}
       </main>
       {snapshot && selected && (
         <DetailDialog
-          key={selected.key}
+          key={`${selected.key}|${reviewKey ?? ''}`}
           item={selected}
+          reviewKey={reviewKey}
           detail={detail?.key === selected.key ? detail : null}
           detailError={detailError?.key === selected.key ? detailError.message : null}
           snapshot={snapshot}
           now={now}
-          onClose={() => setSelectedKey(null)}
-          onOpen={setSelectedKey}
+          onClose={closeCard}
+          onOpen={openCard}
           onMove={requestMove}
           onChanged={async (nextKey) => {
             await board.load(true)

@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem } from '../protocol'
-import { briefBody, briefField, editableBeforeStart, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer } from './model'
+import { boardCards, briefBody, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -76,6 +76,40 @@ test('filters by assignee, priority and text', () => {
   assert.deepEqual(filterItems(items, { persona: 'rizki', priority: 'all', query: '' }).map((entry) => entry.key), ['b'])
   assert.deepEqual(filterItems(items, { persona: 'all', priority: 'P1', query: '' }).map((entry) => entry.key), ['a'])
   assert.deepEqual(filterItems(items, { persona: 'all', priority: 'all', query: 'TASK_ABC' }).map((entry) => entry.key), ['b'])
+})
+
+test('one card per task: its reviews live inside it, and a review whose task is gone stays a card', () => {
+  const task = item({ key: 'tasks/bagas-board-actions.md', column: 'Under Review', state: 'reviewed', label: 'Reviewed by Rizki', specFile: 'tasks/bagas-board-actions.md', title: 'Board actions', taskId: 'task_t3', priority: 'P2' })
+  const review = (round: number) =>
+    item({ key: `tasks/rizki-review-board-actions-r${round}.md`, column: 'Done', state: 'review-done', persona: 'rizki', specFile: `tasks/rizki-review-board-actions-r${round}.md`, title: `Review — Board actions (round ${round})`, taskId: `task_r${round}`, reviews: 'tasks/bagas-board-actions.md', reviewRound: round })
+  const orphan = item({ key: 'tasks/rizki-review-gone.md', column: 'Done', state: 'review-done', persona: 'rizki', specFile: 'tasks/rizki-review-gone.md', title: 'Review — Gone', taskId: 'task_gone', reviews: 'tasks/bagas-gone.md', reviewRound: 1 })
+  const done = item({ key: 'tasks/bagas-login.md', specFile: 'tasks/bagas-login.md', title: 'Login', taskId: 'task_login' })
+  const items = [task, review(1), review(2), review(3), orphan, done]
+  const all = { persona: 'all', priority: 'all', query: '' }
+
+  assert.deepEqual(boardCards(items, all).cards.map((entry) => entry.key), [task.key, orphan.key, done.key])
+  assert.deepEqual(taskItems(items).map((entry) => entry.key), [task.key, orphan.key, done.key])
+  const [, , underReview, doneColumn] = groupColumns(boardCards(items, all).cards, false)
+  assert.equal(underReview.total, 1)
+  assert.equal(doneColumn.total, 2, 'Done counts the task and the orphaned review, not the three rounds')
+  assert.equal(ownerOf(review(2), items)?.key, task.key)
+  assert.equal(ownerOf(orphan, items), null)
+  assert.equal(ownerOf(task, items), null)
+
+  // The search finds the task by a review's task ID or title and says which review to open.
+  const byId = boardCards(items, { ...all, query: 'TASK_R2' })
+  assert.deepEqual(byId.cards.map((entry) => entry.key), [task.key])
+  assert.equal(byId.foundBy[task.key], review(2).key)
+  assert.deepEqual(boardCards(items, { ...all, query: 'round 3' }).foundBy, { [task.key]: review(3).key })
+  const own = boardCards(items, { ...all, query: 'board actions' })
+  assert.deepEqual(own.cards.map((entry) => entry.key), [task.key])
+  assert.deepEqual(own.foundBy, {}, 'a task that matches itself opens as itself')
+  assert.deepEqual(boardCards(items, { ...all, query: 'task_gone' }).cards.map((entry) => entry.key), [orphan.key])
+
+  // Filters look at tasks: a reviewer's filter shows only their own cards, and a review never passes for its task.
+  assert.deepEqual(boardCards(items, { ...all, persona: 'rizki' }).cards.map((entry) => entry.key), [orphan.key])
+  assert.deepEqual(boardCards(items, { ...all, priority: 'P2', query: 'task_r1' }).cards.map((entry) => entry.key), [task.key])
+  assert.deepEqual(boardCards(items, { ...all, priority: 'P1', query: 'task_r1' }).cards, [])
 })
 
 test('agents come in team.json order, unknown ids after, unassigned last', () => {
@@ -242,6 +276,12 @@ test('an unindented list under a review line stays with that line instead of dis
   assert.equal(entries[0].note, 'Fix:\n1. The header wraps.\n2. Merged — still a finding, with no date.')
 })
 
+test('an unindented list item with a dash and a date stays with the note above it', () => {
+  const entries = reviewEntries(['Changes requested — 2026-11-09 10:00 UTC (Rizki). Fix:', '- Header wraps — 2026-11-08 screenshot', '* Done — 2026-11-09', '3) Closed — 2026-11-09 10:05 UTC still a finding', 'Approved — 2026-11-09 11:00 UTC (Rizki).'])
+  assert.deepEqual(entries.map((entry) => entry.head), ['Changes requested', 'Approved'])
+  assert.equal(entries[0].note, 'Fix:\n- Header wraps — 2026-11-08 screenshot\n* Done — 2026-11-09\n3) Closed — 2026-11-09 10:05 UTC still a finding')
+})
+
 test('a review verdict comes from the start of the review report subject', () => {
   assert.equal(reviewVerdict('Approve with changes: two nits'), 'approve-with-changes')
   assert.equal(reviewVerdict('**APPROVED WITH MINOR CHANGES** — ok'), 'approve-with-changes')
@@ -249,6 +289,10 @@ test('a review verdict comes from the start of the review report subject', () =>
   assert.equal(reviewVerdict('Review round 1: approve - board actions queue + start guard (fe61022)'), 'approve')
   assert.equal(reviewVerdict('Review round 2: approve with changes (inbox import starts a closed card)'), 'approve-with-changes')
   assert.equal(reviewVerdict('Approved'), 'approve')
+  assert.equal(reviewVerdict('Approved with no changes'), 'approve')
+  assert.equal(reviewVerdict('Approve, with no changes: clean'), 'approve')
+  assert.equal(reviewVerdict('Approve with zero changes'), 'approve')
+  assert.equal(reviewVerdict('Approved without changes'), 'approve')
   assert.equal(reviewVerdict('Request changes — 3 findings'), 'request-changes')
   assert.equal(reviewVerdict('Changes requested: header wraps'), 'request-changes')
   // Words joined by hyphens or commas, as agents/rizki.md writes approve-with-changes.
@@ -268,6 +312,7 @@ test('the brief is the ticket body: no title, no header lines, no review', () =>
     '',
     '**Priority:** P2',
     '**Branch:** orchestra/bagas-card-details',
+    '**Worktree:** C:/work/orchestra-board/bagas-card-details',
     '',
     '**From:** Budi (budi), through inbox/',
     '',

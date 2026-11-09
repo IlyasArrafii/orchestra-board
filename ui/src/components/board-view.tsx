@@ -67,7 +67,8 @@ function ColumnBox({
         <span className="text-xs text-muted-foreground">{total}</span>
         {hint && <span className="ml-auto truncate text-[11px] text-status-progress">{hint}</span>}
       </header>
-      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-0.5 pb-2">{children}</div>
+      {/* The right padding keeps the scrollbar off the cards. */}
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1.5 pb-2 pl-0.5">{children}</div>
     </section>
   )
 }

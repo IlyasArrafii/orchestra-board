@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { BoardCounts, BoardItem, BoardResult, BoardSnapshot, Column, TaskRound } from './protocol'
-import { isEmptyTeam } from './shared/model'
+import { isEmptyTeam, taskItems } from './shared/model'
 
 /** What board.ps1 -Json prints; the worker adds agents, teams and decisions to make a BoardSnapshot. */
 export type ScriptSnapshot = Pick<BoardSnapshot, 'generatedAt' | 'teamFolder' | 'columns' | 'items'>
@@ -145,9 +145,10 @@ export async function runBoard(teamFolder: string, script: string, signal?: Abor
   throw new Error(`PowerShell 7 (pwsh) was not found: ${(missing as Error | null)?.message ?? 'no candidate'}`)
 }
 
+/** Tasks per column, as the board shows them: a review counts inside its task, not as a card. */
 export function countColumns(items: BoardItem[]): BoardCounts {
   const counts: BoardCounts = { Backlog: 0, 'In Progress': 0, 'Under Review': 0, Done: 0 }
-  for (const item of items) {
+  for (const item of taskItems(items)) {
     if (item.column in counts) {
       counts[item.column] += 1
     }

@@ -42,6 +42,14 @@ test('errors lose ANSI colours', () => {
 test('counts and the status bar view', () => {
   const list = items(['Backlog', 'Under Review', 'Under Review', 'Done'])
   assert.deepEqual(countColumns(list), { Backlog: 1, 'In Progress': 0, 'Under Review': 2, Done: 1 })
+  // A review counts inside its task; one whose task is gone counts as a card.
+  const reviewed = [
+    { key: 't', column: 'Under Review', specFile: 'tasks/t.md', reviews: null },
+    { key: 'r1', column: 'Done', specFile: 'tasks/r1.md', reviews: 'tasks/t.md' },
+    { key: 'r2', column: 'In Progress', specFile: 'tasks/r2.md', reviews: 'tasks/t.md' },
+    { key: 'r3', column: 'Done', specFile: 'tasks/r3.md', reviews: 'tasks/gone.md' }
+  ] as BoardItem[]
+  assert.deepEqual(countColumns(reviewed), { Backlog: 0, 'In Progress': 0, 'Under Review': 1, Done: 1 })
   const ok: BoardResult = { ok: true, loadedAt: 1, snapshot: { generatedAt: '', teamFolder: '', columns: [], items: list, agents: [], teams: [], board: BOARD, decisions: {} } }
   assert.deepEqual(statusBarView(ok).text, 'Orchestra 1 · 0 · 2')
   assert.equal(statusBarView(ok).tone, 'warning')
