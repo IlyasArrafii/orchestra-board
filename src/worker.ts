@@ -580,15 +580,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     return engine.status()
   })
 
-  let detected: { at: number; agents: DetectedAgent[] } | null = null
+  let detected: { at: number; agents: DetectedAgent[]; catalogError: string | null } | null = null
   orca.panels.handle('agents.detect', async (input) => {
     try {
       if (!detected || input?.refresh || Date.now() - detected.at > DETECT_CACHE_MS) {
-        detected = { at: Date.now(), agents: await detectAgents(childEnv(process.env)) }
+        detected = { at: Date.now(), ...(await detectAgents(childEnv(process.env))) }
+        if (detected.catalogError) orca.log(`Orca's model list not read: ${detected.catalogError}`)
       }
-      return { agents: detected.agents, error: null }
+      return { agents: detected.agents, error: null, catalogError: detected.catalogError }
     } catch (error) {
-      return { agents: [], error: errorMessage(error) }
+      return { agents: [], error: errorMessage(error), catalogError: null }
     }
   })
 

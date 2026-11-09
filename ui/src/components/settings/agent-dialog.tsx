@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Loader2, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { Agent, DetectedAgent, TeamState } from '@protocol'
-import { idForm, nextAgentId, renamedFrom } from '@shared/model'
+import { effortChoices, idForm, keepsEffort, nextAgentId, renamedFrom } from '@shared/model'
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -24,6 +24,7 @@ export function AgentDialog({
   state,
   detected,
   detectError,
+  catalogError,
   onRedetect,
   onClose,
   onSaved
@@ -33,6 +34,8 @@ export function AgentDialog({
   state: TeamState
   detected: DetectedAgent[]
   detectError: string | null
+  /** Why Orca's model list could not be read: Model is then typed and Effort offers the CLI's known levels. */
+  catalogError: string | null
   onRedetect: () => void
   onClose: () => void
   onSaved: (state: TeamState) => void
@@ -70,7 +73,7 @@ export function AgentDialog({
   const takes = cli === LEAD ? 'none' : chosen?.takes ?? 'model+effort'
   const models = chosen?.models ?? []
   const pickedModel = models.find((entry) => entry.id === model)
-  const efforts = takes === 'model+effort' ? pickedModel?.efforts ?? [] : []
+  const efforts = takes === 'model+effort' ? effortChoices(models, cli, model, effort === DEFAULT ? null : effort) : []
 
   // A new CLI brings its own models: keep the model only if the new CLI lists it, else use its default.
   const changeCli = (next: string) => {
@@ -81,8 +84,7 @@ export function AgentDialog({
   }
   const changeModel = (next: string) => {
     setModel(next)
-    const nextEfforts = models.find((entry) => entry.id === next)?.efforts ?? []
-    if (!nextEfforts.some((entry) => entry.value === effort)) setEffort(DEFAULT)
+    if (effort !== DEFAULT && !keepsEffort(models, next, effort)) setEffort(DEFAULT)
   }
 
   const roleOptions = useMemo(() => [...new Set([...state.config.roles, ...(role ? [role] : [])])].map((value) => ({ value, label: value })), [state.config.roles, role])
@@ -236,7 +238,7 @@ export function AgentDialog({
                 ) : models.length ? (
                   <Combobox value={model} options={modelOptions} onChange={changeModel} placeholder="Select a model…" searchPlaceholder="Search models…" />
                 ) : (
-                  <Input value={model} onChange={(event) => setModel(event.target.value)} placeholder="Model id" />
+                  <Input value={model} onChange={(event) => changeModel(event.target.value)} placeholder="Model id" />
                 )}
               </div>
               <div className="grid gap-1.5">
@@ -257,10 +259,11 @@ export function AgentDialog({
                   </Select>
                 ) : (
                   <p className="flex h-9 items-center rounded-md border border-dashed px-3 text-xs text-muted-foreground">
-                    {takes === 'model+effort' ? 'Pick a model first' : `${chosen?.label ?? cli} takes no effort level`}
+                    {takes !== 'model+effort' ? `${chosen?.label ?? cli} takes no effort level` : !model.trim() ? (models.length ? 'Pick a model first' : 'Type a model first') : 'No effort levels known for this model'}
                   </p>
                 )}
               </div>
+              {catalogError && takes !== 'none' && <p className="text-[11px] text-status-review sm:col-span-2" role="status">Could not read Orca's model list: {catalogError}</p>}
             </div>
           )}
           <div className="flex items-center justify-between rounded-md border px-3 py-2">

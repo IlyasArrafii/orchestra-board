@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CardProblem, Column, Decision, FitScore, ItemState, TaskRound, Verdict } from '../protocol'
+import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CatalogModel, CardProblem, Column, Decision, FitScore, ItemState, TaskRound, Verdict } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -844,4 +844,38 @@ export function rankedFits(decision: Decision | undefined): Array<{ agent: strin
   return Object.entries(decision.fits)
     .map(([agent, fit]) => ({ agent, ...fit }))
     .sort((a, b) => b.score - a.score)
+}
+
+/** Effort levels the board knows per CLI, offered next to a typed model when Orca's model list is empty. */
+export const KNOWN_EFFORTS: Record<string, Array<{ value: string; label: string }>> = {
+  claude: [
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Medium' },
+    { value: 'high', label: 'High' },
+    { value: 'xhigh', label: 'Extra high' },
+    { value: 'max', label: 'Max' }
+  ],
+  codex: [
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Medium' },
+    { value: 'high', label: 'High' },
+    { value: 'xhigh', label: 'Extra high' }
+  ]
+}
+
+/**
+ * The Effort choices for an agent's model: the listed model's levels, or with no model list the CLI's known levels
+ * once a model is typed. A chosen level the choices lack stays one of them, so opening and saving never drops it.
+ */
+export function effortChoices(models: CatalogModel[], cli: string, model: string, current: string | null): Array<{ value: string; label: string }> {
+  if (!model.trim()) return []
+  const listed = models.find((entry) => entry.id === model)
+  const base = listed ? listed.efforts : models.length ? [] : KNOWN_EFFORTS[cli] ?? []
+  return current && !base.some((entry) => entry.value === current) ? [...base, { value: current, label: current }] : base
+}
+
+/** Whether a new model keeps the chosen effort: only a listed model that lacks the level drops it, never an empty list. */
+export function keepsEffort(models: CatalogModel[], nextModel: string, effort: string): boolean {
+  if (!models.length) return true
+  return Boolean(models.find((entry) => entry.id === nextModel)?.efforts.some((entry) => entry.value === effort))
 }
