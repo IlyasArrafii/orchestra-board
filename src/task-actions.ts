@@ -3,7 +3,7 @@
 // brief"; one with no assignee yet is tasks/unassigned-<name>.md and starts with the `---` line. Node only.
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { safeBranch } from './git-history'
@@ -664,7 +664,7 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
 }
 
 /** A row of `orca orchestration worker-list`: a Dispatch, its task and its terminal. A context-only Dispatch has no terminal. */
-export type WorkerRow = { dispatchId?: string; taskId?: string; terminal?: string | null; terminalState?: string }
+export type WorkerRow = { dispatchId?: string; taskId?: string; terminal?: string | null; terminalState?: string; workspace?: string }
 
 /** Pages of `worker-list` read at most, 100 workers each. */
 const WORKER_LIST_MAX_PAGES = 50
@@ -737,76 +737,97 @@ async function gitAsks(git: GitCall, args: string[], cwd: string): Promise<boole
   }
 }
 
-const nulList = (output: string) => output.split('\0').filter(Boolean)
-
-/** `git ls-tree -r -z` output → each path's object type and hash. */
-export function parseLsTree(output: string): Map<string, { type: string; hash: string }> {
-  const entries = new Map<string, { type: string; hash: string }>()
-  for (const entry of nulList(output)) {
-    const tab = entry.indexOf('\t')
-    if (tab < 0) continue
-    const [, type = '', hash = ''] = entry.slice(0, tab).split(' ')
-    entries.set(entry.slice(tab + 1), { type, hash })
-  }
-  return entries
-}
-
 export type Landing = { landed: true; how: 'merged' | 'applied' } | { landed: false; differs: string[] }
 
-/** Files hashed per `git hash-object` call, which keeps the command line short on Windows. */
-const HASH_BATCH = 50
+/**
+ * The files `git apply --check` names in its errors, deduplicated, in git's order. Each failing file gets an
+ * `error: <path>: <why>` line; `error: patch failed: <path>:<line>` comes before it and is skipped. No reason git
+ * gives contains ": ", so the path is everything before the last one.
+ */
+export function applyErrorPaths(stderr: string): string[] {
+  const paths: string[] = []
+  for (const line of stderr.split(/\r?\n/)) {
+    if (!line.startsWith('error: ') || line.startsWith('error: patch failed: ')) continue
+    const rest = line.slice('error: '.length)
+    const cut = rest.lastIndexOf(': ')
+    const path = cut > 0 ? rest.slice(0, cut) : ''
+    if (path && !paths.includes(path)) paths.push(path)
+  }
+  return paths
+}
 
 /**
  * Whether a task branch has landed in the branch it was made from: that branch holds its commits
- * (`merge-base --is-ancestor`), or every file the task branch changed since it left the base has the task branch's
- * content in the base branch's checkout. The second is how a reviewed branch lands while that checkout holds
- * uncommitted work (`git diff | git apply`). A file the task deleted must be gone there too. Without a checkout of
- * the base only the first counts. Content is compared as git stores it (`hash-object` applies the checkout's
- * line-ending rules), so a CRLF checkout of an LF file matches.
+ * (`merge-base --is-ancestor`), or the branch's whole change since it left the base reverse-applies cleanly to the
+ * base branch's checkout (`git apply --check --reverse`, which writes nothing). The second is how a reviewed branch
+ * lands while that checkout holds uncommitted work (`git diff | git apply`). It still holds when parallel tasks
+ * edited other parts of the same files, and git reads the checkout through its line-ending rules, so a CRLF
+ * checkout counts. Without a checkout of the base only the first counts. `differs` names the files that do not.
  */
-export async function branchLanding(
-  git: GitCall,
-  input: { repoRoot: string; branch: string; base: string; baseCheckout: string | null; exists?: (path: string) => boolean }
-): Promise<Landing> {
+export async function branchLanding(git: GitCall, input: { repoRoot: string; branch: string; base: string; baseCheckout: string | null }): Promise<Landing> {
   const { repoRoot, branch, base, baseCheckout } = input
   if (await gitAsks(git, ['merge-base', '--is-ancestor', branch, base], repoRoot)) return { landed: true, how: 'merged' }
   if (!baseCheckout) return { landed: false, differs: [] }
-  const exists = input.exists ?? existsSync
   const fork = (await git(['merge-base', base, branch], repoRoot)).trim()
-  const changed = nulList(await git(['diff', '--name-only', '-z', '--no-renames', fork, branch, '--'], repoRoot))
-  const tree = parseLsTree(await git(['ls-tree', '-r', '-z', '--full-tree', branch], repoRoot))
-  const differ = new Set<string>()
-  const compare: Array<{ path: string; hash: string }> = []
-  for (const path of changed) {
-    const entry = tree.get(path)
-    const there = exists(join(baseCheckout, path))
-    if (!entry) {
-      if (there) differ.add(path)
-    } else if (entry.type !== 'blob' || !there) differ.add(path)
-    else compare.push({ path, hash: entry.hash })
+  // A plain patch, whatever diff settings the person has: no color, no external or textconv diff, a/ b/ prefixes.
+  const patch = await git(
+    ['diff', '--binary', '--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', fork, branch, '--'],
+    repoRoot
+  )
+  if (!patch.trim()) return { landed: true, how: 'applied' }
+  // GitCall has no stdin, so the patch goes through a file.
+  const dir = await mkdtemp(join(tmpdir(), 'orchestra-landing-'))
+  try {
+    const file = join(dir, 'task.patch')
+    await writeFile(file, patch, 'utf8')
+    await git(['apply', '--check', '--reverse', file], baseCheckout)
+    return { landed: true, how: 'applied' }
+  } catch (error) {
+    // git ran and refused: not landed. git not running at all (a timeout, no git) is an error.
+    if (typeof (error as { code?: unknown }).code !== 'number') throw error
+    return { landed: false, differs: applyErrorPaths(errorText(error)) }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
-  for (let start = 0; start < compare.length; start += HASH_BATCH) {
-    const batch = compare.slice(start, start + HASH_BATCH)
-    const hashes = (await git(['hash-object', '--', ...batch.map((file) => file.path)], baseCheckout)).split(/\r?\n/).filter(Boolean)
-    batch.forEach((file, index) => {
-      if (hashes[index] !== file.hash) differ.add(file.path)
-    })
-  }
-  // In git's order, so the message names the same files each time.
-  const differs = changed.filter((path) => differ.has(path))
-  return differs.length ? { landed: false, differs } : { landed: true, how: 'applied' }
 }
 
 const bareBranch = (ref: string | null | undefined) => ref?.replace(/^refs\/heads\//, '') ?? ''
 
 /**
- * The worktree of the branch the board made for a task (orchestra/...): never the team's checkout, nor the worktree
- * of a branch the spec named that someone else made. Null when there is none.
+ * The worktree of the branch the board made for a task (orchestra/...) in the team's repository: never the team's
+ * checkout, nor the worktree of a branch the spec named that someone else made, nor another repository's worktree
+ * whose branch has the same name. Null when there is none, or Orca does not say which repository the checkout is.
  */
 export function findTaskWorktree(rows: WorktreeRow[], repoRoot: string, branch: string | null): WorktreeRow | null {
   const name = safeBranch(branch)
   if (!name?.startsWith(TASK_BRANCH_PREFIX)) return null
-  return rows.find((row) => row.id && row.path && bareBranch(row.branch) === name && !samePath(row.path, repoRoot)) ?? null
+  const home = rows.find((row) => row.path && samePath(row.path, repoRoot))
+  if (!home?.repoId) return null
+  return rows.find((row) => row.id && row.path && row.repoId === home.repoId && bareBranch(row.branch) === name && !samePath(row.path, repoRoot)) ?? null
+}
+
+/** The folder of a worker's `workspace` (`<repoId>::<path>`). */
+const workspacePath = (workspace: string) => {
+  const at = workspace.indexOf('::')
+  return at < 0 ? workspace : workspace.slice(at + 2)
+}
+
+/**
+ * Sessions open in a worktree that are not the card's: another task's worker whose terminal Orca has not released
+ * (another card's agent on the same branch, a lead's worker), and a terminal there with an agent running in it that
+ * is not one of the card's workers (a person's agent session). An idle shell does not count: Orca opens one in every
+ * worktree, and `worktree rm` closes it.
+ */
+export function otherSessionsIn(workers: WorkerRow[], terminals: TerminalRow[], path: string, taskIds: Iterable<string>): string[] {
+  const own = new Set(taskIds)
+  const ownTerminals = new Set(workers.filter((row) => own.has(row.taskId ?? '') && row.terminal).map((row) => row.terminal as string))
+  const others = workers
+    .filter((row) => row.terminal && row.terminalState !== 'released' && !own.has(row.taskId ?? '') && row.workspace && samePath(workspacePath(row.workspace), path))
+    .map((row) => `${row.taskId ?? 'a task'}'s worker ${row.dispatchId ?? row.terminal}`)
+  const agents = terminals
+    .filter((row) => row.agentIdentity && !row.orphaned && row.worktreePath && samePath(row.worktreePath, path) && !ownTerminals.has(row.handle ?? ''))
+    .map((row) => `${row.agentIdentity} in "${row.title || row.handle}"`)
+  return [...new Set([...others, ...agents])]
 }
 
 /** Up to NAMED_FILES files by name, then how many more. */
@@ -822,52 +843,81 @@ async function worktreeRows(orca: OrcaCall): Promise<WorktreeRow[]> {
   return Array.isArray(list?.worktrees) ? list.worktrees : []
 }
 
-/** The orca CLI and git, as cleanUpTask calls them; `exists` checks a file in the base branch's checkout. */
-export type CleanupDeps = { orca: OrcaCall; git: GitCall; exists?: (path: string) => boolean }
+async function terminalRows(orca: OrcaCall): Promise<TerminalRow[]> {
+  const list = (await orca(['terminal', 'list'])) as { terminals?: TerminalRow[] } | null
+  return Array.isArray(list?.terminals) ? list.terminals : []
+}
+
+/** The orca CLI and git, as cleanUpTask calls them. */
+export type CleanupDeps = { orca: OrcaCall; git: GitCall }
 
 /**
  * `taskIds`: every Orca task of the card (each round's work and each review), in any Run. `branch`: the spec's
  * `**Branch:**` line. `merged` also removes the task's worktree and branch once the branch has landed.
+ * `saveHistory` keeps the card's commits (state/history/) and runs just before the branch may be deleted; when it
+ * throws, nothing is removed.
  */
-export type CleanupInput = { repoRoot: string; taskIds: string[]; branch: string | null; merged: boolean }
+export type CleanupInput = { repoRoot: string; taskIds: string[]; branch: string | null; merged: boolean; saveHistory?: (branch: string) => Promise<unknown> }
+
+/** `orca worktree rm` gets this long, well inside the editor's 110 s request that runs the move. */
+const WORKTREE_RM_TIMEOUT_MS = 60_000
 
 /**
- * What a Done card leaves behind (Merged, Closed): its sessions are closed (`worker-release`), and on Merged its
- * worktree is removed with its branch (`orca worktree rm --delete-branch`) once the branch has landed in the branch
- * it was made from and the worktree holds no uncommitted change. Returns what was done and what was kept, and why.
+ * What a Done card leaves behind: its sessions are closed (`worker-release`), and on Merged its worktree is removed
+ * with its branch (`orca worktree rm --delete-branch`) once the branch has landed in the branch it was made from,
+ * the worktree holds no uncommitted change and no session of anyone else is open in it. Returns what was done and
+ * what was kept, and why.
  */
 export async function cleanUpTask(deps: CleanupDeps, input: CleanupInput): Promise<string> {
-  const sessions = await releaseSessions(deps.orca, input.taskIds)
+  let workers: WorkerRow[] | null = null
+  let listError = ''
+  if (input.taskIds.length || input.merged) {
+    try {
+      workers = await listAllWorkers(deps.orca)
+    } catch (error) {
+      listError = errorText(error)
+    }
+  }
+  const sessions = input.taskIds.length ? await releaseSessions(deps.orca, input.taskIds, workers, listError) : { text: '', allClosed: true }
   const parts = [sessions.text]
-  if (input.merged) parts.push(await removeLanded(deps, input, sessions.allClosed))
+  if (input.merged) parts.push(await removeLanded(deps, input, { allClosed: sessions.allClosed, workers }))
   return parts.filter(Boolean).join(' ')
 }
 
-/** `allClosed` is false when a session may still be open: one would not close, or Orca's list could not be read. */
-async function releaseSessions(orca: OrcaCall, taskIds: string[]): Promise<{ text: string; allClosed: boolean }> {
-  if (!taskIds.length) return { text: '', allClosed: true }
-  let open: WorkerRow[]
-  try {
-    open = openSessions(await listAllWorkers(orca), taskIds)
-  } catch (error) {
-    return { text: `The task's sessions stay open: Orca's worker list could not be read (${errorText(error)}).`, allClosed: false }
-  }
+/** What worker-release says when it closed the terminal, is closing it, or had closed it already. */
+const RELEASED = new Set(['released', 'already_released', 'release_pending'])
+
+/** `allClosed` is false when a session may still be open: Orca kept one, one would not close, or the list was not read. */
+async function releaseSessions(orca: OrcaCall, taskIds: string[], workers: WorkerRow[] | null, listError: string): Promise<{ text: string; allClosed: boolean }> {
+  if (!workers) return { text: `The task's sessions stay open: Orca's worker list could not be read (${listError}).`, allClosed: false }
+  const open = openSessions(workers, taskIds)
   if (!open.length) return { text: 'No session of the task was open.', allClosed: true }
+  const kept: string[] = []
   const failed: string[] = []
   for (const row of open) {
     try {
-      await orca(['orchestration', 'worker-release', '--dispatch', row.dispatchId as string])
+      const answer = (await orca(['orchestration', 'worker-release', '--dispatch', row.dispatchId as string])) as { state?: string; reason?: string } | null
+      if (RELEASED.has(answer?.state ?? '')) continue
+      const why = [answer?.state ?? 'no state', answer?.reason].filter(Boolean).join(', ')
+      kept.push(`${row.dispatchId} (${why})`)
     } catch (error) {
       failed.push(`${row.dispatchId} (${errorText(error)})`)
     }
   }
-  const closed = open.length - failed.length
-  const text = [closed ? `Closed ${closed} ${closed === 1 ? 'session' : 'sessions'} of the task.` : '', failed.length ? `Not closed: ${failed.join(', ')}.` : ''].filter(Boolean).join(' ')
-  return { text, allClosed: !failed.length }
+  const closed = open.length - kept.length - failed.length
+  const text = [
+    closed ? `Closed ${closed} ${closed === 1 ? 'session' : 'sessions'} of the task.` : '',
+    kept.length ? `Orca kept open: ${kept.join(', ')}.` : '',
+    failed.length ? `Not closed: ${failed.join(', ')}.` : ''
+  ]
+  return { text: text.filter(Boolean).join(' '), allClosed: !kept.length && !failed.length }
 }
 
-/** Merged: removes the task's worktree and branch once the branch landed, nothing is uncommitted and no session is left. */
-async function removeLanded(deps: CleanupDeps, input: CleanupInput, allClosed: boolean): Promise<string> {
+/**
+ * Merged: removes the task's worktree and branch once the branch landed, nothing is uncommitted and no session is
+ * left in it, the card's or anyone else's. `workers` is Orca's worker list, null when it could not be read.
+ */
+async function removeLanded(deps: CleanupDeps, input: CleanupInput, sessions: { allClosed: boolean; workers: WorkerRow[] | null }): Promise<string> {
   const branch = safeBranch(input.branch)
   try {
     const rows = await worktreeRows(deps.orca)
@@ -877,14 +927,20 @@ async function removeLanded(deps: CleanupDeps, input: CleanupInput, allClosed: b
     if (!branch.startsWith(TASK_BRANCH_PREFIX)) return `It ran in ${branch}, a branch the board did not make for it, so that worktree and branch stay.`
     const own = findTaskWorktree(rows, input.repoRoot, branch)
     if (!own) return `No worktree of ${branch} is left to remove.`
+    const path = own.path as string
     const base = safeBranch(bareBranch(own.baseRef)) ?? (homeBranch || null)
     if (!base) return `Kept the worktree and the branch ${branch}: the board cannot tell which branch it was made from.`
-    const baseCheckout = rows.find((row) => row.path && bareBranch(row.branch) === base && (!home?.repoId || row.repoId === home.repoId))?.path ?? null
-    const changes = porcelainPaths(await deps.git(['status', '--porcelain', '-z', '--untracked-files=all'], own.path as string))
-    const landing = await branchLanding(deps.git, { repoRoot: input.repoRoot, branch, base, baseCheckout, exists: deps.exists })
+    const baseCheckout = rows.find((row) => row.path && row.repoId === home?.repoId && bareBranch(row.branch) === base)?.path ?? null
+    const changes = porcelainPaths(await deps.git(['status', '--porcelain', '-z', '--untracked-files=all'], path))
+    const landing = await branchLanding(deps.git, { repoRoot: input.repoRoot, branch, base, baseCheckout })
     const kept: string[] = []
     // Removing the worktree would stop an agent that may still be working in it.
-    if (!allClosed) kept.push('a session of the task may still be open in it')
+    if (!sessions.workers) kept.push("Orca's worker list could not be read, so a session may be open in it")
+    else {
+      if (!sessions.allClosed) kept.push('a session of the task may still be open in it')
+      const others = otherSessionsIn(sessions.workers, await terminalRows(deps.orca), path, input.taskIds)
+      if (others.length) kept.push(`a session that is not this card's is open in it (${others.join('; ')})`)
+    }
     if (changes.length) kept.push(`its worktree has uncommitted changes (${namedFiles(changes)})`)
     if (!landing.landed) {
       const why = landing.differs.length
@@ -895,19 +951,40 @@ async function removeLanded(deps: CleanupDeps, input: CleanupInput, allClosed: b
       kept.push(`it is not merged into ${base}${why}`)
     }
     if (kept.length) return `Kept the worktree and the branch ${branch}: ${kept.join('; ')}.`
-    await deps.orca(['worktree', 'rm', '--worktree', `id:${own.id}`, '--delete-branch'], 120_000)
     const how = landing.landed && landing.how === 'applied' ? `applied to ${base}'s checkout` : `merged into ${base}`
-    // Orca keeps a branch it cannot prove merged, which a branch applied to the checkout as a patch is not.
-    if (await gitAsks(deps.git, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], input.repoRoot)) await deps.git(['branch', '-D', branch], input.repoRoot)
-    return `Removed the worktree and deleted the branch ${branch} (${how}).`
+    // The tip goes in the message: after an applied landing the base may hold the change only as uncommitted work,
+    // so `git branch <name> <tip>` is how the branch comes back.
+    const tip = (await deps.git(['rev-parse', '--verify', '--quiet', '--short', `refs/heads/${branch}`], input.repoRoot)).trim()
+    // `--delete-branch` may delete it, so the card's history is saved first; without it, nothing is removed.
+    try {
+      await input.saveHistory?.(branch)
+    } catch (error) {
+      return `Kept the worktree and the branch ${branch}: the card's commits could not be saved to its history first (${errorText(error)}).`
+    }
+    await deps.orca(['worktree', 'rm', '--worktree', `id:${own.id}`, '--delete-branch'], WORKTREE_RM_TIMEOUT_MS)
+    return await deleteBranch(deps.git, input.repoRoot, branch, tip, how)
   } catch (error) {
     return `The worktree${branch ? ` of ${branch}` : ''} was not removed: ${errorText(error)}`
   }
 }
 
-/** What a Merged card still holds: open sessions and its worktree. Null when nothing is left. Reads only. */
-export async function cleanupLeft(deps: CleanupDeps, input: Omit<CleanupInput, 'merged'>): Promise<CleanupLeft | null> {
+/** After the worktree is gone: deletes the branch when Orca kept it. Never throws; the worktree is removed already. */
+async function deleteBranch(git: GitCall, repoRoot: string, branch: string, tip: string, how: string): Promise<string> {
+  const deleted = `Removed the worktree and deleted the branch ${branch}, was ${tip} (${how}).`
+  try {
+    // Orca keeps a branch it cannot prove merged, which a branch applied to the checkout as a patch is not.
+    if (await gitAsks(git, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], repoRoot)) await git(['branch', '-D', branch], repoRoot)
+    return deleted
+  } catch (error) {
+    return `Removed the worktree of ${branch} (${how}), but the branch was not deleted: ${errorText(error)}. It is at ${tip}; \`git branch -D ${branch}\` deletes it.`
+  }
+}
+
+/**
+ * What a Done card still holds: open sessions, and on Merged its worktree. Null when nothing is left. Reads only.
+ */
+export async function cleanupLeft(deps: CleanupDeps, input: Omit<CleanupInput, 'saveHistory'>): Promise<CleanupLeft | null> {
   const sessions = input.taskIds.length ? openSessions(await listAllWorkers(deps.orca), input.taskIds).length : 0
-  const own = safeBranch(input.branch)?.startsWith(TASK_BRANCH_PREFIX) ? findTaskWorktree(await worktreeRows(deps.orca), input.repoRoot, input.branch) : null
+  const own = input.merged && safeBranch(input.branch)?.startsWith(TASK_BRANCH_PREFIX) ? findTaskWorktree(await worktreeRows(deps.orca), input.repoRoot, input.branch) : null
   return sessions || own ? { sessions, worktree: own?.path ?? null } : null
 }

@@ -209,8 +209,8 @@ export function DetailDialog({
   const card: BoardItem = detail ? { ...item, brief: detail.brief, report: detail.report, rounds: detail.rounds, reviewTasks: detail.reviewTasks } : item
   const openReview = openReviewKey ? detail?.reviewTasks?.find((entry) => entry.key === openReviewKey) : undefined
   const branch = item.branch && item.branch !== 'new' && item.branch !== 'current' ? item.branch : null
-  // Only the details of a Merged card carry it, while that card still holds sessions or its worktree.
-  const cleanup = item.state === 'merged' ? detail?.cleanup : null
+  // Only the details of a Done card carry it, while that card still holds sessions (or, Merged, its worktree).
+  const cleanup = item.column === 'Done' ? detail?.cleanup : null
   const workers = agents.filter((entry) => entry.agent && entry.active)
   const fits = rankedFits(decision)
   const fitOf = (id: string) => decision?.fits?.[id]
@@ -476,7 +476,9 @@ export function DetailDialog({
                       variant="outline"
                       size="xs"
                       disabled={busy !== null}
-                      title="Closes the open sessions; removes the worktree and its branch once the branch has landed"
+                      title={
+                        item.state === 'merged' ? 'Closes the open sessions; removes the worktree and its branch once the branch has landed' : 'Closes the open sessions'
+                      }
                       onClick={() => run('cleanup', () => request('task.cleanup', { key: item.key }), (result) => result.message ?? 'Cleaned up.')}>
                       {busy === 'cleanup' && <Loader2 className="animate-spin" />} Clean up
                     </Button>

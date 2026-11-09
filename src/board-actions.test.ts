@@ -1247,8 +1247,17 @@ test("Merged closes every session of the card (each round, the lead's session, t
       assert.match(approved.message, /^Wrote "Approved — .*" in tasks\/bagas-write-docs\.md\.$/)
       assert.deepEqual(cleanupCalls(fake), [], 'Approved (a PR open) changes nothing')
 
+      const roundCommits = async () =>
+        (((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item.rounds ?? []).map((round) => [
+          round.taskId,
+          (round.commits ?? []).map((commit) => `${commit.subject}: ${commit.files.map((file) => `${file.path} +${file.added} -${file.removed}`).join(', ')}`)
+        ])
+      const before = await roundCommits()
+      assert.deepEqual(before.map(([taskId]) => taskId), ['task_1', 'task_2'])
+      assert.deepEqual(before.flatMap(([, commits]) => commits), ['ship it: README.md +1 -1'], 'the Report tab reads the commits from the branch')
+
       const merged = (await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'Done', verdict: 'Merged' })) as { message: string }
-      assert.match(merged.message, /^Wrote "Merged — .*" in tasks\/bagas-ship-it\.md\. Closed 3 sessions of the task\. Removed the worktree and deleted the branch orchestra\/bagas-ship-it \(merged into main\)\.$/)
+      assert.match(merged.message, /^Wrote "Merged — .*" in tasks\/bagas-ship-it\.md\. Closed 3 sessions of the task\. Removed the worktree and deleted the branch orchestra\/bagas-ship-it, was [0-9a-f]{7,} \(merged into main\)\.$/)
       assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released', task_3: 'released', task_4: 'retained', task_other: 'retained' })
       assert.ok(!hasShipBranch(repo), 'the branch is deleted')
       assert.ok(!existsSync(wt), 'the worktree is removed')
@@ -1257,6 +1266,9 @@ test("Merged closes every session of the card (each round, the lead's session, t
       const detail = (await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }
       assert.equal(detail.item.state, 'merged')
       assert.equal(detail.item.cleanup ?? null, null)
+      // The branch is gone; each round's commits come from state/history/ the cleanup wrote before deleting it.
+      assert.ok(existsSync(join(dir, 'state', 'history', 'bagas-ship-it.json')))
+      assert.deepEqual(await roundCommits(), before)
     },
     { git: true, agents: [TRIS], workers: [retained('task_1'), retained('task_2'), retained('task_3'), retained('task_4'), retained('task_other')] }
   ).finally(() => rmSync(wt, { recursive: true, force: true }))
@@ -1302,7 +1314,7 @@ test('a Merged card that still holds sessions or its worktree offers Clean up, w
       assert.deepEqual(cleanupCalls(fake), [], 'neither a refresh nor the details clean up')
       assert.equal(workerState(fake).task_1, 'retained')
 
-      await assert.rejects(() => worker.request('task.cleanup', { key: 'spec:bagas-later' }), /Only a Done card marked Merged is cleaned up; "Later" is/)
+      await assert.rejects(() => worker.request('task.cleanup', { key: 'spec:bagas-later' }), /Only a Done card is cleaned up; "Later" is/)
       // Merged on the board, but the branch never reached main: the sessions close, the worktree stays.
       const first = (await worker.request('task.cleanup', { key: 'spec:bagas-ship-it' })) as { message: string }
       assert.equal(first.message, "Closed 1 session of the task. Kept the worktree and the branch orchestra/bagas-ship-it: it is not merged into main (README.md differs in main's checkout).")
@@ -1311,9 +1323,40 @@ test('a Merged card that still holds sessions or its worktree offers Clean up, w
       git(repo, 'merge', '-q', '--no-edit', 'orchestra/bagas-ship-it')
       await worker.request('board.load', { force: true })
       assert.ok(existsSync(wt) && hasShipBranch(repo), 'a refresh after the merge removes nothing')
+      const tip = String(git(repo, 'rev-parse', '--short', 'orchestra/bagas-ship-it')).trim()
       const second = (await worker.request('task.cleanup', { key: 'spec:bagas-ship-it' })) as { message: string }
-      assert.equal(second.message, 'No session of the task was open. Removed the worktree and deleted the branch orchestra/bagas-ship-it (merged into main).')
+      assert.equal(second.message, `No session of the task was open. Removed the worktree and deleted the branch orchestra/bagas-ship-it, was ${tip} (merged into main).`)
       assert.ok(!existsSync(wt) && !hasShipBranch(repo))
+      assert.equal(await left(), null)
+    },
+    { git: true, workers: [retained('task_1')] }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test('a Closed card with a session still open offers Clean up, which closes the sessions only and keeps the worktree', () => {
+  const closed = `${SHIP.trimEnd()}
+
+## Review
+Closed — 2026-11-09 10:00 UTC (user via Orchestra Board).
+`
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': closed },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipWorktree(repo, fake)
+      git(repo, 'merge', '-q', '--no-edit', 'orchestra/bagas-ship-it')
+      fake.tasks.push(task)
+      boardSees(bin, [task])
+      const left = async () => ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item.cleanup ?? null
+      await worker.request('board.load', { force: true })
+      assert.deepEqual(await left(), { sessions: 1, worktree: null }, 'only Merged offers to remove the worktree')
+      assert.deepEqual(cleanupCalls(fake), [])
+      const cleaned = (await worker.request('task.cleanup', { key: 'spec:bagas-ship-it' })) as { message: string }
+      assert.equal(cleaned.message, 'Closed 1 session of the task.')
+      assert.deepEqual(cleanupCalls(fake), ['orchestration worker-release'])
+      assert.ok(existsSync(wt) && hasShipBranch(repo), 'the worktree and the branch stay')
       assert.equal(await left(), null)
     },
     { git: true, workers: [retained('task_1')] }

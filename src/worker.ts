@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { detectAgents } from './agents-detect'
 import { CardQueue, type CardLock } from './card-queue'
-import { cardDetail, cardTaskIds, checkDetailSize } from './card-detail'
+import { cardDetail, cardTaskIds, checkDetailSize, saveCardHistory } from './card-detail'
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, runBoard, statusBarView } from './board-source'
 import { awaitingPick, awaitingWorker, CheckoutWait, PickWait, unstarted } from './card-wait'
 import { DecisionEngine } from './decisions'
@@ -427,10 +427,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!item) return { item: null }
     const folder = await teamFolder()
     const runs = folder ? await readRuns(folder) : []
-    const answer = { item: await cardDetail(item, [...fullItems.values()], { repoRoot: folder ? dirname(folder) : null, runs, agents: teamState?.config.agents ?? [], renamed: teamState?.config.renamed }) }
-    // What a Merged card still holds, for Clean up. Reading it changes nothing.
-    if (folder && item.state === 'merged') {
-      answer.item.cleanup = await cleanupLeft(cleanupDeps(), { repoRoot: dirname(folder), taskIds: cardTaskIds(item, [...fullItems.values()], runs), branch: item.branch }).catch((error: unknown) => {
+    const answer = { item: await cardDetail(item, [...fullItems.values()], { repoRoot: folder ? dirname(folder) : null, teamFolder: folder, runs, agents: teamState?.config.agents ?? [], renamed: teamState?.config.renamed }) }
+    // What a Done card still holds, for Clean up: open sessions, and on Merged its worktree. Reading it changes nothing.
+    if (folder && item.column === 'Done') {
+      const input = { repoRoot: dirname(folder), taskIds: cardTaskIds(item, [...fullItems.values()], runs), branch: item.branch, merged: item.state === 'merged' }
+      answer.item.cleanup = await cleanupLeft(cleanupDeps(), input).catch((error: unknown) => {
         orca.log(`What "${item.title}" still holds was not read: ${errorMessage(error)}`)
         return null
       })
@@ -631,7 +632,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function cleanUpCard(folder: string, item: BoardItem, key: string, merged: boolean): Promise<string> {
     try {
       const taskIds = cardTaskIds(item, [...fullItems.values()], await readRuns(folder))
-      return await cleanUpTask(cleanupDeps(), { repoRoot: dirname(folder), taskIds, branch: await readSpecBranch(folder, key), merged })
+      const repoRoot = dirname(folder)
+      // Before the branch goes, each round's commits are kept in state/history/ for the Report tab.
+      const saveHistory = (branch: string) => saveCardHistory(folder, item, { repoRoot, branch })
+      return await cleanUpTask(cleanupDeps(), { repoRoot, taskIds, branch: await readSpecBranch(folder, key), merged, saveHistory })
     } catch (error) {
       return `The board could not clean up after the task: ${errorMessage(error)}`
     }
@@ -1363,17 +1367,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  // A Merged card's details offer Clean up while it still holds sessions or its worktree: cards merged before the
-  // board cleaned up, and a cleanup that failed. A refresh never cleans up.
+  // A Done card's details offer Clean up while it still holds sessions, or a Merged card its worktree: cards done
+  // before the board cleaned up, a review still running when the card was Closed, and a cleanup that failed. Only
+  // Merged removes the worktree and branch. A refresh never cleans up.
   orca.panels.handle('task.cleanup', async (input) => {
     const seen = await currentItem(String(input.key))
     const refuse = (item: BoardItem) => {
-      if (item.state !== 'merged') throw codedError('invalid_params', `Only a Done card marked Merged is cleaned up; "${item.title}" is ${item.label}.`)
+      if (item.column !== 'Done') throw codedError('invalid_params', `Only a Done card is cleaned up; "${item.title}" is ${item.label}.`)
     }
     refuse(seen)
     return cardCall(seen, 'cleanup', async (item, lock, folder) => {
       refuse(item)
-      return { message: (await cleanUpCard(folder, item, lock.key, true)) || 'Nothing was left to clean up.' }
+      return { message: (await cleanUpCard(folder, item, lock.key, item.state === 'merged')) || 'Nothing was left to clean up.' }
     })
   })
 

@@ -110,13 +110,13 @@ export type BoardItem = {
    */
   reviewTasks?: BoardItem[]
   /**
-   * Only `board.item`, for a Done card marked Merged: what it still holds (open sessions, its worktree), which
+   * Only `board.item`, for a Done card: what it still holds (open sessions, and on Merged its worktree), which
    * Clean up (`task.cleanup`) closes and removes. Left out when nothing is left or Orca could not be read.
    */
   cleanup?: CleanupLeft | null
 }
 
-/** Open sessions of a card's tasks (work and reviews, every round) and the path of its own worktree, if any. */
+/** Open sessions of a card's tasks (work and reviews, every round) and the path of its own worktree (Merged only), if any. */
 export type CleanupLeft = { sessions: number; worktree: string | null }
 
 export type Agent = {

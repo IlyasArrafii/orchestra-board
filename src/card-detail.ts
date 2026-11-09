@@ -1,13 +1,17 @@
 // What `board.item` sends for one card on top of board.ps1's item: who did each round, the commits of each
 // round on the task's branch, and the card's review tasks in full. Node only.
-import type { Agent, BoardItem, TaskRound } from './protocol'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { Agent, BoardItem, RoundCommit, TaskRound } from './protocol'
 import { linkedSpecFile, type RenameMap } from './shared/model'
-import { assignCommits, branchCommits, runGit, type GitRunner } from './git-history'
+import { assignCommits, branchCommits, runGit, safeBranch, type GitRunner } from './git-history'
 import type { RecordedRun } from './task-actions'
 
 export type DetailContext = {
   /** The repository the team folder sits in; null leaves the commits out. */
   repoRoot: string | null
+  /** The team folder, whose state/history/ keeps the commits of a card whose branch the board deleted. */
+  teamFolder?: string | null
   runs: RecordedRun[]
   agents: Agent[]
   /** team.json `renamed`: a review whose `**Reviews:**` line names a spec by its agent's old ID still belongs to the card. */
@@ -57,11 +61,66 @@ function withoutDuplicateReport(item: BoardItem): BoardItem {
   return { ...item, report: { ...item.report, body: '' } }
 }
 
+/** What state/history/<spec>.json keeps of a card: each round's commits, saved before the board deletes its branch. */
+export type CardHistory = { version: 1; branch: string; savedAt: string; rounds: Array<{ round: number; taskId: string; commits: RoundCommit[] }> }
+
+const SPEC_NAME = /^spec:([a-z0-9][a-z0-9-]*)$/
+
+/** state/history/<spec>.json in the team folder; null for a card that is not a spec. */
+export function historyFile(teamFolder: string, key: string): string | null {
+  const name = SPEC_NAME.exec(key)?.[1]
+  return name ? join(teamFolder, 'state', 'history', `${name}.json`) : null
+}
+
+/**
+ * Saves each round's commits on `branch` (what the Report tab reads from it) to state/history/<spec>.json, before
+ * the board deletes that branch. Throws when it cannot: git could not read the branch, or the file was not written.
+ */
+export async function saveCardHistory(teamFolder: string, item: BoardItem, input: { repoRoot: string; branch: string; git?: GitRunner }): Promise<string> {
+  const file = historyFile(teamFolder, item.key)
+  if (!file) throw new Error(`"${item.title}" is not a spec card, so it has no history file.`)
+  const commits = await branchCommits(input.repoRoot, input.branch, input.git ?? runGit)
+  if (!commits) throw new Error(`git could not read the commits of ${input.branch}`)
+  const rounds = assignCommits(item.rounds ?? [], commits).map((round) => ({ round: round.round, taskId: round.taskId, commits: round.commits ?? [] }))
+  const history: CardHistory = { version: 1, branch: input.branch, savedAt: new Date().toISOString(), rounds }
+  await mkdir(join(teamFolder, 'state', 'history'), { recursive: true })
+  // Written whole, then renamed: a cut-off write never leaves half a file in its place.
+  const temp = `${file}.${process.pid}.tmp`
+  await writeFile(temp, `${JSON.stringify(history, null, 2)}\n`, 'utf8')
+  await rename(temp, file)
+  return file
+}
+
+/** The saved history of a card, or null when there is none or it does not read. */
+export async function readCardHistory(teamFolder: string, key: string): Promise<CardHistory | null> {
+  const file = historyFile(teamFolder, key)
+  if (!file) return null
+  try {
+    const history = JSON.parse(await readFile(file, 'utf8')) as Partial<CardHistory> | null
+    return history?.version === 1 && Array.isArray(history.rounds) ? (history as CardHistory) : null
+  } catch {
+    return null
+  }
+}
+
+/** Each round with the commits saved for its task; a round the history does not know keeps what it has. */
+function withSavedCommits(rounds: TaskRound[], history: CardHistory): TaskRound[] {
+  const saved = new Map(history.rounds.map((round) => [round.taskId, round.commits]))
+  return rounds.map((round) => (saved.has(round.taskId) ? { ...round, commits: saved.get(round.taskId) } : round))
+}
+
 export async function cardDetail(item: BoardItem, all: BoardItem[], context: DetailContext): Promise<BoardItem> {
   // Reviews are read-only, so only a task card's own branch holds commits of its rounds.
-  const commits = context.repoRoot && item.specFile && !item.reviews ? await branchCommits(context.repoRoot, item.branch, context.git ?? runGit) : null
+  const ownCard = Boolean(context.repoRoot && item.specFile && !item.reviews)
+  const commits = ownCard ? await branchCommits(context.repoRoot as string, item.branch, context.git ?? runGit) : null
+  let rounds = assignCommits(withPersonas(item, context), commits)
+  // The branch is gone (the board deleted it after Merged): the commits saved just before the delete.
+  if (ownCard && !commits && safeBranch(item.branch) && context.teamFolder) {
+    const history = await readCardHistory(context.teamFolder, item.key)
+    if (history) rounds = withSavedCommits(rounds, history)
+  }
   const reviewTasks = reviewTasksOf(item, all, context.renamed).map((review) => withoutDuplicateReport({ ...review, rounds: withPersonas(review, context) }))
-  return withoutDuplicateReport({ ...item, rounds: assignCommits(withPersonas(item, context), commits), reviewTasks })
+  return withoutDuplicateReport({ ...item, rounds, reviewTasks })
 }
 
 /** Orca refuses a panel answer over 1 MiB; board.item stops a little below it, leaving room for the envelope. */
