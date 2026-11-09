@@ -325,18 +325,27 @@ export function nameFromId(id: string): string {
     .join(' ')
 }
 
+/** What a spec line's value looks for: the ID in `Bagas (bagas)`, else the whole value, lower case; '' when empty. */
+function wantedRef(ref: string | null | undefined): string {
+  const raw = (ref ?? '').trim()
+  const inParens = /\(([a-z][a-z0-9-]*)\)\s*$/i.exec(raw)?.[1]
+  return (inParens ?? raw).toLowerCase()
+}
+
+const startable = (agent: Agent) => agent.active && Boolean(agent.agent)
+
 /**
- * The agent a spec line names (`**Assignee:** bagas`, `Bagas`, or `Bagas (bagas)`), matched by ID or name, active
- * or not. An ID or name no agent has any more follows `renamed` (an old name by its ID form: an ID comes from the name).
+ * The agent a spec line names (`**Assignee:** bagas`, `Bagas`, or `Bagas (bagas)`), matched by ID, then name, then
+ * the name's ID form ("Dewi Lestari" → dewi-lestari, which still names the agent after a rename that kept the ID),
+ * active or not. An ID or name no agent has any more follows `renamed` (an old name by its ID form).
  */
 function namedAgent(ref: string | null | undefined, agents: Agent[], renamed: RenameMap): Agent | null {
-  const raw = (ref ?? '').trim()
-  if (!raw) return null
-  const inParens = /\(([a-z][a-z0-9-]*)\)\s*$/i.exec(raw)?.[1]
-  const wanted = (inParens ?? raw).toLowerCase()
-  const direct = agents.find((agent) => agent.id === wanted) ?? agents.find((agent) => agent.name.toLowerCase() === wanted)
+  const wanted = wantedRef(ref)
+  if (!wanted) return null
+  const slug = slugify(wanted, 32)
+  const direct = agents.find((agent) => agent.id === wanted) ?? agents.find((agent) => agent.name.toLowerCase() === wanted) ?? agents.find((agent) => agent.id === slug)
   if (direct) return direct
-  for (const old of [wanted, slugify(wanted, 32)]) {
+  for (const old of [wanted, slug]) {
     const next = renamedTo(renamed, old)
     const found = next ? agents.find((agent) => agent.id === next) : undefined
     if (found) return found
@@ -346,11 +355,15 @@ function namedAgent(ref: string | null | undefined, agents: Agent[], renamed: Re
 
 /**
  * The agent a spec line names, when the board can start it: an active agent with a CLI. Null when the line names
- * no such agent. An old ID or name reaches the agent it was renamed to (team.json `renamed`).
+ * no such agent. An old ID or name reaches the agent it was renamed to (team.json `renamed`). When the agent matched
+ * first cannot be started (an inactive `dewi`, a lead), a startable agent with that name is meant (`Dewi`, dewi-2).
  */
 export function resolveAgentRef(ref: string | null | undefined, agents: Agent[], renamed: RenameMap = {}): Agent | null {
   const agent = namedAgent(ref, agents, renamed)
-  return agent && agent.active && agent.agent ? agent : null
+  if (!agent) return null
+  if (startable(agent)) return agent
+  const wanted = wantedRef(ref)
+  return agents.find((other) => startable(other) && other.name.toLowerCase() === wanted) ?? null
 }
 
 /** Why a spec line's agent cannot be started: not on the team, inactive, or a lead. */
@@ -361,11 +374,11 @@ function refProblem(ref: string, agents: Agent[], renamed: RenameMap): string {
   return `names ${agent.name}, a lead who is never started`
 }
 
-/** Whether a `**Depends on:**` entry (a title or a spec file) names another card on the board, as board.ps1 matches it. */
-function dependencyFound(ref: string, item: BoardItem, items: BoardItem[]): boolean {
+/** The other card a `**Depends on:**` entry (a title or a spec file) names, as board.ps1 matches it; null when none. */
+export function dependencyCard(ref: string, item: BoardItem, items: BoardItem[]): BoardItem | null {
   const wanted = ref.trim().toLowerCase()
   const file = `tasks/${wanted.replace(/^tasks\//, '').replace(/\.md$/, '')}.md`
-  return items.some((other) => other.key !== item.key && (other.title.toLowerCase() === wanted || other.specFile?.toLowerCase() === file))
+  return items.find((other) => other.key !== item.key && (other.title.toLowerCase() === wanted || other.specFile?.toLowerCase() === file)) ?? null
 }
 
 /**
@@ -379,14 +392,16 @@ export function teamProblems(items: BoardItem[], agents: Agent[], renamed: Renam
     if (item.column === 'Done') continue
     const issues: CardIssue[] = []
     const named: Agent[] = []
-    for (const [line, ref] of [['Assignee', item.proposedAssignee], ['Reviewer', item.proposedReviewer]] as const) {
+    // A card with an owner is done by that owner; its Assignee line is no longer read, so only its Reviewer counts.
+    const lines = [['Assignee', item.persona === '-' ? item.proposedAssignee : null], ['Reviewer', item.proposedReviewer]] as const
+    for (const [line, ref] of lines) {
       if (!ref) continue
       const agent = resolveAgentRef(ref, agents, renamed)
       if (agent) named.push(agent)
       else issues.push({ line, ref, text: `${line} ${refProblem(ref, agents, renamed)}` })
     }
     for (const ref of item.dependsOn) {
-      if (!dependencyFound(ref, item, items)) issues.push({ line: 'Depends on', ref, text: `Depends on "${ref}", which is not on the board` })
+      if (!dependencyCard(ref, item, items)) issues.push({ line: 'Depends on', ref, text: `Depends on "${ref}", which is not on the board` })
     }
     const own = item.persona === '-' ? undefined : agents.find((agent) => agent.id === item.persona)
     for (const agent of new Set([...(own ? [own] : []), ...named])) {
@@ -402,7 +417,7 @@ export function cardsNaming(id: string, items: BoardItem[], agents: Agent[], ren
   const count = { notStarted: 0, started: 0 }
   for (const item of items) {
     if (item.column === 'Done') continue
-    if ([item.proposedAssignee, item.proposedReviewer].some((ref) => ref && namedAgent(ref, agents, renamed)?.id === id)) {
+    if ([item.proposedAssignee, item.proposedReviewer].some((ref) => ref && (resolveAgentRef(ref, agents, renamed) ?? namedAgent(ref, agents, renamed))?.id === id)) {
       count[editableBeforeStart(item).ok ? 'notStarted' : 'started'] += 1
     }
   }

@@ -38,6 +38,7 @@ export class TeamError extends Error {
 
 const text = (value: unknown, max = 200): string => (typeof value === 'string' ? value.trim().slice(0, max) : '')
 const nullable = (value: unknown, max = 120): string | null => text(value, max) || null
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
 export function normalizeAgent(input: Partial<Agent>, index = 0): Agent {
   const color = text(input.color, 7)
@@ -314,6 +315,8 @@ function renameHeadHeading(spec: string, heading: { before: string; after: strin
  * their Assignee and Reviewer lines, and in the agent's own specs the prompt heading. A spec in Orca (a run record
  * names it) is left as it is even when listed: Orca links its task to the card only while its copy is the start of
  * the file, and the old ID still reaches the agent through team.json `renamed`.
+ * Best effort: a spec that cannot be read or written (a file Windows holds open) is logged and skipped, so the rename
+ * still moves the agent's files; its old line keeps reaching the agent through `renamed`.
  */
 async function renameInSpecs(
   teamFolder: string,
@@ -321,7 +324,8 @@ async function renameInSpecs(
   to: AgentName,
   heading: { before: string; after: string } | null,
   notStarted: ReadonlySet<string>,
-  ids: string[]
+  ids: string[],
+  log: (message: string) => void
 ): Promise<void> {
   const tasks = join(teamFolder, 'tasks')
   if (!existsSync(tasks) || !notStarted.size) return
@@ -331,10 +335,14 @@ async function renameInSpecs(
     const name = file.slice(0, -3)
     if (!notStarted.has(name) || started.has(`spec:${name}`)) continue
     const path = join(tasks, file)
-    const before = await readFile(path, 'utf8')
-    let after = renameAgentLines(before, from, to)
-    if (heading && from.ids.includes(specOwner(name, ids) ?? '')) after = renameHeadHeading(after, heading)
-    if (after !== before) await writeFile(path, after, 'utf8')
+    try {
+      const before = await readFile(path, 'utf8')
+      let after = renameAgentLines(before, from, to)
+      if (heading && from.ids.includes(specOwner(name, ids) ?? '')) after = renameHeadHeading(after, heading)
+      if (after !== before) await writeFile(path, after, 'utf8')
+    } catch (error) {
+      log(`Rename ${from.name} → ${to.name}: tasks/${file} keeps its old Assignee and Reviewer lines (${errorText(error)}).`)
+    }
   }
 }
 
@@ -372,9 +380,17 @@ async function moveAgentSpecs(teamFolder: string, oldId: string, newId: string, 
  * from its new name (nextAgentId) and its files move with it: agents/<new>.md replaces agents/<old>.md, and
  * its specs are renamed. team.json `renamed` maps the old ID to the new one; the prompt's first heading takes the
  * new name, and so do the Assignee and Reviewer lines of the specs in `notStarted` (spec names the board saw not
- * started). A role typed in the Role picker is added to team.json's roles.
+ * started); `log` hears about a spec that could not be rewritten. A role typed in the Role picker is added to
+ * team.json's roles.
  */
-export async function saveAgent(teamFolder: string, input: Partial<Agent>, prompt: string, create: boolean, notStarted: ReadonlySet<string> = new Set()): Promise<TeamState> {
+export async function saveAgent(
+  teamFolder: string,
+  input: Partial<Agent>,
+  prompt: string,
+  create: boolean,
+  notStarted: ReadonlySet<string> = new Set(),
+  log: (message: string) => void = () => undefined
+): Promise<TeamState> {
   const config = await readConfig(teamFolder)
   const ids = config.agents.map((agent) => agent.id)
   const requested = text(input.id, 32).toLowerCase()
@@ -401,7 +417,12 @@ export async function saveAgent(teamFolder: string, input: Partial<Agent>, promp
   const heading = renamed && previous ? headingRename(await readPrompt(teamFolder, 'agents', previous.id), previous.name, agent.name) : null
   await writePrompt(teamFolder, 'agents', agent.id, renamed && previous ? renamePromptHeading(prompt, previous.name, agent.name) : prompt)
   await writeConfig(teamFolder, config)
-  if (renamed && from) await renameInSpecs(teamFolder, from, agent, heading, notStarted, ids)
+  if (renamed && from) {
+    // team.json already names the new ID: whatever the line rewrite meets, the files must move with it.
+    await renameInSpecs(teamFolder, from, agent, heading, notStarted, ids, log).catch((error: unknown) =>
+      log(`Rename ${from.name} → ${agent.name}: the specs keep their old Assignee and Reviewer lines (${errorText(error)}).`)
+    )
+  }
   if (current && movesId) {
     await moveAgentSpecs(teamFolder, current, agent.id, [...ids, agent.id])
     const old = promptFile(teamFolder, 'agents', current)

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { AlertTriangle, Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, BoardSnapshot, CardIssue, CardProblem } from '@protocol'
-import { needsReviewer, personaName, suggestedAssignee, suggestedReviewer } from '@shared/model'
+import { dependencyCard, needsReviewer, personaName, suggestedAssignee, suggestedReviewer } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { messageOf, request } from '@/lib/orca'
@@ -99,7 +99,8 @@ export function DecisionsBar({ snapshot, onChanged }: { snapshot: BoardSnapshot;
           <DialogHeader>
             <DialogTitle>Cards that need a fix</DialogTitle>
             <DialogDescription>
-              The team changed under these cards. For a card not started yet, pick the agent or drop the line. A started card keeps its spec as Orca has it.
+              The team changed under these cards. For a card not started yet, pick the agent or drop the line. A started card keeps its spec as Orca has it. Dropping a
+              Depends on entry can make a card ready: when every task it still depends on is Done, the board starts it on the next refresh.
             </DialogDescription>
           </DialogHeader>
           <div className="min-h-0 divide-y overflow-y-auto rounded-lg border">
@@ -182,13 +183,18 @@ function IssueRow({
   if (!fixable) return text
   if (line === 'Depends on') {
     const rest = (item?.dependsOn ?? []).filter((ref) => ref !== issue.ref)
+    // A card left depending only on Done tasks is ready, and the worker's startReady starts it after the refresh.
+    const startsIt = Boolean(item) && rest.length > 0 && rest.every((ref) => item && dependencyCard(ref, item, snapshot.items)?.column === 'Done')
     return (
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        {text}
-        <Button size="xs" variant="outline" disabled={busy !== null} onClick={() => onFix(`drop-${id}`, line, rest.length ? rest.join('; ') : null)}>
-          {busy === `drop-${id}` && <Loader2 className="animate-spin" />}
-          {rest.length ? `Drop "${issue.ref}"` : 'Drop the line'}
-        </Button>
+      <div className="grid gap-1">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {text}
+          <Button size="xs" variant="outline" disabled={busy !== null} onClick={() => onFix(`drop-${id}`, line, rest.length ? rest.join('; ') : null)}>
+            {busy === `drop-${id}` && <Loader2 className="animate-spin" />}
+            {rest.length ? `Drop "${issue.ref}"` : 'Drop the line'}
+          </Button>
+        </div>
+        {startsIt && <p className="text-[11px] text-status-review">Everything else it depends on is Done: once dropped, the board starts this card on the next refresh (its assignee, or the picker's choice).</p>}
       </div>
     )
   }

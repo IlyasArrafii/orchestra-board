@@ -46,7 +46,7 @@ import {
   type BoardHome,
   type OrcaTaskRow
 } from './task-actions'
-import { agentIdAfterSave, DEFAULT_BOARD, deleteAgent, deleteTeam, exportTeam, importTeam, readConfig, readTeamState, saveAgent, saveBoard, saveTeam } from './team-store'
+import { agentIdAfterSave, DEFAULT_BOARD, deleteAgent, deleteTeam, exportTeam, importTeam, normalizeAgent, readConfig, readTeamState, saveAgent, saveBoard, saveTeam } from './team-store'
 
 const CACHE_MS = 5_000
 const AGENT_EVENT_DELAY_MS = 5_000
@@ -440,24 +440,27 @@ export default function activate(orca: OrcaWorkerApi): void {
       throw asHostError(error)
     }
   })
-  // A rename gives the agent a new ID and renames its specs, so it waits until none of its tasks is running.
+  // A rename rewrites the specs that name the agent and, when the ID follows the name, renames its specs, so it
+  // waits until none of its tasks is running. A new name that keeps the ID ("Dewi Lestari" → "Dewi-Lestari") counts.
   orca.panels.handle('team.saveAgent', (input) =>
     teamCall(async (folder) => {
       const create = Boolean(input.create)
       const before = String(input.agent?.id ?? '')
       const config = await readConfig(folder)
       const after = create ? before : agentIdAfterSave(config, input.agent, false)
-      if (!create && after !== before) {
+      const previous = config.agents.find((agent) => agent.id === before)
+      const renames = !create && (after !== before || (previous !== undefined && previous.name !== normalizeAgent(input.agent ?? {}).name))
+      if (renames) {
         const busy = [...fullItems.values()].filter((item) => item.persona === before && (item.column === 'In Progress' || item.state === 'queued-deps' || item.state === 'queued-ready'))
-        if (busy.length) throw codedError('invalid_params', `${input.agent?.name ?? before} has ${busy.length} task(s) running or queued in Orca. Rename after they report, since the rename renames their spec files.`)
+        if (busy.length) throw codedError('invalid_params', `${input.agent?.name ?? before} has ${busy.length} task(s) running or queued in Orca. Rename after they report, since the rename rewrites their spec files.`)
         // A start, assign or review in progress (not on the board yet) works on a spec by its current name. Any card
         // job may involve this agent: an unassigned card the picker gives them, a review that launches them.
-        if (cards.busyWhere(() => true)) throw codedError('invalid_params', `The board is starting or changing a task. Rename ${input.agent?.name ?? before} once it is done, since the rename renames their spec files.`)
+        if (cards.busyWhere(() => true)) throw codedError('invalid_params', `The board is starting or changing a task. Rename ${input.agent?.name ?? before} once it is done, since the rename rewrites their spec files.`)
       }
       // The specs a rename may rewrite (Assignee and Reviewer lines) are the ones not in Orca yet, as the board sees them.
       if (!create && !fullItems.size) await load(false)
-      const state = await saveAgent(folder, input.agent, String(input.prompt ?? ''), create, create ? new Set() : notStartedSpecs())
-      if (!create && after !== before) {
+      const state = await saveAgent(folder, input.agent, String(input.prompt ?? ''), create, create ? new Set() : notStartedSpecs(), (message) => orca.log(message))
+      if (renames) {
         // The cards under their new names, so the team check and the counts Settings shows read them.
         if (inflight) await inflight.catch(() => undefined)
         await load(true)

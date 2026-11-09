@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem } from '../protocol'
-import { boardCards, briefBody, cardsNaming, currentAgentId, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
+import { boardCards, briefBody, cardsNaming, currentAgentId, dependencyCard, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -452,6 +452,29 @@ test('an old ID or name follows team.json renamed to the agent', () => {
   const reviewed = item({ key: 'spec:bagas-x', column: 'Under Review', state: 'not-reviewed', specFile: 'tasks/bagas-x.md', proposedReviewer: 'rizki' })
   assert.equal(suggestedReviewer(reviewed, team, undefined, { rizki: 'tris' }), 'tris')
   assert.equal(suggestedAssignee({ ...reviewed, proposedAssignee: 'Rizki' }, team, undefined, { rizki: 'tris' }), 'tris')
+})
+
+test('a line whose first match cannot be started reaches a startable agent of that name; a name reaches the agent by its ID form', () => {
+  const dewi = (id: string, patch: Partial<Agent>): Agent => ({ id, name: 'Dewi', role: 'QA', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '', ...patch })
+  const dewis = [dewi('dewi', { active: false }), dewi('dewi-2', {})]
+  for (const ref of ['Dewi', 'dewi']) assert.equal(resolveAgentRef(ref, dewis)?.id, 'dewi-2', ref)
+  assert.equal(resolveAgentRef('Dewi', [dewi('dewi', { active: false }), dewi('dewi-2', { active: false })]), null, 'no startable Dewi')
+  assert.equal(resolveAgentRef('Dewi', [dewi('dewi', { agent: null }), dewi('dewi-2', { name: 'Dewi Putri' })]), null, 'another name is not meant')
+  assert.deepEqual(cardsNaming('dewi-2', [item({ key: 'spec:x', column: 'Backlog', state: 'not-started', specFile: 'tasks/x.md', proposedReviewer: 'Dewi' })], dewis), { notStarted: 1, started: 0 })
+  // "Dewi Lestari" renamed "Dewi-Lestari" keeps the ID dewi-lestari, which the old name still names.
+  const kept = [dewi('dewi-lestari', { name: 'Dewi-Lestari' })]
+  assert.equal(resolveAgentRef('Dewi Lestari', kept)?.id, 'dewi-lestari')
+  assert.equal(resolveAgentRef('Dewi Lestari', kept, { 'dewi-lestari': 'ghost' })?.id, 'dewi-lestari', 'an ID an agent has wins over the map')
+})
+
+test('the team check reads the Assignee line only of a card with no owner, and a Depends on entry finds its card', () => {
+  const owned = item({ key: 'spec:o', column: 'Backlog', state: 'not-started', persona: 'bagas', title: 'O', specFile: 'tasks/bagas-o.md', proposedAssignee: 'ghost' })
+  assert.deepEqual(teamProblems([owned], team, {}, { bagas: '# Bagas' }), [], 'the owner does it; the Assignee line is not read')
+  assert.deepEqual(teamProblems([{ ...owned, persona: '-' }], team, {}, {}).map((problem) => problem.issues.map((issue) => issue.line)), [['Assignee']])
+  const design = item({ key: 'spec:d', column: 'Done', state: 'closed', title: 'Design', specFile: 'tasks/design.md' })
+  assert.equal(dependencyCard('design', owned, [owned, design])?.key, 'spec:d')
+  assert.equal(dependencyCard('tasks/design.md', owned, [owned, design])?.key, 'spec:d')
+  assert.equal(dependencyCard('O', owned, [owned, design]), null, 'never the card itself')
 })
 
 test('the team check flags cards not Done naming no active agent, a missing task, or an agent with no prompt', () => {

@@ -334,6 +334,11 @@ test('while the board starts a ready card: a Start answers at once, the agent ca
         () => worker.request('team.saveAgent', { agent: { id: 'bagas', name: 'Budi', role: 'Senior Software Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#3b82f6', note: '' }, prompt: '# Budi', create: false }),
         /The board is starting or changing a task\. Rename Budi once it is done/
       )
+      // A new name that keeps the ID still rewrites the specs that name the agent, so it waits too.
+      await assert.rejects(
+        () => worker.request('team.saveAgent', { agent: { id: 'bagas', name: 'BAGAS', role: 'Senior Software Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#3b82f6', note: '' }, prompt: '# Bagas', create: false }),
+        /The board is starting or changing a task\. Rename BAGAS once it is done/
+      )
       // The other ready card is unassigned meanwhile; the pass still holds it as it was before the rename.
       await worker.request('task.assign', { key: `spec:bagas-build-${other}`, agent: null })
       start.resolve()

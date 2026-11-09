@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
@@ -130,6 +130,33 @@ test('a rename rewrites the Assignee and Reviewer lines of specs not started, an
     assert.equal(readFileSync(join(dir, 'tasks', 'bagas-run.md'), 'utf8'), recorded)
     assert.equal(readFileSync(join(dir, 'agents', 'tris.md'), 'utf8'), '# Tris — Principal Software Engineer\n\nYou review.\n')
     assert.deepEqual(state.config.renamed, { rizki: 'tris' })
+  }))
+
+test('a spec the rename cannot write is logged and skipped, and the agent still moves', () =>
+  withFolder(async (dir) => {
+    await saveAgent(dir, agent({ id: '', name: 'Rizki', role: 'Principal Software Engineer' }), '# Rizki', true)
+    const locked = join(dir, 'tasks', 'bagas-plan.md')
+    const plan = '# Bagas\n\n---\n\n# Task: Plan\n\n**Reviewer:** rizki\n'
+    const own = '# Rizki\n\n---\n\n# Task: Check\n\n**Reviewer:** bagas\n'
+    writeFileSync(locked, plan)
+    writeFileSync(join(dir, 'tasks', 'bagas-run.md'), plan)
+    writeFileSync(join(dir, 'tasks', 'rizki-check.md'), own)
+    chmodSync(locked, 0o444)
+    const logs: string[] = []
+    try {
+      const rizki = (await readConfig(dir)).agents.find((entry) => entry.id === 'rizki') as Agent
+      const state = await saveAgent(dir, { ...rizki, name: 'Tris' }, '# Rizki', false, new Set(['bagas-plan', 'bagas-run', 'rizki-check']), (message) => logs.push(message))
+      assert.equal(logs.length, 1)
+      assert.match(logs[0], /^Rename Rizki → Tris: tasks\/bagas-plan\.md keeps its old Assignee and Reviewer lines \(/)
+      assert.equal(readFileSync(locked, 'utf8'), plan)
+      assert.equal(readFileSync(join(dir, 'tasks', 'bagas-run.md'), 'utf8'), plan.replace('rizki', 'tris'), 'the other specs are still rewritten')
+      assert.ok(!existsSync(join(dir, 'tasks', 'rizki-check.md')))
+      assert.equal(readFileSync(join(dir, 'tasks', 'tris-check.md'), 'utf8'), own.replace('# Rizki', '# Tris'))
+      assert.ok(existsSync(join(dir, 'agents', 'tris.md')) && !existsSync(join(dir, 'agents', 'rizki.md')))
+      assert.deepEqual(state.config.renamed, { rizki: 'tris' })
+    } finally {
+      chmodSync(locked, 0o644)
+    }
   }))
 
 test('renaming twice resolves both old IDs to the last one; deleting the agent drops its entries, and a new agent may take an old ID', () =>

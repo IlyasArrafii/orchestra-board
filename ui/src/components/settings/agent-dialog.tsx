@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Loader2, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { Agent, DetectedAgent, TeamState } from '@protocol'
-import { nextAgentId } from '@shared/model'
+import { nextAgentId, renamedFrom, slugify } from '@shared/model'
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -100,6 +100,9 @@ export function AgentDialog({
   const namingTotal = naming ? naming.notStarted + naming.started : 0
   const cards = (count: number) => `${count} card${count === 1 ? '' : 's'}`
   const nameChanges = Boolean(agent && name.trim() && name.trim() !== agent.name)
+  // A started line keeps the old ID or name. The ID always leads here (kept, or in team.json `renamed`); the old name
+  // does while its ID form is one of this agent's IDs (resolveAgentRef tries a name's ID form).
+  const oldNameReaches = Boolean(agent && [agent.id, id, ...renamedFrom(agent.id, state.config.renamed)].includes(slugify(agent.name, 32)))
 
   const save = async () => {
     setBusy(true)
@@ -160,7 +163,11 @@ export function AgentDialog({
               <p className="text-[11px] text-status-review" role="status">
                 {cards(namingTotal)} {namingTotal === 1 ? 'names' : 'name'} {agent.name} on an Assignee or Reviewer line.
                 {naming.notStarted ? ` ${naming.notStarted} not started will name ${name.trim()}.` : ''}
-                {naming.started ? ` ${naming.started} started keep${naming.started === 1 ? 's' : ''} the old name, which still reaches this agent.` : ''}
+                {naming.started
+                  ? oldNameReaches
+                    ? ` ${naming.started} started keep${naming.started === 1 ? 's' : ''} the old name, which still reaches this agent.`
+                    : ` ${naming.started} started keep${naming.started === 1 ? 's' : ''} the old line: "${agent.id}" still reaches this agent, "${agent.name}" no longer does.`
+                  : ''}
               </p>
             )}
           </div>
