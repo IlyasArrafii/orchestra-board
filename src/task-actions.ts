@@ -137,7 +137,16 @@ export function orcaCandidates(execPath = process.execPath, platform: NodeJS.Pla
   return existsSync(bundled) ? [bundled, 'orca'] : ['orca']
 }
 
+export type OrcaRunner = (args: string[], env: NodeJS.ProcessEnv, timeoutMs: number) => Promise<unknown>
+let standIn: OrcaRunner | null = null
+
+/** Tests answer the orca CLI's calls with a stand-in; null goes back to the real CLI. */
+export function setOrcaRunner(runner: OrcaRunner | null): void {
+  standIn = runner
+}
+
 export function runOrca(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 30_000): Promise<unknown> {
+  if (standIn) return standIn(args, env, timeoutMs)
   const childEnv = { ...env }
   delete childEnv.ELECTRON_RUN_AS_NODE
   return new Promise((resolve, reject) => {
@@ -343,6 +352,16 @@ export type InboxMessage = { id: string; type: string; subject?: string; body?: 
 /** The reply a worker gets when it asks the board a question: nobody watches this inbox. */
 export const NO_COORDINATOR_REPLY =
   'No one is watching this inbox: Orchestra Board started you and only reads task status. Decide from the spec and your prompt. If you cannot go on without a person, stop and finish with worker_done, outcome failed, saying exactly what you need; the user sees it on the board.'
+
+/** A row of `orca orchestration task-list --full`: `spec` is Orca's copy of the spec as it was at start. */
+export type OrcaTaskRow = { id: string; status?: string; spec?: string | null; task_title?: string; created_at?: string | null }
+
+/** The tasks of one Run, specs included. */
+export async function listRunTasks(env: NodeJS.ProcessEnv, runId: string): Promise<OrcaTaskRow[]> {
+  const result = (await runOrca(['orchestration', 'task-list', '--run', runId, '--full'], env)) as { tasks?: unknown }
+  const rows = Array.isArray(result?.tasks) ? (result.tasks as Array<Partial<OrcaTaskRow> | null>) : []
+  return rows.filter((row): row is OrcaTaskRow => typeof row?.id === 'string')
+}
 
 /**
  * Reads the board Run's unread messages (marking them read) and answers questions, so a worker that

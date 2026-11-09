@@ -2,15 +2,17 @@
 // for Settings, runs Jev decisions, and drives the status bar item. It stays running while the plugin
 // is enabled, because the plugin has a status bar item.
 import { existsSync, watch, type FSWatcher } from 'node:fs'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { detectAgents } from './agents-detect'
+import { CardQueue, type CardLock } from './card-queue'
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, runBoard, statusBarView } from './board-source'
 import { DecisionEngine } from './decisions'
 import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt } from './inbox'
 import { DEFAULT_MODEL } from './jev'
+import { earlierStart } from './start-guard'
 import { stepTimer } from './timing'
 import type { BoardItem, BoardResult, BoardSnapshot, DetectedAgent, TeamConfig, TeamState } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, TEAM_DIR, type WorkspaceEntry } from './setup'
@@ -24,7 +26,9 @@ import {
   createTaskWorktree,
   drainBoardInbox,
   ensureBoardHome,
+  listRunTasks,
   readBoardHome,
+  readRuns,
   readSpecBranch,
   repoBranches,
   recordRun,
@@ -34,7 +38,8 @@ import {
   specPathOf,
   startWorker,
   worktreeSelector,
-  type BoardHome
+  type BoardHome,
+  type OrcaTaskRow
 } from './task-actions'
 import { agentIdAfterSave, DEFAULT_BOARD, deleteAgent, deleteTeam, exportTeam, importTeam, readConfig, readTeamState, saveAgent, saveBoard, saveTeam } from './team-store'
 
@@ -248,22 +253,49 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (stopped) return result
     void updateStatusBar(result)
     post(result)
-    if (result.ok && folder) {
-      void engine.enqueue()
-      void drainInbox()
-      void importInbox(folder)
-      void startReady(folder)
-    }
+    // A refresh only reads: the board and Jev's assessment. What changes cards runs after it (afterRefresh).
+    if (result.ok && folder) void engine.enqueue()
     return result
   }
 
   function load(force: boolean): Promise<BoardResult> {
     if (!force && cache && Date.now() - cache.loadedAt < CACHE_MS) return Promise.resolve(cache)
     if (inflight) return inflight
-    inflight = refresh().finally(() => {
+    const current = refresh().finally(() => {
       inflight = null
     })
-    return inflight
+    inflight = current
+    current.then(afterRefresh, () => undefined)
+    return current
+  }
+
+  /**
+   * The board's own work once a refresh is done, one pass at a time: answer the board Run's questions, import
+   * inbox/, start the cards whose dependencies are Done. Card changes go through the card queue like a person's.
+   * A refresh during a pass (the pass's own included) asks for one more pass when it ends.
+   */
+  let automatic: Promise<void> | null = null
+  let again = false
+  function afterRefresh(result: BoardResult): void {
+    if (!result.ok || !result.snapshot.teamFolder || stopped) return
+    if (automatic) {
+      again = true
+      return
+    }
+    automatic = (async () => {
+      do {
+        again = false
+        const folder = await teamFolder()
+        if (!folder || stopped) return
+        await drainInbox(folder)
+        await importInbox(folder)
+        await startReady(folder)
+      } while (again && !stopped)
+    })()
+      .catch((error) => orca.log(`Board work after a refresh failed: ${errorMessage(error)}`))
+      .finally(() => {
+        automatic = null
+      })
   }
 
   async function startInterval(): Promise<void> {
@@ -465,14 +497,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /** After each refresh: mark the board Run's messages read and answer questions (see drainBoardInbox). */
-  let draining = false
   let lastDrainError = ''
-  async function drainInbox(): Promise<void> {
-    if (draining) return
-    draining = true
+  async function drainInbox(folder: string): Promise<void> {
     try {
-      const folder = await teamFolder()
-      if (!folder) return
       const home = await readBoardHome(folder)
       if (!home.terminal || !home.runId) return
       for (const message of await drainBoardInbox(childEnv(process.env), { terminal: home.terminal, runId: home.runId })) {
@@ -484,8 +511,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       const message = errorMessage(error)
       if (message !== lastDrainError) orca.log(`Board inbox not read: ${message}`)
       lastDrainError = message
-    } finally {
-      draining = false
     }
   }
 
@@ -507,17 +532,96 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  /** Every action that changes a card waits for the card's lock (see card-queue.ts). */
+  const cards = new CardQueue()
+
+  /**
+   * Runs `job` under the card's lock with the card as it is now: `seen` when nothing ran on the card in between,
+   * else the card read again under its current name (an earlier job may have started or renamed it).
+   */
+  function onCard<T>(key: string, label: string, seen: BoardItem | undefined, job: (item: BoardItem, lock: CardLock) => Promise<T>): Promise<T> {
+    return cards.run(key, label, async (lock) => {
+      if (seen && !lock.waited && seen.key === lock.key) return job(seen, lock)
+      // A refresh already running may have read the card before the job ahead of this one changed it.
+      if (inflight) await inflight.catch(() => undefined)
+      return job(await currentItem(lock.key), lock)
+    })
+  }
+
+  /** A person's action on a card: under its lock, then a refresh so the board shows the result. */
+  async function cardCall<T>(seen: BoardItem, label: string, job: (item: BoardItem, lock: CardLock, folder: string) => Promise<T>): Promise<T> {
+    try {
+      const value = await onCard(seen.key, label, seen, async (item, lock) => job(item, lock, await requireFolder()))
+      await load(true)
+      return value
+    } catch (error) {
+      throw asHostError(error)
+    }
+  }
+
+  /** An "already started" refusal; an automatic start only logs it, since another start got there first. */
+  function startedError(message: string): Error {
+    return Object.assign(codedError('invalid_params', message), { started: true })
+  }
+
+  /** Refuses when the card's spec is in Orca already or was started lately (see earlierStart). */
+  async function refuseIfStarted(folder: string, lock: CardLock, item: BoardItem, kind: 'start' | 'rework', tasks: OrcaTaskRow[], after = ''): Promise<void> {
+    const specText = await readFile(specPathOf(folder, lock.key).file, 'utf8')
+    const reason = earlierStart({ kind, item, specText, keys: lock.names, runs: await readRuns(folder), tasks, now: Date.now() })
+    if (reason) throw startedError(`"${item.title}" is already started: ${reason}.${after}`)
+  }
+
+  /** Assignee and priority change only before the start. Orca's task list is read when it can be; runs.json always. */
+  async function refuseEditAfterStart(folder: string, lock: CardLock, item: BoardItem): Promise<void> {
+    const editable = editableBeforeStart(item)
+    if (!editable.ok) throw codedError('invalid_params', editable.reason)
+    const home = await readBoardHome(folder)
+    let tasks: OrcaTaskRow[] = []
+    if (home.runId) {
+      try {
+        tasks = await listRunTasks(childEnv(process.env), home.runId)
+      } catch (error) {
+        orca.log(`Orca's task list not read before changing ${lock.key}: ${errorMessage(error)}`)
+      }
+    }
+    await refuseIfStarted(folder, lock, item, 'start', tasks, ' Orca keeps its own copy of the spec.')
+  }
+
+  /** Puts the agent on the card when it is someone else's (renaming the spec), under the card's lock. */
+  async function assignCard(folder: string, config: TeamConfig, lock: CardLock, item: BoardItem, agentId: string): Promise<void> {
+    if (item.persona === agentId) return
+    lock.renamed((await assignSpec(folder, config, lock.key, agentId)).key)
+  }
+
+  /**
+   * Every start of a card's worker, under the card's lock: refuses when the spec is in Orca already or was started
+   * in the last minutes, then `prepare` (assign, rework notes), then the launch. Orca's task list must be readable:
+   * without it, a start cut off after Orca made the task looks like a card that never started.
+   */
+  async function startCard(folder: string, lock: CardLock, item: BoardItem, agentId: string, kind: 'start' | 'rework', prepare: () => Promise<void>): Promise<{ name: string; taskId: string }> {
+    const home = await boardHome(folder)
+    let tasks: OrcaTaskRow[]
+    try {
+      tasks = await listRunTasks(childEnv(process.env), home.runId)
+    } catch (error) {
+      throw codedError('action_failed', `Orca's task list could not be read, so the board cannot tell whether "${item.title}" is started already: ${errorMessage(error)}`)
+    }
+    await refuseIfStarted(folder, lock, item, kind, tasks)
+    await prepare()
+    return launch(folder, agentId, lock.key, 'work', item.title, { home })
+  }
+
   /**
    * Starts an agent on a spec, on the board's Run, in the task's worktree (`worktree`, or what taskWorktree
-   * decides), and records it in state/orchestra-runs.json.
+   * decides), and records it in state/orchestra-runs.json. Card starts come through startCard.
    */
-  async function launch(folder: string, agentId: string, key: string, kind: 'work' | 'review', title: string, worktree?: string): Promise<{ name: string; taskId: string }> {
+  async function launch(folder: string, agentId: string, key: string, kind: 'work' | 'review', title: string, options: { worktree?: string; home?: BoardHome } = {}): Promise<{ name: string; taskId: string }> {
     const config = await readConfig(folder)
     const agent = config.agents.find((entry) => entry.id === agentId)
     if (!agent) throw codedError('invalid_params', `There is no agent "${agentId}".`)
     if (!agent.active) throw codedError('invalid_params', `${agent.name} is inactive. Activate the agent in Settings first.`)
-    const where = worktree ?? (await taskWorktree(folder, key, config))
-    const home = await boardHome(folder)
+    const home = options.home ?? (await boardHome(folder))
+    const where = options.worktree ?? (await taskWorktree(folder, key, config))
     const started = await startWorker(childEnv(process.env), { agent, specPath: specPathOf(folder, key).file, title, worktree: where, home })
     await recordRun(folder, { ...started, key, agent: agent.id, kind, worktree: where })
     return { name: agent.name, taskId: started.taskId }
@@ -578,10 +682,7 @@ export default function activate(orca: OrcaWorkerApi): void {
    * board assigns it and starts it at once (In Progress), unless the card waits for another task. Without one,
    * the card waits in Backlog and the board asks you.
    */
-  let importing = false
   async function importInbox(folder: string): Promise<void> {
-    if (importing) return
-    importing = true
     try {
       const config = await readConfig(folder)
       await writeTeamFiles(folder, config)
@@ -610,20 +711,20 @@ export default function activate(orca: OrcaWorkerApi): void {
         await load(true)
         for (const task of created) {
           try {
-            const item = fullItems.get(task.key)
-            const choice = item ? await chooseWorker(item, config) : { agent: null, why: 'the card did not load' }
-            if (!choice.agent) {
-              parked.push(`"${task.title}" (${choice.why})`)
-              continue
-            }
-            const moved = await assignSpec(folder, config, task.key, choice.agent)
-            const name = config.agents.find((agent) => agent.id === choice.agent)?.name ?? choice.agent
-            if (item?.state === 'waiting') {
-              queued.push(`"${task.title}" for ${name}, after ${item.waitingFor.join('; ')}`)
-              continue
-            }
-            const run = await launch(folder, choice.agent, moved.key, 'work', task.title)
-            started.push(`"${task.title}" by ${run.name}`)
+            const outcome = await onCard(task.key, 'start', fullItems.get(task.key), async (item, lock) => {
+              const choice = await chooseWorker(item, config)
+              const agentId = choice.agent
+              if (!agentId) return { list: parked, line: `"${task.title}" (${choice.why})` }
+              const name = config.agents.find((agent) => agent.id === agentId)?.name ?? agentId
+              if (item.state === 'waiting') {
+                await refuseEditAfterStart(folder, lock, item)
+                await assignCard(folder, config, lock, item, agentId)
+                return { list: queued, line: `"${task.title}" for ${name}, after ${item.waitingFor.join('; ')}` }
+              }
+              const run = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId))
+              return { list: started, line: `"${task.title}" by ${run.name}` }
+            })
+            outcome.list.push(outcome.line)
           } catch (error) {
             parked.push(`"${task.title}" (${errorMessage(error)})`)
           }
@@ -639,8 +740,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       notice(`New tasks from inbox/. ${parts.join(' ')}`, parked.length || refused.length ? 'warning' : 'success')
     } catch (error) {
       orca.log(`Inbox import failed: ${errorMessage(error)}`)
-    } finally {
-      importing = false
     }
   }
 
@@ -660,19 +759,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     throw codedError('invalid_params', error ? `Jev could not pick a reviewer: ${error}` : 'No other active agent can review this. Pick a reviewer.')
   }
 
-  const reviewing = new Set<string>()
   const roundOf = (item: BoardItem) => (item.taskId ? item.olderTaskIds.length + 1 : 1)
 
-  /** Writes a review spec for the card's current round and starts the reviewer on it. */
+  /**
+   * Writes a review spec for the card's current round and starts the reviewer on it. Called under the card's lock
+   * with the card as it is now, so a review spec written by an earlier request shows as the round's reviewer.
+   */
   async function requestReview(item: BoardItem, chosen?: string): Promise<string> {
     if (!item.specFile || item.reviews) throw codedError('invalid_params', 'Only a task card with a spec file can be reviewed.')
     if (item.column !== 'Under Review') throw codedError('invalid_params', 'Only cards in Under Review can be reviewed.')
     const round = roundOf(item)
-    const guard = `${item.key}#${round}`
-    if (!chosen && (reviewing.has(guard) || (item.reviewer && item.reviewer.round === round))) {
+    if (!chosen && item.reviewer && item.reviewer.round === round) {
       throw codedError('invalid_params', 'This round already has a review. Pick a reviewer to ask for another one.')
     }
-    reviewing.add(guard)
     try {
       const folder = await requireFolder()
       const reviewerId = await pickReviewer(item, chosen)
@@ -693,10 +792,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         reviewerId
       )
       // The reviewer reads the work where it was done: the task's own branch, or the team's checkout.
-      const started = await launch(folder, reviewerId, spec.key, 'review', spec.title, worktreeSelector(await readSpecBranch(folder, item.key), dirname(folder)))
+      const started = await launch(folder, reviewerId, spec.key, 'review', spec.title, { worktree: worktreeSelector(await readSpecBranch(folder, item.key), dirname(folder)) })
       return `${started.name} is reviewing it (Orca task ${started.taskId}).`
     } catch (error) {
-      reviewing.delete(guard)
       throw asHostError(error)
     }
   }
@@ -707,31 +805,30 @@ export default function activate(orca: OrcaWorkerApi): void {
    * Reviews never start by themselves: the board asks you who reviews (the editor's review prompt).
    */
   const readyTried = new Set<string>()
-  let startingReady = false
+  const readyToStart = (item: BoardItem) => item.state === 'not-started' && Boolean(item.specFile) && !item.taskId && item.dependsOn.length > 0
   async function startReady(folder: string): Promise<void> {
-    if (startingReady) return
-    startingReady = true
     const started: string[] = []
-    try {
-      const config = await readConfig(folder)
-      for (const item of [...fullItems.values()]) {
-        if (item.state !== 'not-started' || !item.specFile || item.taskId || !item.dependsOn.length || readyTried.has(item.key)) continue
-        readyTried.add(item.key)
-        try {
+    const config = await readConfig(folder)
+    for (const seen of [...fullItems.values()]) {
+      // A person's start already queued on the card decides; this pass leaves the card to it.
+      if (!readyToStart(seen) || readyTried.has(seen.key) || cards.busy(seen.key, 'start')) continue
+      readyTried.add(seen.key)
+      try {
+        const name = await onCard(seen.key, 'start', seen, async (item, lock) => {
+          if (!readyToStart(item)) return null
           const choice = item.persona !== '-' ? { agent: item.persona, why: '' } : await chooseWorker(item, config)
-          if (!choice.agent) {
+          const agentId = choice.agent
+          if (!agentId) {
             notice(`"${item.title}" is ready (its dependencies are Done) but has no assignee: ${choice.why}.`, 'warning')
-            continue
+            return null
           }
-          const key = item.persona === choice.agent ? item.key : (await assignSpec(folder, config, item.key, choice.agent)).key
-          const run = await launch(folder, choice.agent, key, 'work', item.title)
-          started.push(`"${item.title}" by ${run.name}`)
-        } catch (error) {
-          notice(`"${item.title}" is ready but did not start: ${errorMessage(error)}`, 'warning')
-        }
+          return (await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId))).name
+        })
+        if (name) started.push(`"${seen.title}" by ${name}`)
+      } catch (error) {
+        if ((error as { started?: boolean }).started) orca.log(errorMessage(error))
+        else notice(`"${seen.title}" is ready but did not start: ${errorMessage(error)}`, 'warning')
       }
-    } finally {
-      startingReady = false
     }
     if (started.length) {
       notice(`Dependencies done. Started ${started.join(', ')}.`, 'success')
@@ -751,40 +848,51 @@ export default function activate(orca: OrcaWorkerApi): void {
       const assignee = String(input.assignee ?? '')
       const direct = assignee !== 'jev' && assignee !== 'later' ? assignee : null
       const created = await createSpec(folder, config, { title: String(input.title ?? ''), priority: input.priority, agentId: direct, brief: String(input.brief ?? '') })
-      const branch = typeof input.branch === 'string' ? input.branch.trim() : ''
-      if (branch) await setSpecLine(folder, created.key, 'Branch', branch)
-      const waitsFor = (Array.isArray(input.dependsOn) ? input.dependsOn : []).map((title) => String(title).replace(/;/g, ',').trim()).filter(Boolean)
-      if (waitsFor.length) await setSpecLine(folder, created.key, 'Depends on', waitsFor.join('; '))
-      if (assignee !== 'jev') {
-        return { key: created.key, assigned: direct, message: direct ? `Created ${created.specFile}.` : `Created ${created.specFile}. You pick the agent when it starts.` }
-      }
-      await load(true)
-      const { decision, error } = await engine.assess(created.key)
-      const pick = decision?.suggested
-      if (pick?.agent && pick.probability >= JEV_ASSIGN_PROBABILITY && decision && decision.suggested.confidence >= JEV_ASSIGN_CONFIDENCE) {
-        const moved = await assignSpec(folder, config, created.key, pick.agent)
-        const fit = decision.fits?.[pick.agent]
-        return { key: moved.key, assigned: pick.agent, message: `Jev picked ${config.agents.find((agent) => agent.id === pick.agent)?.name ?? pick.agent}${fit ? ` (${fit.level})` : ''}.` }
-      }
-      const why = error ?? (pick?.agent ? `Jev leaned to ${pick.agent} (${Math.round(pick.probability * 100)}%) but was not sure enough.` : 'Jev found no agent that fits.')
-      return { key: created.key, assigned: null, message: `Created ${created.specFile} unassigned. ${why}` }
+      // The file is on disk, so a refresh may act on the new card already (start it once its dependencies are
+      // Done); the rest of the creation holds its lock.
+      return cards.run(created.key, 'create', async (lock) => {
+        const branch = typeof input.branch === 'string' ? input.branch.trim() : ''
+        if (branch) await setSpecLine(folder, lock.key, 'Branch', branch)
+        const waitsFor = (Array.isArray(input.dependsOn) ? input.dependsOn : []).map((title) => String(title).replace(/;/g, ',').trim()).filter(Boolean)
+        if (waitsFor.length) await setSpecLine(folder, lock.key, 'Depends on', waitsFor.join('; '))
+        if (assignee !== 'jev') {
+          return { key: lock.key, assigned: direct, message: direct ? `Created ${created.specFile}.` : `Created ${created.specFile}. You pick the agent when it starts.` }
+        }
+        await load(true)
+        const { decision, error } = await engine.assess(lock.key)
+        const pick = decision?.suggested
+        if (pick?.agent && pick.probability >= JEV_ASSIGN_PROBABILITY && decision && decision.suggested.confidence >= JEV_ASSIGN_CONFIDENCE) {
+          const item = fullItems.get(lock.key)
+          if (item) await refuseEditAfterStart(folder, lock, item)
+          lock.renamed((await assignSpec(folder, config, lock.key, pick.agent)).key)
+          const fit = decision.fits?.[pick.agent]
+          return { key: lock.key, assigned: pick.agent, message: `Jev picked ${config.agents.find((agent) => agent.id === pick.agent)?.name ?? pick.agent}${fit ? ` (${fit.level})` : ''}.` }
+        }
+        const why = error ?? (pick?.agent ? `Jev leaned to ${pick.agent} (${Math.round(pick.probability * 100)}%) but was not sure enough.` : 'Jev found no agent that fits.')
+        return { key: lock.key, assigned: null, message: `Created ${created.specFile} unassigned. ${why}` }
+      })
     })
   )
 
   orca.panels.handle('task.assign', async (input) => {
-    const item = await currentItem(String(input.key))
-    const editable = editableBeforeStart(item)
+    const seen = await currentItem(String(input.key))
+    const editable = editableBeforeStart(seen)
     if (!editable.ok) throw codedError('invalid_params', editable.reason)
-    return taskCall(async (folder) => assignSpec(folder, await readConfig(folder), item.key, input.agent ? String(input.agent) : null))
+    return cardCall(seen, 'assign', async (item, lock, folder) => {
+      await refuseEditAfterStart(folder, lock, item)
+      lock.renamed((await assignSpec(folder, await readConfig(folder), lock.key, input.agent ? String(input.agent) : null)).key)
+      return { key: lock.key }
+    })
   })
 
   orca.panels.handle('task.priority', async (input) => {
-    const item = await currentItem(String(input.key))
-    const editable = editableBeforeStart(item)
+    const seen = await currentItem(String(input.key))
+    const editable = editableBeforeStart(seen)
     if (!editable.ok) throw codedError('invalid_params', editable.reason)
-    return taskCall(async (folder) => {
-      await setPriority(folder, item.key, input.priority)
-      return { key: item.key }
+    return cardCall(seen, 'priority', async (item, lock, folder) => {
+      await refuseEditAfterStart(folder, lock, item)
+      await setPriority(folder, lock.key, input.priority)
+      return { key: lock.key }
     })
   })
 
@@ -820,38 +928,43 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('task.review', async (input) => {
-    const item = await currentItem(String(input.key))
-    const message = await requestReview(item, input.reviewer ? String(input.reviewer) : undefined)
-    await load(true)
-    return { message }
+    const seen = await currentItem(String(input.key))
+    const chosen = input.reviewer ? String(input.reviewer) : undefined
+    return { message: await cardCall(seen, 'review', (item) => requestReview(item, chosen)) }
   })
 
   orca.panels.handle('task.move', async (input) => {
-    const item = await currentItem(String(input.key))
-    const plan = planMove(item, input.to)
+    const seen = await currentItem(String(input.key))
+    const first = planMove(seen, input.to)
     const note = String(input.note ?? '').trim()
-    if (plan.action === 'refuse') throw codedError('invalid_params', plan.reason)
-    return taskCall(async (folder) => {
+    if (first.action === 'refuse') throw codedError('invalid_params', first.reason)
+    // A second Start while the first is queued or running answers at once instead of waiting up to a minute for it.
+    const starts = first.action === 'start' || first.action === 'changes'
+    if (starts && cards.busy(seen.key, 'start')) throw startedError(`"${seen.title}" is already starting.`)
+    return cardCall(seen, starts ? 'start' : 'move', async (item, lock, folder) => {
+      // An earlier job on the card may have moved it; the move is planned again on the card as it is now.
+      const plan = planMove(item, input.to)
+      if (plan.action === 'refuse') throw codedError('invalid_params', plan.reason)
       if (plan.action === 'start') {
         const config = await readConfig(folder)
         const agentId = await pickAssignee(item, config, input.agent ? String(input.agent) : undefined)
-        const key = item.persona === agentId ? item.key : (await assignSpec(folder, config, item.key, agentId)).key
-        const started = await launch(folder, agentId, key, 'work', item.title)
+        const started = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId))
         return { message: `${started.name} started on it (Orca task ${started.taskId}).`, started: true }
       }
       if (plan.action === 'verdict') {
         const verdict = input.verdict
         if (!verdict || !plan.options.includes(verdict)) throw codedError('invalid_params', `Choose one of: ${plan.options.join(', ')}.`)
-        const line = await appendReview(folder, item.key, verdict, note)
+        const line = await appendReview(folder, lock.key, verdict, note)
         return { message: `Wrote "${line}" in ${item.specFile}.`, started: false }
       }
       if (!note) throw codedError('invalid_params', 'Say what should change; the agent gets your note.')
       if (item.persona === '-') throw codedError('invalid_params', 'This card has no agent to send the changes to.')
       const config = await readConfig(folder)
       const name = config.agents.find((agent) => agent.id === item.persona)?.name ?? item.persona
-      await appendReview(folder, item.key, 'Changes requested', note)
-      await appendReview(folder, item.key, 'Rework', `${name} restarted with the changes above.`)
-      const started = await launch(folder, item.persona, item.key, 'work', item.title)
+      const started = await startCard(folder, lock, item, item.persona, 'rework', async () => {
+        await appendReview(folder, lock.key, 'Changes requested', note)
+        await appendReview(folder, lock.key, 'Rework', `${name} restarted with the changes above.`)
+      })
       return { message: `${started.name} is reworking it with your note (Orca task ${started.taskId}).`, started: true }
     })
   })

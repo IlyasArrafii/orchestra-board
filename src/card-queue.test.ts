@@ -1,0 +1,79 @@
+import { assert, test } from 'orca/testing'
+import { CardQueue } from './card-queue'
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve = () => {}
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
+test('jobs on one card run one after another, in order; other cards do not wait', async () => {
+  const queue = new CardQueue()
+  const order: string[] = []
+  const gate = deferred()
+  const first = queue.run('spec:a', 'start', async (lock) => {
+    order.push(`first:${lock.waited}`)
+    await gate.promise
+    order.push('first done')
+  })
+  const second = queue.run('spec:a', 'assign', async (lock) => {
+    order.push(`second:${lock.waited}`)
+  })
+  await queue.run('spec:b', 'start', async (lock) => {
+    order.push(`other:${lock.waited}`)
+  })
+  assert.deepEqual(order, ['first:false', 'other:false'])
+  assert.ok(queue.busy('spec:a', 'start'))
+  assert.ok(queue.busy('spec:a', 'assign'))
+  assert.ok(!queue.busy('spec:a', 'review'))
+  gate.resolve()
+  await Promise.all([first, second])
+  assert.deepEqual(order, ['first:false', 'other:false', 'first done', 'second:true'])
+  assert.ok(!queue.busy('spec:a', 'start'))
+})
+
+test('a failed job releases the card and its error goes to its caller only', async () => {
+  const queue = new CardQueue()
+  const failed = queue.run('spec:a', 'start', async () => {
+    throw new Error('worker-start failed')
+  })
+  const next = queue.run('spec:a', 'start', async () => 'started')
+  await assert.rejects(failed, /worker-start failed/)
+  assert.equal(await next, 'started')
+  assert.ok(!queue.busy('spec:a', 'start'))
+})
+
+test('a rename moves the lock: jobs under the old and the new name wait, and see the new name', async () => {
+  const queue = new CardQueue()
+  const gate = deferred()
+  const renamed = deferred()
+  const seen: string[] = []
+  const assign = queue.run('spec:unassigned-x', 'assign', async (lock) => {
+    lock.renamed('spec:bagas-x')
+    renamed.resolve()
+    await gate.promise
+  })
+  const viaOld = queue.run('spec:unassigned-x', 'start', async (lock) => {
+    seen.push(`old:${lock.key}:${lock.names.join(',')}`)
+  })
+  await renamed.promise
+  const viaNew = queue.run('spec:bagas-x', 'priority', async (lock) => {
+    seen.push(`new:${lock.key}:${lock.waited}`)
+  })
+  assert.ok(queue.busy('spec:bagas-x', 'start'))
+  gate.resolve()
+  await Promise.all([assign, viaOld, viaNew])
+  assert.deepEqual(seen, ['old:spec:bagas-x:spec:unassigned-x,spec:bagas-x', 'new:spec:bagas-x:true'])
+})
+
+test('an idle card forgets its old names, so a new card may take a freed name', async () => {
+  const queue = new CardQueue()
+  await queue.run('spec:unassigned-x', 'assign', async (lock) => lock.renamed('spec:bagas-x'))
+  const key = await queue.run('spec:unassigned-x', 'create', async (lock) => {
+    assert.equal(lock.waited, false)
+    return lock.key
+  })
+  assert.equal(key, 'spec:unassigned-x')
+})

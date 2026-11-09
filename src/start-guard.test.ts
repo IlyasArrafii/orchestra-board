@@ -1,0 +1,56 @@
+import { assert, test } from 'orca/testing'
+import { earlierStart, orcaTime, RECENT_START_MS, tasksOfSpec, type StartCheck } from './start-guard'
+import type { OrcaTaskRow, RecordedRun } from './task-actions'
+
+const SPEC = '# Bagas\nYou build.\n\n---\n\n# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n'
+const NOW = Date.parse('2026-11-09T06:30:00Z')
+
+function run(over: Partial<RecordedRun>): RecordedRun {
+  return { runId: 'run_board', taskId: 'task_1', dispatchId: 'ctx_1', key: 'spec:bagas-build-the-api', agent: 'bagas', kind: 'work', startedAt: '2026-11-09T06:25:00.000Z', ...over }
+}
+
+function check(over: Partial<StartCheck>): StartCheck {
+  return { kind: 'start', item: { taskId: null }, specText: SPEC, keys: ['spec:bagas-build-the-api'], runs: [], tasks: [], now: NOW, ...over }
+}
+
+test('orcaTime reads Orca\'s zone-less UTC times and ISO; junk is null', () => {
+  assert.equal(orcaTime('2026-11-09 05:24:27'), Date.parse('2026-11-09T05:24:27Z'))
+  assert.equal(orcaTime('2026-11-09T05:26:42.650Z'), Date.parse('2026-11-09T05:26:42.650Z'))
+  assert.equal(orcaTime(''), null)
+  assert.equal(orcaTime(null), null)
+  assert.equal(orcaTime('soon'), null)
+})
+
+test('tasksOfSpec links tasks as board.ps1 does: Orca\'s copy starts the file, else the same # Task: line', () => {
+  const exact: OrcaTaskRow = { id: 'a', spec: SPEC.replace(/\n/g, '\r\n'), status: 'dispatched' }
+  const edited: OrcaTaskRow = { id: 'b', spec: SPEC.replace('P1', 'P2'), status: 'completed' }
+  const other: OrcaTaskRow = { id: 'c', spec: '# Task: Something else\n', status: 'dispatched' }
+  const withReview = `${SPEC}\n## Review\nChanges requested — 2026-11-09 (user via Orchestra Board).\n`
+  assert.deepEqual(tasksOfSpec([exact, edited, other], withReview).map((task) => task.id), ['a'])
+  assert.deepEqual(tasksOfSpec([edited, other], SPEC).map((task) => task.id), ['b'])
+  assert.deepEqual(tasksOfSpec([other, { id: 'd', spec: null }], SPEC), [])
+})
+
+test('a card that never ran: any task of its spec, its own task, or a start in the last 10 minutes refuses', () => {
+  assert.equal(earlierStart(check({})), null)
+  assert.equal(earlierStart(check({ item: { taskId: 'task_9' } })), 'Orca task task_9')
+  assert.equal(earlierStart(check({ tasks: [{ id: 'task_2', spec: SPEC, status: 'completed', created_at: '2026-11-01 10:00:00' }] })), 'Orca task task_2 (completed)')
+  assert.equal(earlierStart(check({ runs: [run({})] })), 'Orca task task_1, started 2026-11-09T06:25:00.000Z')
+  // Recorded under the name the spec had before an assign renamed it.
+  assert.match(earlierStart(check({ keys: ['spec:unassigned-build-the-api', 'spec:bagas-build-the-api'], runs: [run({ key: 'spec:unassigned-build-the-api' })] })) ?? '', /task_1/)
+})
+
+test('the 10-minute window: an older record, or another card\'s, does not refuse', () => {
+  const old = new Date(NOW - RECENT_START_MS - 1000).toISOString()
+  assert.equal(earlierStart(check({ runs: [run({ startedAt: old })] })), null)
+  assert.equal(earlierStart(check({ runs: [run({ key: 'spec:bagas-other' })] })), null)
+})
+
+test('a rework follows its own finished task, but not a running one or a recent start Orca does not show finished', () => {
+  const reworked = `${SPEC}\n## Review\nChanges requested — note\nRework — Bagas restarted.\n`
+  const finished: OrcaTaskRow = { id: 'task_1', spec: SPEC, status: 'completed', created_at: '2026-11-09 06:25:00' }
+  assert.equal(earlierStart(check({ kind: 'rework', item: { taskId: 'task_1' }, specText: reworked, runs: [run({})], tasks: [finished] })), null)
+  const second: OrcaTaskRow = { id: 'task_2', spec: reworked, status: 'dispatched', created_at: '2026-11-09 06:29:00' }
+  assert.equal(earlierStart(check({ kind: 'rework', item: { taskId: 'task_1' }, specText: reworked, tasks: [finished, second] })), 'Orca task task_2 (dispatched)')
+  assert.match(earlierStart(check({ kind: 'rework', item: { taskId: 'task_1' }, specText: reworked, runs: [run({}), run({ taskId: 'task_3' })], tasks: [finished] })) ?? '', /task_3/)
+})
