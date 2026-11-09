@@ -112,6 +112,29 @@ test('one card per task: its reviews live inside it, and a review whose task is 
   assert.deepEqual(boardCards(items, { ...all, priority: 'P1', query: 'task_r1' }).cards, [])
 })
 
+test('a search that matches several rounds of a review opens the latest, whatever the file order', () => {
+  const task = item({ key: 'tasks/bagas-board-actions.md', specFile: 'tasks/bagas-board-actions.md', title: 'Board actions', taskId: 'task_t3' })
+  const review = (round: number, file: string, time: string) =>
+    item({ key: `tasks/rizki-review-board-actions${file}.md`, column: 'Done', state: 'review-done', persona: 'rizki', specFile: `tasks/rizki-review-board-actions${file}.md`, title: 'Review — Board actions', taskId: `task_r${round}`, reviews: 'tasks/bagas-board-actions.md', reviewRound: round, time })
+  // File order: -r2, -r3, then the first round with no suffix.
+  const items = [task, review(2, '-r2', '2026-11-08T10:00:00Z'), review(3, '-r3', '2026-11-09T10:00:00Z'), review(1, '', '2026-11-07T10:00:00Z')]
+  const found = boardCards(items, { persona: 'all', priority: 'all', query: 'review — board' })
+  assert.deepEqual(found.cards.map((entry) => entry.key), [task.key])
+  assert.equal(found.foundBy[task.key], 'tasks/rizki-review-board-actions-r3.md')
+})
+
+test('a failed review stays a card of its own until it is resolved', () => {
+  const task = item({ key: 'tasks/bagas-login.md', column: 'Under Review', state: 'reviewing', label: 'In review: Rizki', specFile: 'tasks/bagas-login.md', title: 'Login', taskId: 'task_login' })
+  const failed = item({ key: 'tasks/rizki-review-login.md', column: 'In Progress', state: 'failed', label: 'Failed: needs a look', persona: 'rizki', specFile: 'tasks/rizki-review-login.md', title: 'Review — Login', taskId: 'task_rv', reviews: 'tasks/bagas-login.md', reviewRound: 1 })
+  const items = [task, failed]
+  assert.equal(ownerOf(failed, items), null)
+  assert.deepEqual(boardCards(items, { persona: 'all', priority: 'all', query: '' }).cards.map((entry) => entry.key), [task.key, failed.key])
+  assert.deepEqual(personasOf(taskItems(items)), ['bagas', 'rizki'], 'the reviewer stays in the assignee list while the failed review shows')
+  // Moved to Done with a verdict, board.ps1 reads it as Failed, resolved: it joins its task again.
+  const resolved = { ...failed, state: 'failed-resolved' as const, column: 'Done' as const }
+  assert.equal(ownerOf(resolved, [task, resolved])?.key, task.key)
+})
+
 test('agents come in team.json order, unknown ids after, unassigned last', () => {
   const agents = [agent('rizki', 'Rizki'), agent('bagas', 'Bagas')]
   const order = personasOf([item({ key: '1', persona: '-' }), item({ key: '2', persona: 'bagas' }), item({ key: '3', persona: 'zed' }), item({ key: '4', persona: 'rizki' })], agents)

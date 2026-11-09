@@ -51,6 +51,11 @@ export function App() {
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
   /** The review that opens inside the selected task's details, when a review was asked for. */
   const [reviewKey, setReviewKey] = useState<string | null>(null)
+  /** Shows a card's details, or none; the review to open goes with the card, so it never outlives it. */
+  const showCard = (key: string | null, review: string | null = null) => {
+    setSelectedKey(key)
+    setReviewKey(review)
+  }
   const [detailVersion, setDetailVersion] = useState(0)
   const [pending, setPending] = useState<PendingMove | null>(null)
   const [creating, setCreating] = useState(false)
@@ -81,32 +86,30 @@ export function App() {
   }
 
   // One card per task: a review opens inside its task, so the views, the counts and the filters see tasks only.
+  const personas = useMemo(() => (snapshot ? personasOf(taskItems(snapshot.items), snapshot.agents) : []), [snapshot])
+  // A saved assignee who owns no task card (say, one who only reviewed) would blank the board: show everyone.
+  const persona = snapshot && prefs.persona !== 'all' && !personas.includes(prefs.persona) ? 'all' : prefs.persona
   const { cards: items, foundBy } = useMemo(
-    () => (snapshot ? boardCards(snapshot.items, { persona: prefs.persona, priority: prefs.priority, query }) : { cards: [], foundBy: {} }),
-    [snapshot, prefs.persona, prefs.priority, query]
+    () => (snapshot ? boardCards(snapshot.items, { persona, priority: prefs.priority, query }) : { cards: [], foundBy: {} }),
+    [snapshot, persona, prefs.priority, query]
   )
-  const personas = snapshot ? personasOf(taskItems(snapshot.items), snapshot.agents) : []
   const selected = snapshot?.items.find((item) => item.key === selectedKey) ?? null
   // The details load again when the card moves on (a new round, a report, a review, a verdict), not on every refresh.
   const { item: detail, error: detailError } = useCardDetail(selectedKey, `${detailVersion}|${cardSignature(selected)}`)
 
   useEffect(() => {
-    if (selectedKey && snapshot && !selected) setSelectedKey(null)
+    if (selectedKey && snapshot && !selected) showCard(null)
   }, [selectedKey, snapshot, selected])
 
   /** Opens a card; a review whose task is on the board opens inside that task's details. */
   const openCard = (key: string) => {
     const target = snapshot?.items.find((item) => item.key === key)
     const owner = target && snapshot ? ownerOf(target, snapshot.items) : null
-    setSelectedKey(owner ? owner.key : key)
-    setReviewKey(owner ? key : null)
+    showCard(owner ? owner.key : key, owner ? key : null)
   }
   /** A card the search found by one of its reviews opens on that review. */
   const openFound = (key: string) => openCard(foundBy[key] ?? key)
-  const closeCard = () => {
-    setSelectedKey(null)
-    setReviewKey(null)
-  }
+  const closeCard = () => showCard(null)
 
   const requestMove = (item: BoardItem, to: Column, note?: string) => {
     const plan = planMove(item, to)
@@ -151,7 +154,7 @@ export function App() {
         </div>
         {prefs.view !== 'settings' && !emptyTeam && (
           <>
-            <Select value={prefs.persona} onValueChange={(persona) => setPrefs({ persona })}>
+            <Select value={persona} onValueChange={(persona) => setPrefs({ persona })}>
               <SelectTrigger size="sm" className="w-40" aria-label="Filter by assignee">
                 <SelectValue />
               </SelectTrigger>
@@ -259,7 +262,7 @@ export function App() {
           onMove={requestMove}
           onChanged={async (nextKey) => {
             await board.load(true)
-            if (nextKey) setSelectedKey(nextKey)
+            if (nextKey) showCard(nextKey)
             setDetailVersion((value) => value + 1)
           }}
         />
@@ -276,7 +279,7 @@ export function App() {
         onCreated={async (key) => {
           setCreating(false)
           await board.load(true)
-          setSelectedKey(key)
+          showCard(key)
         }}
       />
     </div>

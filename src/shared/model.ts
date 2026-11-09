@@ -59,10 +59,11 @@ function tasksBySpec(items: BoardItem[]): Map<string, BoardItem> {
 /**
  * The task a review belongs to, when that task is on the board: the card whose spec its `**Reviews:**` line
  * names, as board.ps1 and the details link them. Null for a task, and for a review whose task is gone (its spec
- * was removed or renamed), which stays a card of its own. Consults on a task are to join the same way.
+ * was removed or renamed), which stays a card of its own. A failed review also stays a card until it is resolved,
+ * so its red "Failed: needs a look" shows on the board. Consults on a task are to join the same way.
  */
 export function ownerOf(item: BoardItem, items: BoardItem[], bySpec: Map<string, BoardItem> = tasksBySpec(items)): BoardItem | null {
-  if (!item.reviews || item.reviews === item.specFile) return null
+  if (!item.reviews || item.reviews === item.specFile || item.state === 'failed') return null
   return bySpec.get(item.reviews) ?? null
 }
 
@@ -70,6 +71,11 @@ export function ownerOf(item: BoardItem, items: BoardItem[], bySpec: Map<string,
 export function taskItems(items: BoardItem[]): BoardItem[] {
   const bySpec = tasksBySpec(items)
   return items.filter((item) => !ownerOf(item, items, bySpec))
+}
+
+/** Whether review `a` is of a later round than `b` (the newer one when the rounds are equal or unknown). */
+function laterRound(a: BoardItem, b: BoardItem): boolean {
+  return (a.reviewRound ?? 0) - (b.reviewRound ?? 0) > 0 || (a.reviewRound === b.reviewRound && a.time.localeCompare(b.time) > 0)
 }
 
 /** `foundBy`: card key → the review the search found the card by, when the card itself does not match. */
@@ -84,10 +90,14 @@ export function boardCards(items: BoardItem[], filters: Filters): BoardCards {
   const bySpec = tasksBySpec(items)
   const tasks = items.filter((item) => !ownerOf(item, items, bySpec))
   const foundBy: Record<string, string> = {}
+  const byKey = new Map(items.map((item) => [item.key, item]))
   if (query) {
     for (const item of items) {
       const owner = ownerOf(item, items, bySpec)
-      if (owner && !(owner.key in foundBy) && !matchesQuery(owner, query) && matchesQuery(item, query)) foundBy[owner.key] = item.key
+      if (!owner || matchesQuery(owner, query) || !matchesQuery(item, query)) continue
+      // Several rounds can match (they share the task's title): the latest one opens.
+      const found = byKey.get(foundBy[owner.key])
+      if (!found || laterRound(item, found)) foundBy[owner.key] = item.key
     }
   }
   const cards = filterItems(tasks, { ...filters, query: '' }).filter((item) => !query || item.key in foundBy || matchesQuery(item, query))
