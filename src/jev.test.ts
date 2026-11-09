@@ -116,3 +116,31 @@ test('the engine caches by request, skips current cards, and stops on a bad toke
   assert.equal(calls.length, 2)
   assert.match((await engine.status()).lastError ?? '', /refused the API key/)
 })
+
+test('a decision that waits past its signal ends as Jev did not answer in time', async () => {
+  const signals: Array<AbortSignal | undefined> = []
+  // A TypeSafe that never answers: only the signal ends the request, as fetch does.
+  const fetch = ((_url: string, init: { signal?: AbortSignal }) => {
+    signals.push(init.signal)
+    return new Promise((_resolve, reject) => init.signal?.addEventListener('abort', () => reject(init.signal?.reason)))
+  }) as never
+  const engine = new DecisionEngine({
+    token: async () => 'tok',
+    model: async () => 'jev-latest',
+    auto: async () => false,
+    protection: async () => 'os-keyring',
+    storage: { get: async () => null, set: async () => undefined },
+    fetch,
+    log: () => undefined,
+    changed: () => undefined,
+    status: () => undefined
+  })
+  await engine.init()
+  await engine.setContext([card()], agents, prompts)
+  const started = Date.now()
+  const result = await engine.decide('spec:bagas-x', AbortSignal.timeout(50))
+  assert.equal(result.decision, null)
+  assert.equal(result.error, 'TypeSafe did not answer in time.')
+  assert.ok(Date.now() - started < 5000)
+  assert.ok(signals[0], 'the signal reaches the HTTP call')
+})

@@ -50,6 +50,8 @@ type BoardOptions = {
   holds?: Record<string, Promise<void>>
   /** Orca tasks on the board's Run from the start, which board.ps1 does not see. */
   tasks?: OrcaTaskRow[]
+  /** More agents next to Bagas. */
+  agents?: Array<{ id: string; name: string; role: string; agent: string; active: boolean }>
 }
 
 function boardHost(dir: string, options: BoardOptions = {}) {
@@ -88,11 +90,12 @@ async function withBoard(
       version: 1,
       roles: [],
       teams: [],
-      agents: [{ id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', agent: 'claude', active: true }],
+      agents: [{ id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', agent: 'claude', active: true }, ...(options.agents ?? [])],
       board: { picker: 'me', lead: null, branch: 'current', ...options.board }
     })
   )
   writeFileSync(join(dir, 'agents', 'bagas.md'), '# Bagas\nYou build.\n')
+  for (const agent of options.agents ?? []) writeFileSync(join(dir, 'agents', `${agent.id}.md`), `# ${agent.name}\n`)
   writeFileSync(join(dir, 'state', 'orchestra-board.json'), JSON.stringify({ terminal: 'term_board', runId: 'run_board' }))
   for (const [name, text] of Object.entries(specs)) writeFileSync(join(dir, 'tasks', name), text)
   if (options.inbox) {
@@ -234,7 +237,7 @@ test('while the board starts a ready card: a Start answers at once, the agent ca
       await assert.rejects(() => worker.request('task.move', { key: `spec:bagas-build-${first}`, to: 'In Progress' }), new RegExp(`"${title(first)}" is already starting`))
       await assert.rejects(
         () => worker.request('team.saveAgent', { agent: { id: 'bagas', name: 'Budi', role: 'Senior Software Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#3b82f6', note: '' }, prompt: '# Budi', create: false }),
-        /The board is starting or changing one of Bagas's tasks\. Rename once it is done/
+        /The board is starting or changing a task\. Rename Budi once it is done/
       )
       // The other ready card is unassigned meanwhile; the pass still holds it as it was before the rename.
       await worker.request('task.assign', { key: `spec:bagas-build-${other}`, agent: null })
@@ -254,9 +257,11 @@ test('while the board starts a ready card: a Start answers at once, the agent ca
 test("a person's Start while the picker decides an inbox card waits for it, and starts the card when the pick comes to nothing", async () => {
   const jev = deferred()
   let asked = 0
+  const signals: Array<AbortSignal | undefined> = []
   const savedFetch = globalThis.fetch
-  globalThis.fetch = (async () => {
+  globalThis.fetch = (async (_url: string, init?: RequestInit) => {
     asked += 1
+    signals.push(init?.signal ?? undefined)
     await jev.promise
     return new Response('{"error":"bad request"}', { status: 400 })
   }) as typeof fetch
@@ -265,6 +270,13 @@ test("a person's Start while the picker decides an inbox card waits for it, and 
       {},
       async ({ dir, fake, worker }) => {
         await waitFor(() => asked > 0 || undefined)
+        // The picker's wait for Jev ends by itself (a timeout), so a Start queued behind it does not wait for minutes.
+        assert.ok(signals[0] instanceof AbortSignal)
+        // The picker may give the card to any agent, so no agent is renamed while it decides.
+        await assert.rejects(
+          () => worker.request('team.saveAgent', { agent: { id: 'bagas', name: 'Budi', role: 'Senior Software Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#3b82f6', note: '' }, prompt: '# Budi', create: false }),
+          /The board is starting or changing a task\. Rename Budi once it is done/
+        )
         const refreshes = worker.host.callsOf('statusBar.update').length
         const start = worker.request('task.move', { key: 'spec:unassigned-write-docs', to: 'In Progress', agent: 'bagas' })
         // The Start reads the board, then queues behind the picker's job on the card.
@@ -313,5 +325,67 @@ test('a worker that stops (a reload) while a start waits on Orca does not launch
     list.resolve()
     await assert.rejects(start, /The board reloaded while starting "Build the API", so nothing was started\. Start it again\./)
     assert.equal(fake.starts.length, 0)
+  })
+})
+
+const TWO_INBOX_TASKS = {
+  'a.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n\nDocs.\n',
+  'b.md': '# Task: Write tests\n\n**Priority:** P2\n**Assignee:** Bagas\n\nTests.\n'
+}
+
+test('the import leaves alone an inbox card a person closed while it started the card before', () => {
+  const hold = deferred()
+  return withBoard(
+    {},
+    async ({ dir, fake, worker }) => {
+      await waitFor(() => fake.starts.length === 1 || undefined)
+      const [first, other] = specArg(fake.starts[0]).includes('docs') ? ['docs', 'tests'] : ['tests', 'docs']
+      await worker.request('task.move', { key: `spec:unassigned-write-${other}`, to: 'Done', verdict: 'Closed' })
+      hold.resolve()
+      const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
+      assert.equal(notice, `New tasks from inbox/. Started "Write ${first}" by Bagas. Changed on the board meanwhile: "Write ${other}".`)
+      assert.equal(fake.starts.length, 1)
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), [`bagas-write-${first}.md`, `unassigned-write-${other}.md`].sort())
+      assert.match(readFileSync(join(dir, 'tasks', `unassigned-write-${other}.md`), 'utf8'), /\nClosed — /)
+    },
+    { board: { picker: 'lead', lead: 'bagas' }, inbox: TWO_INBOX_TASKS, holds: { 'orchestration worker-start': hold.promise } }
+  )
+})
+
+test('an inbox card a person assigned before the picker got to it keeps their choice', () => {
+  const hold = deferred()
+  return withBoard(
+    {},
+    async ({ dir, fake, worker }) => {
+      await waitFor(() => fake.starts.length === 1 || undefined)
+      const [first, other] = specArg(fake.starts[0]).includes('docs') ? ['docs', 'tests'] : ['tests', 'docs']
+      await worker.request('task.assign', { key: `spec:unassigned-write-${other}`, agent: 'rizki' })
+      hold.resolve()
+      const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
+      assert.equal(notice, `New tasks from inbox/. Started "Write ${first}" by Bagas. Changed on the board meanwhile: "Write ${other}".`)
+      assert.equal(fake.starts.length, 1)
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), [`bagas-write-${first}.md`, `rizki-write-${other}.md`].sort())
+    },
+    {
+      board: { picker: 'lead', lead: 'bagas' },
+      agents: [{ id: 'rizki', name: 'Rizki', role: 'Principal', agent: 'claude', active: true }],
+      inbox: TWO_INBOX_TASKS,
+      holds: { 'orchestration worker-start': hold.promise }
+    }
+  )
+})
+
+test('closing a card while it starts is refused as already started, and the spec gets no Closed line', () => {
+  const hold = deferred()
+  return withBoard({ 'bagas-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` }, async ({ dir, fake, worker }) => {
+    fake.holds['orchestration worker-start'] = hold.promise
+    const start = worker.request('task.move', { key: 'spec:bagas-build-the-api', to: 'In Progress' })
+    await waitFor(() => fake.starts.length === 1 || undefined)
+    const close = worker.request('task.move', { key: 'spec:bagas-build-the-api', to: 'Done', verdict: 'Closed' })
+    hold.resolve()
+    await start
+    await assert.rejects(close, /"Build the API" is already started: Orca task task_1 \(dispatched\)/)
+    assert.ok(!/Closed/.test(readFileSync(join(dir, 'tasks', 'bagas-build-the-api.md'), 'utf8')))
+    assert.equal(fake.starts.length, 1)
   })
 })

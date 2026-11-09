@@ -134,23 +134,23 @@ export class DecisionEngine {
     }
   }
 
-  /** The current decision for a card, asking Jev now when there is none. */
-  async decide(key: string): Promise<{ decision: Decision | null; error: string | null }> {
+  /** The current decision for a card, asking Jev now when there is none. `signal` ends the wait for Jev. */
+  async decide(key: string, signal?: AbortSignal): Promise<{ decision: Decision | null; error: string | null }> {
     const current = this.current()[key]
     if (current) return { decision: current, error: null }
-    const { decision, error } = await this.assess(key)
+    const { decision, error } = await this.assess(key, signal)
     return { decision, error }
   }
 
   /** Ask Jev about one card now. `fatal` errors (a bad token) stop the queue. */
-  async assess(key: string): Promise<{ decision: Decision | null; error: string | null; fatal?: boolean }> {
+  async assess(key: string, signal?: AbortSignal): Promise<{ decision: Decision | null; error: string | null; fatal?: boolean }> {
     const token = await this.deps.token()
     if (!token) return { decision: null, error: 'No TypeSafe API token. Add one in Settings → Jev.' }
     const request = this.request(key)
     if (!request) return { decision: null, error: 'Nothing to judge: the card has no brief, or the team has no active worker agent.' }
     const hash = requestHash(request)
     try {
-      const decision = parseDecision(await askJev(this.deps.fetch, token, request), request)
+      const decision = parseDecision(await askJev(this.deps.fetch, token, request, signal), request)
       this.cache[key] = { hash, decision }
       delete this.failures[key]
       this.lastError = null
@@ -160,7 +160,7 @@ export class DecisionEngine {
       void this.publishStatus()
       return { decision, error: null }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
+      const message = signal?.aborted ? 'TypeSafe did not answer in time.' : error instanceof Error ? error.message : String(error)
       this.failures[key] = { hash, at: Date.now() }
       this.lastError = message
       this.deps.log(`Jev failed for ${key}: ${message}`)

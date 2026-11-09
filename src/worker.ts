@@ -16,7 +16,7 @@ import { earlierStart } from './start-guard'
 import { stepTimer } from './timing'
 import type { BoardItem, BoardResult, BoardSnapshot, DetectedAgent, TeamConfig, TeamState } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { editableBeforeStart, planMove, rankedFits, resolveAgentRef, specOwner } from './shared/model'
+import { editableBeforeStart, planMove, rankedFits, resolveAgentRef } from './shared/model'
 import {
   appendReview,
   assignSpec,
@@ -59,6 +59,8 @@ const DETECT_CACHE_MS = 10 * 60_000
 /** Jev's pick is applied (new task, or a start with no assignee) only when it is this clear. */
 const JEV_ASSIGN_PROBABILITY = 0.6
 const JEV_ASSIGN_CONFIDENCE = 0.5
+/** How long the picker waits for Jev: a person's Start may be queued behind the pick. */
+const JEV_PICK_TIMEOUT_MS = 30_000
 
 const disposers: Array<() => void> = []
 
@@ -407,10 +409,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!create && after !== before) {
         const busy = [...fullItems.values()].filter((item) => item.persona === before && (item.column === 'In Progress' || item.state === 'queued-deps' || item.state === 'queued-ready'))
         if (busy.length) throw codedError('invalid_params', `${input.agent?.name ?? before} has ${busy.length} task(s) running or queued in Orca. Rename after they report, since the rename renames their spec files.`)
-        // A start, assign or review in progress (not on the board yet) works on the spec by its current name.
-        const ids = config.agents.map((agent) => agent.id)
-        const acting = cards.busyWhere((key) => key.startsWith('spec:') && specOwner(key.slice('spec:'.length), ids) === before)
-        if (acting) throw codedError('invalid_params', `The board is starting or changing one of ${config.agents.find((agent) => agent.id === before)?.name ?? before}'s tasks. Rename once it is done, since the rename renames their spec files.`)
+        // A start, assign or review in progress (not on the board yet) works on a spec by its current name. Any card
+        // job may involve this agent: an unassigned card the picker gives them, a review that launches them.
+        if (cards.busyWhere(() => true)) throw codedError('invalid_params', `The board is starting or changing a task. Rename ${input.agent?.name ?? before} once it is done, since the rename renames their spec files.`)
       }
       const state = await saveAgent(folder, input.agent, String(input.prompt ?? ''), create)
       if (!create && after !== before) void load(true)
@@ -523,7 +524,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function currentItem(key: string): Promise<BoardItem> {
     const result = await load(true)
     const item = result.ok ? fullItems.get(key) : undefined
-    if (!item) throw codedError('invalid_params', `The card ${key} is no longer on the board.`)
+    if (!item) throw changedError(codedError('invalid_params', `The card ${key} is no longer on the board.`))
     return item
   }
 
@@ -571,6 +572,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     return Object.assign(codedError('invalid_params', message), { started: true })
   }
 
+  /** Marks a refusal because someone changed the card (started, renamed, removed it) after the caller read it. */
+  function changedError(error: Error): Error {
+    return Object.assign(error, { changed: true })
+  }
+
   /**
    * The card's spec text. A spec that is gone means the card the caller read is stale: a job that ran and settled
    * before this one (so the lock did not see it) started or renamed it, and the board has not shown that yet.
@@ -580,7 +586,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return await readFile(specPathOf(folder, lock.key).file, 'utf8')
     } catch (error) {
       if ((error as { code?: unknown }).code !== 'ENOENT') throw error
-      throw startedError(`"${item.title}" changed while this request waited (started or renamed). Refresh the board.`)
+      throw changedError(startedError(`"${item.title}" changed while this request waited (started or renamed). Refresh the board.`))
     }
   }
 
@@ -674,7 +680,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** Jev's worker for a card: its pick when that is clear, else the best fit when Good or Strong; else why not. */
   async function jevWorker(key: string): Promise<{ agent: string | null; why: string }> {
-    const { decision, error } = await engine.decide(key)
+    const { decision, error } = await engine.decide(key, AbortSignal.timeout(JEV_PICK_TIMEOUT_MS))
     if (!decision) return { agent: null, why: `Jev could not decide: ${error ?? 'no decision'}` }
     const pick = decision.suggested
     if (pick.agent && pick.probability >= JEV_ASSIGN_PROBABILITY && pick.confidence >= JEV_ASSIGN_CONFIDENCE) return { agent: pick.agent, why: 'Jev picked it' }
@@ -738,13 +744,17 @@ export default function activate(orca: OrcaWorkerApi): void {
       const queued: string[] = []
       const parked: string[] = []
       const already: string[] = []
+      const changed: string[] = []
       if (created.length) {
         // The picker reads the new cards from the board (Jev's request, the lead's **Assignee:** line, what each waits for).
         if (inflight) await inflight.catch(() => undefined)
         await load(true)
         for (const task of created) {
           try {
-            const outcome = await onCard(task.key, AUTOMATIC, fullItems.get(task.key), async (item, lock) => {
+            // The card is read again under its lock: a person may have assigned, started or closed it since the import
+            // made it, and then it is theirs. The card's queue forgets jobs that ended, so `waited` cannot tell.
+            const outcome = await onCard(task.key, AUTOMATIC, undefined, async (item, lock) => {
+              if (item.persona !== '-' || item.taskId || (item.state !== 'not-started' && item.state !== 'waiting')) return { list: changed, line: `"${task.title}"` }
               const choice = await chooseWorker(item, config)
               const agentId = choice.agent
               if (!agentId) return { list: parked, line: `"${task.title}" (${choice.why})` }
@@ -759,8 +769,12 @@ export default function activate(orca: OrcaWorkerApi): void {
             })
             outcome.list.push(outcome.line)
           } catch (error) {
-            // A person's Start (or assign) got to the card first: it is theirs now, not one that needs an assignee.
-            if ((error as { started?: boolean }).started) {
+            // A person got to the card first: it is theirs now, not one that needs an assignee.
+            const flags = error as { started?: boolean; changed?: boolean }
+            if (flags.changed) {
+              orca.log(errorMessage(error))
+              changed.push(`"${task.title}"`)
+            } else if (flags.started) {
               orca.log(errorMessage(error))
               already.push(`"${task.title}"`)
             } else parked.push(`"${task.title}" (${errorMessage(error)})`)
@@ -772,6 +786,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         started.length ? `Started ${started.join(', ')}.` : '',
         queued.length ? `Assigned and waiting: ${queued.join(', ')}.` : '',
         already.length ? `Already started: ${already.join(', ')}.` : '',
+        changed.length ? `Changed on the board meanwhile: ${changed.join(', ')}.` : '',
         parked.length ? `Need an assignee: ${parked.join(', ')}.` : '',
         refused.length ? `Not imported: ${refused.join(', ')}; see inbox/rejected.` : ''
       ].filter(Boolean)
@@ -994,6 +1009,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (plan.action === 'verdict') {
         const verdict = input.verdict
         if (!verdict || !plan.options.includes(verdict)) throw codedError('invalid_params', `Choose one of: ${plan.options.join(', ')}.`)
+        // Closing a card before its start: refused when a start got there first, as an assign is.
+        if (item.state === 'not-started' || item.state === 'waiting') await refuseEditAfterStart(folder, lock, item)
         const line = await appendReview(folder, lock.key, verdict, note)
         return { message: `Wrote "${line}" in ${item.specFile}.`, started: false }
       }
