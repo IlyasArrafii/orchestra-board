@@ -84,7 +84,7 @@ function boardHost(dir: string, options: BoardOptions = {}) {
 /** A repository whose .orca-team holds `specs` in tasks/ and the board's Run in state/, with the worker mounted. */
 async function withBoard(
   specs: Record<string, string>,
-  run: (ctx: { dir: string; bin: string; fake: FakeOrca; worker: Awaited<ReturnType<typeof mountWorker>> }) => Promise<void>,
+  run: (ctx: { dir: string; bin: string; fake: FakeOrca; worker: Awaited<ReturnType<typeof mountWorker>>; host: ReturnType<typeof boardHost> }) => Promise<void>,
   options: BoardOptions = {}
 ): Promise<void> {
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-repo-'))
@@ -159,9 +159,10 @@ async function withBoard(
   const home: WorktreeRow = { id: `repo1::${repo}`, repoId: 'repo1', path: repo, branch: 'refs/heads/main' }
   const fake: FakeOrca = { tasks: [...(options.tasks ?? [])], starts: [], cutOff: false, calls: [], holds: { ...options.holds }, worktrees: [home] }
   setOrcaRunner(fakeOrca(fake))
-  const worker = await mountWorker(workerModule, { host: boardHost(dir, options) })
+  const host = boardHost(dir, options)
+  const worker = await mountWorker(workerModule, { host })
   try {
-    await run({ dir, bin, fake, worker })
+    await run({ dir, bin, fake, worker, host })
   } finally {
     rmSync(join(bin, 'fail.flag'), { force: true })
     // A refresh still running has board.ps1 open in the repository, which Windows will not delete under it.
@@ -562,6 +563,45 @@ test('an inbox card refused for uncommitted work is reported as not started, and
       assert.equal(fake.starts.length, 1)
       const start = fake.starts[0]
       assert.equal(start[start.indexOf('--worktree') + 1], 'branch:orchestra/bagas-write-docs')
+    },
+    {
+      board: { picker: 'lead', lead: 'bagas', branch: 'new' },
+      git: true,
+      uncommitted: { 'src/timing.ts': 'export {}\n' },
+      inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n\nDocs.\n' }
+    }
+  ))
+
+test('an inbox card waiting for a clean checkout starts once after a reload between the refusal and the commit', () =>
+  withBoard(
+    {},
+    async ({ dir, fake, worker, host }) => {
+      const repo = dirname(dir)
+      await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/. Not started: "Write docs"')))
+      // The wait is in the plugin's storage, under the card's name after the assign; nothing in the team folder.
+      assert.deepEqual(host.data().storage.checkoutWait, { [dir]: ['spec:bagas-write-docs'] })
+      await worker.request('board.load', { force: true })
+      await worker.deactivate()
+
+      git(repo, 'add', '.')
+      git(repo, 'commit', '-q', '-m', 'the timing work')
+      const reloaded = await mountWorker(workerModule, { host })
+      try {
+        assert.equal(
+          await waitFor(() => notices(reloaded).find((message) => message.startsWith("The team's checkout is ready."))),
+          `The team's checkout is ready. Started "Write docs" by Bagas.`
+        )
+        assert.equal(fake.starts.length, 1)
+        assert.deepEqual(host.data().storage.checkoutWait, {})
+        // Later refreshes do not start it again.
+        await reloaded.request('board.load', { force: true })
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+        await reloaded.request('board.load', { force: true })
+        assert.equal(fake.starts.length, 1)
+      } finally {
+        await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
     },
     {
       board: { picker: 'lead', lead: 'bagas', branch: 'new' },

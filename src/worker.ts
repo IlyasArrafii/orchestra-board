@@ -10,6 +10,7 @@ import { detectAgents } from './agents-detect'
 import { CardQueue, type CardLock } from './card-queue'
 import { cardDetail, checkDetailSize } from './card-detail'
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, runBoard, statusBarView } from './board-source'
+import { CheckoutWait, unstarted } from './checkout-wait'
 import { DecisionEngine } from './decisions'
 import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt } from './inbox'
 import { DEFAULT_MODEL } from './jev'
@@ -117,6 +118,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     status: (status) => orca.panels.post('jev.changed', status)
   })
   const ready = engine.init().catch((error) => orca.log(`Jev cache could not be read: ${errorMessage(error)}`))
+  /** Cards whose automatic start waits for a clean team checkout (see startReady), kept across reloads. */
+  const checkoutWait = new CheckoutWait(orca.storage as never, (message) => orca.log(message))
 
   /**
    * The files the team folder keeps for agents: CREATING-TASKS.md, sessions/, session.ps1, ORCHESTRA.md (the
@@ -635,7 +638,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Puts the agent on the card when it is someone else's (renaming the spec), under the card's lock. */
   async function assignCard(folder: string, config: TeamConfig, lock: CardLock, item: BoardItem, agentId: string): Promise<void> {
     if (item.persona === agentId) return
-    lock.renamed((await assignSpec(folder, config, lock.key, agentId)).key)
+    await renameCard(folder, lock, (await assignSpec(folder, config, lock.key, agentId)).key)
+  }
+
+  /** Moves the card's lock to its new spec name, and its wait for a clean checkout with it. */
+  async function renameCard(folder: string, lock: CardLock, next: string): Promise<void> {
+    const before = lock.key
+    lock.renamed(next)
+    if (before !== next) await checkoutWait.rename(folder, before, next)
   }
 
   /**
@@ -807,8 +817,8 @@ export default function activate(orca: OrcaWorkerApi): void {
                 await assignCard(folder, config, lock, item, agentId)
                 return { list: queued, line: `"${task.title}" for ${name}, after ${item.waitingFor.join('; ')}` }
               }
-              const run = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId)).catch((error: unknown) => {
-                throw waitForCheckout(error, lock.key)
+              const run = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId)).catch(async (error: unknown) => {
+                throw await waitForCheckout(error, folder, lock.key)
               })
               return { list: started, line: `"${task.title}" by ${run.name}` }
             })
@@ -904,17 +914,15 @@ export default function activate(orca: OrcaWorkerApi): void {
    * itself. Its assignee does it; without one the team's picker decides, and when it cannot, a person picks.
    * Reviews never start by themselves: the board asks you who reviews (the editor's review prompt).
    * An automatic start refused for uncommitted work in the team's checkout (an inbox card's or a ready card's) is
-   * tried again after each refresh, once the checkout is clean or the card runs in the current checkout.
+   * tried again after each refresh, once the checkout is clean or the card runs in the current checkout. The board
+   * remembers such a card in the plugin storage (CheckoutWait), so a reload in between does not lose it.
    */
   const readyTried = new Set<string>()
-  /** Cards whose automatic start waits for the team's checkout, by key (as the assign before the start named it). */
-  const checkoutWait = new Set<string>()
-  const unstarted = (item: BoardItem) => item.state === 'not-started' && Boolean(item.specFile) && !item.taskId
   const readyToStart = (item: BoardItem) => unstarted(item) && item.dependsOn.length > 0
 
   /** Notes an automatic start refused for the checkout's uncommitted work, so startReady tries it again. */
-  function waitForCheckout(error: unknown, key: string): unknown {
-    if ((error as { uncommitted?: boolean }).uncommitted) checkoutWait.add(key)
+  async function waitForCheckout(error: unknown, folder: string, key: string): Promise<unknown> {
+    if ((error as { uncommitted?: boolean }).uncommitted) await checkoutWait.add(folder, key)
     return error
   }
 
@@ -937,9 +945,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           return true
         }
       ))
-    for (const key of checkoutWait) if (!fullItems.get(key) || !unstarted(fullItems.get(key) as BoardItem)) checkoutWait.delete(key)
+    await checkoutWait.settle(folder, fullItems)
+    const waiting = new Set(await checkoutWait.keys(folder))
     for (const seen of [...fullItems.values()]) {
-      const retry = checkoutWait.has(seen.key)
+      const retry = waiting.has(seen.key)
       // A person's start already queued on the card decides; this pass leaves the card to it.
       if ((!retry && (!readyToStart(seen) || readyTried.has(seen.key))) || cards.busy(seen.key, 'start')) continue
       try {
@@ -952,7 +961,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           }))
         if (waits) continue
         readyTried.add(seen.key)
-        checkoutWait.delete(seen.key)
+        await checkoutWait.delete(folder, seen.key)
         const name = await onCard(seen.key, AUTOMATIC, seen, async (item, lock) => {
           if (!(retry ? unstarted(item) : readyToStart(item))) return null
           const choice = item.persona !== '-' ? { agent: item.persona, why: '' } : await chooseWorker(item, config)
@@ -961,8 +970,8 @@ export default function activate(orca: OrcaWorkerApi): void {
             notice(`"${item.title}" is ready (its dependencies are Done) but has no assignee: ${choice.why}.`, 'warning')
             return null
           }
-          const run = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId)).catch((error: unknown) => {
-            throw waitForCheckout(error, lock.key)
+          const run = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId)).catch(async (error: unknown) => {
+            throw await waitForCheckout(error, folder, lock.key)
           })
           return run.name
         })
@@ -1008,7 +1017,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (pick?.agent && pick.probability >= JEV_ASSIGN_PROBABILITY && decision && decision.suggested.confidence >= JEV_ASSIGN_CONFIDENCE) {
           const item = fullItems.get(lock.key)
           if (item) await refuseEditAfterStart(folder, lock, item)
-          lock.renamed((await assignSpec(folder, config, lock.key, pick.agent)).key)
+          await renameCard(folder, lock, (await assignSpec(folder, config, lock.key, pick.agent)).key)
           const fit = decision.fits?.[pick.agent]
           return { key: lock.key, assigned: pick.agent, message: `Jev picked ${config.agents.find((agent) => agent.id === pick.agent)?.name ?? pick.agent}${fit ? ` (${fit.level})` : ''}.` }
         }
@@ -1024,7 +1033,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!editable.ok) throw codedError('invalid_params', editable.reason)
     return cardCall(seen, 'assign', async (item, lock, folder) => {
       await refuseEditAfterStart(folder, lock, item)
-      lock.renamed((await assignSpec(folder, await readConfig(folder), lock.key, input.agent ? String(input.agent) : null)).key)
+      await renameCard(folder, lock, (await assignSpec(folder, await readConfig(folder), lock.key, input.agent ? String(input.agent) : null)).key)
       return { key: lock.key }
     })
   })

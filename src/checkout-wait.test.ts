@@ -1,0 +1,82 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { assert, test } from 'orca/testing'
+import { CheckoutWait } from './checkout-wait'
+import type { BoardItem } from './protocol'
+
+/** The plugin's storage as Orca keeps it: what one worker writes, the next one (after a reload) reads. */
+function memoryStorage(): { data: Record<string, unknown>; get(key: string): Promise<unknown>; set(key: string, value: never): Promise<void> } {
+  const data: Record<string, unknown> = {}
+  return {
+    data,
+    get: async (key) => (key in data ? JSON.parse(JSON.stringify(data[key])) : undefined),
+    set: async (key, value) => {
+      data[key] = JSON.parse(JSON.stringify(value))
+    }
+  }
+}
+
+function card(key: string, changes: Partial<BoardItem> = {}): BoardItem {
+  const name = key.replace(/^spec:/, '')
+  return { key, state: 'not-started', specFile: `tasks/${name}.md`, taskId: null, ...changes } as BoardItem
+}
+
+function withFolder(run: (folder: string) => Promise<void>): Promise<void> {
+  const folder = mkdtempSync(join(tmpdir(), 'orchestra-wait-'))
+  mkdirSync(join(folder, 'tasks'))
+  return run(folder).finally(() => rmSync(folder, { recursive: true, force: true }))
+}
+
+const spec = (folder: string, name: string) => writeFileSync(join(folder, 'tasks', `${name}.md`), '# Task: x\n')
+
+test('a waiting card is read back after a reload, per team folder', async () => {
+  const storage = memoryStorage()
+  const before = new CheckoutWait(storage, () => undefined)
+  await before.add('/team-a', 'spec:bagas-write-docs')
+  await before.add('/team-a', 'spec:bagas-write-docs')
+  await before.add('/team-b', 'spec:rizki-other')
+  const after = new CheckoutWait(storage, () => undefined)
+  assert.deepEqual(await after.keys('/team-a'), ['spec:bagas-write-docs'])
+  assert.deepEqual(await after.keys('/team-b'), ['spec:rizki-other'])
+  await after.delete('/team-a', 'spec:bagas-write-docs')
+  assert.deepEqual(storage.data.checkoutWait, { '/team-b': ['spec:rizki-other'] })
+})
+
+test('an assign that renames a waiting card keeps it waiting under the new name, after a reload too', async () => {
+  const storage = memoryStorage()
+  const wait = new CheckoutWait(storage, () => undefined)
+  await wait.add('/team', 'spec:unassigned-write-docs')
+  await wait.rename('/team', 'spec:unassigned-write-docs', 'spec:bagas-write-docs')
+  await wait.rename('/team', 'spec:not-waiting', 'spec:bagas-not-waiting')
+  assert.deepEqual(await new CheckoutWait(storage, () => undefined).keys('/team'), ['spec:bagas-write-docs'])
+})
+
+test('a board read taken before the rename does not drop the waiting card; a started card or a removed spec does', () =>
+  withFolder(async (folder) => {
+    const wait = new CheckoutWait(memoryStorage(), () => undefined)
+    for (const name of ['bagas-write-docs', 'bagas-started', 'bagas-removed']) await wait.add(folder, `spec:${name}`)
+    spec(folder, 'bagas-write-docs')
+    spec(folder, 'bagas-started')
+    // The read lists the card under its name before the assign (unassigned-write-docs), and the started card as started.
+    const stale = new Map([card('spec:unassigned-write-docs'), card('spec:bagas-started', { taskId: 'task_1', state: 'working' })].map((item) => [item.key, item]))
+    await wait.settle(folder, stale)
+    assert.deepEqual(await wait.keys(folder), ['spec:bagas-write-docs'])
+    // Listed and still not started: it waits on.
+    await wait.settle(folder, new Map([['spec:bagas-write-docs', card('spec:bagas-write-docs')]]))
+    assert.deepEqual(await wait.keys(folder), ['spec:bagas-write-docs'])
+  }))
+
+test('stored keys that are not spec keys are dropped, and unreadable storage starts empty', () =>
+  withFolder(async (folder) => {
+    const storage = memoryStorage()
+    storage.data.checkoutWait = { [folder]: ['nonsense', 42, 'spec:bagas-write-docs'] }
+    spec(folder, 'bagas-write-docs')
+    const wait = new CheckoutWait(storage, () => undefined)
+    await wait.settle(folder, new Map())
+    assert.deepEqual(await wait.keys(folder), ['spec:bagas-write-docs'])
+    const logged: string[] = []
+    const broken = new CheckoutWait({ get: async () => Promise.reject(new Error('storage is down')), set: async () => undefined }, (message) => logged.push(message))
+    assert.deepEqual(await broken.keys(folder), [])
+    assert.match(logged[0], /could not be read: storage is down/)
+  }))
