@@ -1117,3 +1117,53 @@ test('an inbox card the picker assigned whose start failed stays assigned and li
     },
     { board: { picker: 'lead', lead: 'bagas' }, failStart: 'Orca could not open a terminal.', inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n\nDocs.\n' } }
   ))
+
+test("a launch that keeps failing after the picker's assign in a new branch waits for a timer refresh, though each try rewrites the spec", () =>
+  withBoard(
+    {},
+    async ({ dir, fake, worker }) => {
+      await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
+      const tries = fake.starts.length
+      // Nobody refreshes (refreshSeconds 3600). Once the passes are over, the spec changes, as each try's Branch line
+      // write does: the watcher's refresh alone tries nothing again, so no try rewrites it again.
+      await new Promise((resolve) => setTimeout(resolve, 3000))
+      const spec = join(dir, 'tasks', 'bagas-write-docs.md')
+      writeFileSync(spec, readFileSync(spec, 'utf8'))
+      await new Promise((resolve) => setTimeout(resolve, 8000))
+      assert.equal(fake.starts.length, tries, `worker-start ran ${fake.starts.length - tries} more times with no timer refresh`)
+      assert.equal(notices(worker).length, 1)
+      // The board's timer (a person's refresh does the same) tries it again.
+      await refreshUntil(worker, () => fake.starts.length > tries || undefined)
+    },
+    {
+      board: { picker: 'lead', lead: 'bagas', branch: 'new' },
+      git: true,
+      failStart: 'Orca could not open a terminal.',
+      inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n\nDocs.\n' }
+    }
+  ))
+
+test('an inbox card whose dependencies are Done gets one launch and one toast for a failure that follows the assign', () =>
+  withBoard(
+    { 'design-schema.md': DONE_SCHEMA },
+    async ({ fake, worker, host, dir }) => {
+      const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
+      assert.equal(notice, 'New tasks from inbox/. Assigned but not started: "Write docs" for Bagas (Orca could not open a terminal). The board starts it again with its next refresh.')
+      await new Promise((resolve) => setTimeout(resolve, 3000))
+      assert.equal(fake.starts.length, 1)
+      assert.equal(notices(worker).length, 1)
+      assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:bagas-write-docs'] })
+      // The next refresh starts it, through the retry.
+      fake.failStart = undefined
+      assert.equal(
+        await refreshUntil(worker, () => notices(worker).find((message) => message.startsWith('Tasks from inbox/ have their worker.'))),
+        'Tasks from inbox/ have their worker. Started "Write docs" by Bagas.'
+      )
+      assert.equal(fake.tasks.length, 1)
+    },
+    {
+      board: { picker: 'lead', lead: 'bagas' },
+      failStart: 'Orca could not open a terminal.',
+      inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n**Depends on:** Design the schema\n\nDocs.\n' }
+    }
+  ))

@@ -320,10 +320,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   let automatic: Promise<void> | null = null
   let again = false
   /**
-   * Inbox cards whose pick was tried and did not settle since the passes began: they wait for a pass that a later
-   * refresh starts. Each try reads the board, which asks for one more pass, so trying them again in it would loop.
+   * Inbox cards whose pick was tried and did not settle: they wait for the board's timer or a person's refresh
+   * (`retryLoad`). Each try reads the board and may rewrite the spec, and the board refreshes after either, so
+   * trying them again on any refresh would retry a failing launch every few seconds.
    */
   const pickTried = new Set<string>()
+  /** Set by the timer and a person's refresh: the next pass tries the cards in pickTried again. */
+  let retryTried = false
+  function retryLoad(): Promise<BoardResult> {
+    retryTried = true
+    return load(true)
+  }
   function afterRefresh(result: BoardResult): void {
     if (!result.ok || !result.snapshot.teamFolder) return
     boardPass()
@@ -336,9 +343,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       return
     }
     automatic = (async () => {
-      pickTried.clear()
       do {
         again = false
+        if (retryTried) {
+          retryTried = false
+          pickTried.clear()
+        }
         const folder = await teamFolder()
         if (!folder || stopped) return
         await drainInbox(folder)
@@ -358,7 +368,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const seconds = Math.max(MIN_REFRESH_SECONDS, Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_REFRESH_SECONDS)
     if (stopped) return
     if (interval) clearInterval(interval)
-    interval = setInterval(() => void load(true), seconds * 1000)
+    interval = setInterval(() => void retryLoad(), seconds * 1000)
   }
 
   async function openInOrca(absolutePath: string, known?: WorkspaceEntry): Promise<boolean> {
@@ -403,7 +413,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  orca.panels.handle('board.load', (input) => load(Boolean(input?.force)))
+  orca.panels.handle('board.load', (input) => (input?.force ? retryLoad() : load(false)))
 
   // The card with each round's agent and commits and its review tasks; the board view never loads these.
   orca.panels.handle('board.item', async (input) => {
@@ -1154,10 +1164,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       ))
     await checkoutWait.settle(folder, fullItems)
     const waiting = new Set(await checkoutWait.keys(folder))
+    // An inbox card that waits for the picker is retryPicks' to start, also once its dependencies are Done: a launch
+    // that failed after the picker's assign is tried again (and told about) there, once.
+    const picking = new Set(await pickWait.keys(folder))
     for (const seen of [...fullItems.values()]) {
       const retry = waiting.has(seen.key)
       // A person's start already queued on the card decides; this pass leaves the card to it.
-      if ((!retry && (!readyToStart(seen) || readyTried.has(seen.key))) || cards.busy(seen.key, 'start')) continue
+      if ((!retry && (!readyToStart(seen) || readyTried.has(seen.key) || picking.has(seen.key))) || cards.busy(seen.key, 'start')) continue
       try {
         // A check that fails lets the start run once: its refusal, if any, says what is wrong.
         const waits =
