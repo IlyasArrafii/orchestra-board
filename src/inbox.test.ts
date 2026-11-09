@@ -39,6 +39,7 @@ test('the guide names the inbox folder and is rewritten only when it changes', a
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-inbox-'))
   try {
     assert.match(guideText(dir, { ...jevTeam, template: null }), new RegExp(join(dir, INBOX_DIR).replace(/\\/g, '\\\\')))
+    assert.match(guideText(dir, { ...jevTeam, template: null }), /Name files by their path from the repository root, such as src\/worker\.ts, never by the absolute path of a checkout/)
     await ensureGuide(dir, jevTeam)
     assert.ok(existsSync(join(dir, INBOX_DIR)))
     assert.equal(readFileSync(join(dir, GUIDE_FILE), 'utf8'), guideText(dir, { ...jevTeam, template: null }))

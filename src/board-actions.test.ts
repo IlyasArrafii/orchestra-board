@@ -1,21 +1,24 @@
 // Card actions end to end on the mock host: two at once on one card, and a start repeated after it was cut off.
 // board.ps1 runs for real against a stand-in `orca` that shows no tasks, as the board does right after a start,
 // before it sees the new Orca task. The worker's own orca calls go to an in-memory Orca (setOrcaRunner).
+import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
-import { readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow } from './task-actions'
+import { tasksOfSpec } from './start-guard'
+import { readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type WorktreeRow } from './task-actions'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
 const HEAD = '# Bagas\nYou build.\n\n---\n\n'
 
 /**
  * `calls`: every command (`orchestration worker-start`, ...) as it arrives. `holds`: a command waits for its
- * promise before it answers, so a test can act while a start is inside it.
+ * promise before it answers, so a test can act while a start is inside it. `worktrees`: Orca's worktrees, the
+ * team's checkout first.
  */
-type FakeOrca = { tasks: OrcaTaskRow[]; starts: string[][]; cutOff: boolean; calls: string[]; holds: Partial<Record<string, Promise<void>>> }
+type FakeOrca = { tasks: OrcaTaskRow[]; starts: string[][]; cutOff: boolean; calls: string[]; holds: Partial<Record<string, Promise<void>>>; worktrees: WorktreeRow[] }
 
 /** The board's Run and terminal, and worker-start making a task from the spec file (then failing when cut off). */
 function fakeOrca(fake: FakeOrca): OrcaRunner {
@@ -28,6 +31,12 @@ function fakeOrca(fake: FakeOrca): OrcaRunner {
     if (command === 'orchestration run-list') return { runs: [{ id: 'run_board', coordinator_handle: 'term_board' }] }
     if (command === 'orchestration task-list') return { tasks: fake.tasks.map((task) => ({ ...task })) }
     if (command === 'orchestration check') return { messages: [] }
+    if (command === 'worktree list') return { worktrees: fake.worktrees.map((row) => ({ ...row })) }
+    if (command === 'worktree create') {
+      const branch = args[args.indexOf('--branch') + 1]
+      fake.worktrees.push({ id: `repo1::${branch}`, repoId: 'repo1', path: `${fake.worktrees[0]?.path}-${branch.replace(/\//g, '-')}`, branch: `refs/heads/${branch}` })
+      return { worktree: {} }
+    }
     if (command === 'orchestration worker-start') {
       // Long enough for a second request to arrive while this one runs.
       await new Promise((resolve) => setTimeout(resolve, 300))
@@ -52,7 +61,13 @@ type BoardOptions = {
   tasks?: OrcaTaskRow[]
   /** More agents next to Bagas. */
   agents?: Array<{ id: string; name: string; role: string; agent: string; active: boolean }>
+  /** The repository is a git checkout on main, with one commit. */
+  git?: boolean
+  /** Files written in that checkout after its commit, before the worker starts: uncommitted work. */
+  uncommitted?: Record<string, string>
 }
+
+const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { stdio: 'pipe' })
 
 function boardHost(dir: string, options: BoardOptions = {}) {
   return mockHost({
@@ -76,11 +91,34 @@ async function withBoard(
   const dir = join(repo, '.orca-team')
   const bin = mkdtempSync(join(tmpdir(), 'orchestra-bin-'))
   const savedPath = process.env.PATH
-  // The stand-in fails while bin/fail.flag exists, as Orca's CLI does when it errors for a moment.
+  // The stand-in fails while bin/fail.flag exists, as Orca's CLI does when it errors for a moment. With
+  // bin/runs.json and bin/tasks.json (boardSees) it answers run-list and task-list from them.
   if (process.platform === 'win32') {
-    writeFileSync(join(bin, 'orca.cmd'), `@echo off\r\nif exist "%~dp0fail.flag" exit /b 1\r\necho ${NO_RUNS}\r\n`)
+    const lines = [
+      '@echo off',
+      'if exist "%~dp0fail.flag" exit /b 1',
+      'if "%2"=="run-list" if exist "%~dp0runs.json" goto runs',
+      'if "%2"=="task-list" if exist "%~dp0tasks.json" goto tasks',
+      `echo ${NO_RUNS}`,
+      'exit /b 0',
+      ':runs',
+      'type "%~dp0runs.json"',
+      'exit /b 0',
+      ':tasks',
+      'type "%~dp0tasks.json"',
+      'exit /b 0'
+    ]
+    writeFileSync(join(bin, 'orca.cmd'), `${lines.join('\r\n')}\r\n`)
   } else {
-    writeFileSync(join(bin, 'orca'), `#!/bin/sh\n[ -f "$(dirname "$0")/fail.flag" ] && exit 1\necho '${NO_RUNS}'\n`)
+    const lines = [
+      '#!/bin/sh',
+      'd="$(dirname "$0")"',
+      '[ -f "$d/fail.flag" ] && exit 1',
+      '[ "$2" = run-list ] && [ -f "$d/runs.json" ] && exec cat "$d/runs.json"',
+      '[ "$2" = task-list ] && [ -f "$d/tasks.json" ] && exec cat "$d/tasks.json"',
+      `echo '${NO_RUNS}'`
+    ]
+    writeFileSync(join(bin, 'orca'), `${lines.join('\n')}\n`)
     chmodSync(join(bin, 'orca'), 0o755)
   }
   process.env.PATH = `${bin}${delimiter}${savedPath ?? ''}`
@@ -108,7 +146,18 @@ async function withBoard(
       utimesSync(join(dir, 'inbox', name), old, old)
     }
   }
-  const fake: FakeOrca = { tasks: [...(options.tasks ?? [])], starts: [], cutOff: false, calls: [], holds: { ...options.holds } }
+  if (options.git) {
+    git(repo, 'init', '-q', '-b', 'main')
+    writeFileSync(join(repo, 'README.md'), '# Repo\n')
+    git(repo, 'add', 'README.md')
+    git(repo, 'commit', '-q', '-m', 'first')
+  }
+  for (const [path, text] of Object.entries(options.uncommitted ?? {})) {
+    mkdirSync(dirname(join(repo, path)), { recursive: true })
+    writeFileSync(join(repo, path), text)
+  }
+  const home: WorktreeRow = { id: `repo1::${repo}`, repoId: 'repo1', path: repo, branch: 'refs/heads/main' }
+  const fake: FakeOrca = { tasks: [...(options.tasks ?? [])], starts: [], cutOff: false, calls: [], holds: { ...options.holds }, worktrees: [home] }
   setOrcaRunner(fakeOrca(fake))
   const worker = await mountWorker(workerModule, { host: boardHost(dir, options) })
   try {
@@ -154,6 +203,12 @@ async function waitFor<T>(read: () => T | undefined, ms = 45_000): Promise<T> {
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
   throw new Error('Timed out waiting for the worker')
+}
+
+/** board.ps1 sees these tasks on the board's Run from its next refresh on (through the stand-in orca in `bin`). */
+function boardSees(bin: string, tasks: OrcaTaskRow[]): void {
+  writeFileSync(join(bin, 'runs.json'), JSON.stringify({ ok: true, result: { runs: [{ id: 'run_board', objective: 'Orchestra Board' }] } }))
+  writeFileSync(join(bin, 'tasks.json'), JSON.stringify({ ok: true, result: { tasks: tasks.map((task) => ({ run_id: 'run_board', ...task })) } }))
 }
 
 const notices = (worker: { posts: readonly { event: string; payload?: unknown }[] }) =>
@@ -414,3 +469,104 @@ test('a board that cannot be read during the import leaves the next card needing
     { board: { picker: 'lead', lead: 'bagas' }, inbox: TWO_INBOX_TASKS, holds: { 'orchestration worker-start': hold.promise } }
   )
 })
+
+test('a start in a new branch is refused while the checkout has uncommitted work; once it is committed, the worktree is made and the spec keeps the worker in it', () =>
+  withBoard(
+    { 'bagas-ship-it.md': `${HEAD}# Task: Ship it\n\n**Priority:** P1\n\nShip it.\n` },
+    async ({ dir, fake, worker }) => {
+      const repo = dirname(dir)
+      const spec = join(dir, 'tasks', 'bagas-ship-it.md')
+      mkdirSync(join(repo, 'src'))
+      writeFileSync(join(repo, 'src', 'timing.ts'), 'export {}\n')
+      writeFileSync(join(repo, 'README.md'), '# Repo 0.5.0\n')
+      const move = { key: 'spec:bagas-ship-it', to: 'In Progress' as const }
+      await assert.rejects(() => worker.request('task.move', move), (error: unknown) => {
+        const { message } = error as Error
+        assert.match(message, /uncommitted changes in 2 files \(README\.md, src\/timing\.ts\)/)
+        assert.match(message, /Commit them, or run the task in the current checkout \(Settings → Board → Where tasks run, or a \*\*Branch:\*\* current line in the spec\), then start it again\.$/)
+        return true
+      })
+      assert.ok(!fake.calls.includes('worktree create'), 'no worktree or branch')
+      assert.equal(fake.worktrees.length, 1)
+      assert.equal(fake.starts.length, 0)
+      assert.ok(!/\*\*(Branch|Worktree):\*\*/.test(readFileSync(spec, 'utf8')), 'the spec is as it was')
+
+      git(repo, 'add', '.')
+      git(repo, 'commit', '-q', '-m', 'the 0.5.0 work')
+      await worker.request('task.move', move)
+      assert.equal(fake.calls.filter((call) => call === 'worktree create').length, 1)
+      const start = fake.starts[0]
+      assert.equal(start[start.indexOf('--worktree') + 1], 'branch:orchestra/bagas-ship-it')
+      assert.ok(
+        fake.tasks[0].spec?.includes(`**Priority:** P1\n**Branch:** orchestra/bagas-ship-it\n**Worktree:** work only in the current folder, this task's worktree. Do not edit the team's checkout (${repo}).\n`),
+        fake.tasks[0].spec ?? ''
+      )
+    },
+    { board: { branch: 'new' }, git: true }
+  ))
+
+test('a rework leaves the spec above its review as Orca copied it, so the card keeps both rounds', () => {
+  // A spec as a first start in its own worktree left it before the Worktree line existed: a Branch line only.
+  const started = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
+  return withBoard(
+    { 'bagas-ship-it.md': started },
+    async ({ dir, bin, fake, worker }) => {
+      const round1: OrcaTaskRow = { id: 'task_1', spec: started, status: 'completed', task_title: 'Ship it', created_at: '2026-11-09 08:00:00' }
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await worker.request('board.load', { force: true })
+      const before = fake.calls.length
+      const reply = (await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'In Progress', note: 'Fix it.' })) as { message: string }
+      assert.match(reply.message, /^Bagas is reworking it with your note \(Orca task task_2\)/)
+      const text = readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8')
+      assert.equal(text.slice(0, text.indexOf('\n\n## Review')), started.trimEnd(), 'the text above ## Review is as it was')
+      const start = fake.starts[0]
+      assert.equal(start[start.indexOf('--worktree') + 1], 'branch:orchestra/bagas-ship-it')
+      assert.ok(!fake.calls.slice(before).includes('worktree list'), 'a rework neither makes a worktree nor reads the branches')
+      assert.deepEqual(
+        tasksOfSpec(fake.tasks, text).map((task) => task.id),
+        ['task_1', 'task_2']
+      )
+    },
+    { board: { branch: 'new' } }
+  )
+})
+
+test('an inbox card refused for uncommitted work is reported as not started, and starts by itself once the checkout is clean', () =>
+  withBoard(
+    {},
+    async ({ dir, fake, worker }) => {
+      const repo = dirname(dir)
+      const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
+      assert.match(
+        notice,
+        /^New tasks from inbox\/\. Not started: "Write docs" \(The team's checkout \(.+\) has uncommitted changes in 1 file \(src\/timing\.ts\), .+, then start it again\)\. Once that is done, the board starts it by itself\.$/
+      )
+      assert.equal(fake.starts.length, 0)
+      assert.ok(!fake.calls.includes('worktree create'))
+      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-write-docs.md'])
+
+      // A refresh while the work is still uncommitted starts nothing and says nothing more.
+      await worker.request('board.load', { force: true })
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      assert.equal(fake.starts.length, 0)
+      assert.equal(notices(worker).filter((message) => message.includes('Not started')).length, 1)
+
+      git(repo, 'add', '.')
+      git(repo, 'commit', '-q', '-m', 'the timing work')
+      await worker.request('board.load', { force: true })
+      assert.equal(
+        await waitFor(() => notices(worker).find((message) => message.startsWith("The team's checkout is ready."))),
+        `The team's checkout is ready. Started "Write docs" by Bagas.`
+      )
+      assert.equal(fake.starts.length, 1)
+      const start = fake.starts[0]
+      assert.equal(start[start.indexOf('--worktree') + 1], 'branch:orchestra/bagas-write-docs')
+    },
+    {
+      board: { picker: 'lead', lead: 'bagas', branch: 'new' },
+      git: true,
+      uncommitted: { 'src/timing.ts': 'export {}\n' },
+      inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n\nDocs.\n' }
+    }
+  ))

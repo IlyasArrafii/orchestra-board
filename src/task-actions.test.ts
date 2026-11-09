@@ -1,9 +1,37 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { TeamConfig } from './protocol'
-import { appendReview, assignSpec, briefTemplate, createReviewSpec, createSpec, launchFlags, orcaCandidates, readBoardHome, readRuns, readSpecBranch, recordRun, setPriority, setSpecBranch, splitSpec, taskBranchName, workerStartArgs, worktreePlan, worktreeSelector } from './task-actions'
+import {
+  appendReview,
+  assignSpec,
+  briefTemplate,
+  createReviewSpec,
+  createSpec,
+  createTaskWorktree,
+  launchFlags,
+  orcaCandidates,
+  porcelainPaths,
+  readBoardHome,
+  readRuns,
+  readSpecBranch,
+  recordRun,
+  refuseUncommitted,
+  removeSpecLine,
+  setOrcaRunner,
+  setPriority,
+  setSpecBranch,
+  setSpecLine,
+  splitSpec,
+  taskBranchName,
+  uncommittedFiles,
+  workerStartArgs,
+  worktreeLine,
+  worktreePlan,
+  worktreeSelector
+} from './task-actions'
 
 const config: TeamConfig = {
   version: 1,
@@ -200,3 +228,109 @@ test("a task's own worktree is a child of the team's checkout, made from the bra
   assert.deepEqual(worktreePlan(rows, 'C:/repo', 'bagas-old'), { branch: 'orchestra/bagas-old', args: null }, 'an existing worktree of the branch is reused')
   assert.throws(() => worktreePlan(rows, 'C:/elsewhere', 'x'), /No Orca worktree holds/)
 })
+
+test('the Worktree line sits under the Branch line, is written once, keeps a $ in the path, and can be removed', () =>
+  withFolder(async (dir) => {
+    const { key } = await createSpec(dir, config, { title: 'Ship', priority: 'P2', agentId: 'bagas', brief: '## Goal\nGo' })
+    await setSpecBranch(dir, key, 'orchestra/bagas-ship')
+    await setSpecLine(dir, key, 'Worktree', worktreeLine('C:\\repo$1'))
+    await setSpecLine(dir, key, 'Worktree', worktreeLine('C:\\repo$1'))
+    const text = readFileSync(join(dir, 'tasks', 'bagas-ship.md'), 'utf8')
+    assert.ok(
+      text.includes("**Priority:** P2\n**Branch:** orchestra/bagas-ship\n**Worktree:** work only in the current folder, this task's worktree. Do not edit the team's checkout (C:\\repo$1).\n\n## Goal"),
+      text
+    )
+    await removeSpecLine(dir, key, 'Worktree')
+    assert.ok(readFileSync(join(dir, 'tasks', 'bagas-ship.md'), 'utf8').includes('**Branch:** orchestra/bagas-ship\n\n## Goal'))
+    await removeSpecLine(dir, key, 'Worktree')
+  }))
+
+const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'pipe' })
+
+/** A git repository with one commit, holding `.orca-team` (the board's, in the team's .gitignore or not). */
+async function withRepo(run: (repo: string, team: string) => Promise<void>): Promise<void> {
+  const repo = mkdtempSync(join(tmpdir(), 'orchestra-git-'))
+  try {
+    git(repo, 'init', '-q')
+    writeFileSync(join(repo, 'README.md'), '# Repo\n')
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'first')
+    const team = join(repo, '.orca-team')
+    mkdirSync(join(team, 'tasks'), { recursive: true })
+    writeFileSync(join(team, 'tasks', 'bagas-ship.md'), '---\n\n# Task: Ship\n')
+    mkdirSync(join(repo, '.claude', 'skills', 'orchestra-board'), { recursive: true })
+    writeFileSync(join(repo, '.claude', 'skills', 'orchestra-board', 'SKILL.md'), 'skill\n')
+    await run(repo, team)
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+}
+
+test("uncommitted work counts file by file, apart from the board's own files", () =>
+  withRepo(async (repo, team) => {
+    assert.deepEqual(await uncommittedFiles(repo, team), [], 'the team folder and the board skill are the board files, not work')
+    await refuseUncommitted(repo, team)
+    writeFileSync(join(repo, 'README.md'), '# Repo, changed\n')
+    mkdirSync(join(repo, 'src'))
+    writeFileSync(join(repo, 'src', 'timing.ts'), 'export {}\n')
+    writeFileSync(join(repo, 'src', 'worker.ts'), 'export {}\n')
+    assert.deepEqual(await uncommittedFiles(repo, team), ['README.md', 'src/timing.ts', 'src/worker.ts'], 'a new folder counts each file in it')
+    await assert.rejects(() => refuseUncommitted(repo, team), (error: unknown) => {
+      const { message } = error as Error
+      assert.ok((error as { uncommitted?: boolean }).uncommitted, 'marked, so an automatic start tries again')
+      assert.match(message, /uncommitted changes in 3 files \(README\.md, src\/timing\.ts, src\/worker\.ts\),/)
+      assert.match(message, /Commit them, or run the task in the current checkout \(Settings → Board → Where tasks run, or a \*\*Branch:\*\* current line in the spec\), then start it again\.$/)
+      return true
+    })
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'second')
+    writeFileSync(join(repo, 'README.md'), '# Repo, changed again\n')
+    await assert.rejects(() => refuseUncommitted(repo, team), /uncommitted changes in 1 file \(README\.md\),/)
+    for (const name of ['a', 'b', 'c', 'd', 'e', 'f', 'g']) writeFileSync(join(repo, `${name}.txt`), name)
+    await assert.rejects(() => refuseUncommitted(repo, team), /uncommitted changes in 8 files \(README\.md, a\.txt, b\.txt, c\.txt, d\.txt and 3 more\),/)
+  }))
+
+test('git status paths: a rename names its new path, and a path with spaces is kept whole', () => {
+  assert.deepEqual(porcelainPaths(''), [])
+  assert.deepEqual(porcelainPaths(' M README.md\0R  src/new name.ts\0src/old.ts\0?? notes.txt\0'), ['README.md', 'src/new name.ts', 'notes.txt'])
+  assert.deepEqual(porcelainPaths('C  copy.ts\0from.ts\0 D gone.ts\0'), ['copy.ts', 'gone.ts'])
+})
+
+test('the check takes no lock in the checkout: it never rewrites the index while the person may be committing', () =>
+  withRepo(async (repo, team) => {
+    // README.md's times no longer match the index, so a plain `git status` would refresh the index (under index.lock).
+    const index = join(repo, '.git', 'index')
+    const hourAgo = new Date(Date.now() - 3_600_000)
+    utimesSync(index, hourAgo, hourAgo)
+    utimesSync(join(repo, 'README.md'), new Date(Date.now() - 60_000), new Date(Date.now() - 60_000))
+    const before = statSync(index).mtimeMs
+    assert.deepEqual(await uncommittedFiles(repo, team), [])
+    assert.equal(statSync(index).mtimeMs, before)
+  }))
+
+test('a folder that is not a git checkout refuses the start and says why', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-nogit-'))
+  return assert
+    .rejects(() => uncommittedFiles(dir, join(dir, '.orca-team')), /could not check the team's checkout .* with git/)
+    .finally(() => rmSync(dir, { recursive: true, force: true }))
+})
+
+test('a new task worktree is made only from a clean checkout; with uncommitted work nothing is created', () =>
+  withRepo(async (repo, team) => {
+    const calls: string[][] = []
+    setOrcaRunner(async (args) => {
+      calls.push(args)
+      if (args[1] === 'list') return { worktrees: [{ id: `repo1::${repo}`, repoId: 'repo1', path: repo, branch: 'refs/heads/main' }] }
+      return { worktree: {} }
+    })
+    try {
+      writeFileSync(join(repo, 'plugin.json'), '{"version":"0.5.0"}\n')
+      await assert.rejects(() => createTaskWorktree({}, { repoRoot: repo, teamFolder: team, specName: 'bagas-ship' }), /uncommitted changes in 1 file \(plugin\.json\).*so nothing was created/)
+      assert.deepEqual(calls.map((args) => args.slice(0, 2).join(' ')), ['worktree list'], 'no worktree create')
+      rmSync(join(repo, 'plugin.json'))
+      assert.equal(await createTaskWorktree({}, { repoRoot: repo, teamFolder: team, specName: 'bagas-ship' }), 'orchestra/bagas-ship')
+      assert.deepEqual(calls.map((args) => args.slice(0, 2).join(' ')), ['worktree list', 'worktree list', 'worktree create'])
+    } finally {
+      setOrcaRunner(null)
+    }
+  }))

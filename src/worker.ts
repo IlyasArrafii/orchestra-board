@@ -33,11 +33,14 @@ import {
   readSpecBranch,
   repoBranches,
   recordRun,
+  removeSpecLine,
   setPriority,
   setSpecBranch,
   setSpecLine,
   specPathOf,
   startWorker,
+  uncommittedFiles,
+  worktreeLine,
   worktreeSelector,
   type BoardHome,
   type OrcaTaskRow
@@ -62,6 +65,8 @@ const JEV_ASSIGN_PROBABILITY = 0.6
 const JEV_ASSIGN_CONFIDENCE = 0.5
 /** How long the picker waits for Jev: a person's Start may be queued behind the pick. */
 const JEV_PICK_TIMEOUT_MS = 30_000
+/** After automatic starts refused for uncommitted work in the team's checkout (see startReady). */
+const startsOnceClean = (count: number) => `Once that is done, the board starts ${count === 1 ? 'it' : 'them'} by itself.`
 
 const disposers: Array<() => void> = []
 
@@ -650,7 +655,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     await refuseIfStarted(folder, lock, item, kind, tasks)
     await prepare()
-    return launch(folder, agentId, lock.key, 'work', item.title, { home })
+    return launch(folder, agentId, lock.key, 'work', item.title, { home, start: kind })
   }
 
   /**
@@ -663,16 +668,24 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /**
    * Starts an agent on a spec, on the board's Run, in the task's worktree (`worktree`, or what taskWorktree
-   * decides), and records it in state/orchestra-runs.json. Card starts come through startCard.
+   * decides), and records it in state/orchestra-runs.json. Card starts come through startCard; `start` says whether
+   * the card starts for the first time or again after a review (the default is a first start).
    */
-  async function launch(folder: string, agentId: string, key: string, kind: 'work' | 'review', title: string, options: { worktree?: string; home?: BoardHome } = {}): Promise<{ name: string; taskId: string }> {
+  async function launch(
+    folder: string,
+    agentId: string,
+    key: string,
+    kind: 'work' | 'review',
+    title: string,
+    options: { worktree?: string; home?: BoardHome; start?: 'start' | 'rework' } = {}
+  ): Promise<{ name: string; taskId: string }> {
     refuseIfStopped(title)
     const config = await readConfig(folder)
     const agent = config.agents.find((entry) => entry.id === agentId)
     if (!agent) throw codedError('invalid_params', `There is no agent "${agentId}".`)
     if (!agent.active) throw codedError('invalid_params', `${agent.name} is inactive. Activate the agent in Settings first.`)
     const home = options.home ?? (await boardHome(folder))
-    const where = options.worktree ?? (await taskWorktree(folder, key, config))
+    const where = options.worktree ?? (await taskWorktree(folder, key, config, options.start ?? 'start'))
     refuseIfStopped(title)
     const started = await startWorker(childEnv(process.env), { agent, specPath: specPathOf(folder, key).file, title, worktree: where, home })
     await recordRun(folder, { ...started, key, agent: agent.id, kind, worktree: where })
@@ -682,13 +695,28 @@ export default function activate(orca: OrcaWorkerApi): void {
   /**
    * Where a task runs: its `**Branch:**` line, else the team's rule (Settings → Board). `new` makes the task's own
    * worktree and branch (orchestra/<spec>) and writes it back as the Branch line, so rework and review find it.
+   * A task in a worktree of its own gets the Worktree line under it (and a task in the checkout loses it), before
+   * the first start, since Orca keeps the spec as it is then. A rework changes nothing above the review: the board
+   * links each round to the card by Orca's copy being the start of the file.
    */
-  async function taskWorktree(folder: string, key: string, config: TeamConfig): Promise<string> {
+  async function taskWorktree(folder: string, key: string, config: TeamConfig, start: 'start' | 'rework'): Promise<string> {
     const repoRoot = dirname(folder)
     const mode = (await readSpecBranch(folder, key)) ?? config.board.branch
-    if (mode !== 'new') return worktreeSelector(mode, repoRoot)
-    const branch = await createTaskWorktree(childEnv(process.env), { repoRoot, specName: specPathOf(folder, key).name })
-    await setSpecBranch(folder, key, branch)
+    if (start === 'rework') return worktreeSelector(mode, repoRoot)
+    if (mode === 'current') {
+      await removeSpecLine(folder, key, 'Worktree')
+      return worktreeSelector(mode, repoRoot)
+    }
+    const env = childEnv(process.env)
+    let branch = mode
+    if (mode === 'new') {
+      branch = await createTaskWorktree(env, { repoRoot, teamFolder: folder, specName: specPathOf(folder, key).name })
+      await setSpecBranch(folder, key, branch)
+    }
+    // A named branch may be the one the team's checkout is on, and then the task runs in the checkout.
+    const own = mode === 'new' || (await repoBranches(env, repoRoot)).current !== branch
+    if (own) await setSpecLine(folder, key, 'Worktree', worktreeLine(repoRoot))
+    else await removeSpecLine(folder, key, 'Worktree')
     return worktreeSelector(branch, repoRoot)
   }
 
@@ -759,6 +787,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const parked: string[] = []
       const already: string[] = []
       const changed: string[] = []
+      const notStarted: string[] = []
       if (created.length) {
         // The picker reads the new cards from the board (Jev's request, the lead's **Assignee:** line, what each waits for).
         if (inflight) await inflight.catch(() => undefined)
@@ -778,20 +807,23 @@ export default function activate(orca: OrcaWorkerApi): void {
                 await assignCard(folder, config, lock, item, agentId)
                 return { list: queued, line: `"${task.title}" for ${name}, after ${item.waitingFor.join('; ')}` }
               }
-              const run = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId))
+              const run = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId)).catch((error: unknown) => {
+                throw waitForCheckout(error, lock.key)
+              })
               return { list: started, line: `"${task.title}" by ${run.name}` }
             })
             outcome.list.push(outcome.line)
           } catch (error) {
             // A person got to the card first: it is theirs now, not one that needs an assignee.
-            const flags = error as { started?: boolean; changed?: boolean }
+            const flags = error as { started?: boolean; changed?: boolean; uncommitted?: boolean }
             if (flags.changed) {
               orca.log(errorMessage(error))
               changed.push(`"${task.title}"`)
             } else if (flags.started) {
               orca.log(errorMessage(error))
               already.push(`"${task.title}"`)
-            } else parked.push(`"${task.title}" (${errorMessage(error)})`)
+            } else if (flags.uncommitted) notStarted.push(`"${task.title}" (${errorMessage(error).replace(/\.$/, '')})`)
+            else parked.push(`"${task.title}" (${errorMessage(error)})`)
           }
         }
         await load(true)
@@ -801,10 +833,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         queued.length ? `Assigned and waiting: ${queued.join(', ')}.` : '',
         already.length ? `Already started: ${already.join(', ')}.` : '',
         changed.length ? `Changed on the board meanwhile: ${changed.join(', ')}.` : '',
+        notStarted.length ? `Not started: ${notStarted.join(', ')}. ${startsOnceClean(notStarted.length)}` : '',
         parked.length ? `Need an assignee: ${parked.join(', ')}.` : '',
         refused.length ? `Not imported: ${refused.join(', ')}; see inbox/rejected.` : ''
       ].filter(Boolean)
-      notice(`New tasks from inbox/. ${parts.join(' ')}`, parked.length || refused.length ? 'warning' : 'success')
+      notice(`New tasks from inbox/. ${parts.join(' ')}`, parked.length || refused.length || notStarted.length ? 'warning' : 'success')
     } catch (error) {
       orca.log(`Inbox import failed: ${errorMessage(error)}`)
     }
@@ -870,37 +903,81 @@ export default function activate(orca: OrcaWorkerApi): void {
    * After each refresh: a card whose dependencies are all Done (board.ps1 no longer marks it waiting) starts by
    * itself. Its assignee does it; without one the team's picker decides, and when it cannot, a person picks.
    * Reviews never start by themselves: the board asks you who reviews (the editor's review prompt).
+   * An automatic start refused for uncommitted work in the team's checkout (an inbox card's or a ready card's) is
+   * tried again after each refresh, once the checkout is clean or the card runs in the current checkout.
    */
   const readyTried = new Set<string>()
-  const readyToStart = (item: BoardItem) => item.state === 'not-started' && Boolean(item.specFile) && !item.taskId && item.dependsOn.length > 0
+  /** Cards whose automatic start waits for the team's checkout, by key (as the assign before the start named it). */
+  const checkoutWait = new Set<string>()
+  const unstarted = (item: BoardItem) => item.state === 'not-started' && Boolean(item.specFile) && !item.taskId
+  const readyToStart = (item: BoardItem) => unstarted(item) && item.dependsOn.length > 0
+
+  /** Notes an automatic start refused for the checkout's uncommitted work, so startReady tries it again. */
+  function waitForCheckout(error: unknown, key: string): unknown {
+    if ((error as { uncommitted?: boolean }).uncommitted) checkoutWait.add(key)
+    return error
+  }
+
+  /** Whether a card that waits for the checkout would be refused again: it starts in a new worktree and the checkout is not clean. */
+  async function stillWaits(folder: string, key: string, config: TeamConfig, dirty: () => Promise<boolean>): Promise<boolean> {
+    return ((await readSpecBranch(folder, key)) ?? config.board.branch) === 'new' && (await dirty())
+  }
+
   async function startReady(folder: string): Promise<void> {
     const started: string[] = []
+    const restarted: string[] = []
     const config = await readConfig(folder)
+    let checked: Promise<boolean> | null = null
+    // Git runs once a pass, and only for a card that waits; a check that fails counts as not clean.
+    const dirty = () =>
+      (checked ??= uncommittedFiles(dirname(folder), folder).then(
+        (files) => files.length > 0,
+        (error: unknown) => {
+          orca.log(errorMessage(error))
+          return true
+        }
+      ))
+    for (const key of checkoutWait) if (!fullItems.get(key) || !unstarted(fullItems.get(key) as BoardItem)) checkoutWait.delete(key)
     for (const seen of [...fullItems.values()]) {
+      const retry = checkoutWait.has(seen.key)
       // A person's start already queued on the card decides; this pass leaves the card to it.
-      if (!readyToStart(seen) || readyTried.has(seen.key) || cards.busy(seen.key, 'start')) continue
-      readyTried.add(seen.key)
+      if ((!retry && (!readyToStart(seen) || readyTried.has(seen.key))) || cards.busy(seen.key, 'start')) continue
       try {
+        // A check that fails lets the start run once: its refusal, if any, says what is wrong.
+        const waits =
+          retry &&
+          (await stillWaits(folder, seen.key, config, dirty).catch((error: unknown) => {
+            orca.log(errorMessage(error))
+            return false
+          }))
+        if (waits) continue
+        readyTried.add(seen.key)
+        checkoutWait.delete(seen.key)
         const name = await onCard(seen.key, AUTOMATIC, seen, async (item, lock) => {
-          if (!readyToStart(item)) return null
+          if (!(retry ? unstarted(item) : readyToStart(item))) return null
           const choice = item.persona !== '-' ? { agent: item.persona, why: '' } : await chooseWorker(item, config)
           const agentId = choice.agent
           if (!agentId) {
             notice(`"${item.title}" is ready (its dependencies are Done) but has no assignee: ${choice.why}.`, 'warning')
             return null
           }
-          return (await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId))).name
+          const run = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId)).catch((error: unknown) => {
+            throw waitForCheckout(error, lock.key)
+          })
+          return run.name
         })
-        if (name) started.push(`"${seen.title}" by ${name}`)
+        if (name) (retry ? restarted : started).push(`"${seen.title}" by ${name}`)
       } catch (error) {
-        if ((error as { started?: boolean }).started) orca.log(errorMessage(error))
+        const flags = error as { started?: boolean; uncommitted?: boolean }
+        // A card already refused was told about once; trying it again in a race with a new change only logs.
+        if (flags.started || (flags.uncommitted && retry)) orca.log(errorMessage(error))
+        else if (flags.uncommitted) notice(`Not started: "${seen.title}" (${errorMessage(error).replace(/\.$/, '')}). ${startsOnceClean(1)}`, 'warning')
         else notice(`"${seen.title}" is ready but did not start: ${errorMessage(error)}`, 'warning')
       }
     }
-    if (started.length) {
-      notice(`Dependencies done. Started ${started.join(', ')}.`, 'success')
-      void load(true)
-    }
+    if (started.length) notice(`Dependencies done. Started ${started.join(', ')}.`, 'success')
+    if (restarted.length) notice(`The team's checkout is ready. Started ${restarted.join(', ')}.`, 'success')
+    if (started.length || restarted.length) void load(true)
   }
 
   /** A line for the board's toast and the plugin log. */

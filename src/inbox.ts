@@ -129,6 +129,7 @@ ${roster}
 - One task per file, with any name that ends in .md, for example add-login-endpoint.md.
 - Write the whole file at once. The board reads a file about two seconds after it last changed, then moves it to processed/ (or to rejected/ when it has no "# Task:" title).
 - Write each brief so one worker can finish it alone: workers do not see your conversation.
+- Name files by their path from the repository root, such as src/worker.ts, never by the absolute path of a checkout. A worker may run in a worktree of its own, and an absolute path sends it to edit another checkout.
 - Do not write to tasks/ yourself, and do not put a line that is only --- in a brief.
 `
 }

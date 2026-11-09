@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import type { Agent, Priority, TeamConfig } from './protocol'
 import { slugify, specOwner } from './shared/model'
 
@@ -268,18 +268,42 @@ export async function readSpecBranch(teamFolder: string, key: string): Promise<s
   return /^\*\*Branch:\*\*\s*(.+?)\s*$/im.exec(body)?.[1] ?? null
 }
 
-/** Writes a `**Name:** value` line in a spec's brief (replacing one), under the Priority line. */
-export async function setSpecLine(teamFolder: string, key: string, name: 'Branch' | 'Depends on', value: string): Promise<void> {
+type SpecLineName = 'Branch' | 'Depends on' | 'Worktree'
+const BRANCH_LINE = /^\*\*Branch:\*\*.*$/im
+const PRIORITY_LINE = /^\*\*Priority:\*\*.*$/m
+
+/**
+ * Writes a `**Name:** value` line in a spec's brief (replacing one), under the Priority line; the Worktree line goes
+ * under the Branch line. The replacements are functions, so a `$` in a title or a path is written as it is.
+ */
+export async function setSpecLine(teamFolder: string, key: string, name: SpecLineName, value: string): Promise<void> {
   const { file } = specPathOf(teamFolder, key)
   const { head, body } = splitSpec(await readFile(file, 'utf8'))
   const line = `**${name}:** ${value}`
   const existing = new RegExp(`^\\*\\*${name}:\\*\\*.*$`, 'im')
+  const anchor = name === 'Worktree' && BRANCH_LINE.test(body) ? BRANCH_LINE : PRIORITY_LINE.test(body) ? PRIORITY_LINE : null
   const next = existing.test(body)
-    ? body.replace(existing, line)
-    : /^\*\*Priority:\*\*.*$/m.test(body)
-      ? body.replace(/^(\*\*Priority:\*\*.*)$/m, `$1\n${line}`)
-      : body.replace(/^(# Task:.*)$/m, `$1\n\n${line}`)
+    ? body.replace(existing, () => line)
+    : anchor
+      ? body.replace(anchor, (found) => `${found}\n${line}`)
+      : body.replace(/^(# Task:.*)$/m, (found) => `${found}\n\n${line}`)
   await writeFile(file, joinSpec(head, next), 'utf8')
+}
+
+/** Removes a `**Name:**` line from a spec's brief, when it has one. */
+export async function removeSpecLine(teamFolder: string, key: string, name: SpecLineName): Promise<void> {
+  const { file } = specPathOf(teamFolder, key)
+  const { head, body } = splitSpec(await readFile(file, 'utf8'))
+  const existing = new RegExp(`^\\*\\*${name}:\\*\\*.*\\n?`, 'im')
+  if (existing.test(body)) await writeFile(file, joinSpec(head, body.replace(existing, '')), 'utf8')
+}
+
+/**
+ * The `**Worktree:**` line of a task that runs in its own worktree. Briefs that named the team's checkout by its
+ * path once led a worker to edit files there as well as in its worktree.
+ */
+export function worktreeLine(repoRoot: string): string {
+  return `work only in the current folder, this task's worktree. Do not edit the team's checkout (${repoRoot}).`
 }
 
 /** Writes the `**Branch:**` line. Done before a start, so Orca's copy of the spec has it. */
@@ -307,13 +331,78 @@ const samePath = (a: string, b: string) => {
 /**
  * Makes a task's own worktree with `orca worktree create`: branch orchestra/<spec name>, made from the branch the
  * team's checkout is on and filed as its child in Orca. Returns the branch. An existing worktree of that branch
- * (a start that failed after creating it) is used as it is.
+ * (a start that failed after creating it) is used as it is. Git starts the new branch at that branch's last commit,
+ * so a checkout with uncommitted changes refuses the start (refuseUncommitted) and nothing is created.
  */
-export async function createTaskWorktree(env: NodeJS.ProcessEnv, input: { repoRoot: string; specName: string }): Promise<string> {
+export async function createTaskWorktree(env: NodeJS.ProcessEnv, input: { repoRoot: string; teamFolder: string; specName: string }): Promise<string> {
   const list = (await runOrca(['worktree', 'list'], env)) as { worktrees?: WorktreeRow[] }
   const plan = worktreePlan(Array.isArray(list?.worktrees) ? list.worktrees : [], input.repoRoot, input.specName)
-  if (plan.args) await runOrca(plan.args, env, 120_000)
+  if (plan.args) {
+    await refuseUncommitted(input.repoRoot, input.teamFolder)
+    await runOrca(plan.args, env, 120_000)
+  }
   return plan.branch
+}
+
+/** The board's own files in the checkout, which it keeps changing itself: the team folder and the skill it writes. */
+function boardPathspecs(repoRoot: string, teamFolder: string): string[] {
+  const team = relative(repoRoot, teamFolder).replace(/\\/g, '/')
+  const inside = team !== '' && !team.startsWith('..') && !isAbsolute(team)
+  return [...(inside ? [`:(exclude,literal)${team}`] : []), ':(exclude,literal).claude/skills/orchestra-board']
+}
+
+/**
+ * The paths in `git status --porcelain -z` output: one entry per file, and a rename or copy's source path, which
+ * follows its entry, left out.
+ */
+export function porcelainPaths(output: string): string[] {
+  const entries = output.split('\0')
+  const paths: string[] = []
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]
+    if (entry.length < 4) continue
+    paths.push(entry.slice(3))
+    if (/[RC]/.test(entry.slice(0, 2))) index += 1
+  }
+  return paths
+}
+
+/**
+ * The team's checkout's files with uncommitted changes (untracked files one by one), apart from the board's own.
+ * Git runs from a neutral folder, since Windows looks for a program in the current folder before PATH, and without
+ * optional locks, so the check never holds index.lock while the person commits in the checkout.
+ */
+export function uncommittedFiles(repoRoot: string, teamFolder: string, timeoutMs = 30_000): Promise<string[]> {
+  const args = ['--no-optional-locks', '-C', repoRoot, 'status', '--porcelain', '-z', '--untracked-files=all', '--', '.', ...boardPathspecs(repoRoot, teamFolder)]
+  return new Promise((resolve, reject) => {
+    execFile('git', args, { cwd: tmpdir(), timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) {
+        const why = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'git was not found' : String(stderr).trim() || error.message
+        return reject(new Error(`The board could not check the team's checkout (${repoRoot}) with git, so it made no branch for this task: ${why}`))
+      }
+      resolve(porcelainPaths(String(stdout)))
+    })
+  })
+}
+
+/** A start refused while the team's checkout holds uncommitted work; an automatic start is tried again once it is clean. */
+export class UncommittedError extends TaskError {
+  readonly uncommitted = true
+}
+
+const NAMED_FILES = 5
+
+/** Refuses a start in a new worktree while the team's checkout holds work that the new branch would not have. */
+export async function refuseUncommitted(repoRoot: string, teamFolder: string): Promise<void> {
+  const files = await uncommittedFiles(repoRoot, teamFolder)
+  if (!files.length) return
+  const count = files.length
+  const more = count > NAMED_FILES ? ` and ${count - NAMED_FILES} more` : ''
+  throw new UncommittedError(
+    `The team's checkout (${repoRoot}) has uncommitted changes in ${count} ${count === 1 ? 'file' : 'files'} (${files.slice(0, NAMED_FILES).join(', ')}${more}), ` +
+      'and a new branch for this task would start without them, so nothing was created. ' +
+      'Commit them, or run the task in the current checkout (Settings → Board → Where tasks run, or a **Branch:** current line in the spec), then start it again.'
+  )
 }
 
 /** What createTaskWorktree runs, from `orca worktree list`: nothing when the branch has a worktree already. */
