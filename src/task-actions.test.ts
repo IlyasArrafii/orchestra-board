@@ -216,7 +216,16 @@ test('the board home reads as empty until the board has opened one', () =>
   }))
 
 /** Orca's terminals and Runs for ensureBoardHome: create, run-use and close change them as Orca would. */
-type HomeOrca = { terminals: TerminalRow[]; runs: Array<{ id: string; coordinator_handle: string | null }>; calls: string[][]; refuseClose?: boolean }
+type HomeOrca = {
+  terminals: TerminalRow[]
+  runs: Array<{ id: string; coordinator_handle: string | null }>
+  calls: string[][]
+  refuseClose?: boolean
+  /** Runs per run-list page; run-list answers with one page and a nextCursor while more remain. */
+  runPageSize?: number
+  /** run-list never stops answering with a nextCursor. */
+  endlessRunPages?: boolean
+}
 
 const REPO = 'C:\\code\\app'
 const boardTab = (handle: string, extra: Partial<TerminalRow> = {}): TerminalRow => ({
@@ -240,7 +249,13 @@ async function withHomeOrca(
     state.calls.push(args)
     const command = args.slice(0, 2).join(' ')
     if (command === 'terminal list') return { terminals: state.terminals.map((row) => ({ ...row })) }
-    if (command === 'orchestration run-list') return { runs: state.runs.map((row) => ({ ...row })) }
+    if (command === 'orchestration run-list') {
+      const size = state.runPageSize ?? state.runs.length
+      const start = args.includes('--cursor') ? Number(flag(args, '--cursor')) : 0
+      const end = start + size
+      const runs = state.runs.slice(start, end).map((row) => ({ ...row }))
+      return { runs, nextCursor: state.endlessRunPages || end < state.runs.length ? String(end) : null }
+    }
     if (command === 'terminal create') {
       state.terminals.push(boardTab('term_new'))
       return { terminal: { handle: 'term_new' } }
@@ -370,6 +385,70 @@ test('without a board terminal the board opens one without focus, titled Orchest
       assert.equal(create[create.indexOf('--worktree') + 1], 'path:C:/code/app')
       assert.ok(!create.includes('--focus'), 'the tab opens without taking focus')
       assert.deepEqual(state.calls.find((args) => args[1] === 'run-use')?.slice(-2), ['--from', 'term_new'])
+    }
+  ))
+
+test('an agent session titled Orchestra Board is neither adopted nor closed', () =>
+  withHomeOrca(
+    {
+      terminals: [
+        boardTab('term_claude', { agentIdentity: 'claude', lastOutputAt: 9 }),
+        boardTab('term_after', { lastOutputAt: 1 }),
+        boardTab('term_older', { lastOutputAt: 0 })
+      ],
+      runs: [{ id: 'run_board', coordinator_handle: 'term_gone' }]
+    },
+    async (dir, state) => {
+      assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_after', runId: 'run_board' })
+      assert.deepEqual(closed(state), ['term_older'])
+      assert.ok(state.terminals.some((row) => row.handle === 'term_claude'), "the agent's tab stays open")
+    }
+  ))
+
+test('an agent session titled Orchestra Board is not adopted when it is the only one; the board opens its own', () =>
+  withHomeOrca(
+    {
+      terminals: [boardTab('term_claude', { agentIdentity: 'claude', lastOutputAt: 9 })],
+      runs: [{ id: 'run_board', coordinator_handle: 'term_gone' }]
+    },
+    async (dir, state) => {
+      assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_new', runId: 'run_board' })
+      assert.deepEqual(closed(state), [])
+    }
+  ))
+
+test('the board reads every page of run-list, so a coordinator listed on a later page is never closed', () =>
+  withHomeOrca(
+    {
+      terminals: [boardTab('term_newest', { lastOutputAt: 3 }), boardTab('term_coordinator', { lastOutputAt: 2 }), boardTab('term_older', { lastOutputAt: 1 })],
+      runs: [
+        { id: 'run_board', coordinator_handle: 'term_gone' },
+        { id: 'run_a', coordinator_handle: 'term_x' },
+        { id: 'run_someone', coordinator_handle: 'term_coordinator' }
+      ],
+      runPageSize: 2
+    },
+    async (dir, state) => {
+      assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_newest', runId: 'run_board' })
+      assert.deepEqual(
+        state.calls.filter((args) => args[1] === 'run-list').map((args) => args.slice(2)),
+        [['--full'], ['--full', '--cursor', '2']]
+      )
+      assert.deepEqual(closed(state), ['term_older'])
+    }
+  ))
+
+test('when run-list does not end, the board closes nothing that pass', () =>
+  withHomeOrca(
+    {
+      terminals: [boardTab('term_newest', { lastOutputAt: 3 }), boardTab('term_older', { lastOutputAt: 1 })],
+      runs: [{ id: 'run_board', coordinator_handle: 'term_gone' }],
+      runPageSize: 1,
+      endlessRunPages: true
+    },
+    async (dir, state) => {
+      assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_newest', runId: 'run_board' })
+      assert.deepEqual(closed(state), [])
     }
   ))
 

@@ -214,8 +214,8 @@ async function writeBoardHome(teamFolder: string, home: BoardHome): Promise<void
   await writeFile(homeFile(teamFolder), `${JSON.stringify({ ...home, updatedAt: new Date().toISOString() }, null, 2)}\n`, 'utf8')
 }
 
-/** A row of `orca terminal list`; `lastOutputAt` is in milliseconds. */
-export type TerminalRow = { handle?: string; connected?: boolean; orphaned?: boolean; title?: string; worktreePath?: string; lastOutputAt?: number }
+/** A row of `orca terminal list`; `lastOutputAt` is in milliseconds; `agentIdentity` names the agent running in it, if any. */
+export type TerminalRow = { handle?: string; connected?: boolean; orphaned?: boolean; title?: string; worktreePath?: string; lastOutputAt?: number; agentIdentity?: string }
 type RunRow = { id?: string; coordinator_handle?: string | null }
 
 /** The title of the board's terminal tab, which is how the board finds it again after Orca issues new handles. */
@@ -223,9 +223,31 @@ export const BOARD_TERMINAL_TITLE = 'Orchestra Board'
 
 const isLive = (row: TerminalRow) => Boolean(row.connected) && !row.orphaned
 
-/** The board's terminals in the team's checkout: tabs titled "Orchestra Board" there, live or not. */
+/**
+ * The board's terminals in the team's checkout: tabs titled "Orchestra Board" there, live or not. An agent session
+ * sets its own tab title, so a row with an agent in it is never the board's, whatever its title.
+ */
 export function boardTerminals(rows: TerminalRow[], repoRoot: string): TerminalRow[] {
-  return rows.filter((row) => row.handle && row.title === BOARD_TERMINAL_TITLE && row.worktreePath && samePath(row.worktreePath, repoRoot))
+  return rows.filter(
+    (row) => row.handle && !row.agentIdentity && row.title === BOARD_TERMINAL_TITLE && row.worktreePath && samePath(row.worktreePath, repoRoot)
+  )
+}
+
+/** Pages of `run-list` read at most; past that the list counts as incomplete. */
+const RUN_LIST_MAX_PAGES = 50
+
+/** Every Run Orca lists, page by page. `complete` is false when a page failed to end the list within the cap. */
+async function readAllRuns(env: NodeJS.ProcessEnv): Promise<{ runs: RunRow[]; complete: boolean }> {
+  const runs: RunRow[] = []
+  let cursor: string | null | undefined
+  for (let page = 0; page < RUN_LIST_MAX_PAGES; page++) {
+    const args = ['orchestration', 'run-list', '--full', ...(cursor ? ['--cursor', cursor] : [])]
+    const result = (await runOrca(args, env)) as { runs?: RunRow[]; nextCursor?: string | null }
+    runs.push(...(result.runs ?? []))
+    cursor = result.nextCursor
+    if (!cursor) return { runs, complete: true }
+  }
+  return { runs, complete: false }
 }
 
 /** The terminals that coordinate a Run other than the board's: the board neither adopts nor closes them. */
@@ -263,12 +285,13 @@ export function extraBoardTerminals(rows: TerminalRow[], repoRoot: string, keep:
  * The board's terminal and Run. The saved terminal is reused while Orca lists it. Orca issues new handles when it
  * restarts or reconnects while the tab stays open, so a board terminal left in the checkout is adopted before a new
  * one is opened, and the board's Run is moved to it with `run-use --from`; that Run belongs to the board, so this
- * never takes a Run from anyone else. Other board terminals that coordinate no Run are closed, leaving one.
+ * never takes a Run from anyone else. Other board terminals that coordinate no Run are closed, leaving one; they
+ * are closed only when every page of `run-list` was read.
  */
 export async function ensureBoardHome(env: NodeJS.ProcessEnv, input: { teamFolder: string; repoRoot: string; inboxScript: string }): Promise<BoardHome> {
   const saved = await readBoardHome(input.teamFolder)
   const terminals = ((await runOrca(['terminal', 'list'], env)) as { terminals?: TerminalRow[] }).terminals ?? []
-  const runs = ((await runOrca(['orchestration', 'run-list', '--full'], env)) as { runs?: RunRow[] }).runs ?? []
+  const { runs, complete } = await readAllRuns(env)
   const run = saved.runId ? runs.find((row) => row.id === saved.runId) : undefined
   let terminal = pickBoardTerminal(terminals, input.repoRoot, saved, runs)
   if (!terminal) {
@@ -292,7 +315,8 @@ export async function ensureBoardHome(env: NodeJS.ProcessEnv, input: { teamFolde
   }
   const home = { terminal, runId }
   if (home.terminal !== saved.terminal || home.runId !== saved.runId) await writeBoardHome(input.teamFolder, home)
-  for (const extra of extraBoardTerminals(terminals, input.repoRoot, terminal, runs, runId)) {
+  // Without every Run, the board cannot know that a terminal coordinates none, so it closes nothing this time.
+  for (const extra of complete ? extraBoardTerminals(terminals, input.repoRoot, terminal, runs, runId) : []) {
     // A tab that will not close is left open: the start goes on with the board's own terminal.
     await runOrca(['terminal', 'close', '--terminal', extra, '--tab'], env).catch(() => undefined)
   }
