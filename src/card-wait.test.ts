@@ -81,22 +81,23 @@ test('stored keys that are not spec keys are dropped, and unreadable storage sta
     assert.match(logged[0], /could not be read: storage is down/)
   }))
 
-test('an inbox card stops waiting for the picker once it has an assignee or a worker, or is closed; one that waits for a task waits on', () =>
+test("an inbox card stops waiting for its worker once it has one or is closed, or waits for a task with its assignee; the picker's assign whose start failed waits on", () =>
   withFolder(async (folder) => {
     const storage = memoryStorage()
     const wait = new PickWait(storage, () => undefined)
-    const names = ['unassigned-new', 'unassigned-waits', 'unassigned-assigned', 'unassigned-started', 'unassigned-closed', 'unassigned-gone']
+    const names = ['unassigned-new', 'unassigned-waits', 'bagas-not-started', 'bagas-waits', 'unassigned-started', 'unassigned-closed', 'unassigned-gone']
     for (const name of names) await wait.add(folder, `spec:${name}`)
-    for (const name of names.slice(0, 5)) spec(folder, name)
+    for (const name of names.slice(0, 6)) spec(folder, name)
     const listed = [
       card('spec:unassigned-new', { persona: '-' }),
       card('spec:unassigned-waits', { persona: '-', state: 'waiting' }),
-      card('spec:unassigned-assigned', { persona: 'bagas' }),
+      card('spec:bagas-not-started', { persona: 'bagas' }),
+      card('spec:bagas-waits', { persona: 'bagas', state: 'waiting' }),
       card('spec:unassigned-started', { persona: '-', taskId: 'task_1', state: 'working' }),
       card('spec:unassigned-closed', { persona: '-', state: 'closed' })
     ]
     await wait.settle(folder, new Map(listed.map((item) => [item.key, item])))
-    assert.deepEqual(await new PickWait(storage, () => undefined).keys(folder), ['spec:unassigned-new', 'spec:unassigned-waits'])
+    assert.deepEqual(await new PickWait(storage, () => undefined).keys(folder), ['spec:unassigned-new', 'spec:unassigned-waits', 'spec:bagas-not-started'])
     // A list of its own in the storage, next to the cards waiting for a clean checkout.
     assert.deepEqual(Object.keys(storage.data), ['pickWait'])
   }))

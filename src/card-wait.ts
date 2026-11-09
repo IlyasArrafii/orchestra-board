@@ -15,6 +15,12 @@ export const unstarted = (item: BoardItem) => item.state === 'not-started' && Bo
 /** A task card with no assignee and no worker yet; it may wait for another task (waiting). */
 export const awaitingPick = (item: BoardItem) => item.persona === '-' && Boolean(item.specFile) && !item.taskId && (item.state === 'not-started' || item.state === 'waiting')
 
+/**
+ * An inbox card that waits for its worker: for the picker's choice, or, once the picker assigned it, for the start
+ * that failed after the assign. One the picker assigned while it waits for another task is startReady's.
+ */
+export const awaitingWorker = (item: BoardItem) => awaitingPick(item) || unstarted(item)
+
 type Kind = {
   /** The plugin storage key. */
   key: string
@@ -112,11 +118,12 @@ export class CheckoutWait extends CardWait {
 
 /**
  * Cards the inbox import made whose worker the team's picker has not chosen yet (no clear choice, or the import was
- * cut off before it asked). An assign takes a card off the list: it has its worker then.
+ * cut off before it asked), and those the picker assigned whose start failed. A person's assign takes a card off the
+ * list (the old key goes); the picker's keeps it under its new key until the worker starts.
  */
 export class PickWait extends CardWait {
   constructor(storage: Storage, log: (message: string) => void) {
-    super(storage, log, { key: 'pickWait', what: "the picker's choice", waits: awaitingPick })
+    super(storage, log, { key: 'pickWait', what: "the picker's choice", waits: awaitingWorker })
   }
 }
 

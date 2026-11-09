@@ -35,6 +35,8 @@ export class DecisionEngine {
   private modelName = 'jev-latest'
   private queue: string[] = []
   private running = false
+  /** The card the queue is asking Jev about now. */
+  private assessing: string | null = null
   private lastError: string | null = null
   private lastAssessedAt: number | null = null
   private stopped = false
@@ -115,13 +117,38 @@ export class DecisionEngine {
     void this.drain()
   }
 
+  /**
+   * Queue these cards when they have no current decision, also with automatic assessment off: the board waits on
+   * them (an inbox card that needs the picker's choice). A card Jev failed on lately waits as in `enqueue`.
+   */
+  async enqueueKeys(keys: string[]): Promise<void> {
+    if (this.stopped || !(await this.deps.token())) return
+    const now = Date.now()
+    let added = false
+    for (const key of keys) {
+      const request = this.request(key)
+      if (!request || this.queue.includes(key) || this.assessing === key) continue
+      const hash = requestHash(request)
+      const failure = this.failures[key]
+      if (this.cache[key]?.hash === hash || (failure && failure.hash === hash && now - failure.at < RETRY_AFTER_MS)) continue
+      this.queue.push(key)
+      added = true
+    }
+    if (!added) return
+    void this.publishStatus()
+    void this.drain()
+  }
+
   private async drain(): Promise<void> {
     if (this.running) return
     this.running = true
     try {
       while (this.queue.length && !this.stopped) {
         const key = this.queue.shift() as string
-        const result = await this.assess(key)
+        this.assessing = key
+        const result = await this.assess(key).finally(() => {
+          this.assessing = null
+        })
         if (result.error && result.fatal) {
           this.queue = []
           break

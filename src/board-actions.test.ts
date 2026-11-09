@@ -19,6 +19,7 @@ const HEAD = '# Bagas\nYou build.\n\n---\n\n'
  * `calls`: every command (`orchestration worker-start`, ...) as it arrives. `holds`: a command waits for its
  * promise before it answers, so a test can act while a start is inside it. `worktrees`: Orca's worktrees, the
  * team's checkout first. `terminals` and `runs`: Orca's terminals and Runs, which create, close and run-use change.
+ * `failStart`: worker-start fails with this message, before it makes a task.
  */
 type FakeOrca = {
   tasks: OrcaTaskRow[]
@@ -29,6 +30,7 @@ type FakeOrca = {
   worktrees: WorktreeRow[]
   terminals: TerminalRow[]
   runs: Array<{ id: string; coordinator_handle: string | null }>
+  failStart?: string
 }
 
 /** The board's Run and terminal, and worker-start making a task from the spec file (then failing when cut off). */
@@ -65,6 +67,7 @@ function fakeOrca(fake: FakeOrca): OrcaRunner {
     if (command === 'orchestration worker-start') {
       // Long enough for a second request to arrive while this one runs.
       await new Promise((resolve) => setTimeout(resolve, 300))
+      if (fake.failStart) throw new Error(fake.failStart)
       const id = `task_${fake.tasks.length + 1}`
       const spec = readFileSync(args[args.indexOf('--spec-file') + 1], 'utf8')
       fake.tasks.push({ id, spec, status: 'dispatched', task_title: args[args.indexOf('--task-title') + 1], created_at: new Date().toISOString().slice(0, 19).replace('T', ' ') })
@@ -94,6 +97,8 @@ type BoardOptions = {
   uncommitted?: Record<string, string>
   /** Inbox cards the plugin's storage holds as waiting for the picker (an import before the worker started). */
   pickWait?: string[]
+  /** FakeOrca.failStart from the start. */
+  failStart?: string
 }
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { stdio: 'pipe' })
@@ -196,7 +201,8 @@ async function withBoard(
     holds: { ...options.holds },
     worktrees: [home],
     terminals: options.terminals?.(repo) ?? [{ handle: 'term_board', connected: true, orphaned: false }],
-    runs: [{ id: 'run_board', coordinator_handle: 'term_board' }]
+    runs: [{ id: 'run_board', coordinator_handle: 'term_board' }],
+    failStart: options.failStart
   }
   setOrcaRunner(fakeOrca(fake))
   const host = boardHost(dir, options)
@@ -244,6 +250,21 @@ async function waitFor<T>(read: () => T | undefined, ms = 45_000): Promise<T> {
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
   throw new Error('Timed out waiting for the worker')
+}
+
+/**
+ * Refreshes the board until `read` has a value. An inbox card whose pick a pass tried waits for a pass that a later
+ * refresh starts (in Orca, the board's timer).
+ */
+async function refreshUntil<T>(worker: Awaited<ReturnType<typeof mountWorker>>, read: () => T | undefined, ms = 45_000): Promise<T> {
+  const end = Date.now() + ms
+  for (;;) {
+    const value = read()
+    if (value) return value
+    if (Date.now() > end) throw new Error('Timed out waiting for the worker')
+    await worker.request('board.load', { force: true })
+    await new Promise((resolve) => setTimeout(resolve, 500))
+  }
 }
 
 /** board.ps1 sees these tasks on the board's Run from its next refresh on (through the stand-in orca in `bin`). */
@@ -509,9 +530,9 @@ test('a board that cannot be read during the import leaves the next card needing
       assert.equal(tone, 'warning', message)
       assert.ok(message.includes(`Need an assignee: "Write ${other}"`), message)
       assert.ok(!message.includes('Changed on the board meanwhile'), message)
-      // The lead's pick still stands, so the next pass gives the card its worker (retryPicks).
+      // The lead's pick still stands, so a pass after a later refresh gives the card its worker (retryPicks).
       assert.equal(
-        await waitFor(() => notices(worker).find((entry) => entry.startsWith('Tasks from inbox/ have their worker.'))),
+        await refreshUntil(worker, () => notices(worker).find((entry) => entry.startsWith('Tasks from inbox/ have their worker.'))),
         `Tasks from inbox/ have their worker. Started "Write ${other}" by Bagas.`
       )
       assert.equal(fake.starts.length, 2)
@@ -919,3 +940,180 @@ test('inbox cards a person assigned, started or closed while they waited for the
     jev.restore()
   }
 })
+
+const count = (fake: FakeOrca, command: string) => fake.calls.filter((call) => call === command).length
+
+test('the retry leaves alone an inbox card a person closed after the board last read it, and takes it off the list', () => {
+  const startHold = deferred()
+  const listHold = deferred()
+  return withBoard(
+    { 'unassigned-write-docs.md': inboxSpec('Write docs', '**Assignee:** Bagas\n'), 'unassigned-write-tests.md': inboxSpec('Write tests', '**Assignee:** Bagas\n') },
+    async ({ dir, bin, fake, worker, host }) => {
+      // The first pass retries both cards (the lead's pick is clear); the first start is held inside worker-start.
+      await waitFor(() => fake.starts.length === 1 || undefined)
+      assert.equal(specArg(fake.starts[0]), 'bagas-write-docs.md')
+      // The person closes "Write tests" while board.ps1 cannot read the board, so the board shows it as before.
+      const before = count(fake, 'orchestration task-list')
+      fake.holds['orchestration task-list'] = listHold.promise
+      const close = worker.request('task.move', { key: 'spec:unassigned-write-tests', to: 'Done', verdict: 'Closed' })
+      await waitFor(() => count(fake, 'orchestration task-list') > before || undefined)
+      writeFileSync(join(bin, 'fail.flag'), '')
+      listHold.resolve()
+      await close
+      startHold.resolve()
+      await waitFor(() => notices(worker).find((message) => message.startsWith('Tasks from inbox/ have their worker.')))
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'unassigned-write-tests.md'])
+      assert.match(readFileSync(join(dir, 'tasks', 'unassigned-write-tests.md'), 'utf8'), /\nClosed — /)
+      // Once the board reads again, the closed card leaves the list.
+      rmSync(join(bin, 'fail.flag'))
+      await refreshUntil(worker, () => JSON.stringify(host.data().storage.pickWait) === '{}' || undefined)
+      assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
+    },
+    { board: { picker: 'lead', lead: 'bagas' }, pickWait: ['spec:unassigned-write-docs', 'spec:unassigned-write-tests'], holds: { 'orchestration worker-start': startHold.promise } }
+  )
+})
+
+test('a reload during the retry assigns nothing more; the reloaded worker starts the rest', () => {
+  const startHold = deferred()
+  return withBoard(
+    { 'unassigned-write-docs.md': inboxSpec('Write docs', '**Assignee:** Bagas\n'), 'unassigned-write-tests.md': inboxSpec('Write tests', '**Assignee:** Bagas\n') },
+    async ({ dir, fake, worker, host }) => {
+      await waitFor(() => fake.starts.length === 1 || undefined)
+      // The worker stops (a dev reload) while its first retried start is inside worker-start.
+      await worker.deactivate()
+      startHold.resolve()
+      await new Promise((resolve) => setTimeout(resolve, 3000))
+      assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'unassigned-write-tests.md'])
+      assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:unassigned-write-tests'] })
+      const reloaded = await mountWorker(workerModule, { host })
+      try {
+        await refreshUntil(reloaded, () => notices(reloaded).find((message) => message === 'Tasks from inbox/ have their worker. Started "Write tests" by Bagas.'))
+        await reloaded.request('board.load', { force: true })
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+        assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md', 'bagas-write-tests.md'])
+        assert.deepEqual(host.data().storage.pickWait, {})
+      } finally {
+        await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
+    },
+    { board: { picker: 'lead', lead: 'bagas' }, pickWait: ['spec:unassigned-write-docs', 'spec:unassigned-write-tests'], holds: { 'orchestration worker-start': startHold.promise } }
+  )
+})
+
+test('a Jev answer that leaves the waiting inbox card without a clear choice runs no board pass', async () => {
+  const saved = globalThis.fetch
+  let asked = 0
+  const unsure = { model: 'jev-test', answers: { assignee: { type: 'choice', choice: 'bagas', confidence: 0.3, probabilities: { bagas: 0.4 } }, priority: { type: 'score', score: 1, confidence: 0.8 } } }
+  globalThis.fetch = (async () => {
+    asked += 1
+    return new Response(JSON.stringify(unsure), { status: 200 })
+  }) as typeof fetch
+  try {
+    const specs: Record<string, string> = { 'unassigned-inbox-card.md': inboxSpec('Inbox card') }
+    for (let n = 1; n <= 5; n += 1) specs[`unassigned-other-${n}.md`] = `---\n\n# Task: Other ${n}\n\n**Priority:** P2\n\nOther ${n}.\n`
+    await withBoard(
+      specs,
+      async ({ dir, fake, worker, host }) => {
+        await new Promise((resolve) => setTimeout(resolve, 3000))
+        const before = count(fake, 'orchestration check')
+        await worker.request('jev.setToken', { token: 'test-token' })
+        await waitFor(() => asked >= 6 || undefined)
+        const end = Date.now() + 45_000
+        while (((await worker.request('jev.status')) as { pending: number }).pending > 0 && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 100))
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+        // Each pass reads the board Run's messages (orca orchestration check) first.
+        assert.equal(count(fake, 'orchestration check') - before, 0)
+        assert.equal(fake.starts.length, 0)
+        assert.equal(asked, 6)
+        assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:unassigned-inbox-card'] })
+      },
+      { board: { picker: 'jev' }, pickWait: ['spec:unassigned-inbox-card'] }
+    )
+  } finally {
+    globalThis.fetch = saved
+  }
+})
+
+test('inbox cards imported while you pick the assignees are not retried, also after the picker becomes Jev', async () => {
+  const jev = clearJev('bagas')
+  try {
+    await withBoard(
+      {},
+      async ({ dir, fake, worker, host }) => {
+        const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
+        assert.match(notice, /Need an assignee: "Write docs" \(you pick the assignees/)
+        assert.equal(host.data().storage.pickWait, undefined)
+        const team = JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8'))
+        writeFileSync(join(dir, 'team.json'), JSON.stringify({ ...team, board: { ...team.board, picker: 'jev' } }))
+        await worker.request('jev.setToken', { token: 'test-token' })
+        await afterJev(worker, jev.asked)
+        await worker.request('board.load', { force: true })
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+        assert.equal(fake.starts.length, 0)
+        assert.deepEqual(readdirSync(join(dir, 'tasks')), ['unassigned-write-docs.md'])
+      },
+      { inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n' } }
+    )
+  } finally {
+    jev.restore()
+  }
+})
+
+test('with automatic assessment off, Jev is asked about the waiting inbox card only, and its clear pick starts it', async () => {
+  const jev = clearJev('bagas')
+  try {
+    await withBoard(
+      { 'unassigned-write-docs.md': inboxSpec('Write docs'), 'unassigned-write-tests.md': '---\n\n# Task: Write tests\n\n**Priority:** P2\n\nTests.\n' },
+      async ({ dir, fake, worker, host }) => {
+        assert.equal(
+          await waitFor(() => notices(worker).find((message) => message.startsWith('Tasks from inbox/ have their worker.'))),
+          'Tasks from inbox/ have their worker. Started "Write docs" by Bagas.'
+        )
+        await afterJev(worker, jev.asked)
+        assert.equal(jev.asked(), 1)
+        assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'unassigned-write-tests.md'])
+        assert.deepEqual(host.data().storage.pickWait, {})
+      },
+      { board: { picker: 'jev' }, settings: { jevAuto: false }, secrets: { jevToken: 'test-token' }, pickWait: ['spec:unassigned-write-docs'] }
+    )
+  } finally {
+    jev.restore()
+  }
+})
+
+test('an inbox card the picker assigned whose start failed stays assigned and listed, says each error once, and starts with a later refresh', () =>
+  withBoard(
+    {},
+    async ({ dir, fake, worker, host }) => {
+      const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
+      assert.equal(notice, 'New tasks from inbox/. Assigned but not started: "Write docs" for Bagas (Orca could not open a terminal). The board starts it again with its next refresh.')
+      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-write-docs.md'])
+      assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:bagas-write-docs'] })
+      // The same error again: the import said it already.
+      await refreshUntil(worker, () => fake.starts.length >= 2 || undefined)
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      assert.equal(notices(worker).length, 1)
+      // Another error is said once.
+      fake.failStart = 'The worktree could not be made.'
+      const tries = fake.starts.length
+      await refreshUntil(worker, () => fake.starts.length > tries || undefined)
+      await refreshUntil(worker, () => fake.starts.length > tries + 1 || undefined)
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      assert.deepEqual(notices(worker).slice(1), ['"Write docs" is assigned to Bagas but did not start: The worktree could not be made. The board starts it again with its next refresh.'])
+      assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:bagas-write-docs'] })
+      // Orca works again: the next refresh starts the card.
+      fake.failStart = undefined
+      assert.equal(
+        await refreshUntil(worker, () => notices(worker).find((message) => message.startsWith('Tasks from inbox/ have their worker.'))),
+        'Tasks from inbox/ have their worker. Started "Write docs" by Bagas.'
+      )
+      assert.equal(fake.tasks.length, 1)
+      assert.deepEqual(host.data().storage.pickWait, {})
+    },
+    { board: { picker: 'lead', lead: 'bagas' }, failStart: 'Orca could not open a terminal.', inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n\nDocs.\n' } }
+  ))
