@@ -1,7 +1,7 @@
-import { useState, type ReactNode } from 'react'
-import { ChevronRight, CircleDot, ExternalLink, Eye, Loader2, Sparkles } from 'lucide-react'
+import { useRef, useState, type ReactNode } from 'react'
+import { ChevronRight, CircleDot, ExternalLink, Eye, Loader2, Play, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
-import type { BoardItem, BoardSnapshot, Column, Priority } from '@protocol'
+import type { BoardItem, BoardSnapshot, Column, ItemState, Priority } from '@protocol'
 import {
   COLUMNS,
   briefBody,
@@ -23,6 +23,7 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { messageOf, request } from '@/lib/orca'
 import { useCardDetail } from '@/lib/use-board'
 import { cn } from '@/lib/utils'
@@ -34,6 +35,8 @@ const dateFormat = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'sh
 const ACTIVITY_SHOWN = 4
 const LONG = 1400
 const UNASSIGNED = '__unassigned'
+/** States where the card is on its way to starting, so Start shows but cannot be pressed. */
+const WAITING: ReadonlySet<ItemState> = new Set(['waiting', 'queued-deps', 'queued-ready'])
 
 const STEP_DOT: Record<StepTone, string> = {
   backlog: 'bg-status-backlog',
@@ -128,6 +131,34 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
+/**
+ * Starts a card that has not started, through the same confirm as dragging it to In Progress.
+ * A waiting card gets the button disabled with planMove's reason; any other card gets none.
+ */
+function StartButton({ item, agents, onMove }: { item: BoardItem; agents: BoardSnapshot['agents']; onMove: (item: BoardItem, to: Column) => void }) {
+  if (!item.specFile) return null
+  const plan = planMove(item, 'In Progress')
+  if (plan.action === 'start') {
+    return (
+      <Button size="sm" onClick={() => onMove(item, 'In Progress')}>
+        <Play /> {item.persona === '-' ? 'Start…' : `Start ${personaName(item.persona, agents)}`}
+      </Button>
+    )
+  }
+  if (plan.action !== 'refuse' || !WAITING.has(item.state)) return null
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        {/* aria-disabled rather than disabled: a disabled button gets no focus or hover, so its tooltip could never show. */}
+        <Button size="sm" aria-disabled="true" className="cursor-not-allowed opacity-50" onClick={(event) => event.preventDefault()}>
+          <Play /> Start
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-xs">{plan.reason}</TooltipContent>
+    </Tooltip>
+  )
+}
+
 function LinkCard({ item, onOpen }: { item: BoardItem; onOpen: (key: string) => void }) {
   return (
     <button type="button" className="flex w-full items-center gap-2 rounded-md border px-2 py-1.5 text-left text-xs hover:bg-accent" onClick={() => onOpen(item.key)} title={item.title}>
@@ -179,6 +210,7 @@ export function DetailDialog({
   onChanged: (nextKey?: string) => void
 }) {
   const [busy, setBusy] = useState<string | null>(null)
+  const openSpecRef = useRef<HTMLButtonElement>(null)
   const [reviewerChoice, setReviewerChoice] = useState<string | undefined>()
   if (!item) return null
   const agents = snapshot.agents
@@ -225,7 +257,15 @@ export function DetailDialog({
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent showCloseButton={false} className="flex h-[min(880px,92vh)] w-[min(1120px,96vw)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none">
+      <DialogContent
+        showCloseButton={false}
+        // Open spec keeps the opening focus it had before Start sat left of it; a focused Start on a waiting card would pop its tooltip.
+        onOpenAutoFocus={(event) => {
+          if (!openSpecRef.current) return
+          event.preventDefault()
+          openSpecRef.current.focus()
+        }}
+        className="flex h-[min(880px,92vh)] w-[min(1120px,96vw)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none">
         <DialogDescription className="sr-only">Card details</DialogDescription>
         <header className="flex items-center gap-2.5 border-b px-4 py-3">
           <StatusIcon column={item.column} className="size-4" />
@@ -233,8 +273,9 @@ export function DetailDialog({
             {identOf(item)}
           </Badge>
           <span className="flex-1" />
+          <StartButton item={item} agents={agents} onMove={onMove} />
           {item.specFile && (
-            <Button variant="outline" size="sm" onClick={() => request('board.openSpec', { specFile: item.specFile as string }).catch((error) => toast.error(messageOf(error)))}>
+            <Button ref={openSpecRef} variant="outline" size="sm" onClick={() => request('board.openSpec', { specFile: item.specFile as string }).catch((error) => toast.error(messageOf(error)))}>
               <ExternalLink /> Open spec
             </Button>
           )}
