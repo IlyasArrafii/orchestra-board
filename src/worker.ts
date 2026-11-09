@@ -16,7 +16,7 @@ import { earlierStart } from './start-guard'
 import { stepTimer } from './timing'
 import type { BoardItem, BoardResult, BoardSnapshot, DetectedAgent, TeamConfig, TeamState } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { editableBeforeStart, planMove, rankedFits, resolveAgentRef } from './shared/model'
+import { editableBeforeStart, planMove, rankedFits, resolveAgentRef, specOwner } from './shared/model'
 import {
   appendReview,
   assignSpec,
@@ -402,10 +402,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     teamCall(async (folder) => {
       const create = Boolean(input.create)
       const before = String(input.agent?.id ?? '')
-      const after = create ? before : agentIdAfterSave(await readConfig(folder), input.agent, false)
+      const config = await readConfig(folder)
+      const after = create ? before : agentIdAfterSave(config, input.agent, false)
       if (!create && after !== before) {
         const busy = [...fullItems.values()].filter((item) => item.persona === before && (item.column === 'In Progress' || item.state === 'queued-deps' || item.state === 'queued-ready'))
         if (busy.length) throw codedError('invalid_params', `${input.agent?.name ?? before} has ${busy.length} task(s) running or queued in Orca. Rename after they report, since the rename renames their spec files.`)
+        // A start, assign or review in progress (not on the board yet) works on the spec by its current name.
+        const ids = config.agents.map((agent) => agent.id)
+        const acting = cards.busyWhere((key) => key.startsWith('spec:') && specOwner(key.slice('spec:'.length), ids) === before)
+        if (acting) throw codedError('invalid_params', `The board is starting or changing one of ${config.agents.find((agent) => agent.id === before)?.name ?? before}'s tasks. Rename once it is done, since the rename renames their spec files.`)
       }
       const state = await saveAgent(folder, input.agent, String(input.prompt ?? ''), create)
       if (!create && after !== before) void load(true)
@@ -534,6 +539,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** Every action that changes a card waits for the card's lock (see card-queue.ts). */
   const cards = new CardQueue()
+  /** The label of the board's own jobs on a card (inbox import, a card whose dependencies are Done) until they start it. */
+  const AUTOMATIC = 'auto'
 
   /**
    * Runs `job` under the card's lock with the card as it is now: `seen` when nothing ran on the card in between,
@@ -564,9 +571,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     return Object.assign(codedError('invalid_params', message), { started: true })
   }
 
+  /**
+   * The card's spec text. A spec that is gone means the card the caller read is stale: a job that ran and settled
+   * before this one (so the lock did not see it) started or renamed it, and the board has not shown that yet.
+   */
+  async function readCardSpec(folder: string, lock: CardLock, item: BoardItem): Promise<string> {
+    try {
+      return await readFile(specPathOf(folder, lock.key).file, 'utf8')
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== 'ENOENT') throw error
+      throw startedError(`"${item.title}" changed while this request waited (started or renamed). Refresh the board.`)
+    }
+  }
+
   /** Refuses when the card's spec is in Orca already or was started lately (see earlierStart). */
   async function refuseIfStarted(folder: string, lock: CardLock, item: BoardItem, kind: 'start' | 'rework', tasks: OrcaTaskRow[], after = ''): Promise<void> {
-    const specText = await readFile(specPathOf(folder, lock.key).file, 'utf8')
+    const specText = await readCardSpec(folder, lock, item)
     const reason = earlierStart({ kind, item, specText, keys: lock.names, runs: await readRuns(folder), tasks, now: Date.now() })
     if (reason) throw startedError(`"${item.title}" is already started: ${reason}.${after}`)
   }
@@ -596,9 +616,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   /**
    * Every start of a card's worker, under the card's lock: refuses when the spec is in Orca already or was started
    * in the last minutes, then `prepare` (assign, rework notes), then the launch. Orca's task list must be readable:
-   * without it, a start cut off after Orca made the task looks like a card that never started.
+   * without it, a start cut off after Orca made the task looks like a card that never started. An automatic job
+   * takes the `start` label here, once it knows it starts the card.
    */
   async function startCard(folder: string, lock: CardLock, item: BoardItem, agentId: string, kind: 'start' | 'rework', prepare: () => Promise<void>): Promise<{ name: string; taskId: string }> {
+    lock.relabel('start')
     const home = await boardHome(folder)
     let tasks: OrcaTaskRow[]
     try {
@@ -612,16 +634,26 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /**
+   * A worker that is stopping (a dev reload, Orca quitting) starts nothing: the reloaded worker does not know about
+   * this request, and the person repeats it there.
+   */
+  function refuseIfStopped(title: string): void {
+    if (stopped) throw codedError('action_failed', `The board reloaded while starting "${title}", so nothing was started. Start it again.`)
+  }
+
+  /**
    * Starts an agent on a spec, on the board's Run, in the task's worktree (`worktree`, or what taskWorktree
    * decides), and records it in state/orchestra-runs.json. Card starts come through startCard.
    */
   async function launch(folder: string, agentId: string, key: string, kind: 'work' | 'review', title: string, options: { worktree?: string; home?: BoardHome } = {}): Promise<{ name: string; taskId: string }> {
+    refuseIfStopped(title)
     const config = await readConfig(folder)
     const agent = config.agents.find((entry) => entry.id === agentId)
     if (!agent) throw codedError('invalid_params', `There is no agent "${agentId}".`)
     if (!agent.active) throw codedError('invalid_params', `${agent.name} is inactive. Activate the agent in Settings first.`)
     const home = options.home ?? (await boardHome(folder))
     const where = options.worktree ?? (await taskWorktree(folder, key, config))
+    refuseIfStopped(title)
     const started = await startWorker(childEnv(process.env), { agent, specPath: specPathOf(folder, key).file, title, worktree: where, home })
     await recordRun(folder, { ...started, key, agent: agent.id, kind, worktree: where })
     return { name: agent.name, taskId: started.taskId }
@@ -705,13 +737,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       const started: string[] = []
       const queued: string[] = []
       const parked: string[] = []
+      const already: string[] = []
       if (created.length) {
         // The picker reads the new cards from the board (Jev's request, the lead's **Assignee:** line, what each waits for).
         if (inflight) await inflight.catch(() => undefined)
         await load(true)
         for (const task of created) {
           try {
-            const outcome = await onCard(task.key, 'start', fullItems.get(task.key), async (item, lock) => {
+            const outcome = await onCard(task.key, AUTOMATIC, fullItems.get(task.key), async (item, lock) => {
               const choice = await chooseWorker(item, config)
               const agentId = choice.agent
               if (!agentId) return { list: parked, line: `"${task.title}" (${choice.why})` }
@@ -726,7 +759,11 @@ export default function activate(orca: OrcaWorkerApi): void {
             })
             outcome.list.push(outcome.line)
           } catch (error) {
-            parked.push(`"${task.title}" (${errorMessage(error)})`)
+            // A person's Start (or assign) got to the card first: it is theirs now, not one that needs an assignee.
+            if ((error as { started?: boolean }).started) {
+              orca.log(errorMessage(error))
+              already.push(`"${task.title}"`)
+            } else parked.push(`"${task.title}" (${errorMessage(error)})`)
           }
         }
         await load(true)
@@ -734,6 +771,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const parts = [
         started.length ? `Started ${started.join(', ')}.` : '',
         queued.length ? `Assigned and waiting: ${queued.join(', ')}.` : '',
+        already.length ? `Already started: ${already.join(', ')}.` : '',
         parked.length ? `Need an assignee: ${parked.join(', ')}.` : '',
         refused.length ? `Not imported: ${refused.join(', ')}; see inbox/rejected.` : ''
       ].filter(Boolean)
@@ -814,7 +852,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!readyToStart(seen) || readyTried.has(seen.key) || cards.busy(seen.key, 'start')) continue
       readyTried.add(seen.key)
       try {
-        const name = await onCard(seen.key, 'start', seen, async (item, lock) => {
+        const name = await onCard(seen.key, AUTOMATIC, seen, async (item, lock) => {
           if (!readyToStart(item)) return null
           const choice = item.persona !== '-' ? { agent: item.persona, why: '' } : await chooseWorker(item, config)
           const agentId = choice.agent
@@ -939,6 +977,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const note = String(input.note ?? '').trim()
     if (first.action === 'refuse') throw codedError('invalid_params', first.reason)
     // A second Start while the first is queued or running answers at once instead of waiting up to a minute for it.
+    // The board's own job on the card (an inbox pick, a ready card) counts only once it starts: until then this
+    // Start waits behind it, and starts the card when the pick came to nothing.
     const starts = first.action === 'start' || first.action === 'changes'
     if (starts && cards.busy(seen.key, 'start')) throw startedError(`"${seen.title}" is already starting.`)
     return cardCall(seen, starts ? 'start' : 'move', async (item, lock, folder) => {

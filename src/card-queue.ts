@@ -12,28 +12,41 @@ export type CardLock = {
   readonly waited: boolean
   /** Records that this job renamed the card's spec to `next`. */
   renamed(next: string): void
+  /**
+   * Changes the label `busy` sees for this job. An automatic job takes its own label while it decides, and
+   * `start` only once it is about to start the card, so a person's Start is not refused for a start that may
+   * never happen.
+   */
+  relabel(label: string): void
 }
 
-type Card = { key: string; names: string[]; tail: Promise<void>; labels: string[] }
+type Job = { label: string }
+type Card = { key: string; names: string[]; tail: Promise<void>; jobs: Job[] }
 
 export class CardQueue {
   private readonly cards = new Map<string, Card>()
 
   /** True while a job with this label is queued or running on the card (by any of its names). */
   busy(key: string, label: string): boolean {
-    return this.cards.get(key)?.labels.includes(label) ?? false
+    return this.cards.get(key)?.jobs.some((job) => job.label === label) ?? false
+  }
+
+  /** True while any job is queued or running on a card whose current key passes `match`. */
+  busyWhere(match: (key: string) => boolean): boolean {
+    return [...new Set(this.cards.values())].some((card) => card.jobs.length > 0 && match(card.key))
   }
 
   /** Runs `job` once every earlier job on the card has settled; its result or error is the caller's. */
   run<T>(key: string, label: string, job: (lock: CardLock) => Promise<T>): Promise<T> {
     let card = this.cards.get(key)
     if (!card) {
-      card = { key, names: [key], tail: Promise.resolve(), labels: [] }
+      card = { key, names: [key], tail: Promise.resolve(), jobs: [] }
       this.cards.set(key, card)
     }
     const owner = card
-    const waited = owner.labels.length > 0
-    owner.labels.push(label)
+    const waited = owner.jobs.length > 0
+    const entry: Job = { label }
+    owner.jobs.push(entry)
     const lock: CardLock = {
       get key() {
         return owner.key
@@ -47,20 +60,23 @@ export class CardQueue {
         owner.key = next
         if (!owner.names.includes(next)) owner.names.push(next)
         this.cards.set(next, owner)
+      },
+      relabel: (next) => {
+        entry.label = next
       }
     }
     const result = owner.tail.then(() => job(lock))
     owner.tail = result.then(
-      () => this.settle(owner, label),
-      () => this.settle(owner, label)
+      () => this.settle(owner, entry),
+      () => this.settle(owner, entry)
     )
     return result
   }
 
-  /** Drops the job's label; an idle card forgets its names, so a later card may reuse a freed spec name. */
-  private settle(card: Card, label: string): void {
-    card.labels.splice(card.labels.indexOf(label), 1)
-    if (card.labels.length) return
+  /** Drops the job; an idle card forgets its names, so a later card may reuse a freed spec name. */
+  private settle(card: Card, entry: Job): void {
+    card.jobs.splice(card.jobs.indexOf(entry), 1)
+    if (card.jobs.length) return
     for (const name of card.names) {
       if (this.cards.get(name) === card) this.cards.delete(name)
     }

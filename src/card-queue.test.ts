@@ -77,3 +77,38 @@ test('an idle card forgets its old names, so a new card may take a freed name', 
   })
   assert.equal(key, 'spec:unassigned-x')
 })
+
+test('a job may change its label: busy sees the new one, and the card is released all the same', async () => {
+  const queue = new CardQueue()
+  const gate = deferred()
+  const relabeled = deferred()
+  const job = queue.run('spec:a', 'auto', async (lock) => {
+    lock.relabel('start')
+    relabeled.resolve()
+    await gate.promise
+  })
+  await relabeled.promise
+  assert.ok(queue.busy('spec:a', 'start'))
+  assert.ok(!queue.busy('spec:a', 'auto'))
+  gate.resolve()
+  await job
+  assert.ok(!queue.busy('spec:a', 'start'))
+})
+
+test('busyWhere sees a job on any card by its current key, and nothing once the cards are idle', async () => {
+  const queue = new CardQueue()
+  const gate = deferred()
+  const renamed = deferred()
+  const job = queue.run('spec:unassigned-x', 'start', async (lock) => {
+    lock.renamed('spec:bagas-x')
+    renamed.resolve()
+    await gate.promise
+  })
+  await renamed.promise
+  assert.ok(queue.busyWhere((key) => key.startsWith('spec:bagas-')))
+  assert.ok(!queue.busyWhere((key) => key.startsWith('spec:unassigned-')))
+  assert.ok(!queue.busyWhere((key) => key.startsWith('spec:rizki-')))
+  gate.resolve()
+  await job
+  assert.ok(!queue.busyWhere(() => true))
+})
