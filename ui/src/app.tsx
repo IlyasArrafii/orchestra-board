@@ -86,11 +86,11 @@ export function App() {
   }
 
   // One card per task: a review opens inside its task, so the views, the counts and the filters see tasks only.
-  const personas = useMemo(() => (snapshot ? personasOf(taskItems(snapshot.items), snapshot.agents) : []), [snapshot])
+  const personas = useMemo(() => (snapshot ? personasOf(taskItems(snapshot.items, snapshot.renamed), snapshot.agents) : []), [snapshot])
   // A saved assignee who owns no task card (say, one who only reviewed) would blank the board: show everyone.
   const persona = snapshot && prefs.persona !== 'all' && !personas.includes(prefs.persona) ? 'all' : prefs.persona
   const { cards: items, foundBy } = useMemo(
-    () => (snapshot ? boardCards(snapshot.items, { persona, priority: prefs.priority, query }) : { cards: [], foundBy: {} }),
+    () => (snapshot ? boardCards(snapshot.items, { persona, priority: prefs.priority, query }, snapshot.renamed) : { cards: [], foundBy: {} }),
     [snapshot, persona, prefs.priority, query]
   )
   const selected = snapshot?.items.find((item) => item.key === selectedKey) ?? null
@@ -104,7 +104,7 @@ export function App() {
   /** Opens a card; a review whose task is on the board opens inside that task's details. */
   const openCard = (key: string) => {
     const target = snapshot?.items.find((item) => item.key === key)
-    const owner = target && snapshot ? ownerOf(target, snapshot.items) : null
+    const owner = target && snapshot ? ownerOf(target, snapshot.items, snapshot.renamed) : null
     showCard(owner ? owner.key : key, owner ? key : null)
   }
   /** A card the search found by one of its reviews opens on that review. */

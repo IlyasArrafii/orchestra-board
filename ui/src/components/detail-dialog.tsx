@@ -9,6 +9,7 @@ import {
   editableBeforeStart,
   formatDuration,
   indexByTask,
+  linkedSpecFile,
   parseUtc,
   personaName,
   planMove,
@@ -212,7 +213,9 @@ export function DetailDialog({
   const fits = rankedFits(decision)
   const fitOf = (id: string) => decision?.fits?.[id]
   const isReview = Boolean(item.reviews)
-  const reviewed = isReview ? snapshot.items.find((entry) => entry.specFile === item.reviews) : undefined
+  // A review started before its task's agent was renamed names the spec by the old ID; `renamed` still reaches it.
+  const reviewedSpec = item.reviews ? linkedSpecFile(item.reviews, (file) => snapshot.items.some((entry) => entry.specFile === file), snapshot.renamed) : null
+  const reviewed = reviewedSpec ? snapshot.items.find((entry) => entry.specFile === reviewedSpec) : undefined
   const reviewCard = item.reviewer ? snapshot.items.find((entry) => entry.key === item.reviewer?.key) : undefined
   const reviewers = workers.filter((entry) => entry.id !== item.persona)
   const jevReviewer = decision?.reviewer?.agent && decision.reviewer.agent !== item.persona ? decision.reviewer.agent : null

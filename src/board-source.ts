@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { BoardCounts, BoardItem, BoardResult, BoardSnapshot, Column, TaskRound } from './protocol'
-import { isEmptyTeam, taskItems } from './shared/model'
+import { isEmptyTeam, taskItems, type RenameMap } from './shared/model'
 
 /** What board.ps1 -Json prints; the worker adds agents, teams and decisions to make a BoardSnapshot. */
 export type ScriptSnapshot = Pick<BoardSnapshot, 'generatedAt' | 'teamFolder' | 'columns' | 'items'>
@@ -146,9 +146,9 @@ export async function runBoard(teamFolder: string, script: string, signal?: Abor
 }
 
 /** Tasks per column, as the board shows them: a review counts inside its task, not as a card. */
-export function countColumns(items: BoardItem[]): BoardCounts {
+export function countColumns(items: BoardItem[], renamed: RenameMap = {}): BoardCounts {
   const counts: BoardCounts = { Backlog: 0, 'In Progress': 0, 'Under Review': 0, Done: 0 }
-  for (const item of taskItems(items)) {
+  for (const item of taskItems(items, renamed)) {
     if (item.column in counts) {
       counts[item.column] += 1
     }
@@ -175,7 +175,7 @@ export function statusBarView(result: BoardResult): StatusBarView {
   if (isEmptyTeam(result.snapshot)) {
     return { text: 'Orchestra: set up', tone: 'neutral', tooltip: 'Orchestra Board: no agents yet. Open the board and add them in Settings.' }
   }
-  const counts = countColumns(result.snapshot.items)
+  const counts = countColumns(result.snapshot.items, result.snapshot.renamed)
   const tooltip = `Orchestra Board — Backlog ${counts.Backlog} · In Progress ${counts['In Progress']} · Under Review ${counts['Under Review']} · Done ${counts.Done}`
   const text = `Orchestra ${counts.Backlog} · ${counts['In Progress']} · ${counts['Under Review']}`
   const tone = counts['Under Review'] > 0 ? 'warning' : counts['In Progress'] > 0 ? 'accent' : 'neutral'

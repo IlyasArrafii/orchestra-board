@@ -265,7 +265,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       : `error:${result.error}`
     if (next === signature) return
     signature = next
-    orca.panels.post('board.changed', { loadedAt: result.loadedAt, counts: result.ok ? countColumns(result.snapshot.items) : null })
+    orca.panels.post('board.changed', { loadedAt: result.loadedAt, counts: result.ok ? countColumns(result.snapshot.items, result.snapshot.renamed) : null })
   }
 
   /** Rebuild the snapshot from memory (new decision, team edit) without running board.ps1. */
@@ -422,7 +422,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!item) return { item: null }
     const folder = await teamFolder()
     const runs = folder ? await readRuns(folder) : []
-    const answer = { item: await cardDetail(item, [...fullItems.values()], { repoRoot: folder ? dirname(folder) : null, runs, agents: teamState?.config.agents ?? [] }) }
+    const answer = { item: await cardDetail(item, [...fullItems.values()], { repoRoot: folder ? dirname(folder) : null, runs, agents: teamState?.config.agents ?? [], renamed: teamState?.config.renamed }) }
     try {
       checkDetailSize(answer)
     } catch (error) {

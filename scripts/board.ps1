@@ -21,11 +21,20 @@ $DoneShown = 5
 # Agents come from team.json (edited in Orchestra Board → Settings); without it, from the agents/*.md file names.
 $AgentIds = @(Get-ChildItem -Path (Join-Path $TeamFolder 'agents') -Filter '*.md' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.BaseName.ToLower() })
 $AgentNames = @{}
+# team.json `renamed`: an agent's old ID -> the ID it has now (src/team-store.ts keeps it).
+$RenamedIds = @{}
 if (Test-Path $TeamFile) {
   try {
-    $teamAgents = @((Get-Content -Raw -Encoding utf8 $TeamFile | ConvertFrom-Json).agents)
+    $team = Get-Content -Raw -Encoding utf8 $TeamFile | ConvertFrom-Json
+    $teamAgents = @($team.agents)
     $AgentIds = @($teamAgents | ForEach-Object { "$($_.id)".ToLower() } | Where-Object { $_ })
     foreach ($agent in $teamAgents) { $AgentNames["$($agent.id)".ToLower()] = "$($agent.name)" }
+    if ($team.renamed) {
+      foreach ($entry in @($team.renamed.PSObject.Properties)) {
+        $to = "$($entry.Value)".ToLower()
+        if ($AgentIds -contains $to -and $AgentIds -notcontains $entry.Name.ToLower()) { $RenamedIds[$entry.Name.ToLower()] = $to }
+      }
+    }
   } catch { }
 }
 # One English label per state; `state` is the stable code the plugin styles by.
@@ -169,6 +178,28 @@ function Read-Spec([System.IO.FileInfo]$File) {
     DependsOn   = $dependsOn
     Modified    = $File.LastWriteTimeUtc
   }
+}
+
+# A spec file under the ID its agent has now: tasks/<old-id>-<rest>.md -> tasks/<new-id>-<rest>.md, by the longest old
+# ID in $RenamedIds the name starts with; $null when it starts with none. A rename moves the agent's specs but leaves
+# the specs in Orca as they are (Orca links a task to its card only while its copy is the start of the file), so a
+# `**Reviews:**` or `**Depends on:**` line there may still name the old file.
+function Get-RenamedSpecFile([string]$File) {
+  if ($File -notmatch '^tasks/(.+)\.md$') { return $null }
+  $base = $Matches[1]
+  $old = @($RenamedIds.Keys | Where-Object { $base.StartsWith("$_-", [StringComparison]::OrdinalIgnoreCase) } | Sort-Object Length -Descending | Select-Object -First 1)
+  if (-not $old) { return $null }
+  "tasks/$($RenamedIds[$old[0]])-$($base.Substring($old[0].Length + 1)).md"
+}
+
+# The item whose spec file is $File, else (its agent renamed) the item under the new ID; $null when neither is there.
+function Find-SpecItem([string]$File, [string]$ExceptKey) {
+  foreach ($candidate in @($File, (Get-RenamedSpecFile $File))) {
+    if (-not $candidate) { continue }
+    $found = $items | Where-Object { $_.key -ne $ExceptKey -and $_.specFile -eq $candidate } | Select-Object -First 1
+    if ($found) { return $found }
+  }
+  $null
 }
 
 function Get-SpecField([string]$Text, [string]$Name) {
@@ -351,10 +382,11 @@ foreach ($task in @($tasks | Where-Object { -not $_.Used })) {
   $items.Add((New-Item-Record $entry $null))
 }
 
-# Link each review card to the card it reviews. A review counts for the card's current round (one round
-# per task run); while it runs the card reads "In review: <name>", once it is back "Reviewed by <name>".
+# Link each review card to the card it reviews (a spec named by its agent's old ID still reaches it). A review
+# counts for the card's current round (one round per task run); while it runs the card reads "In review: <name>",
+# once it is back "Reviewed by <name>".
 foreach ($reviewItem in @($items | Where-Object { $_.reviews })) {
-  $original = $items | Where-Object { $_.specFile -eq $reviewItem.reviews } | Select-Object -First 1
+  $original = Find-SpecItem $reviewItem.reviews
   if (-not $original) { continue }
   $round = if ($original.taskId) { @($original.olderTaskIds).Count + 1 } else { 1 }
   if ($reviewItem.reviewRound -ne $round) { continue }
@@ -373,14 +405,16 @@ foreach ($reviewItem in @($items | Where-Object { $_.reviews })) {
   }
 }
 
-# A card not started yet waits while a task it depends on (by title or spec file) is not Done. A dependency
-# that matches no card also waits, so a typo never starts work early. The worker starts it once nothing waits.
+# A card not started yet waits while a task it depends on (by title or spec file; a file named by an agent's old ID
+# reaches it under the new one) is not Done. A dependency that matches no card also waits, so a typo never starts
+# work early. The worker starts it once nothing waits.
 foreach ($item in @($items | Where-Object { $_.state -eq 'not-started' -and @($_.dependsOn).Count })) {
   $waiting = [System.Collections.Generic.List[string]]::new()
   foreach ($dependency in @($item.dependsOn)) {
     $ref = "$dependency".Trim()
     $file = ($ref -replace '^tasks/', '' -replace '\.md$', '')
     $match = $items | Where-Object { $_.key -ne $item.key -and ($_.title -eq $ref -or $_.specFile -eq "tasks/$file.md") } | Select-Object -First 1
+    if (-not $match) { $match = Find-SpecItem "tasks/$file.md" $item.key }
     if (-not $match) { $waiting.Add("$ref (no such task)") }
     elseif ($match.column -ne 'Done') { $waiting.Add($match.title) }
   }

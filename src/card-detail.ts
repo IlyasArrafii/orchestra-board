@@ -1,6 +1,7 @@
 // What `board.item` sends for one card on top of board.ps1's item: who did each round, the commits of each
 // round on the task's branch, and the card's review tasks in full. Node only.
 import type { Agent, BoardItem, TaskRound } from './protocol'
+import { linkedSpecFile, type RenameMap } from './shared/model'
 import { assignCommits, branchCommits, runGit, type GitRunner } from './git-history'
 import type { RecordedRun } from './task-actions'
 
@@ -9,6 +10,8 @@ export type DetailContext = {
   repoRoot: string | null
   runs: RecordedRun[]
   agents: Agent[]
+  /** team.json `renamed`: a review whose `**Reviews:**` line names a spec by its agent's old ID still belongs to the card. */
+  renamed?: RenameMap
   git?: GitRunner
 }
 
@@ -24,11 +27,12 @@ export function roundPersona(round: TaskRound, runs: RecordedRun[], agents: Agen
 const withPersonas = (item: BoardItem, context: DetailContext): TaskRound[] =>
   (item.rounds ?? []).map((round) => ({ ...round, persona: roundPersona(round, context.runs, context.agents, item.persona) }))
 
-/** Review tasks of a card, every round, oldest first. */
-export function reviewTasksOf(item: BoardItem, all: BoardItem[]): BoardItem[] {
+/** Review tasks of a card, every round, oldest first; a `**Reviews:**` line naming the card's spec by its agent's old ID counts. */
+export function reviewTasksOf(item: BoardItem, all: BoardItem[], renamed: RenameMap = {}): BoardItem[] {
   if (!item.specFile || item.reviews) return []
+  const specs = new Set(all.map((entry) => entry.specFile))
   return all
-    .filter((entry) => entry.reviews === item.specFile)
+    .filter((entry) => entry.reviews && linkedSpecFile(entry.reviews, (file) => specs.has(file), renamed) === item.specFile)
     .sort((a, b) => (a.reviewRound ?? 0) - (b.reviewRound ?? 0) || (a.createdAt ?? '').localeCompare(b.createdAt ?? '') || a.key.localeCompare(b.key))
 }
 
@@ -45,7 +49,7 @@ function withoutDuplicateReport(item: BoardItem): BoardItem {
 export async function cardDetail(item: BoardItem, all: BoardItem[], context: DetailContext): Promise<BoardItem> {
   // Reviews are read-only, so only a task card's own branch holds commits of its rounds.
   const commits = context.repoRoot && item.specFile && !item.reviews ? await branchCommits(context.repoRoot, item.branch, context.git ?? runGit) : null
-  const reviewTasks = reviewTasksOf(item, all).map((review) => withoutDuplicateReport({ ...review, rounds: withPersonas(review, context) }))
+  const reviewTasks = reviewTasksOf(item, all, context.renamed).map((review) => withoutDuplicateReport({ ...review, rounds: withPersonas(review, context) }))
   return withoutDuplicateReport({ ...item, rounds: assignCommits(withPersonas(item, context), commits), reviewTasks })
 }
 

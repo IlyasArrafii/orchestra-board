@@ -57,20 +57,44 @@ function tasksBySpec(items: BoardItem[]): Map<string, BoardItem> {
 }
 
 /**
- * The task a review belongs to, when that task is on the board: the card whose spec its `**Reviews:**` line
- * names, as board.ps1 and the details link them. Null for a task, and for a review whose task is gone (its spec
- * was removed or renamed), which stays a card of its own. A failed review also stays a card until it is resolved,
- * so its red "Failed: needs a look" shows on the board. Consults on a task are to join the same way.
+ * A spec file under the ID its agent has now: `tasks/<old-id>-<rest>.md` → `tasks/<new-id>-<rest>.md` when the name
+ * starts with an old ID team.json `renamed` maps (the longest, since IDs may hold dashes); null when it starts with none.
+ * A rename moves the agent's specs this way but leaves the specs already in Orca as they are, so their `**Reviews:**`
+ * and `**Depends on:**` lines may still name the old file.
  */
-export function ownerOf(item: BoardItem, items: BoardItem[], bySpec: Map<string, BoardItem> = tasksBySpec(items)): BoardItem | null {
+export function renamedSpecFile(file: string, renamed: RenameMap = {}): string | null {
+  const name = /^tasks\/(.+)\.md$/i.exec(file.trim())?.[1]
+  if (!name) return null
+  const old = specOwner(name.toLowerCase(), Object.keys(renamed))
+  return old ? `tasks/${renamed[old]}-${name.slice(old.length + 1)}.md` : null
+}
+
+/**
+ * The spec file a `**Reviews:**` or `**Depends on:**` link reaches, as board.ps1 resolves it: the file it names
+ * while `has` it, else that file under its agent's new ID (renamedSpecFile); null when `has` neither.
+ */
+export function linkedSpecFile(file: string, has: (file: string) => boolean, renamed: RenameMap = {}): string | null {
+  if (has(file)) return file
+  const moved = renamedSpecFile(file, renamed)
+  return moved && has(moved) ? moved : null
+}
+
+/**
+ * The task a review belongs to, when that task is on the board: the card whose spec its `**Reviews:**` line
+ * names (or that spec after its agent was renamed, through `renamed`), as board.ps1 and the details link them.
+ * Null for a task, and for a review whose task is gone (its spec was removed), which stays a card of its own.
+ * A failed review also stays a card until it is resolved, so its red "Failed: needs a look" shows on the board.
+ * Consults on a task are to join the same way.
+ */
+export function ownerOf(item: BoardItem, items: BoardItem[], renamed: RenameMap = {}, bySpec: Map<string, BoardItem> = tasksBySpec(items)): BoardItem | null {
   if (!item.reviews || item.reviews === item.specFile || item.state === 'failed') return null
-  return bySpec.get(item.reviews) ?? null
+  return bySpec.get(linkedSpecFile(item.reviews, (file) => bySpec.has(file), renamed) ?? '') ?? null
 }
 
 /** The cards the board counts: every item but the reviews that live inside their task. */
-export function taskItems(items: BoardItem[]): BoardItem[] {
+export function taskItems(items: BoardItem[], renamed: RenameMap = {}): BoardItem[] {
   const bySpec = tasksBySpec(items)
-  return items.filter((item) => !ownerOf(item, items, bySpec))
+  return items.filter((item) => !ownerOf(item, items, renamed, bySpec))
 }
 
 /** Whether review `a` is of a later round than `b` (the newer one when the rounds are equal or unknown). */
@@ -85,15 +109,15 @@ export type BoardCards = { cards: BoardItem[]; foundBy: Record<string, string> }
  * The cards the Board and Flow show for the filters: tasks only. The assignee and priority filters look at the
  * task; the search also finds a task by the title, task ID or report of one of its reviews.
  */
-export function boardCards(items: BoardItem[], filters: Filters): BoardCards {
+export function boardCards(items: BoardItem[], filters: Filters, renamed: RenameMap = {}): BoardCards {
   const query = filters.query.trim().toLowerCase()
   const bySpec = tasksBySpec(items)
-  const tasks = items.filter((item) => !ownerOf(item, items, bySpec))
+  const tasks = items.filter((item) => !ownerOf(item, items, renamed, bySpec))
   const foundBy: Record<string, string> = {}
   const byKey = new Map(items.map((item) => [item.key, item]))
   if (query) {
     for (const item of items) {
-      const owner = ownerOf(item, items, bySpec)
+      const owner = ownerOf(item, items, renamed, bySpec)
       if (!owner || matchesQuery(owner, query) || !matchesQuery(item, query)) continue
       // Several rounds can match (they share the task's title): the latest one opens.
       const found = byKey.get(foundBy[owner.key])
@@ -374,11 +398,18 @@ function refProblem(ref: string, agents: Agent[], renamed: RenameMap): string {
   return `names ${agent.name}, a lead who is never started`
 }
 
-/** The other card a `**Depends on:**` entry (a title or a spec file) names, as board.ps1 matches it; null when none. */
-export function dependencyCard(ref: string, item: BoardItem, items: BoardItem[]): BoardItem | null {
+/**
+ * The other card a `**Depends on:**` entry (a title or a spec file) names, as board.ps1 matches it: a spec file named
+ * by an agent's old ID reaches the card under the new one (team.json `renamed`). Null when none.
+ */
+export function dependencyCard(ref: string, item: BoardItem, items: BoardItem[], renamed: RenameMap = {}): BoardItem | null {
   const wanted = ref.trim().toLowerCase()
   const file = `tasks/${wanted.replace(/^tasks\//, '').replace(/\.md$/, '')}.md`
-  return items.find((other) => other.key !== item.key && (other.title.toLowerCase() === wanted || other.specFile?.toLowerCase() === file)) ?? null
+  const others = items.filter((other) => other.key !== item.key)
+  const named = others.find((other) => other.title.toLowerCase() === wanted || other.specFile?.toLowerCase() === file)
+  if (named) return named
+  const moved = renamedSpecFile(file, renamed)
+  return (moved && others.find((other) => other.specFile?.toLowerCase() === moved)) || null
 }
 
 /**
@@ -401,7 +432,7 @@ export function teamProblems(items: BoardItem[], agents: Agent[], renamed: Renam
       else issues.push({ line, ref, text: `${line} ${refProblem(ref, agents, renamed)}` })
     }
     for (const ref of item.dependsOn) {
-      if (!dependencyCard(ref, item, items)) issues.push({ line: 'Depends on', ref, text: `Depends on "${ref}", which is not on the board` })
+      if (!dependencyCard(ref, item, items, renamed)) issues.push({ line: 'Depends on', ref, text: `Depends on "${ref}", which is not on the board` })
     }
     const own = item.persona === '-' ? undefined : agents.find((agent) => agent.id === item.persona)
     for (const agent of new Set([...(own ? [own] : []), ...named])) {

@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem } from '../protocol'
-import { boardCards, briefBody, cardsNaming, currentAgentId, dependencyCard, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
+import { boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -133,6 +133,42 @@ test('a failed review stays a card of its own until it is resolved', () => {
   // Moved to Done with a verdict, board.ps1 reads it as Failed, resolved: it joins its task again.
   const resolved = { ...failed, state: 'failed-resolved' as const, column: 'Done' as const }
   assert.equal(ownerOf(resolved, [task, resolved])?.key, task.key)
+})
+
+test("a spec file named by an agent's old ID reaches its card under the new one", () => {
+  const renamed = { bagas: 'bagus', dewi: 'sari' }
+  assert.equal(renamedSpecFile('tasks/bagas-board-actions.md', renamed), 'tasks/bagus-board-actions.md')
+  assert.equal(renamedSpecFile('tasks/Bagas-Board.md', renamed), 'tasks/bagus-Board.md', 'the ID matches in any case')
+  assert.equal(renamedSpecFile('tasks/dewi-lestari-x.md', { dewi: 'sari', 'dewi-lestari': 'lena' }), 'tasks/lena-x.md', 'the longest old ID wins')
+  assert.equal(renamedSpecFile('tasks/rizki-x.md', renamed), null)
+  assert.equal(renamedSpecFile('tasks/bagas.md', renamed), null, 'an ID alone names no spec of the agent')
+  assert.equal(renamedSpecFile('Board actions', renamed), null, 'a title is not a file')
+  const has = (file: string) => file === 'tasks/bagus-x.md' || file === 'tasks/bagas-y.md'
+  assert.equal(linkedSpecFile('tasks/bagas-x.md', has, renamed), 'tasks/bagus-x.md')
+  assert.equal(linkedSpecFile('tasks/bagas-y.md', has, renamed), 'tasks/bagas-y.md', 'a file still there wins')
+  assert.equal(linkedSpecFile('tasks/bagas-z.md', has, renamed), null)
+  assert.equal(linkedSpecFile('tasks/bagas-x.md', has), null, 'without the map the old file reaches nothing')
+})
+
+test('after a rename, each review round still belongs to its task and a Depends on line still finds it', () => {
+  // Bagas became Bagus: his spec moved, the reviews and the dependant started before the rename kept their lines.
+  const renamed = { bagas: 'bagus' }
+  const task = item({ key: 'spec:bagus-wrap', column: 'Under Review', state: 'reviewed', persona: 'bagus', specFile: 'tasks/bagus-wrap.md', title: 'Wrap', taskId: 'task_3', olderTaskIds: ['task_1', 'task_2'] })
+  const review = (round: number) =>
+    item({ key: `spec:tris-review-wrap-r${round}`, column: 'Done', state: 'review-done', persona: 'tris', specFile: `tasks/tris-review-wrap-r${round}.md`, title: 'Review — Wrap', taskId: `task_r${round}`, reviews: 'tasks/bagas-wrap.md', reviewRound: round })
+  const items = [task, review(1), review(2), review(3)]
+  for (const round of [1, 2, 3]) assert.equal(ownerOf(review(round), items, renamed)?.key, task.key, `round ${round}`)
+  assert.equal(ownerOf(review(1), items), null, 'without the map the review is a card of its own')
+  assert.deepEqual(taskItems(items, renamed).map((entry) => entry.key), [task.key])
+  assert.deepEqual(boardCards(items, { persona: 'all', priority: 'all', query: '' }, renamed).cards.map((entry) => entry.key), [task.key])
+
+  const next = item({ key: 'spec:tris-next', column: 'Backlog', state: 'waiting', persona: 'tris', title: 'Next', specFile: 'tasks/tris-next.md', dependsOn: ['tasks/bagas-wrap.md'] })
+  assert.equal(dependencyCard('tasks/bagas-wrap.md', next, [next, task], renamed)?.key, task.key)
+  assert.equal(dependencyCard('bagas-wrap', next, [next, task], renamed)?.key, task.key, 'a file named without tasks/ and .md')
+  assert.equal(dependencyCard('tasks/bagas-wrap.md', next, [next, task]), null)
+  const agents = [agent('tris', 'Tris'), agent('bagus', 'Bagus')]
+  assert.deepEqual(teamProblems([next, task], agents, renamed, { tris: '# Tris', bagus: '# Bagus' }), [], 'the team check no longer flags it')
+  assert.deepEqual(teamProblems([next, task], agents, {}, { tris: '# Tris', bagus: '# Bagus' }).flatMap((problem) => problem.issues.map((issue) => issue.line)), ['Depends on'])
 })
 
 test('agents come in team.json order, unknown ids after, unassigned last', () => {

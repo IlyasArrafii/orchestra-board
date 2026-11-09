@@ -63,6 +63,20 @@ test('board.item adds who did each round, the commits of each round and every re
   assert.deepEqual(current.rounds?.map((entry) => entry.commits), [undefined, undefined])
 })
 
+test("after its agent's rename, a card still lists every review round that names its spec by the old ID", async () => {
+  // Bagas became Bagus: tasks/bagas-x.md moved to tasks/bagus-x.md, the reviews in Orca kept their **Reviews:** line.
+  const card = item({ key: 'spec:bagus-x', persona: 'bagus', specFile: 'tasks/bagus-x.md' })
+  const review = (round: number) => item({ key: `spec:rizki-review-x-r${round}`, persona: 'rizki', specFile: `tasks/rizki-review-x-r${round}.md`, reviews: 'tasks/bagas-x.md', reviewRound: round })
+  const other = item({ key: 'spec:rizki-review-y', persona: 'rizki', specFile: 'tasks/rizki-review-y.md', reviews: 'tasks/bagas-y.md', reviewRound: 1 })
+  const all = [card, review(3), other, review(1), review(2)]
+  const detail = await cardDetail(card, all, { repoRoot: null, runs: [], agents, renamed: { bagas: 'bagus' } })
+  assert.deepEqual(detail.reviewTasks?.map((entry) => [entry.key, entry.reviewRound]), [['spec:rizki-review-x-r1', 1], ['spec:rizki-review-x-r2', 2], ['spec:rizki-review-x-r3', 3]])
+  assert.deepEqual((await cardDetail(card, all, { repoRoot: null, runs: [], agents })).reviewTasks, [], 'without the map the old link reaches nothing')
+  // A spec still at the old name keeps its own reviews.
+  const kept = item({ key: 'spec:bagas-y', specFile: 'tasks/bagas-y.md' })
+  assert.deepEqual((await cardDetail(kept, [...all, kept], { repoRoot: null, runs: [], agents, renamed: { bagas: 'bagus' } })).reviewTasks?.map((entry) => entry.key), ['spec:rizki-review-y'])
+})
+
 test('board.item sends each report body once and refuses an answer too large for Orca with a clear message', async () => {
   const report = (body: string) => ({ outcome: 'succeeded', subject: 'Done', body, filesModified: ['a.ts'] })
   const withReport = (n: number, body: string): TaskRound => ({ ...round(n, 'Bagas: X', '2026-11-09T08:00:00Z'), report: report(body) })

@@ -186,7 +186,7 @@ function IssueRow({
     // A card left depending only on Done tasks is ready, and the worker's startReady starts it after the refresh:
     // with its assignee, or the picker's choice. With picker "me" an unassigned card waits for you instead.
     const starts = Boolean(item) && (item?.persona !== '-' || snapshot.board.picker !== 'me')
-    const startsIt = starts && rest.length > 0 && rest.every((ref) => item && dependencyCard(ref, item, snapshot.items)?.column === 'Done')
+    const startsIt = starts && rest.length > 0 && rest.every((ref) => item && dependencyCard(ref, item, snapshot.items, snapshot.renamed)?.column === 'Done')
     return (
       <div className="grid gap-1">
         <div className="flex flex-wrap items-center justify-between gap-2">
