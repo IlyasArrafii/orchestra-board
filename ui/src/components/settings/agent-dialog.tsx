@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Loader2, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { Agent, DetectedAgent, TeamState } from '@protocol'
-import { nextAgentId, renamedFrom, slugify } from '@shared/model'
+import { idForm, nextAgentId, renamedFrom } from '@shared/model'
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -102,7 +102,7 @@ export function AgentDialog({
   const nameChanges = Boolean(agent && name.trim() && name.trim() !== agent.name)
   // A started line keeps the old ID or name. The ID always leads here (kept, or in team.json `renamed`); the old name
   // does while its ID form is one of this agent's IDs (resolveAgentRef tries a name's ID form).
-  const oldNameReaches = Boolean(agent && [agent.id, id, ...renamedFrom(agent.id, state.config.renamed)].includes(slugify(agent.name, 32)))
+  const oldNameReaches = Boolean(agent && [agent.id, id, ...renamedFrom(agent.id, state.config.renamed)].includes(idForm(agent.name)))
 
   const save = async () => {
     setBusy(true)

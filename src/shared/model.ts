@@ -342,7 +342,7 @@ const startable = (agent: Agent) => agent.active && Boolean(agent.agent)
 function namedAgent(ref: string | null | undefined, agents: Agent[], renamed: RenameMap): Agent | null {
   const wanted = wantedRef(ref)
   if (!wanted) return null
-  const slug = slugify(wanted, 32)
+  const slug = idForm(wanted)
   const direct = agents.find((agent) => agent.id === wanted) ?? agents.find((agent) => agent.name.toLowerCase() === wanted) ?? agents.find((agent) => agent.id === slug)
   if (direct) return direct
   for (const old of [wanted, slug]) {
@@ -412,12 +412,24 @@ export function teamProblems(items: BoardItem[], agents: Agent[], renamed: Renam
   return problems
 }
 
-/** Cards not Done whose `**Assignee:**` or `**Reviewer:**` line names the agent (by ID, name or an old ID), by whether they started. */
+/**
+ * Whether a spec line's value names the agent: the agent the board would start for it, else (nobody startable) the
+ * agent it matches. `Dewi` names dewi-2 when an inactive dewi and an active dewi-2 are both called Dewi.
+ */
+export function namesAgent(ref: string | null | undefined, id: string, agents: Agent[], renamed: RenameMap = {}): boolean {
+  return Boolean(ref) && (resolveAgentRef(ref, agents, renamed) ?? namedAgent(ref, agents, renamed))?.id === id
+}
+
+/**
+ * Cards not Done whose `**Assignee:**` or `**Reviewer:**` line names the agent (by ID, name or an old ID), by whether
+ * they started. The Assignee line of a card with an owner is not read (the team check skips it too), so it does not count.
+ */
 export function cardsNaming(id: string, items: BoardItem[], agents: Agent[], renamed: RenameMap = {}): { notStarted: number; started: number } {
   const count = { notStarted: 0, started: 0 }
   for (const item of items) {
     if (item.column === 'Done') continue
-    if ([item.proposedAssignee, item.proposedReviewer].some((ref) => ref && (resolveAgentRef(ref, agents, renamed) ?? namedAgent(ref, agents, renamed))?.id === id)) {
+    const lines = [item.persona === '-' ? item.proposedAssignee : null, item.proposedReviewer]
+    if (lines.some((ref) => namesAgent(ref, id, agents, renamed))) {
       count[editableBeforeStart(item).ok ? 'notStarted' : 'started'] += 1
     }
   }
@@ -452,7 +464,7 @@ export function suggestedAssignee(item: BoardItem, agents: Agent[], decision: De
 
 /** An unused ID from a name: "Dewi Lestari" → "dewi-lestari", then "-2", "-3" if taken. */
 export function idFromName(name: string, taken: string[]): string {
-  const base = slugify(name, 28) || 'agent'
+  const base = idForm(name) || 'agent'
   let id = base
   for (let n = 2; taken.includes(id); n += 1) id = `${base}-${n}`
   return id
@@ -466,7 +478,7 @@ export function idFromName(name: string, taken: string[]): string {
 export function nextAgentId(ids: string[], currentId: string | null, name: string): string {
   const others = ids.filter((id) => id !== currentId)
   if (!name.trim()) return currentId ?? ''
-  const slug = slugify(name, 28) || 'agent'
+  const slug = idForm(name) || 'agent'
   if (currentId && (currentId === slug || new RegExp(`^${slug}-\\d+$`).test(currentId)) && !others.includes(currentId)) return currentId
   return idFromName(name, others)
 }
@@ -474,6 +486,11 @@ export function nextAgentId(ids: string[], currentId: string | null, name: strin
 /** The agent a spec file name belongs to: the longest agent ID it starts with, since IDs may hold dashes. */
 export function specOwner(name: string, ids: string[]): string | null {
   return ids.filter((id) => name.startsWith(`${id}-`)).sort((a, b) => b.length - a.length)[0] ?? null
+}
+
+/** The ID form of an agent's name ("Dewi Lestari" → dewi-lestari), as long as an ID made from a name may be; '' when it has none. */
+export function idForm(name: string): string {
+  return slugify(name, 28)
 }
 
 /** File-name form of a title or name: lowercase letters, digits and dashes. */

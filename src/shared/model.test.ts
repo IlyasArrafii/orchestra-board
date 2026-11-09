@@ -499,4 +499,6 @@ test('the team check flags cards not Done naming no active agent, a missing task
   assert.deepEqual(cardsNaming('tris', cards, team, { rizki: 'tris' }), { notStarted: 1, started: 0 })
   assert.deepEqual(cardsNaming('lena', cards, team), { notStarted: 0, started: 1 })
   assert.deepEqual(cardsNaming('bagas', cards, team), { notStarted: 0, started: 0 })
+  const owned = item({ key: 'spec:e', column: 'In Progress', state: 'working', persona: 'bagas', title: 'E', specFile: 'tasks/e.md', taskId: 't2', proposedAssignee: 'tris' })
+  assert.deepEqual(cardsNaming('tris', [owned], team), { notStarted: 0, started: 0 }, 'the Assignee line of a card with an owner is not read')
 })

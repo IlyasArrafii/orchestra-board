@@ -451,14 +451,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       const previous = config.agents.find((agent) => agent.id === before)
       const renames = !create && (after !== before || (previous !== undefined && previous.name !== normalizeAgent(input.agent ?? {}).name))
       if (renames) {
+        // The guard and the specs a rename may rewrite (Assignee and Reviewer lines, the ones not in Orca yet) read
+        // the board, so it must have been read; without it the rename cannot tell what is running.
+        const board = await load(false)
+        if (!board.ok) throw codedError('invalid_params', `The board could not be read (${board.error}). Rename ${input.agent?.name ?? before} once it loads, since the rename rewrites their spec files.`)
         const busy = [...fullItems.values()].filter((item) => item.persona === before && (item.column === 'In Progress' || item.state === 'queued-deps' || item.state === 'queued-ready'))
         if (busy.length) throw codedError('invalid_params', `${input.agent?.name ?? before} has ${busy.length} task(s) running or queued in Orca. Rename after they report, since the rename rewrites their spec files.`)
         // A start, assign or review in progress (not on the board yet) works on a spec by its current name. Any card
         // job may involve this agent: an unassigned card the picker gives them, a review that launches them.
         if (cards.busyWhere(() => true)) throw codedError('invalid_params', `The board is starting or changing a task. Rename ${input.agent?.name ?? before} once it is done, since the rename rewrites their spec files.`)
       }
-      // The specs a rename may rewrite (Assignee and Reviewer lines) are the ones not in Orca yet, as the board sees them.
-      if (!create && !fullItems.size) await load(false)
       const state = await saveAgent(folder, input.agent, String(input.prompt ?? ''), create, create ? new Set() : notStartedSpecs(), (message) => orca.log(message))
       if (renames) {
         // The cards under their new names, so the team check and the counts Settings shows read them.

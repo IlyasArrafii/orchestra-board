@@ -201,6 +201,28 @@ test('renameAgentLines rewrites the brief lines that name the agent in any form,
   const from = { ids: ['rizki', 'old-rizki'], name: 'Rizki' }
   const to = { id: 'tris', name: 'Tris' }
   const spec = '**Reviewer:** rizki\n\n---\n\n**Assignee:** Rizki (rizki)\r\n**Reviewer:** old-rizki\n**Reviewer:** krisna\n**Reviewers:** rizki\n\n## Review\n**Reviewer:** rizki\n'
-  assert.equal(renameAgentLines(spec, from, to), '**Reviewer:** rizki\n\n---\n\n**Assignee:** Tris (tris)\r\n**Reviewer:** tris\n**Reviewer:** krisna\n**Reviewers:** rizki\n\n## Review\n**Reviewer:** rizki\n')
-  assert.equal(renameAgentLines('---\n\n**reviewer:** RIZKI  \n', from, to), '---\n\n**reviewer:** Tris  \n', 'an upper-case value reads as the name')
+  assert.equal(renameAgentLines(spec, from, to, () => true), '**Reviewer:** rizki\n\n---\n\n**Assignee:** Tris (tris)\r\n**Reviewer:** tris\n**Reviewer:** krisna\n**Reviewers:** rizki\n\n## Review\n**Reviewer:** rizki\n')
+  assert.equal(renameAgentLines('---\n\n**reviewer:** RIZKI  \n', from, to, () => true), '---\n\n**reviewer:** Tris  \n', 'an upper-case value reads as the name')
+  assert.equal(renameAgentLines('---\n\n**Reviewer:** Rizki\n**Assignee:** rizki\n', from, to, (ref) => ref !== 'Rizki'), '---\n\n**Reviewer:** Rizki\n**Assignee:** tris\n', 'a line that reached another agent stays')
 })
+
+test('renaming one of two agents with the same name leaves the lines that reached the other one', () =>
+  withFolder(async (dir) => {
+    await saveAgent(dir, agent({ active: false }), '# Dewi', true)
+    await saveAgent(dir, agent({ id: '', name: 'Dewi' }), '# Dewi', true)
+    const config = await readConfig(dir)
+    assert.deepEqual(config.agents.map((entry) => entry.id), ['bagas', 'dewi', 'dewi-2'])
+    // Both lines reach the active dewi-2: the inactive dewi cannot be started, so its name means dewi-2.
+    const spec = '# Bagas\n\n---\n\n# Task: Test\n\n**Assignee:** dewi\n**Reviewer:** Dewi\n'
+    const own = '# Bagas\n\n---\n\n# Task: Mine\n\n**Reviewer:** Dewi\n'
+    writeFileSync(join(dir, 'tasks', 'bagas-test.md'), spec)
+    writeFileSync(join(dir, 'tasks', 'bagas-mine.md'), own)
+    const dewi = config.agents.find((entry) => entry.id === 'dewi') as Agent
+    await saveAgent(dir, { ...dewi, name: 'Dewi Old' }, '# Dewi', false, new Set(['bagas-test']))
+    assert.equal(readFileSync(join(dir, 'tasks', 'bagas-test.md'), 'utf8'), spec)
+    // Renaming dewi-2 itself does rewrite them.
+    const state = await saveAgent(dir, { ...(config.agents[2] as Agent), name: 'Dewi New' }, '# Dewi', false, new Set(['bagas-test', 'bagas-mine']))
+    assert.equal(readFileSync(join(dir, 'tasks', 'bagas-test.md'), 'utf8'), '# Bagas\n\n---\n\n# Task: Test\n\n**Assignee:** Dewi New\n**Reviewer:** Dewi New\n', 'a lower-case value that is not an ID reads as the name')
+    assert.equal(readFileSync(join(dir, 'tasks', 'bagas-mine.md'), 'utf8'), own.replace('Dewi\n', 'Dewi New\n'))
+    assert.deepEqual(state.config.renamed, { dewi: 'dewi-old', 'dewi-2': 'dewi-new' })
+  }))

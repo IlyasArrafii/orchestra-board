@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Agent, BoardPolicy, BranchMode, Picker, Team, TeamConfig, TeamExport, TeamState } from './protocol'
-import { idFromName, nextAgentId, renamedFrom, specOwner } from './shared/model'
+import { idFromName, namesAgent, nextAgentId, renamedFrom, specOwner } from './shared/model'
 import { readRuns, renameRunRecords } from './task-actions'
 
 export { idFromName }
@@ -283,16 +283,18 @@ const AGENT_LINE = /^(\*\*(?:Assignee|Reviewer):\*\*[ \t]*)(.*?)([ \t]*)$/gim
 
 /**
  * The spec with its `**Assignee:**` and `**Reviewer:**` lines naming the renamed agent (by an ID it had or its old
- * name) rewritten to the new one. Only the brief is read (below the first `---`, above `## Review`), as board.ps1
- * reads these lines; every other byte stays.
+ * name) rewritten to the new one. `names` says whether a line's value reached the agent in the team before the
+ * save: a name two agents share (an inactive dewi and an active dewi-2, both Dewi) reaches the one the board starts,
+ * and that line is left alone when the other is renamed. Only the brief is read (below the first `---`, above
+ * `## Review`), as board.ps1 reads these lines; every other byte stays.
  */
-export function renameAgentLines(spec: string, from: FormerName, to: AgentName): string {
+export function renameAgentLines(spec: string, from: FormerName, to: AgentName, names: (ref: string) => boolean): string {
   const separator = /^---[ \t]*$/m.exec(spec)
   const start = separator ? separator.index + separator[0].length : 0
   const review = /^## Review[ \t]*$/m.exec(spec.slice(start))
   const end = review ? start + review.index : spec.length
   const brief = spec.slice(start, end).replace(AGENT_LINE, (whole: string, lead: string, value: string, tail: string) => {
-    const next = renamedRef(value, from, to)
+    const next = names(value) ? renamedRef(value, from, to) : null
     return next === null ? whole : `${lead}${next}${tail}`
   })
   return spec.slice(0, start) + brief + spec.slice(end)
@@ -324,12 +326,15 @@ async function renameInSpecs(
   to: AgentName,
   heading: { before: string; after: string } | null,
   notStarted: ReadonlySet<string>,
-  ids: string[],
+  team: { agents: Agent[]; renamed: Record<string, string> },
   log: (message: string) => void
 ): Promise<void> {
   const tasks = join(teamFolder, 'tasks')
   if (!existsSync(tasks) || !notStarted.size) return
   const started = new Set((await readRuns(teamFolder)).map((run) => run.key))
+  const ids = team.agents.map((agent) => agent.id)
+  const previousId = from.ids[0]
+  const names = (ref: string) => namesAgent(ref, previousId, team.agents, team.renamed)
   for (const file of await readdir(tasks)) {
     if (!file.endsWith('.md')) continue
     const name = file.slice(0, -3)
@@ -337,7 +342,7 @@ async function renameInSpecs(
     const path = join(tasks, file)
     try {
       const before = await readFile(path, 'utf8')
-      let after = renameAgentLines(before, from, to)
+      let after = renameAgentLines(before, from, to, names)
       if (heading && from.ids.includes(specOwner(name, ids) ?? '')) after = renameHeadHeading(after, heading)
       if (after !== before) await writeFile(path, after, 'utf8')
     } catch (error) {
@@ -393,6 +398,8 @@ export async function saveAgent(
 ): Promise<TeamState> {
   const config = await readConfig(teamFolder)
   const ids = config.agents.map((agent) => agent.id)
+  // The team as it was: a spec line follows the rename only when it reached this agent then.
+  const before = { agents: [...config.agents], renamed: { ...config.renamed } }
   const requested = text(input.id, 32).toLowerCase()
   const current = create ? null : requested
   const index = current === null ? -1 : config.agents.findIndex((agent) => agent.id === current)
@@ -419,7 +426,7 @@ export async function saveAgent(
   await writeConfig(teamFolder, config)
   if (renamed && from) {
     // team.json already names the new ID: whatever the line rewrite meets, the files must move with it.
-    await renameInSpecs(teamFolder, from, agent, heading, notStarted, ids, log).catch((error: unknown) =>
+    await renameInSpecs(teamFolder, from, agent, heading, notStarted, before, log).catch((error: unknown) =>
       log(`Rename ${from.name} → ${agent.name}: the specs keep their old Assignee and Reviewer lines (${errorText(error)}).`)
     )
   }
