@@ -1,15 +1,16 @@
 <#
 The Orchestra Board columns: Backlog, In Progress, Under Review, Done.
 Built from the specs in <team folder>/tasks and the Orca tasks. Read-only: it calls run-list and task-list and
-never `check`, because `check` marks messages as read.
+never `check`, because `check` marks messages as read. It never writes a spec: the plugin's worker does, for New task
+and for the tasks agents write to <team folder>/inbox (src/task-actions.ts, src/inbox.ts).
 
   pwsh scripts/board.ps1 -TeamFolder <path>        every column; Done shows the newest only
   pwsh scripts/board.ps1 -TeamFolder <path> -All   every Done card
   pwsh scripts/board.ps1 -TeamFolder <path> -Json  every item with its details, as JSON (what the plugin reads)
 
--TeamFolder defaults to the folder this script is in. Column rules: README, "How cards move".
+Column rules: README, "How cards move".
 #>
-param([switch]$All, [switch]$Json, [string]$TeamFolder = $PSScriptRoot)
+param([switch]$All, [switch]$Json, [Parameter(Mandatory)][string]$TeamFolder)
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -30,7 +31,6 @@ if (Test-Path $TeamFile) {
 # One English label per state; `state` is the stable code the plugin styles by.
 $StateLabels = @{
   'not-started'       = 'Not started'
-  'start-requested'   = 'Start requested'
   'queued-deps'       = 'Queued: waiting on dependencies'
   'queued-ready'      = 'Queued: ready to start'
   'working'           = 'Working'
@@ -48,6 +48,7 @@ $StateLabels = @{
   'changes-requested' = 'Changes requested'
   'interim'           = 'Interim review'
   'not-reviewed'      = 'Not reviewed'
+  'waiting'           = 'Waiting for another task'
 }
 $BriefLimit = 30000
 $PriorityRank = @{ P1 = 1; P2 = 2; P3 = 3 }
@@ -122,12 +123,19 @@ function Get-Verdict([string]$Text) {
 
 function Read-Spec([System.IO.FileInfo]$File) {
   $text = (Get-Content -Raw -Encoding utf8 $File.FullName) -replace "`r`n", "`n"
-  $persona, $name = $File.BaseName -split '-', 2
+  # The owner is the longest agent ID the file name starts with, since IDs may hold dashes ("dewi-lestari").
   # tasks/unassigned-<name>.md (or any prefix that is not an agent) is a spec with no assignee yet.
-  if ($AgentIds -notcontains $persona.ToLower()) { $persona = '-' }
+  $base = $File.BaseName
+  $owner = @($AgentIds | Where-Object { $base.StartsWith("$_-", [StringComparison]::OrdinalIgnoreCase) } | Sort-Object Length -Descending | Select-Object -First 1)
+  if ($owner) {
+    $persona = $owner[0]
+    $name = $base.Substring($persona.Length + 1)
+  } else {
+    $persona = '-'
+    $name = ($base -split '-', 2)[-1]
+  }
   $review = Get-ReviewText $text
   $beforeReview = if ($null -ne $review) { $text.Substring(0, $text.Length - $review.Length) } else { $text }
-  $startRequested = if ($beforeReview -match '(?m)^\*\*Start requested:\*\*\s*(.+)$') { $Matches[1].Trim() } else { $null }
   # A review spec written by Orchestra Board names the card it reviews and the round.
   $reviews = $null
   $reviewRound = $null
@@ -138,6 +146,11 @@ function Read-Spec([System.IO.FileInfo]$File) {
   # Assigned outside `if`: an `if` expression unrolls a one-element array into a plain string.
   $reviewLines = @()
   if ($null -ne $review) { $reviewLines = @($review.Split("`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+  # Lines in the brief (below the first `---`, so never from a prompt): who should do and review it, what it
+  # waits for, and where it runs. Several `**Depends on:**` lines, or one with `;` between tasks, add up.
+  $separator = [regex]::Match($beforeReview, '(?m)^---\s*$')
+  $briefPart = if ($separator.Success) { $beforeReview.Substring($separator.Index + $separator.Length) } else { $beforeReview }
+  $dependsOn = @([regex]::Matches($briefPart, '(?mi)^\*\*Depends on:\*\*\s*(.+?)\s*$') | ForEach-Object { $_.Groups[1].Value -split '\s*;\s*' } | Where-Object { $_ -and $_ -notmatch '^(none|tidak ada|-)$' })
   [pscustomobject]@{
     File        = $File
     Persona     = $persona
@@ -147,11 +160,18 @@ function Read-Spec([System.IO.FileInfo]$File) {
     Text        = $text
     Verdict     = Get-Verdict $text
     ReviewLines = $reviewLines
-    StartRequested = $startRequested
     Reviews     = $reviews
     ReviewRound = $reviewRound
+    Assignee    = Get-SpecField $briefPart 'Assignee'
+    Reviewer    = Get-SpecField $briefPart 'Reviewer'
+    Branch      = Get-SpecField $briefPart 'Branch'
+    DependsOn   = $dependsOn
     Modified    = $File.LastWriteTimeUtc
   }
+}
+
+function Get-SpecField([string]$Text, [string]$Name) {
+  if ($Text -match "(?mi)^\*\*$([regex]::Escape($Name)):\*\*\s*(.+?)\s*$") { $Matches[1] } else { $null }
 }
 
 function Get-TaskResult($Task) {
@@ -169,8 +189,6 @@ function Test-Cancelled($Task) {
 function Get-Placement($Task, $Spec) {
   if (-not $Task) {
     if ($Spec.Verdict -in $DoneVerdicts) { return 'Done', $Spec.Verdict.ToLower() }
-    # Version 0.3 of the board wrote this line to ask the coordinator to start the card.
-    if ($Spec.StartRequested) { return 'In Progress', 'start-requested' }
     return 'Backlog', 'not-started'
   }
   switch ($Task.status) {
@@ -201,7 +219,7 @@ function Get-StateLabel([string]$State, $Task) {
   $StateLabels[$State]
 }
 
-# The brief is what new-task.ps1 puts after the first `---` line, below the persona (and team) prompt.
+# The brief is what follows the first `---` line, below the agent (and team) prompt; src/task-actions.ts writes specs.
 function Get-Brief([string]$Text, [switch]$WholeText) {
   $separator = [regex]::Match($Text, '(?m)^---\s*$')
   $brief = if ($separator.Success -and -not $WholeText) { $Text.Substring($separator.Index + $separator.Length) } else { $Text }
@@ -227,7 +245,7 @@ function New-Item-Record($Entry, $Spec) {
     $title = if ($Spec.Heading) { $Spec.Heading -replace '^# Task:\s*', '' } else { $Spec.Name }
   } else {
     $taskTitle = "$($task.task_title)"
-    $persona = if ($taskTitle -match '^(\w+):' -and $AgentIds -contains $Matches[1].ToLower()) { $Matches[1].ToLower() } else { '-' }
+    $persona = if ($taskTitle -match '^([A-Za-z][\w-]*):' -and $AgentIds -contains $Matches[1].ToLower()) { $Matches[1].ToLower() } else { '-' }
     $title = $taskTitle
   }
 
@@ -243,10 +261,14 @@ function New-Item-Record($Entry, $Spec) {
     name         = if ($Spec) { $Spec.Name } else { $title }
     title        = $title
     specFile     = if ($Spec) { "tasks/$($Spec.File.Name)" } else { $null }
-    startRequested = if ($Spec) { $Spec.StartRequested } else { $null }
     reviews      = if ($Spec) { $Spec.Reviews } else { $null }
     reviewRound  = if ($Spec) { $Spec.ReviewRound } else { $null }
     reviewer     = $null
+    proposedAssignee = if ($Spec) { $Spec.Assignee } else { $null }
+    proposedReviewer = if ($Spec) { $Spec.Reviewer } else { $null }
+    dependsOn    = if ($Spec) { @($Spec.DependsOn) } else { @() }
+    waitingFor   = @()
+    branch       = if ($Spec) { $Spec.Branch } else { $null }
     specModified = if ($Spec) { Get-UtcIso $Spec.Modified } else { $null }
     taskId       = $task.id
     olderTaskIds = @($Entry.Older)
@@ -327,6 +349,24 @@ foreach ($reviewItem in @($items | Where-Object { $_.reviews })) {
       $original.state = 'reviewing'
       $original.label = "In review: $name"
     }
+  }
+}
+
+# A card not started yet waits while a task it depends on (by title or spec file) is not Done. A dependency
+# that matches no card also waits, so a typo never starts work early. The worker starts it once nothing waits.
+foreach ($item in @($items | Where-Object { $_.state -eq 'not-started' -and @($_.dependsOn).Count })) {
+  $waiting = [System.Collections.Generic.List[string]]::new()
+  foreach ($dependency in @($item.dependsOn)) {
+    $ref = "$dependency".Trim()
+    $file = ($ref -replace '^tasks/', '' -replace '\.md$', '')
+    $match = $items | Where-Object { $_.key -ne $item.key -and ($_.title -eq $ref -or $_.specFile -eq "tasks/$file.md") } | Select-Object -First 1
+    if (-not $match) { $waiting.Add("$ref (no such task)") }
+    elseif ($match.column -ne 'Done') { $waiting.Add($match.title) }
+  }
+  if ($waiting.Count) {
+    $item.waitingFor = @($waiting)
+    $item.state = 'waiting'
+    $item.label = "Waiting for: $($waiting -join '; ')"
   }
 }
 

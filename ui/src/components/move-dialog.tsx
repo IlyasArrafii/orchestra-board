@@ -1,15 +1,17 @@
 import { useEffect, useState } from 'react'
 import { ArrowRight, Loader2 } from 'lucide-react'
 import type { Agent, BoardItem, Column, Decision, Verdict } from '@protocol'
-import { personaName, rankedFits, type MovePlan } from '@shared/model'
+import { personaName, suggestedAssignee, type MovePlan } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
+import { AgentSelect, suggestionSource } from './agent-select'
 import { ColumnDot } from './icons'
 
-export type PendingMove = { item: BoardItem; to: Column; plan: Exclude<MovePlan, { action: 'refuse' }> }
+/** `note` prefills the note, as "Send back with the review" does. */
+export type PendingMove = { item: BoardItem; to: Column; plan: Exclude<MovePlan, { action: 'refuse' }>; note?: string }
 
 const VERDICT_TEXT: Record<Verdict, { title: string; detail: string }> = {
   Merged: { title: 'Merged', detail: 'The work is merged into the branch.' },
@@ -29,43 +31,44 @@ export function MoveDialog({
   agents: Agent[]
   decision?: Decision
   onCancel: () => void
-  onConfirm: (input: { verdict?: Verdict; note: string }) => Promise<void>
+  onConfirm: (input: { verdict?: Verdict; note: string; agent?: string }) => Promise<void>
 }) {
   const [verdict, setVerdict] = useState<Verdict | undefined>()
   const [note, setNote] = useState('')
+  const [agent, setAgent] = useState('')
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
     setVerdict(pending?.plan.action === 'verdict' ? pending.plan.options[0] : undefined)
-    setNote('')
+    setNote(pending?.note ?? '')
+    setAgent(pending && pending.item.persona === '-' ? suggestedAssignee(pending.item, agents, decision) ?? '' : '')
     setBusy(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pending])
 
   if (!pending) return null
   const { item, to, plan } = pending
   const assignee = item.persona === '-' ? null : personaName(item.persona, agents)
-  const best = decision?.suggested.agent ?? rankedFits(decision)[0]?.agent ?? null
-  const jev = best ? personaName(best, agents) : null
+  const choosing = plan.action === 'start' && !assignee
+  const chosen = agent ? personaName(agent, agents) : null
   const copy =
     plan.action === 'start'
       ? {
-          title: assignee ? `Start ${assignee} now?` : 'Start this task now?',
+          title: assignee ? `Start ${assignee} now?` : 'Who does this task?',
           body: assignee
-            ? `The board starts ${assignee} in Orca on this spec right away. The card moves to Under Review when ${assignee} reports, and Jev picks a reviewer.`
-            : `No one is assigned, so Jev picks the agent that fits best${jev ? ` (now ${jev})` : ''} and the board starts it. Pick an assignee first if you want someone else.`,
+            ? `The board starts ${assignee} in Orca on this spec right away. When ${assignee} reports, the card moves to Under Review and the board asks you who reviews it.`
+            : `No one is assigned yet. Pick the agent; the board assigns the task and starts them right away.`,
           notePlaceholder: '',
-          action: assignee ? `Start ${assignee}` : 'Let Jev pick and start'
+          action: assignee ? `Start ${assignee}` : chosen ? `Assign and start ${chosen}` : 'Assign and start'
         }
-      : plan.action === 'unstart'
-        ? { title: 'Move back to Backlog?', body: 'The "Start requested" line an older board wrote is removed from the spec. Nothing is running for this card yet.', notePlaceholder: '', action: 'Move back' }
-        : plan.action === 'changes'
-          ? {
-              title: 'Send back with changes',
-              body: `Your note goes under "## Review" in the spec and ${assignee ?? 'the agent'} starts again on it with the note. When it reports, a new review round starts.`,
-              notePlaceholder: 'What should change?',
-              action: assignee ? `Send back to ${assignee}` : 'Send back'
-            }
-          : { title: 'Mark as done', body: 'A verdict line is added under "## Review" in the spec, which moves the card to Done.', notePlaceholder: 'Optional note, e.g. a PR link', action: 'Mark as done' }
+      : plan.action === 'changes'
+        ? {
+            title: 'Send back with changes',
+            body: `Your note goes under "## Review" in the spec and ${assignee ?? 'the agent'} starts again on it with the note. When it reports, a new review round starts.`,
+            notePlaceholder: 'What should change?',
+            action: assignee ? `Send back to ${assignee}` : 'Send back'
+          }
+        : { title: 'Mark as done', body: 'A verdict line is added under "## Review" in the spec, which moves the card to Done.', notePlaceholder: 'Optional note, e.g. a PR link', action: 'Mark as done' }
   const needsNote = plan.action === 'changes'
 
   return (
@@ -82,6 +85,19 @@ export function MoveDialog({
           <ColumnDot column={to} />
           <span className="text-muted-foreground">{to}</span>
         </div>
+        {choosing && (
+          <div className="grid gap-1.5">
+            <Label id="move-agent-label">Assignee</Label>
+            <AgentSelect
+              agents={agents}
+              value={agent}
+              onChange={setAgent}
+              suggested={suggestedAssignee(item, agents, decision)}
+              source={suggestionSource(item.proposedAssignee, agents, suggestedAssignee(item, agents, decision), decision)}
+              labelledBy="move-agent-label"
+            />
+          </div>
+        )}
         {plan.action === 'verdict' && (
           <div className="grid gap-2" role="radiogroup" aria-label="Verdict">
             {plan.options.map((option) => (
@@ -110,10 +126,10 @@ export function MoveDialog({
             Cancel
           </Button>
           <Button
-            disabled={busy || (needsNote && !note.trim()) || (plan.action === 'verdict' && !verdict)}
+            disabled={busy || (needsNote && !note.trim()) || (plan.action === 'verdict' && !verdict) || (choosing && !agent)}
             onClick={async () => {
               setBusy(true)
-              await onConfirm({ verdict, note })
+              await onConfirm({ verdict, note, agent: choosing ? agent : undefined })
               setBusy(false)
             }}
           >

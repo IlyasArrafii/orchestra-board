@@ -1,12 +1,12 @@
 // The worker <-> editor contract, declared once: the worker and every editor module read it.
-// BoardItem mirrors one item of `board.ps1 -Json`; the column rules live in board.ps1 (README bagian 3).
+// BoardItem mirrors one item of `board.ps1 -Json`; the column rules live in board.ps1 (README, "How cards move").
 
 export type Column = 'Backlog' | 'In Progress' | 'Under Review' | 'Done'
 
 /** board.ps1's stable state codes; `label` carries the English text for each. */
 export type ItemState =
   | 'not-started'
-  | 'start-requested'
+  | 'waiting'
   | 'queued-deps'
   | 'queued-ready'
   | 'working'
@@ -61,8 +61,13 @@ export type BoardItem = {
   time: string
   report: BoardReport | null
   review: BoardReview | null
-  /** A `**Start requested:**` line written by version 0.3 (a request to the coordinator); later versions start workers themselves. */
-  startRequested: string | null
+  /** Spec lines a lead agent (or you) wrote: `**Assignee:**`, `**Reviewer:**` (agent IDs), `**Depends on:**` (task titles or spec files) and `**Branch:**` (new, current, or a branch name). */
+  proposedAssignee: string | null
+  proposedReviewer: string | null
+  dependsOn: string[]
+  /** Titles of `dependsOn` tasks that are not Done yet (or not found); the card waits in Backlog until it is empty. */
+  waitingFor: string[]
+  branch: string | null
   /** Review cards: the spec they review (`**Reviews:** tasks/x.md (round n)`). */
   reviews: string | null
   reviewRound: number | null
@@ -88,7 +93,17 @@ export type Agent = {
 
 export type Team = { id: string; name: string; description: string }
 
-export type TeamConfig = { version: 1; roles: string[]; teams: Team[]; agents: Agent[] }
+/** Who picks the worker and the reviewer: Jev (TypeSafe), a lead agent (through **Assignee:** / **Reviewer:** lines it writes), or you. */
+export type Picker = 'jev' | 'lead' | 'me'
+/** Where a task runs: a new branch and worktree of its own (child of the team's branch), or the current checkout. */
+export type BranchMode = 'new' | 'current'
+/**
+ * The team's rules, in team.json `board`. When the picker cannot decide, the board asks you. `commands`: the
+ * board keeps the `orchestra-board` command (a Claude Code skill and .orca-team/ORCHESTRA.md) in the repository.
+ */
+export type BoardPolicy = { picker: Picker; lead: string | null; branch: BranchMode; commands: boolean }
+
+export type TeamConfig = { version: 1; roles: string[]; teams: Team[]; agents: Agent[]; board: BoardPolicy }
 
 export type FitLevel = 'Poor fit' | 'Partial fit' | 'Good fit' | 'Strong fit'
 
@@ -111,11 +126,13 @@ export type FitScore = { level: FitLevel; score: number; confidence: number }
 
 export type BoardSnapshot = {
   generatedAt: string
-  teamFolder: string
+  /** Null until a team folder is chosen; the board then shows Setup. */
+  teamFolder: string | null
   columns: Column[]
   items: BoardItem[]
   agents: Agent[]
   teams: Team[]
+  board: BoardPolicy
   /** Current Jev decisions by card key; stale ones (spec, brief or agents changed) are left out. */
   decisions: Record<string, Decision>
 }
@@ -125,6 +142,17 @@ export type BoardCounts = Record<Column, number>
 export type BoardResult =
   | { ok: true; snapshot: BoardSnapshot; loadedAt: number }
   | { ok: false; error: string; teamFolder: string | null; loadedAt: number }
+
+/** A team as one JSON file: team.json with every prompt inside, for Settings → Export / Import. */
+export type TeamExport = {
+  format: 'orchestra-board-team'
+  version: 1
+  exportedAt: string
+  roles: string[]
+  board: BoardPolicy
+  teams: Array<Team & { prompt: string }>
+  agents: Array<Agent & { prompt: string }>
+}
 
 export type TeamState = {
   config: TeamConfig
@@ -155,6 +183,12 @@ export type DetectedAgent = {
   models: CatalogModel[]
 }
 
+/** A folder Setup offers: a workspace's .orca-team. `workspace` is the workspace folder's name. */
+export type FolderSuggestion = { path: string; workspace: string; branch: string | null; hasTeam: boolean; focused: boolean }
+
+export type SetupInfo = { teamFolder: string | null; suggestions: FolderSuggestion[] }
+
+
 export type Verdict = 'Merged' | 'Approved' | 'Closed'
 
 export type JevStatus = {
@@ -176,11 +210,20 @@ declare module 'orca' {
     'board.item': { input: { key: string }; output: { item: BoardItem | null } }
     /** Opens `tasks/<name>.md` of the team folder in an Orca editor tab. */
     'board.openSpec': { input: { specFile: string }; output: { opened: boolean } }
+    /** The team folder (null before one is chosen) and the folders Setup offers from Orca's workspaces. */
+    'board.setup': { output: SetupInfo }
+    /** Saves the Team folder setting (an absolute path; the folder is created when missing) and reloads the board. */
+    'board.setTeamFolder': { input: { path: string }; output: { teamFolder: string } }
     'team.load': { output: TeamState }
     'team.saveAgent': { input: { agent: Agent; prompt: string; create: boolean }; output: TeamState }
     'team.deleteAgent': { input: { id: string }; output: TeamState }
     'team.saveTeam': { input: { team: Team; prompt: string; create: boolean }; output: TeamState }
     'team.deleteTeam': { input: { id: string }; output: TeamState }
+    /** Who picks agents (Jev, a lead agent, or you) and where new tasks run. */
+    'team.saveBoard': { input: { board: BoardPolicy }; output: TeamState }
+    'team.export': { output: TeamExport }
+    /** Adds the agents and teams of an export, and updates the ones with the same ID; nothing is deleted. */
+    'team.import': { input: { data: unknown }; output: { state: TeamState; message: string } }
     'jev.status': { output: JevStatus }
     'jev.setToken': { input: { token: string }; output: JevStatus }
     'jev.clearToken': { output: JevStatus }
@@ -195,20 +238,27 @@ declare module 'orca' {
     'task.template': { output: { brief: string } }
     /** A new spec in tasks/. `assignee`: an agent id, 'jev' (Jev picks the best fit now) or 'later' (decided at start). */
     'task.create': {
-      input: { title: string; priority: Exclude<Priority, '-'>; assignee: string; brief: string }
+      /** `branch`: new, current, or a branch (left out: the team's rule). `dependsOn`: titles of tasks it waits for. */
+      input: { title: string; priority: Exclude<Priority, '-'>; assignee: string; brief: string; branch?: string; dependsOn?: string[] }
       output: { key: string; assigned: string | null; message: string }
     }
+    /** Branches of the team's repository that have an Orca worktree, for New task's Branch field. */
+    'task.branches': { output: { current: string | null; branches: string[] } }
     /** Reassign a spec that is not in Orca yet; null leaves it for Jev to pick at start. */
     'task.assign': { input: { key: string; agent: string | null }; output: { key: string } }
     'task.priority': { input: { key: string; priority: Exclude<Priority, '-'> }; output: { key: string } }
-    /** Move a card to another column, as planMove allows. */
-    'task.move': { input: { key: string; to: Column; verdict?: Verdict; note?: string }; output: { message: string; started: boolean } }
+    /** Move a card to another column, as planMove allows. `agent` is who starts it when the card has no assignee. */
+    'task.move': { input: { key: string; to: Column; verdict?: Verdict; note?: string; agent?: string }; output: { message: string; started: boolean } }
     /** Start a review of the card's current round now; `reviewer` overrides Jev's pick. */
     'task.review': { input: { key: string; reviewer?: string }; output: { message: string } }
+    /** Opens a working session with an agent: its CLI in a new terminal, told to write tasks to inbox/. */
+    'session.start': { input: { agent: string; topic?: string }; output: { message: string } }
   }
   interface PluginPanelEvents {
     /** Posted after a refresh or a new Jev decision changed the board; editors ask `board.load` again. */
     'board.changed': { loadedAt: number; counts: BoardCounts | null }
     'jev.changed': JevStatus
+    /** Something the board did on its own (tasks from inbox/, a task whose dependencies are Done): shown as a toast. */
+    'board.notice': { message: string; tone: 'success' | 'warning' }
   }
 }

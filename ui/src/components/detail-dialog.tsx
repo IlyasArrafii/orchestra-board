@@ -14,6 +14,7 @@ import {
   planMove,
   rankedFits,
   relativeTime,
+  suggestedReviewer,
   timelineSteps,
   type StepTone
 } from '@shared/model'
@@ -174,7 +175,7 @@ export function DetailDialog({
   now: number
   onClose: () => void
   onOpen: (key: string) => void
-  onMove: (item: BoardItem, to: Column) => void
+  onMove: (item: BoardItem, to: Column, note?: string) => void
   onChanged: (nextKey?: string) => void
 }) {
   const [busy, setBusy] = useState<string | null>(null)
@@ -200,8 +201,13 @@ export function DetailDialog({
   const reviewCard = item.reviewer ? snapshot.items.find((entry) => entry.key === item.reviewer?.key) : undefined
   const reviewers = workers.filter((entry) => entry.id !== item.persona)
   const jevReviewer = decision?.reviewer?.agent && decision.reviewer.agent !== item.persona ? decision.reviewer.agent : null
+  // The suggestion (the lead's **Reviewer:** line, else Jev) only prefills; the review starts with whoever you pick.
+  const suggestedBy = suggestedReviewer(item, agents, decision)
   const canReview = !isReview && Boolean(item.specFile) && item.column === 'Under Review'
-  const chosenReviewer = reviewerChoice ?? jevReviewer ?? reviewers[0]?.id
+  const chosenReviewer = reviewerChoice ?? suggestedBy ?? reviewers[0]?.id
+  // A finished review can go back to the implementer as the note of a Changes requested round.
+  const reviewDone = !isReview && item.column === 'Under Review' && item.persona !== '-' && item.reviewer?.status === 'completed'
+  const reviewNote = `Address the review in ${reviewCard?.specFile ?? 'the review spec'}${reviewCard?.report?.subject ? `: ${reviewCard.report.subject}` : ''}.`
   const reviewerState = (status: string | null) => (status === 'completed' ? 'reported' : status === 'failed' ? 'stopped' : 'reviewing')
 
   const run = async (label: string, call: () => Promise<{ key?: string } | unknown>, done: string | ((result: { key?: string; message?: string }) => string)) => {
@@ -375,7 +381,7 @@ export function DetailDialog({
                         <span className="text-muted-foreground">· Jev's pick</span>
                       </span>
                     ) : (
-                      <span className="text-xs text-muted-foreground">Jev picks one when the work is reported</span>
+                      <span className="text-xs text-muted-foreground">The board asks you when the work is reported</span>
                     )}
                     {canReview && reviewers.length > 0 && (
                       <div className="flex items-center gap-1.5">
@@ -401,7 +407,7 @@ export function DetailDialog({
                           onClick={() =>
                             run(
                               'review',
-                              () => request('task.review', { key: item.key, reviewer: reviewerChoice ?? (item.reviewer ? chosenReviewer : undefined) }),
+                              () => request('task.review', { key: item.key, reviewer: chosenReviewer }),
                               (result) => result.message ?? 'Review started.'
                             )
                           }
@@ -411,7 +417,30 @@ export function DetailDialog({
                         </Button>
                       </div>
                     )}
+                    {reviewDone && (
+                      <Button variant="outline" size="xs" className="h-7 w-full justify-start" disabled={busy !== null} onClick={() => onMove(item, 'In Progress', reviewNote)}>
+                        Send back to {personaName(item.persona, agents)} with the review
+                      </Button>
+                    )}
                   </div>
+                </Row>
+              )}
+              {item.specFile && (
+                <Row label="Branch">
+                  <span className="truncate font-mono text-xs" title={item.branch ?? undefined}>
+                    {item.branch && item.branch !== 'new' ? item.branch : item.branch === 'new' || snapshot.board.branch === 'new' ? 'new branch at start' : 'current checkout'}
+                  </span>
+                </Row>
+              )}
+              {item.dependsOn.length > 0 && (
+                <Row label="Waits for">
+                  <ul className="space-y-0.5 text-xs">
+                    {item.dependsOn.map((title) => (
+                      <li key={title} className={cn('truncate', item.waitingFor.some((entry) => entry.startsWith(title)) ? 'text-status-review' : 'text-muted-foreground line-through')}>
+                        {title}
+                      </li>
+                    ))}
+                  </ul>
                 </Row>
               )}
             </div>

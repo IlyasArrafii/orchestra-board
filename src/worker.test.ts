@@ -1,0 +1,202 @@
+// The worker end to end on a temporary team folder: board.ps1 runs for real against a stand-in `orca` CLI
+// (no runs), and Orca's host is the test kit's mock. Nothing here reaches a real Orca or starts an agent.
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { delimiter, dirname, join } from 'node:path'
+import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import * as workerModule from './worker'
+import { SKILL_MARKER } from './inbox'
+
+const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
+
+async function waitFor<T>(read: () => T | undefined, ms = 45_000): Promise<T> {
+  const end = Date.now() + ms
+  while (Date.now() < end) {
+    const value = read()
+    if (value) return value
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  throw new Error('Timed out waiting for the worker')
+}
+
+/** A repository with a .orca-team of two agents, a stand-in `orca` on PATH, and the worker on a mock host. */
+async function withWorker(
+  files: Record<string, string>,
+  run: (ctx: { dir: string; worker: Awaited<ReturnType<typeof mountWorker>> }) => Promise<void>,
+  board: Record<string, unknown> = {}
+): Promise<void> {
+  // The team sits inside a repository of its own, because the board writes a skill into the repository root.
+  const repo = mkdtempSync(join(tmpdir(), 'orchestra-repo-'))
+  const dir = join(repo, '.orca-team')
+  mkdirSync(dir)
+  const bin = mkdtempSync(join(tmpdir(), 'orchestra-bin-'))
+  const savedPath = process.env.PATH
+  if (process.platform === 'win32') {
+    writeFileSync(join(bin, 'orca.cmd'), `@echo off\r\necho ${NO_RUNS}\r\n`)
+  } else {
+    writeFileSync(join(bin, 'orca'), `#!/bin/sh\necho '${NO_RUNS}'\n`)
+    chmodSync(join(bin, 'orca'), 0o755)
+  }
+  process.env.PATH = `${bin}${delimiter}${savedPath ?? ''}`
+  writeFileSync(
+    join(dir, 'team.json'),
+    JSON.stringify({
+      version: 1,
+      roles: [],
+      teams: [],
+      agents: [
+        { id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', agent: 'claude', active: true },
+        { id: 'lead', name: 'Lena', role: 'Lead', agent: null, active: true }
+      ],
+      board
+    })
+  )
+  mkdirSync(join(dir, 'agents'))
+  writeFileSync(join(dir, 'agents', 'bagas.md'), '# Bagas\nYou build.\n')
+  mkdirSync(join(dir, 'inbox'))
+  const old = new Date(Date.now() - 60_000)
+  for (const [name, text] of Object.entries(files)) {
+    writeFileSync(join(dir, 'inbox', name), text)
+    utimesSync(join(dir, 'inbox', name), old, old)
+  }
+  const host = mockHost({
+    settings: { teamFolder: dir, refreshSeconds: 3600 },
+    results: {
+      'workspace.list': { workspaces: [{ id: 'ws1', kind: 'folder', name: 'repo', path: dirname(dir), branch: null, hostId: null }], truncated: false },
+      'workspace.readContext': null,
+      'statusBar.update': { ok: true },
+      'agent.launch': { terminalId: 'term-1' }
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    await run({ dir, worker })
+  } finally {
+    // A refresh still running has board.ps1 open in the repository, which Windows will not delete under it.
+    await worker.request('board.load', { force: true }).catch(() => undefined)
+    await worker.deactivate()
+    process.env.PATH = savedPath
+    await removeDir(repo)
+    await removeDir(bin)
+  }
+}
+
+/** rmSync with retries: Windows refuses to delete a folder a finishing child process still has open. */
+async function removeDir(path: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      rmSync(path, { recursive: true, force: true })
+      return
+    } catch (error) {
+      if (attempt >= 60) throw error
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+  }
+}
+
+test('inbox files become cards; without a clear Jev pick they wait in Backlog, and the board says why', () =>
+  withWorker({ 'docs.md': '# Task: Write the setup docs\n\n**Priority:** P1\n**From:** bagas\n\nDescribe the setup.\n', 'notes.md': 'no title here\n' }, async ({ dir, worker }) => {
+    const post = await waitFor(() => worker.posts.find((entry) => entry.event === 'board.notice'))
+    const payload = post.payload as { message: string; tone: string }
+    assert.equal(payload.tone, 'warning')
+    assert.ok(!/Started/.test(payload.message))
+    assert.match(payload.message, /Need an assignee: "Write the setup docs" \(Jev could not decide: No TypeSafe API token/)
+    assert.match(payload.message, /Not imported: notes\.md \(It has no "# Task: <title>" line\.\)/)
+    assert.deepEqual(readdirSync(join(dir, 'tasks')), ['unassigned-write-the-setup-docs.md'])
+    const spec = readFileSync(join(dir, 'tasks', 'unassigned-write-the-setup-docs.md'), 'utf8')
+    assert.ok(spec.startsWith('---\n\n# Task: Write the setup docs\n\n**Priority:** P1\n\n**From:** Bagas (bagas), through inbox/\n\nDescribe the setup.'))
+    assert.equal(readdirSync(join(dir, 'inbox', 'processed')).length, 1)
+    assert.equal(readdirSync(join(dir, 'inbox', 'rejected')).length, 1)
+    assert.ok(existsSync(join(dir, 'CREATING-TASKS.md')))
+    const board = (await worker.request('board.load', { force: true })) as { ok: boolean; snapshot: { items: Array<{ key: string; column: string; persona: string; priority: string }> } }
+    assert.ok(board.ok)
+    const card = board.snapshot.items.find((item) => item.key === 'spec:unassigned-write-the-setup-docs')
+    assert.deepEqual(card && { column: card.column, persona: card.persona, priority: card.priority }, { column: 'Backlog', persona: '-', priority: 'P1' })
+  }))
+
+test('a session opens the agent CLI in the workspace that holds the team, told how to write tasks', () =>
+  withWorker({}, async ({ dir, worker }) => {
+    const result = (await worker.request('session.start', { agent: 'bagas', topic: 'plan billing' })) as { message: string }
+    assert.match(result.message, /^Bagas started in a new claude terminal/)
+    const calls = worker.host.callsOf('agent.launch')
+    assert.equal(calls.length, 1)
+    const params = calls[0] as { workspaceId: string; agent: string; prompt: string }
+    assert.equal(params.workspaceId, 'ws1')
+    assert.equal(params.agent, 'claude')
+    assert.ok(params.prompt.includes(join(dir, 'CREATING-TASKS.md')))
+    assert.match(params.prompt, /Topic: plan billing$/)
+    await assert.rejects(() => worker.request('session.start', { agent: 'lead' }), /Lena has no Agent CLI/)
+    await assert.rejects(() => worker.request('session.start', { agent: 'nobody' }), /There is no agent "nobody"/)
+  }))
+
+/** Every file under `root` with its modification time. */
+function filesWithTimes(root: string): Record<string, number> {
+  const files: Record<string, number> = {}
+  for (const entry of readdirSync(root, { recursive: true, withFileTypes: true })) {
+    if (entry.isFile()) files[join(entry.parentPath, entry.name)] = statSync(join(entry.parentPath, entry.name)).mtimeMs
+  }
+  return files
+}
+
+test('a session start writes no file and asks Orca only for the workspaces; a failed launch reports its error', () =>
+  withWorker({}, async ({ dir, worker }) => {
+    const repo = dirname(dir)
+    // The first refresh writes the team files, the repository's skill last. Remove one afterwards, so a start
+    // that still wrote the team files would put it back.
+    const skill = join(repo, '.claude', 'skills', 'orchestra-board', 'SKILL.md')
+    await waitFor(() => (existsSync(skill) && readFileSync(skill, 'utf8').includes(SKILL_MARKER)) || undefined)
+    rmSync(join(dir, 'CREATING-TASKS.md'))
+    const before = filesWithTimes(repo)
+    const contextReads = worker.host.callsOf('workspace.readContext').length
+    await worker.request('session.start', { agent: 'bagas', topic: '' })
+    assert.deepEqual(filesWithTimes(repo), before)
+    assert.equal(worker.host.callsOf('workspace.readContext').length, contextReads)
+    assert.equal(worker.host.callsOf('agent.launch').length, 1)
+
+    worker.host.respond('agent.launch', () => {
+      throw hostError('action_failed', 'claude is not installed')
+    })
+    await assert.rejects(() => worker.request('session.start', { agent: 'bagas', topic: '' }), /claude is not installed/)
+  }))
+
+test("with the lead as picker, the lead's **Assignee:** line assigns the task; a task with an open dependency waits", () =>
+  withWorker(
+    { 'api.md': '# Task: Build the billing API\n\n**Priority:** P2\n**From:** lead\n**Assignee:** Bagas\n**Reviewer:** lead\n**Depends on:** Design the billing schema\n\nBuild it.\n' },
+    async ({ dir, worker }) => {
+      const post = await waitFor(() => worker.posts.find((entry) => entry.event === 'board.notice'))
+      const payload = post.payload as { message: string; tone: string }
+      assert.match(payload.message, /Assigned and waiting: "Build the billing API" for Bagas, after Design the billing schema \(no such task\)/)
+      assert.equal(payload.tone, 'success')
+      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-build-the-billing-api.md'])
+      assert.ok(readFileSync(join(dir, 'tasks', 'bagas-build-the-billing-api.md'), 'utf8').startsWith('# Bagas\nYou build.\n\n---\n\n# Task: Build the billing API'))
+      assert.equal(worker.host.callsOf('agent.launch').length, 0)
+      const board = (await worker.request('board.load', { force: true })) as { snapshot: { board: { picker: string }; items: Array<Record<string, unknown>> } }
+      assert.equal(board.snapshot.board.picker, 'lead')
+      const card = board.snapshot.items.find((item) => item.key === 'spec:bagas-build-the-billing-api')
+      assert.deepEqual(card && [card.column, card.state, card.persona, card.proposedReviewer, card.waitingFor], ['Backlog', 'waiting', 'bagas', 'lead', ['Design the billing schema (no such task)']])
+      await assert.rejects(() => worker.request('task.move', { key: 'spec:bagas-build-the-billing-api', to: 'In Progress' }), /It waits for Design the billing schema/)
+    },
+    { picker: 'lead', lead: 'lead', branch: 'new' }
+  ))
+
+test('with you as picker, a proposed assignee is only a suggestion; export and import round-trip the team', () =>
+  withWorker(
+    { 'docs.md': '# Task: Write docs\n\n**Assignee:** bagas\n\nDocs.\n' },
+    async ({ dir, worker }) => {
+      const post = await waitFor(() => worker.posts.find((entry) => entry.event === 'board.notice'))
+      assert.match((post.payload as { message: string }).message, /Need an assignee: "Write docs" \(you pick the assignees/)
+      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['unassigned-write-docs.md'])
+      const exported = (await worker.request('team.export')) as { format: string; agents: Array<{ id: string; prompt: string }>; board: { picker: string } }
+      assert.equal(exported.format, 'orchestra-board-team')
+      assert.equal(exported.board.picker, 'me')
+      assert.equal(exported.agents.find((agent) => agent.id === 'bagas')?.prompt, '# Bagas\nYou build.\n')
+      const incoming = { ...exported, agents: [...exported.agents, { id: 'rina', name: 'Rina', role: 'QA', team: null, agent: 'codex', model: null, effort: null, active: true, color: '#123456', note: '', prompt: '# Rina' }] }
+      const result = (await worker.request('team.import', { data: incoming })) as { message: string; state: { config: { agents: Array<{ id: string }> } } }
+      assert.match(result.message, /Imported 3 agents \(1 new, 2 updated\)/)
+      assert.ok(result.state.config.agents.some((agent) => agent.id === 'rina'))
+      assert.equal(readFileSync(join(dir, 'agents', 'rina.md'), 'utf8'), '# Rina\n')
+      await assert.rejects(() => worker.request('team.import', { data: { agents: [{ id: 'Bad Id', name: '', role: '' }] } }), /Nothing was imported/)
+      await assert.rejects(() => worker.request('team.import', { data: { format: 'something-else' } }), /not an Orchestra Board team export/)
+    },
+    { picker: 'me', lead: null, branch: 'new' }
+  ))

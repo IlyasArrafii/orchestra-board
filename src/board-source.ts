@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { BoardCounts, BoardItem, BoardResult, BoardSnapshot, Column } from './protocol'
+import { isEmptyTeam } from './shared/model'
 
 /** What board.ps1 -Json prints; the worker adds agents, teams and decisions to make a BoardSnapshot. */
 export type ScriptSnapshot = Pick<BoardSnapshot, 'generatedAt' | 'teamFolder' | 'columns' | 'items'>
@@ -13,13 +14,25 @@ const BOARD_SCRIPT = 'board.ps1'
 const RUN_TIMEOUT_MS = 90_000
 const ERROR_LIMIT = 2_000
 
-/** The team folder (team.json, agents/, teams/, tasks/): the setting when set, else the folder this plugin sits in. */
-export function resolveTeamFolder(setting: unknown, pluginRoot: string): string {
+type Exists = (path: string) => boolean
+
+/** A team folder holds team.json or tasks/. */
+export function isTeamFolder(folder: string, exists: Exists = existsSync): boolean {
+  return exists(join(folder, 'team.json')) || exists(join(folder, 'tasks'))
+}
+
+/**
+ * The team folder (team.json, agents/, teams/, tasks/, inbox/): the Team folder setting, a full path. Null
+ * while it is empty (or not a full path) until the worker sets the default (setup.ts, defaultTeamFolder).
+ */
+export function resolveTeamFolder(setting: unknown): string | null {
   const configured = typeof setting === 'string' ? setting.trim() : ''
-  if (configured) {
-    return isAbsolute(configured) ? configured : resolve(pluginRoot, configured)
-  }
-  return dirname(pluginRoot)
+  return configured && isAbsolute(configured) ? resolve(configured) : null
+}
+
+/** The board of a folder with no team yet (or no folder): every column empty. */
+export function emptySnapshot(teamFolder: string | null, now: Date = new Date()): ScriptSnapshot {
+  return { generatedAt: now.toISOString(), teamFolder, columns: COLUMNS, items: [] }
 }
 
 /** Orca can start plugin workers without APPDATA/LOCALAPPDATA, which the `orca` CLI needs to find its runtime. */
@@ -66,6 +79,15 @@ export function parseSnapshot(stdout: string): ScriptSnapshot {
   if (!snapshot || !Array.isArray(snapshot.items)) {
     throw new Error('board.ps1 printed JSON without an items list')
   }
+  // PowerShell's JSON can turn a one-item list into a plain string; the board always reads lists.
+  const list = (entry: unknown): string[] => (Array.isArray(entry) ? entry.map(String) : entry ? [String(entry)] : [])
+  for (const item of snapshot.items) {
+    item.dependsOn = list(item.dependsOn)
+    item.waitingFor = list(item.waitingFor)
+    item.proposedAssignee ??= null
+    item.proposedReviewer ??= null
+    item.branch ??= null
+  }
   return snapshot
 }
 
@@ -96,11 +118,9 @@ function execText(file: string, args: string[], cwd: string, env: NodeJS.Process
   })
 }
 
-/** Runs the plugin's own scripts/board.ps1 against a team folder. */
+/** Runs the plugin's own scripts/board.ps1 against a team folder; a folder with no team yet is an empty board. */
 export async function runBoard(teamFolder: string, script: string, signal?: AbortSignal): Promise<ScriptSnapshot> {
-  if (!existsSync(join(teamFolder, 'team.json')) && !existsSync(join(teamFolder, 'tasks'))) {
-    throw new Error(`${teamFolder} is not a team folder (no team.json or tasks/). Set "Team folder" in Settings → Plugins → Orchestra Board.`)
-  }
+  if (!isTeamFolder(teamFolder)) return emptySnapshot(teamFolder)
   if (!existsSync(script)) throw new Error(`The plugin's ${BOARD_SCRIPT} is missing: ${script}`)
   const env = childEnv(process.env)
   const args = ['-NoProfile', '-NonInteractive', '-File', script, '-TeamFolder', teamFolder, '-Json']
@@ -144,6 +164,9 @@ export type StatusBarView = { text: string; tone: 'neutral' | 'accent' | 'succes
 export function statusBarView(result: BoardResult): StatusBarView {
   if (!result.ok) {
     return { text: 'Orchestra: error', tone: 'danger', tooltip: `Orchestra Board failed to load: ${result.error}` }
+  }
+  if (isEmptyTeam(result.snapshot)) {
+    return { text: 'Orchestra: set up', tone: 'neutral', tooltip: 'Orchestra Board: no agents yet. Open the board and add them in Settings.' }
   }
   const counts = countColumns(result.snapshot.items)
   const tooltip = `Orchestra Board — Backlog ${counts.Backlog} · In Progress ${counts['In Progress']} · Under Review ${counts['Under Review']} · Done ${counts.Done}`

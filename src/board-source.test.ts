@@ -1,17 +1,22 @@
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { childEnv, cleanError, countColumns, lightItem, parseSnapshot, resolveTeamFolder, statusBarView } from './board-source'
-import type { BoardItem, BoardResult } from './protocol'
+import { childEnv, cleanError, countColumns, emptySnapshot, isTeamFolder, lightItem, parseSnapshot, resolveTeamFolder, statusBarView } from './board-source'
+import type { BoardItem, BoardPolicy, BoardResult } from './protocol'
+
+const BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true }
 
 const items = (columns: BoardItem['column'][]) => columns.map((column, index) => ({ key: `k${index}`, column }) as BoardItem)
 
-test('the team folder is the setting, or the folder the plugin sits in', () => {
-  const root = process.platform === 'win32' ? 'C:\\repo\\.orca-team\\plugin' : '/repo/.orca-team/plugin'
-  const parent = process.platform === 'win32' ? 'C:\\repo\\.orca-team' : '/repo/.orca-team'
-  assert.equal(resolveTeamFolder('', root), parent)
-  assert.equal(resolveTeamFolder('   ', root), parent)
-  assert.equal(resolveTeamFolder(undefined, root), parent)
-  assert.equal(resolveTeamFolder(parent, root), parent)
+test('the team folder is the setting when it is a full path, else none yet', () => {
+  const folder = process.platform === 'win32' ? 'C:\\repo\\.orca-team' : '/repo/.orca-team'
+  assert.equal(resolveTeamFolder(folder), folder)
+  assert.equal(resolveTeamFolder(`  ${folder}  `), folder)
+  assert.equal(resolveTeamFolder(''), null)
+  assert.equal(resolveTeamFolder(undefined), null)
+  assert.equal(resolveTeamFolder('.orca-team'), null)
+  const nothing = () => false
+  assert.equal(isTeamFolder(folder, (path) => path === join(folder, 'tasks')), true)
+  assert.equal(isTeamFolder(folder, nothing), false)
 })
 
 test('Windows children get APPDATA and LOCALAPPDATA back', () => {
@@ -37,13 +42,27 @@ test('errors lose ANSI colours', () => {
 test('counts and the status bar view', () => {
   const list = items(['Backlog', 'Under Review', 'Under Review', 'Done'])
   assert.deepEqual(countColumns(list), { Backlog: 1, 'In Progress': 0, 'Under Review': 2, Done: 1 })
-  const ok: BoardResult = { ok: true, loadedAt: 1, snapshot: { generatedAt: '', teamFolder: '', columns: [], items: list, agents: [], teams: [], decisions: {} } }
+  const ok: BoardResult = { ok: true, loadedAt: 1, snapshot: { generatedAt: '', teamFolder: '', columns: [], items: list, agents: [], teams: [], board: BOARD, decisions: {} } }
   assert.deepEqual(statusBarView(ok).text, 'Orchestra 1 · 0 · 2')
   assert.equal(statusBarView(ok).tone, 'warning')
   const busy: BoardResult = { ...ok, snapshot: { ...ok.snapshot, items: items(['In Progress']) } }
   assert.equal(statusBarView(busy).tone, 'accent')
   const failed: BoardResult = { ok: false, error: 'pwsh hilang', teamFolder: null, loadedAt: 1 }
   assert.equal(statusBarView(failed).tone, 'danger')
+})
+
+test('before a team exists the status bar asks for setup instead of an error', () => {
+  const base = { ...emptySnapshot(null, new Date(0)), agents: [], teams: [], board: BOARD, decisions: {} }
+  assert.equal(base.generatedAt, '1970-01-01T00:00:00.000Z')
+  assert.deepEqual(base.items, [])
+  const noFolder: BoardResult = { ok: true, loadedAt: 1, snapshot: base }
+  assert.equal(statusBarView(noFolder).text, 'Orchestra: set up')
+  assert.equal(statusBarView(noFolder).tone, 'neutral')
+  assert.match(statusBarView(noFolder).tooltip, /add them in Settings/)
+  const noAgents: BoardResult = { ok: true, loadedAt: 1, snapshot: { ...base, teamFolder: 'C:/team' } }
+  assert.equal(statusBarView(noAgents).text, 'Orchestra: set up')
+  const withCards: BoardResult = { ok: true, loadedAt: 1, snapshot: { ...base, teamFolder: 'C:/team', items: items(['Backlog']) } }
+  assert.equal(statusBarView(withCards).text, 'Orchestra 1 · 0 · 0')
 })
 
 test('board.load leaves out the brief and the report body', () => {

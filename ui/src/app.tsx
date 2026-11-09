@@ -1,18 +1,21 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Plus, RefreshCw, Search, Settings, SquareKanban } from 'lucide-react'
+import { MessagesSquare, Plus, RefreshCw, Search, Settings, SquareKanban } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, Column, JevStatus } from '@protocol'
-import { filterItems, personaName, personasOf, planMove, relativeTime, type Point } from '@shared/model'
+import { filterItems, isEmptyTeam, personaName, personasOf, planMove, relativeTime, type Point } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { BoardView } from '@/components/board-view'
+import { DecisionsBar } from '@/components/decisions-bar'
 import { DetailDialog } from '@/components/detail-dialog'
+import { EmptyTeam } from '@/components/empty-team'
 import { FlowView } from '@/components/flow-view'
 import { AgentAvatar, PriorityIcon } from '@/components/icons'
 import { MoveDialog, type PendingMove } from '@/components/move-dialog'
 import { NewTaskDialog } from '@/components/new-task-dialog'
+import { SessionDialog } from '@/components/session-dialog'
 import { SettingsView, type SettingsTab } from '@/components/settings/settings-view'
 import { messageOf, readStorage, request, writeStorage } from '@/lib/orca'
 import { useBoard, useCardDetail, useNow } from '@/lib/use-board'
@@ -49,16 +52,26 @@ export function App() {
   const [detailVersion, setDetailVersion] = useState(0)
   const [pending, setPending] = useState<PendingMove | null>(null)
   const [creating, setCreating] = useState(false)
+  const [sessionOpen, setSessionOpen] = useState(false)
   const [positions, setPositions] = useState<Record<string, Point>>({})
   const [jev, setJev] = useState<JevStatus | null>(null)
   const detail = useCardDetail(selectedKey, detailVersion)
   const snapshot = board.snapshot
+  const folder = snapshot?.teamFolder ?? null
+  /** No agents and no cards yet: the board and Flow point to Settings instead of empty columns. */
+  const emptyTeam = snapshot ? isEmptyTeam(snapshot) : false
+  const openSettings = (settingsTab: SettingsTab) => setPrefs({ view: 'settings', settingsTab })
 
   useEffect(() => {
     readStorage<Record<string, Point>>('flowPositions', {}).then(setPositions)
     request('jev.status').then(setJev).catch(() => undefined)
     const subscription = orca.plugin.on('jev.changed', (status) => setJev(status))
-    return () => subscription.dispose()
+    // What the board did on its own: tasks from inbox/, a task whose dependencies are Done.
+    const notices = orca.plugin.on('board.notice', (event) => (event.tone === 'warning' ? toast.warning : toast.success)(event.message, { duration: 12_000 }))
+    return () => {
+      subscription.dispose()
+      notices.dispose()
+    }
   }, [])
 
   const savePositions = (next: Record<string, Point>) => {
@@ -74,19 +87,19 @@ export function App() {
     if (selectedKey && snapshot && !selected) setSelectedKey(null)
   }, [selectedKey, snapshot, selected])
 
-  const requestMove = (item: BoardItem, to: Column) => {
+  const requestMove = (item: BoardItem, to: Column, note?: string) => {
     const plan = planMove(item, to)
     if (plan.action === 'refuse') {
       toast.error(plan.reason)
       return
     }
-    setPending({ item, to, plan })
+    setPending({ item, to, plan, note })
   }
 
-  const confirmMove = async ({ verdict, note }: { verdict?: 'Merged' | 'Approved' | 'Closed'; note: string }) => {
+  const confirmMove = async ({ verdict, note, agent }: { verdict?: 'Merged' | 'Approved' | 'Closed'; note: string; agent?: string }) => {
     if (!pending) return
     try {
-      const result = await request('task.move', { key: pending.item.key, to: pending.to, verdict, note })
+      const result = await request('task.move', { key: pending.item.key, to: pending.to, verdict, note, agent })
       toast.success(result.message)
       setPending(null)
       setDetailVersion((value) => value + 1)
@@ -102,9 +115,9 @@ export function App() {
         <div className="mr-1 flex items-center gap-2">
           <SquareKanban className="size-4 text-status-progress" />
           <span className="text-[13px] font-semibold">Orchestra Board</span>
-          {snapshot && (
-            <span className="hidden text-xs text-muted-foreground lg:inline" title={snapshot.teamFolder}>
-              {snapshot.teamFolder.split(/[\\/]/).filter(Boolean).slice(-2).join('/')}
+          {folder && (
+            <span className="hidden text-xs text-muted-foreground 2xl:inline" title={folder}>
+              {folder.split(/[\\/]/).filter(Boolean).slice(-2).join('/')}
             </span>
           )}
         </div>
@@ -115,7 +128,7 @@ export function App() {
             </Button>
           ))}
         </div>
-        {prefs.view !== 'settings' && (
+        {prefs.view !== 'settings' && !emptyTeam && (
           <>
             <Select value={prefs.persona} onValueChange={(persona) => setPrefs({ persona })}>
               <SelectTrigger size="sm" className="w-40" aria-label="Filter by assignee">
@@ -154,6 +167,15 @@ export function App() {
         <span className="text-xs text-muted-foreground" aria-live="polite">
           {board.loading ? 'Refreshing…' : board.loadedAt ? `Updated ${relativeTime(board.loadedAt, now)}` : ''}
         </span>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button size="sm" variant="outline" onClick={() => setSessionOpen(true)} disabled={!snapshot} aria-label="Start session">
+              <MessagesSquare aria-hidden="true" />
+              <span className="hidden xl:inline">Start session</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Brainstorm with an agent; the tasks you agree on come to the board</TooltipContent>
+        </Tooltip>
         <Button size="sm" onClick={() => setCreating(true)} disabled={!snapshot}>
           <Plus /> New task
         </Button>
@@ -180,9 +202,20 @@ export function App() {
           {snapshot ? '\nShowing the last board that loaded.' : ''}
         </div>
       )}
+      {snapshot && prefs.view !== 'settings' && <DecisionsBar snapshot={snapshot} onChanged={() => board.load(true)} />}
       <main className="relative min-h-0 flex-1">
         {prefs.view === 'settings' ? (
-          <SettingsView tab={prefs.settingsTab} onTab={(settingsTab) => setPrefs({ settingsTab })} folder={snapshot?.teamFolder ?? ''} onTeamChanged={() => board.load(true)} onResetLayout={() => savePositions({})} />
+          <SettingsView
+            key={folder ?? 'no-folder'}
+            tab={prefs.settingsTab}
+            onTab={(settingsTab) => setPrefs({ settingsTab })}
+            folder={folder}
+            onTeamChanged={() => board.load(true)}
+            onFolderChanged={() => board.load(true)}
+            onResetLayout={() => savePositions({})}
+          />
+        ) : emptyTeam ? (
+          <EmptyTeam folder={folder} onAgents={() => openSettings('agents')} onTeams={() => openSettings('teams')} />
         ) : !snapshot ? (
           <div className="grid h-full place-items-center text-sm text-muted-foreground">{board.error ? 'No board yet.' : 'Loading the board…'}</div>
         ) : prefs.view === 'flow' ? (
@@ -209,9 +242,12 @@ export function App() {
         />
       )}
       <MoveDialog pending={pending} agents={snapshot?.agents ?? []} decision={pending ? snapshot?.decisions[pending.item.key] : undefined} onCancel={() => setPending(null)} onConfirm={confirmMove} />
+      <SessionDialog open={sessionOpen} agents={snapshot?.agents ?? []} teamFolder={folder} board={snapshot?.board} jevReady={Boolean(jev?.configured)} onClose={() => setSessionOpen(false)} onAddAgent={() => openSettings('agents')} />
       <NewTaskDialog
         open={creating}
         agents={snapshot?.agents ?? []}
+        items={snapshot?.items ?? []}
+        board={snapshot?.board}
         jevReady={Boolean(jev?.configured)}
         onClose={() => setCreating(false)}
         onCreated={async (key) => {

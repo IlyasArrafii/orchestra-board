@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { TeamConfig } from './protocol'
-import { appendReview, assignSpec, briefTemplate, createReviewSpec, createSpec, launchFlags, orcaCandidates, readBoardHome, readRuns, recordRun, setPriority, setStartRequested, splitSpec, workerStartArgs } from './task-actions'
+import { appendReview, assignSpec, briefTemplate, createReviewSpec, createSpec, launchFlags, orcaCandidates, readBoardHome, readRuns, readSpecBranch, recordRun, setPriority, setSpecBranch, splitSpec, taskBranchName, workerStartArgs, worktreePlan, worktreeSelector } from './task-actions'
 
 const config: TeamConfig = {
   version: 1,
@@ -12,7 +12,8 @@ const config: TeamConfig = {
   agents: [
     { id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', team: 'core', agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' },
     { id: 'rizki', name: 'Rizki', role: 'Principal', team: null, agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' }
-  ]
+  ],
+  board: { picker: 'jev', lead: null, branch: 'new', commands: false }
 }
 
 async function withFolder(run: (dir: string) => Promise<void>): Promise<void> {
@@ -47,6 +48,14 @@ test('a new task is team prompt + agent prompt + --- + brief, or starts at --- w
     assert.ok(readFileSync(join(dir, 'tasks', 'unassigned-pick-a-worker.md'), 'utf8').startsWith('---\n\n# Task: Pick a worker'))
   }))
 
+test('the first task of a team set up on the board creates tasks/', () =>
+  withFolder(async (dir) => {
+    rmSync(join(dir, 'tasks'), { recursive: true })
+    const made = await createSpec(dir, config, { title: 'First task', priority: 'P2', agentId: null, brief: 'x' })
+    assert.deepEqual(readdirSync(join(dir, 'tasks')), ['unassigned-first-task.md'])
+    assert.equal(made.specFile, 'tasks/unassigned-first-task.md')
+  }))
+
 test('assigning swaps the prompts above --- and renames the file; the brief stays', () =>
   withFolder(async (dir) => {
     await createSpec(dir, config, { title: 'Pick a worker', priority: 'P3', agentId: null, brief: '## Goal\nKeep me' })
@@ -61,17 +70,13 @@ test('assigning swaps the prompts above --- and renames the file; the brief stay
     await assert.rejects(() => assignSpec(dir, config, 'spec:unassigned-pick-a-worker', 'ghost'), /no agent/)
   }))
 
-test('priority, start request and review lines', () =>
+test('priority and review lines', () =>
   withFolder(async (dir) => {
     const { key } = await createSpec(dir, config, { title: 'Ship', priority: 'P3', agentId: 'bagas', brief: '## Goal\nGo' })
     const file = join(dir, 'tasks', 'bagas-ship.md')
     await setPriority(dir, key, 'P1')
-    await setStartRequested(dir, key, true, new Date('2026-11-08T13:05:00Z'))
     let text = readFileSync(file, 'utf8')
-    assert.ok(text.includes('**Priority:** P1\n**Start requested:** 2026-11-08 13:05 UTC via Orchestra Board'))
-    await setStartRequested(dir, key, false)
-    text = readFileSync(file, 'utf8')
-    assert.ok(!text.includes('Start requested'))
+    assert.ok(text.includes('# Task: Ship\n\n**Priority:** P1\n'))
     const line = await appendReview(dir, key, 'Approved', 'PR #9 open', new Date('2026-11-08T14:00:00Z'))
     assert.equal(line, 'Approved — 2026-11-08 (user via Orchestra Board). PR #9 open')
     await appendReview(dir, key, 'Merged', '', new Date('2026-11-09T09:00:00Z'))
@@ -137,7 +142,7 @@ test('runs the board started are kept in state/orchestra-runs.json', () =>
 
 test('a start goes to the board Run as the board terminal, never to whichever session is current', () => {
   const [bagas] = config.agents
-  const args = workerStartArgs({ agent: { ...bagas, effort: 'xhigh' }, specPath: 'C:\\team\\tasks\\bagas-x.md', title: 'Add login', repoRoot: 'C:\\repo', home: { terminal: 'term_board', runId: 'run_board' } })
+  const args = workerStartArgs({ agent: { ...bagas, effort: 'xhigh' }, specPath: 'C:\\team\\tasks\\bagas-x.md', title: 'Add login', worktree: worktreeSelector(null, 'C:\\repo'), home: { terminal: 'term_board', runId: 'run_board' } })
   const flag = (name: string) => args[args.indexOf(name) + 1]
   assert.deepEqual(args.slice(0, 2), ['orchestration', 'worker-start'])
   assert.equal(flag('--run'), 'run_board')
@@ -148,6 +153,21 @@ test('a start goes to the board Run as the board terminal, never to whichever se
   assert.ok(Number(flag('--timeout-ms')) < 110_000, 'the start fits in the editor request timeout')
 })
 
+test('a task runs in the checkout, or in the worktree of its branch; the Branch line sits under Priority', () =>
+  withFolder(async (dir) => {
+    assert.equal(worktreeSelector(null, 'C:\\repo'), 'path:C:/repo')
+    assert.equal(worktreeSelector('current', 'C:\\repo'), 'path:C:/repo')
+    assert.equal(worktreeSelector('orchestra/bagas-ship', 'C:\\repo'), 'branch:orchestra/bagas-ship')
+    assert.equal(taskBranchName('bagas-ship'), 'orchestra/bagas-ship')
+    const { key } = await createSpec(dir, config, { title: 'Ship', priority: 'P2', agentId: 'bagas', brief: '## Goal\nGo' })
+    assert.equal(await readSpecBranch(dir, key), null)
+    await setSpecBranch(dir, key, 'orchestra/bagas-ship')
+    assert.equal(await readSpecBranch(dir, key), 'orchestra/bagas-ship')
+    assert.ok(readFileSync(join(dir, 'tasks', 'bagas-ship.md'), 'utf8').includes('**Priority:** P2\n**Branch:** orchestra/bagas-ship\n'))
+    await setSpecBranch(dir, key, 'current')
+    assert.equal(await readSpecBranch(dir, key), 'current', 'a second write replaces the line')
+  }))
+
 test('the board home reads as empty until the board has opened one', () =>
   withFolder(async (dir) => {
     assert.deepEqual(await readBoardHome(dir), {})
@@ -155,3 +175,20 @@ test('the board home reads as empty until the board has opened one', () =>
     writeFileSync(join(dir, 'state', 'orchestra-board.json'), JSON.stringify({ terminal: 'term_1', runId: 'run_1' }))
     assert.deepEqual(await readBoardHome(dir), { terminal: 'term_1', runId: 'run_1' })
   }))
+
+test("a task's own worktree is a child of the team's checkout, made from the branch it is on", () => {
+  const rows = [
+    { id: 'repo1::C:/repo', repoId: 'repo1', path: 'C:/repo', branch: 'refs/heads/feature/billing' },
+    { id: 'repo1::C:/repo-old', repoId: 'repo1', path: 'C:/repo-old', branch: 'refs/heads/orchestra/bagas-old' }
+  ]
+  const plan = worktreePlan(rows, 'C:\\repo\\', 'bagas-ship')
+  assert.equal(plan.branch, 'orchestra/bagas-ship')
+  const flag = (name: string) => plan.args?.[plan.args.indexOf(name) + 1]
+  assert.deepEqual(plan.args?.slice(0, 2), ['worktree', 'create'])
+  assert.equal(flag('--name'), 'bagas-ship')
+  assert.equal(flag('--repo'), 'id:repo1')
+  assert.equal(flag('--parent-worktree'), 'id:repo1::C:/repo')
+  assert.equal(flag('--base-branch'), 'feature/billing', 'a branch the user made in the workspace is the base, so tasks are its children')
+  assert.deepEqual(worktreePlan(rows, 'C:/repo', 'bagas-old'), { branch: 'orchestra/bagas-old', args: null }, 'an existing worktree of the branch is reused')
+  assert.throws(() => worktreePlan(rows, 'C:/elsewhere', 'x'), /No Orca worktree holds/)
+})

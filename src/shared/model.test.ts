@@ -1,6 +1,19 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem } from '../protocol'
-import { briefBody, editableBeforeStart, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, layoutFlow, parseReviewLine, personaName, personasOf, relativeTime, stateTone, timelineSteps } from './model'
+import { briefBody, editableBeforeStart, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, specOwner, stateTone, suggestedAssignee, suggestedReviewer, timelineSteps } from './model'
+
+test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
+  assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
+  assert.equal(nextAgentId(['dewi-lestari'], null, 'Dewi Lestari'), 'dewi-lestari-2')
+  assert.equal(nextAgentId(['krisna', 'bagas'], 'krisna', 'Budi'), 'budi', 'a rename brings a new ID')
+  assert.equal(nextAgentId(['krisna', 'bagas'], 'krisna', 'KRISNA'), 'krisna', 'the same slug keeps the ID')
+  assert.equal(nextAgentId(['dewi-2', 'dewi'], 'dewi-2', 'Dewi'), 'dewi-2', 'a numbered ID still fits its name')
+  assert.equal(nextAgentId(['krisna'], 'krisna', '  '), 'krisna')
+  assert.equal(specOwner('dewi-lestari-fix-login', ['dewi', 'dewi-lestari']), 'dewi-lestari')
+  assert.equal(specOwner('dewi-fix-login', ['dewi', 'dewi-lestari']), 'dewi')
+  assert.equal(specOwner('unassigned-x', ['dewi', 'unassigned']), 'unassigned')
+  assert.equal(specOwner('nobody-x', ['dewi']), null)
+})
 
 function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
   return {
@@ -24,9 +37,13 @@ function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
     time: '',
     report: null,
     review: null,
-    startRequested: null,
     reviews: null,
     reviewRound: null,
+    proposedAssignee: null,
+    proposedReviewer: null,
+    dependsOn: [],
+    waitingFor: [],
+    branch: null,
     reviewer: null,
     ...patch
   }
@@ -142,16 +159,12 @@ test('the brief drops its "# Task:" heading, which the dialog shows as the title
   assert.equal(briefBody('## Goal\nShip it'), '## Goal\nShip it')
 })
 
-test('moves follow the team workflow: start, take back, request changes, verdicts; the rest is refused', () => {
+test('moves follow the team workflow: start, request changes, verdicts; the rest is refused', () => {
   const spec = { specFile: 'tasks/x.md' }
   const backlog = item({ key: 'a', column: 'Backlog', state: 'not-started', ...spec })
   assert.deepEqual(planMove(backlog, 'In Progress'), { action: 'start' })
   assert.deepEqual(planMove(backlog, 'Done'), { action: 'verdict', options: ['Closed'] })
   assert.equal(planMove(backlog, 'Under Review').action, 'refuse')
-
-  const waiting = item({ key: 'b', column: 'In Progress', state: 'start-requested', ...spec })
-  assert.deepEqual(planMove(waiting, 'Backlog'), { action: 'unstart' })
-  assert.equal(planMove(waiting, 'Under Review').action, 'refuse')
 
   const working = item({ key: 'c', column: 'In Progress', state: 'working', taskId: 't', ...spec })
   assert.equal(planMove(working, 'Done').action, 'refuse')
@@ -168,7 +181,7 @@ test('moves follow the team workflow: start, take back, request changes, verdict
 
 test('assignee and priority change only before the task is in Orca', () => {
   assert.deepEqual(editableBeforeStart(item({ key: 'a', column: 'Backlog', state: 'not-started', specFile: 'tasks/a.md' })), { ok: true })
-  assert.equal(editableBeforeStart(item({ key: 'b', column: 'In Progress', state: 'start-requested', specFile: 'tasks/b.md' })).ok, false)
+  assert.equal(editableBeforeStart(item({ key: 'b', column: 'Backlog', state: 'queued-ready', specFile: 'tasks/b.md', taskId: 't' })).ok, false)
   assert.equal(editableBeforeStart(item({ key: 'c', column: 'Under Review', state: 'not-reviewed', specFile: 'tasks/c.md', taskId: 't' })).ok, false)
 })
 
@@ -177,4 +190,36 @@ test('titles become file names', () => {
   assert.equal(slugify('Ünïcode café'), 'unicode-cafe')
   assert.equal(slugify('2026 plan'), 't-2026-plan')
   assert.equal(slugify('!!!'), '')
+})
+
+test('agent references, waiting cards, and who the board suggests for work and review', () => {
+  const team: Agent[] = [
+    { id: 'bagas', name: 'Bagas', role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
+    { id: 'rizki', name: 'Rizki', role: 'Reviewer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
+    { id: 'lena', name: 'Lena', role: 'Lead', team: null, agent: null, model: null, effort: null, active: true, color: '#000000', note: '' }
+  ]
+  assert.equal(resolveAgentRef('bagas', team)?.id, 'bagas')
+  assert.equal(resolveAgentRef('Rizki', team)?.id, 'rizki')
+  assert.equal(resolveAgentRef('Bagas Santoso (bagas)', team)?.id, 'bagas')
+  assert.equal(resolveAgentRef('lena', team), null, 'a lead with no CLI cannot be started')
+  assert.equal(resolveAgentRef('', team), null)
+
+  const waiting = item({ key: 'w', column: 'Backlog', state: 'waiting', specFile: 'tasks/w.md', waitingFor: ['Design'] })
+  assert.match((planMove(waiting, 'In Progress') as { reason: string }).reason, /waits for Design/)
+  assert.deepEqual(planMove(waiting, 'Done'), { action: 'verdict', options: ['Closed'] })
+  assert.equal(stateTone('waiting'), 'queue')
+  assert.equal(editableBeforeStart(waiting).ok, true, 'a waiting card can still be assigned')
+
+  const reported = item({ key: 'r', column: 'Under Review', state: 'not-reviewed', status: 'completed', specFile: 'tasks/r.md', taskId: 't', persona: 'bagas' })
+  assert.equal(needsReviewer(reported), true)
+  assert.equal(needsReviewer({ ...reported, reviewer: { key: 'k', persona: 'rizki', round: 1, status: null } }), false)
+  assert.equal(needsReviewer({ ...reported, reviews: 'tasks/x.md' }), false, 'a review card needs no reviewer')
+  assert.equal(suggestedReviewer({ ...reported, proposedReviewer: 'Rizki' }, team, undefined), 'rizki')
+  assert.equal(suggestedReviewer({ ...reported, proposedReviewer: 'bagas' }, team, undefined), null, 'never the implementer')
+  const decision = { model: 'm', assessedAt: 0, suggested: { agent: 'rizki', probability: 0.9, confidence: 0.9, probabilities: {} }, fits: {}, fit: null, reviewer: { agent: 'rizki', probability: 0.8, confidence: 0.8 }, priority: { suggested: 'P2' as const, score: 0.5, confidence: 0.5 } }
+  assert.equal(suggestedReviewer(reported, team, decision), 'rizki')
+  const open = item({ key: 'o', column: 'Backlog', state: 'not-started', specFile: 'tasks/o.md', persona: '-', proposedAssignee: 'bagas' })
+  assert.equal(suggestedAssignee(open, team, decision), 'bagas', "the task's own line comes before Jev")
+  assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, decision), 'rizki')
+  assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, undefined), null)
 })

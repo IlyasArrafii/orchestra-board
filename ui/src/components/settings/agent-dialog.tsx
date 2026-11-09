@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Loader2, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { Agent, DetectedAgent, TeamState } from '@protocol'
-import { slugify } from '@shared/model'
+import { nextAgentId } from '@shared/model'
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -87,7 +87,13 @@ export function AgentDialog({
 
   const roleOptions = useMemo(() => [...new Set([...state.config.roles, ...(role ? [role] : [])])].map((value) => ({ value, label: value })), [state.config.roles, role])
   const modelOptions = models.map((entry) => ({ value: entry.id, label: entry.label, hint: entry.isDefault ? 'default' : entry.id !== entry.label ? entry.id : undefined }))
-  const id = agent?.id ?? slugify(name, 28)
+  // The ID follows the name and names the agent's files, so a rename moves them (team-store saveAgent).
+  const id = nextAgentId(
+    state.config.agents.map((entry) => entry.id),
+    agent?.id ?? null,
+    name
+  )
+  const renaming = Boolean(agent && id && id !== agent.id)
   const specs = agent ? state.specCounts[agent.id] ?? 0 : 0
 
   const save = async () => {
@@ -138,6 +144,13 @@ export function AgentDialog({
           <div className="grid gap-1.5">
             <Label htmlFor="agent-name">Agent name</Label>
             <Input id="agent-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. Code Reviewer Bot" autoFocus />
+            {id && (
+              <p className={renaming ? 'text-[11px] text-status-review' : 'text-[11px] text-muted-foreground'} aria-live="polite">
+                {renaming
+                  ? `New ID "${id}" (was "${agent?.id}"): agents/${agent?.id}.md becomes agents/${id}.md${specs ? `, and its ${specs} spec file${specs === 1 ? '' : 's'} in tasks/ are renamed` : ''}. The old ID is removed.`
+                  : `ID "${id}": it names agents/${id}.md and this agent's specs, tasks/${id}-<task>.md.`}
+              </p>
+            )}
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="grid gap-1.5">

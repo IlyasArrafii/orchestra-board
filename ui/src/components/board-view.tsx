@@ -10,7 +10,6 @@ import { ColumnDot } from './icons'
 
 const DROP_HINT: Record<MovePlan['action'], string> = {
   start: 'Start the agent',
-  unstart: 'Back to Backlog',
   verdict: 'Mark as done',
   changes: 'Send back with changes',
   refuse: ''

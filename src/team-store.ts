@@ -1,11 +1,14 @@
 // team.json and the prompt files: agents/<agent>.md and teams/<team>.md. Node only.
-// new-task.ps1 builds a spec as team prompt + persona prompt + "---" + brief, and board.ps1 finds the
-// brief after the first `---` line, so a prompt line that is only `---` is saved as `***` (also a rule).
+// A spec is team prompt + agent prompt + "---" + brief (src/task-actions.ts), and board.ps1 finds the brief
+// after the first `---` line, so a prompt line that is only `---` is saved as `***` (also a rule).
 import { existsSync } from 'node:fs'
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { Agent, Team, TeamConfig, TeamState } from './protocol'
-import { slugify } from './shared/model'
+import type { Agent, BoardPolicy, BranchMode, Picker, Team, TeamConfig, TeamExport, TeamState } from './protocol'
+import { idFromName, nextAgentId, specOwner } from './shared/model'
+import { renameRunRecords } from './task-actions'
+
+export { idFromName }
 
 export const TEAM_FILE = 'team.json'
 export const ID_PATTERN = /^[a-z][a-z0-9-]{0,31}$/
@@ -81,26 +84,10 @@ export function normalizePrompt(prompt: string): string {
   return prompt.replace(/\r\n/g, '\n').replace(/^---\s*$/gm, '***')
 }
 
-/** An unused ID from a name: "Dewi Lestari" → "dewi-lestari", then "-2", "-3" if taken. */
-export function idFromName(name: string, taken: string[]): string {
-  const base = slugify(name, 28) || 'agent'
-  let id = base
-  for (let n = 2; taken.includes(id); n += 1) id = `${base}-${n}`
-  return id
-}
-
 function randomColor(used: string[]): string {
   const free = PALETTE.filter((color) => !used.includes(color))
   const pool = free.length ? free : PALETTE
   return pool[Math.floor(Math.random() * pool.length)]
-}
-
-/** Orca flags for `worker-start`, as new-task.ps1 prints them. */
-export function workerFlags(agent: Agent): string | null {
-  if (!agent.agent) return null
-  return [`--agent ${agent.agent}`, agent.model ? `--model ${agent.model}` : '', agent.model && agent.effort ? `--effort ${agent.effort}` : '']
-    .filter(Boolean)
-    .join(' ')
 }
 
 function parseConfig(raw: unknown): TeamConfig {
@@ -110,8 +97,38 @@ function parseConfig(raw: unknown): TeamConfig {
     version: 1,
     roles: [...new Set([...PRESET_ROLES, ...roles])],
     teams: Array.isArray(value.teams) ? value.teams.map((team) => normalizeTeam(team)) : [],
-    agents: Array.isArray(value.agents) ? value.agents.map((agent, index) => normalizeAgent(agent, index)) : []
+    agents: Array.isArray(value.agents) ? value.agents.map((agent, index) => normalizeAgent(agent, index)) : [],
+    board: normalizeBoard(value.board)
   }
+}
+
+/** Jev picks, every task gets its own branch, and the repository has the orchestra-board command, until Settings says otherwise. */
+export const DEFAULT_BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true }
+
+export function normalizeBoard(input: unknown): BoardPolicy {
+  const value = input && typeof input === 'object' ? (input as Partial<BoardPolicy>) : {}
+  const picker: Picker = value.picker === 'lead' || value.picker === 'me' ? value.picker : 'jev'
+  const branch: BranchMode = value.branch === 'current' ? 'current' : 'new'
+  return { picker, lead: nullable(value.lead, 32)?.toLowerCase() ?? null, branch, commands: value.commands !== false }
+}
+
+export function validateBoard(board: BoardPolicy, config: TeamConfig): string[] {
+  const errors: string[] = []
+  const lead = board.lead ? config.agents.find((agent) => agent.id === board.lead) : null
+  if (board.lead && !lead) errors.push(`There is no agent "${board.lead}" to be the lead.`)
+  if (board.picker === 'lead' && !lead) errors.push('Choose the lead agent who names the assignee and the reviewer.')
+  return errors
+}
+
+/** Who picks agents and where tasks run (team.json `board`). */
+export async function saveBoard(teamFolder: string, input: Partial<BoardPolicy>): Promise<TeamState> {
+  const config = await readConfig(teamFolder)
+  const board = normalizeBoard({ ...config.board, ...input })
+  const errors = validateBoard(board, config)
+  if (errors.length) fail(errors)
+  config.board = board
+  await writeConfig(teamFolder, config)
+  return readTeamState(teamFolder)
 }
 
 /** team.json, or (before it exists) one agent per agents/*.md with default settings. */
@@ -151,7 +168,7 @@ async function readPrompt(teamFolder: string, kind: 'agents' | 'teams', id: stri
   return existsSync(file) ? (await readFile(file, 'utf8')).replace(/\r\n/g, '\n') : ''
 }
 
-/** A team prompt that is empty has no file, so new-task.ps1 adds nothing for it. */
+/** A team prompt that is empty has no file, so specs get nothing for it. */
 async function writePrompt(teamFolder: string, kind: 'agents' | 'teams', id: string, prompt: string): Promise<void> {
   const file = promptFile(teamFolder, kind, id)
   const body = normalizePrompt(prompt).trim()
@@ -169,14 +186,15 @@ async function moveToTrash(file: string, id: string): Promise<void> {
   await rename(file, join(trash, `${id}-${stamp}.md`))
 }
 
-export async function specCounts(teamFolder: string): Promise<Record<string, number>> {
+/** Spec files per agent, by the longest agent ID each file name starts with. */
+export async function specCounts(teamFolder: string, ids: string[]): Promise<Record<string, number>> {
   const counts: Record<string, number> = {}
   const tasks = join(teamFolder, 'tasks')
   if (!existsSync(tasks)) return counts
   for (const name of await readdir(tasks)) {
     if (!name.endsWith('.md')) continue
-    const persona = name.split('-')[0]
-    counts[persona] = (counts[persona] ?? 0) + 1
+    const owner = specOwner(name.slice(0, -3), ids)
+    if (owner) counts[owner] = (counts[owner] ?? 0) + 1
   }
   return counts
 }
@@ -187,25 +205,64 @@ export async function readTeamState(teamFolder: string): Promise<TeamState> {
   const teams: Record<string, string> = {}
   for (const agent of config.agents) agents[agent.id] = await readPrompt(teamFolder, 'agents', agent.id)
   for (const team of config.teams) teams[team.id] = await readPrompt(teamFolder, 'teams', team.id)
-  return { config, prompts: { agents, teams }, specCounts: await specCounts(teamFolder) }
+  return { config, prompts: { agents, teams }, specCounts: await specCounts(teamFolder, config.agents.map((agent) => agent.id)) }
 }
 
 function fail(errors: string[]): never {
   throw new TeamError(errors.join(' '))
 }
 
+/** The ID an agent will have once saved; the worker checks it to refuse renaming an agent that is working. */
+export function agentIdAfterSave(config: TeamConfig, input: Partial<Agent>, create: boolean): string {
+  const requested = text(input.id, 32).toLowerCase()
+  const ids = config.agents.map((agent) => agent.id)
+  if (create) return requested || nextAgentId(ids, null, text(input.name, 60))
+  return ids.includes(requested) ? nextAgentId(ids, requested, text(input.name, 60)) : requested
+}
+
 /**
- * A new agent gets its ID from its name and a random colour from the palette; an existing one keeps
- * both (the ID names its files). A role typed in the Role picker is added to team.json's roles.
+ * Moves an agent to a new ID: its specs (<old>-*.md become <new>-*.md), the `**Reviews:**` links that point
+ * at them, and the board's run records. The prompt file is moved by saveAgent.
+ */
+async function moveAgentSpecs(teamFolder: string, oldId: string, newId: string, ids: string[]): Promise<void> {
+  const tasks = join(teamFolder, 'tasks')
+  if (!existsSync(tasks)) return
+  const renamed = new Map<string, string>()
+  for (const file of await readdir(tasks)) {
+    if (!file.endsWith('.md')) continue
+    const name = file.slice(0, -3)
+    if (specOwner(name, ids) !== oldId) continue
+    const rest = name.slice(oldId.length + 1)
+    let next = `${newId}-${rest}`
+    for (let n = 2; existsSync(join(tasks, `${next}.md`)); n += 1) next = `${newId}-${rest}-${n}`
+    await rename(join(tasks, file), join(tasks, `${next}.md`))
+    renamed.set(name, next)
+  }
+  if (!renamed.size) return
+  for (const file of await readdir(tasks)) {
+    if (!file.endsWith('.md')) continue
+    const path = join(tasks, file)
+    const before = await readFile(path, 'utf8')
+    const after = before.replace(/^(\*\*Reviews:\*\*\s*tasks\/)([^\s]+)\.md/gm, (whole, lead: string, name: string) => (renamed.has(name) ? `${lead}${renamed.get(name)}.md` : whole))
+    if (after !== before) await writeFile(path, after, 'utf8')
+  }
+  await renameRunRecords(teamFolder, renamed, oldId, newId)
+}
+
+/**
+ * A new agent gets its ID from its name and a random colour from the palette. A renamed agent gets a new ID
+ * from its new name (nextAgentId) and its files move with it: agents/<new>.md replaces agents/<old>.md, and
+ * its specs are renamed. A role typed in the Role picker is added to team.json's roles.
  */
 export async function saveAgent(teamFolder: string, input: Partial<Agent>, prompt: string, create: boolean): Promise<TeamState> {
   const config = await readConfig(teamFolder)
-  const taken = config.agents.map((agent) => agent.id)
+  const ids = config.agents.map((agent) => agent.id)
   const requested = text(input.id, 32).toLowerCase()
-  const id = create ? requested || idFromName(text(input.name, 60), taken) : requested
-  const index = config.agents.findIndex((agent) => agent.id === id)
-  if (create && index !== -1) fail([`An agent with ID "${id}" already exists.`])
-  if (!create && index === -1) fail([`There is no agent with ID "${id}".`])
+  const current = create ? null : requested
+  const index = current === null ? -1 : config.agents.findIndex((agent) => agent.id === current)
+  if (!create && index === -1) fail([`There is no agent with ID "${requested}".`])
+  const id = agentIdAfterSave(config, input, create)
+  if (create && ids.includes(id)) fail([`An agent with ID "${id}" already exists.`])
   const previous = index === -1 ? null : config.agents[index]
   const color = create ? randomColor(config.agents.map((agent) => agent.color)) : (input.color ?? previous?.color)
   const agent = normalizeAgent({ ...previous, ...input, id, color, note: input.note ?? previous?.note }, index === -1 ? config.agents.length : index)
@@ -214,8 +271,14 @@ export async function saveAgent(teamFolder: string, input: Partial<Agent>, promp
   if (index === -1) config.agents.push(agent)
   else config.agents[index] = agent
   if (agent.role && !config.roles.includes(agent.role)) config.roles.push(agent.role)
+  if (current && current !== agent.id && config.board.lead === current) config.board = { ...config.board, lead: agent.id }
   await writePrompt(teamFolder, 'agents', agent.id, prompt)
   await writeConfig(teamFolder, config)
+  if (current && current !== agent.id) {
+    await moveAgentSpecs(teamFolder, current, agent.id, [...ids, agent.id])
+    const old = promptFile(teamFolder, 'agents', current)
+    if (existsSync(old)) await rm(old)
+  }
   return readTeamState(teamFolder)
 }
 
@@ -223,13 +286,98 @@ export async function saveAgent(teamFolder: string, input: Partial<Agent>, promp
 export async function deleteAgent(teamFolder: string, id: string): Promise<TeamState> {
   const config = await readConfig(teamFolder)
   if (!config.agents.some((agent) => agent.id === id)) fail([`There is no agent with ID "${id}".`])
-  const count = (await specCounts(teamFolder))[id] ?? 0
+  const count = (await specCounts(teamFolder, config.agents.map((agent) => agent.id)))[id] ?? 0
   if (count) fail([`${id} has ${count} spec file(s) in tasks/. Deactivate the agent instead of deleting it.`])
+  if (config.board.lead === id && config.board.picker === 'lead') fail([`${id} picks the agents for the board. Choose another picker or lead in Settings → Decisions first.`])
   config.agents = config.agents.filter((agent) => agent.id !== id)
+  if (config.board.lead === id) config.board = { ...config.board, lead: null }
   const file = promptFile(teamFolder, 'agents', id)
   if (existsSync(file)) await moveToTrash(file, id)
   await writeConfig(teamFolder, config)
   return readTeamState(teamFolder)
+}
+
+/** The team as one JSON object, prompts included (Settings → Export). */
+export async function exportTeam(teamFolder: string, now: Date = new Date()): Promise<TeamExport> {
+  const state = await readTeamState(teamFolder)
+  return {
+    format: 'orchestra-board-team',
+    version: 1,
+    exportedAt: now.toISOString(),
+    roles: state.config.roles.filter((role) => !PRESET_ROLES.includes(role)),
+    board: state.config.board,
+    teams: state.config.teams.map((team) => ({ ...team, prompt: state.prompts.teams[team.id] ?? '' })),
+    agents: state.config.agents.map((agent) => ({ ...agent, prompt: state.prompts.agents[agent.id] ?? '' }))
+  }
+}
+
+/**
+ * Adds an export's teams and agents, and updates the ones whose ID already exists; nothing is deleted. A plain
+ * team.json works too (no prompts: existing prompt files stay). Everything is checked before anything is written.
+ */
+export async function importTeam(teamFolder: string, data: unknown): Promise<{ state: TeamState; message: string }> {
+  const value = data && typeof data === 'object' ? (data as Partial<TeamExport> & { format?: unknown }) : null
+  if (!value || (value.format !== undefined && value.format !== 'orchestra-board-team')) fail(['This file is not an Orchestra Board team export.'])
+  const rawTeams = Array.isArray(value.teams) ? value.teams : []
+  const rawAgents = Array.isArray(value.agents) ? value.agents : []
+  if (!rawTeams.length && !rawAgents.length) fail(['The file has no agents and no teams.'])
+  const config = await readConfig(teamFolder)
+  const errors: string[] = []
+  const prompts: Array<{ kind: 'agents' | 'teams'; id: string; text: string }> = []
+  const count = { teamsNew: 0, teamsUpdated: 0, agentsNew: 0, agentsUpdated: 0 }
+  for (const raw of rawTeams) {
+    const team = normalizeTeam(raw)
+    const problems = validateTeam(team)
+    if (problems.length) {
+      errors.push(`Team "${team.name || team.id || '?'}": ${problems.join(' ')}`)
+      continue
+    }
+    const index = config.teams.findIndex((entry) => entry.id === team.id)
+    if (index === -1) {
+      config.teams.push(team)
+      count.teamsNew += 1
+    } else {
+      config.teams[index] = team
+      count.teamsUpdated += 1
+    }
+    if (typeof raw.prompt === 'string') prompts.push({ kind: 'teams', id: team.id, text: raw.prompt })
+  }
+  for (const raw of rawAgents) {
+    const index = config.agents.findIndex((entry) => entry.id === text(raw.id, 32).toLowerCase())
+    const agent = normalizeAgent({ ...(index === -1 ? {} : config.agents[index]), ...raw }, index === -1 ? config.agents.length : index)
+    const problems = validateAgent(agent, config)
+    if (problems.length) {
+      errors.push(`Agent "${agent.name || agent.id || '?'}": ${problems.join(' ')}`)
+      continue
+    }
+    if (index === -1) {
+      config.agents.push(agent)
+      count.agentsNew += 1
+    } else {
+      config.agents[index] = agent
+      count.agentsUpdated += 1
+    }
+    if (agent.role && !config.roles.includes(agent.role)) config.roles.push(agent.role)
+    if (typeof raw.prompt === 'string') prompts.push({ kind: 'agents', id: agent.id, text: raw.prompt })
+  }
+  for (const role of Array.isArray(value.roles) ? value.roles : []) {
+    const name = text(role, 120)
+    if (name && !config.roles.includes(name)) config.roles.push(name)
+  }
+  if (value.board) {
+    const board = normalizeBoard(value.board)
+    const problems = validateBoard(board, config)
+    if (problems.length) errors.push(`Decisions: ${problems.join(' ')}`)
+    else config.board = board
+  }
+  if (errors.length) fail(['Nothing was imported.', ...errors])
+  for (const prompt of prompts) await writePrompt(teamFolder, prompt.kind, prompt.id, prompt.text)
+  await writeConfig(teamFolder, config)
+  const part = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+  const agents = count.agentsNew + count.agentsUpdated
+  const teams = count.teamsNew + count.teamsUpdated
+  const message = `Imported ${part(agents, 'agent')} (${count.agentsNew} new, ${count.agentsUpdated} updated) and ${part(teams, 'team')} (${count.teamsNew} new, ${count.teamsUpdated} updated).`
+  return { state: await readTeamState(teamFolder), message }
 }
 
 export async function saveTeam(teamFolder: string, input: Partial<Team>, prompt: string, create: boolean): Promise<TeamState> {

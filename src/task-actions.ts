@@ -1,13 +1,13 @@
-// Changes a board card makes to its spec in tasks/, and the orca calls that start an agent on one.
-// A spec is "team prompt + agent prompt + --- + brief", as new-task.ps1 writes it; a spec with no
-// assignee yet is tasks/unassigned-<name>.md and starts with the `---` line. Node only.
+// The specs in tasks/ and the orca calls that start an agent on one. Every spec is written here (New task,
+// tasks from inbox/, review specs); board.ps1 only reads them. A spec is "team prompt + agent prompt + --- +
+// brief"; one with no assignee yet is tasks/unassigned-<name>.md and starts with the `---` line. Node only.
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import type { Agent, Priority, TeamConfig } from './protocol'
-import { slugify } from './shared/model'
+import { slugify, specOwner } from './shared/model'
 
 export const UNASSIGNED = 'unassigned'
 const SPEC_KEY = /^spec:([a-z0-9][a-z0-9-]*)$/
@@ -44,7 +44,7 @@ async function readPromptFile(file: string): Promise<string> {
   return existsSync(file) ? (await readFile(file, 'utf8')).replace(/\r\n/g, '\n').trim() : ''
 }
 
-/** Team prompt + agent prompt for an agent, as new-task.ps1 composes them. */
+/** Team prompt + agent prompt for an agent: what goes above the `---` line of its specs. */
 export async function promptHead(teamFolder: string, agent: Agent): Promise<string> {
   const own = await readPromptFile(join(teamFolder, 'agents', `${agent.id}.md`))
   if (!own) fail(`${agent.name} has no prompt yet (agents/${agent.id}.md). Add one in Settings → Agents.`)
@@ -82,6 +82,8 @@ export async function createSpec(
   const head = agent ? await promptHead(teamFolder, agent) : ''
   const name = uniqueName(teamFolder, agent ? agent.id : UNASSIGNED, slug)
   const body = `# Task: ${title}\n\n**Priority:** ${input.priority}\n\n${input.brief.replace(/\r\n/g, '\n').trim()}\n`
+  // A team set up on the board has no tasks/ until its first task.
+  await mkdir(join(teamFolder, 'tasks'), { recursive: true })
   await writeFile(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, body), 'utf8')
   return { key: `spec:${name}`, specFile: `tasks/${name}.md` }
 }
@@ -92,11 +94,12 @@ export async function assignSpec(teamFolder: string, config: TeamConfig, key: st
   if (!existsSync(file)) fail(`Spec not found: tasks/${name}.md`)
   const agent = agentId ? config.agents.find((entry) => entry.id === agentId) : null
   if (agentId && !agent) fail(`There is no agent "${agentId}".`)
-  const prefix = name.split('-')[0]
-  const rest = config.agents.some((entry) => entry.id === prefix) || prefix === UNASSIGNED ? name.slice(prefix.length + 1) : name
+  // Agent IDs may hold dashes ("dewi-lestari"), so the owner is the longest ID the file name starts with.
+  const owner = specOwner(name, [...config.agents.map((entry) => entry.id), UNASSIGNED])
+  const rest = owner ? name.slice(owner.length + 1) : name
   const { body } = splitSpec(await readFile(file, 'utf8'))
   const head = agent ? await promptHead(teamFolder, agent) : ''
-  const nextName = agent?.id === prefix || (!agent && prefix === UNASSIGNED) ? name : uniqueName(teamFolder, agent ? agent.id : UNASSIGNED, rest)
+  const nextName = agent?.id === owner || (!agent && owner === UNASSIGNED) ? name : uniqueName(teamFolder, agent ? agent.id : UNASSIGNED, rest)
   const nextFile = join(teamFolder, 'tasks', `${nextName}.md`)
   await writeFile(file, joinSpec(head, body), 'utf8')
   if (nextFile !== file) await rename(file, nextFile)
@@ -113,19 +116,6 @@ export async function setPriority(teamFolder: string, key: string, priority: Exc
   await writeFile(file, joinSpec(head, next), 'utf8')
 }
 
-/** The start request an older board wrote; removing it is all that is left of that flow. */
-export async function setStartRequested(teamFolder: string, key: string, requested: boolean, now = new Date()): Promise<void> {
-  const { file } = specPathOf(teamFolder, key)
-  const { head, body } = splitSpec(await readFile(file, 'utf8'))
-  const cleared = body.replace(/^\*\*Start requested:\*\*.*\n?/m, '')
-  const line = `**Start requested:** ${now.toISOString().slice(0, 16).replace('T', ' ')} UTC via Orchestra Board`
-  const next = !requested
-    ? cleared
-    : /^\*\*Priority:\*\*.*$/m.test(cleared)
-      ? cleared.replace(/^(\*\*Priority:\*\*.*)$/m, `$1\n${line}`)
-      : cleared.replace(/^(# Task:.*)$/m, `$1\n\n${line}`)
-  await writeFile(file, joinSpec(head, next), 'utf8')
-}
 
 /** Appends a verdict under `## Review` (adding the heading when missing), in the README's format. */
 export async function appendReview(teamFolder: string, key: string, verdict: string, note: string, now = new Date()): Promise<string> {
@@ -170,7 +160,7 @@ export function runOrca(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 30_0
   })
 }
 
-/** The Orca flags for an agent, from team.json, as new-task.ps1 prints them. */
+/** The Orca flags for an agent, from team.json: `--agent`, then `--model` and `--effort` when set. */
 export function launchFlags(agent: Agent): string[] {
   if (!agent.agent) fail(`${agent.name} is the lead and is never started as a worker. Pick another agent.`)
   return ['--agent', agent.agent as string, ...(agent.model ? ['--model', agent.model] : []), ...(agent.model && agent.effort ? ['--effort', agent.effort] : [])]
@@ -242,13 +232,92 @@ export async function ensureBoardHome(env: NodeJS.ProcessEnv, input: { teamFolde
 }
 
 /** The worker-start arguments for an agent on a spec, on the board's Run, as the board's terminal. */
-export function workerStartArgs(input: { agent: Agent; specPath: string; title: string; repoRoot: string; home: BoardHome }): string[] {
+/** A worker-start `--worktree` selector: the team's checkout (no branch, or `current`), or the worktree of a branch. */
+export function worktreeSelector(branch: string | null, repoRoot: string): string {
+  if (!branch || branch === 'current' || branch === 'new') return `path:${repoRoot.replace(/\\/g, '/')}`
+  return `branch:${branch}`
+}
+
+/** The branch a task gets of its own: orchestra/<spec name>. */
+export function taskBranchName(specName: string): string {
+  return `orchestra/${specName}`.slice(0, 100)
+}
+
+/** The `**Branch:**` line of a spec's brief (below its `---`): `new`, `current`, or a branch; null without one. */
+export async function readSpecBranch(teamFolder: string, key: string): Promise<string | null> {
+  const { body } = splitSpec(await readFile(specPathOf(teamFolder, key).file, 'utf8'))
+  return /^\*\*Branch:\*\*\s*(.+?)\s*$/im.exec(body)?.[1] ?? null
+}
+
+/** Writes a `**Name:** value` line in a spec's brief (replacing one), under the Priority line. */
+export async function setSpecLine(teamFolder: string, key: string, name: 'Branch' | 'Depends on', value: string): Promise<void> {
+  const { file } = specPathOf(teamFolder, key)
+  const { head, body } = splitSpec(await readFile(file, 'utf8'))
+  const line = `**${name}:** ${value}`
+  const existing = new RegExp(`^\\*\\*${name}:\\*\\*.*$`, 'im')
+  const next = existing.test(body)
+    ? body.replace(existing, line)
+    : /^\*\*Priority:\*\*.*$/m.test(body)
+      ? body.replace(/^(\*\*Priority:\*\*.*)$/m, `$1\n${line}`)
+      : body.replace(/^(# Task:.*)$/m, `$1\n\n${line}`)
+  await writeFile(file, joinSpec(head, next), 'utf8')
+}
+
+/** Writes the `**Branch:**` line. Done before a start, so Orca's copy of the spec has it. */
+export function setSpecBranch(teamFolder: string, key: string, branch: string): Promise<void> {
+  return setSpecLine(teamFolder, key, 'Branch', branch)
+}
+
+/** The branches of the team's repository that have an Orca worktree, and the one its checkout is on. */
+export async function repoBranches(env: NodeJS.ProcessEnv, repoRoot: string): Promise<{ current: string | null; branches: string[] }> {
+  const list = (await runOrca(['worktree', 'list'], env)) as { worktrees?: WorktreeRow[] }
+  const rows = Array.isArray(list?.worktrees) ? list.worktrees : []
+  const bare = (ref: string | null | undefined) => ref?.replace(/^refs\/heads\//, '') ?? ''
+  const home = rows.find((row) => row.path && samePath(row.path, repoRoot))
+  if (!home?.repoId) return { current: null, branches: [] }
+  const branches = [...new Set(rows.filter((row) => row.repoId === home.repoId).map((row) => bare(row.branch)).filter(Boolean))].sort()
+  return { current: bare(home.branch) || null, branches }
+}
+
+export type WorktreeRow = { id?: string; repoId?: string; path?: string; branch?: string | null }
+const samePath = (a: string, b: string) => {
+  const norm = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  return norm(a) === norm(b)
+}
+
+/**
+ * Makes a task's own worktree with `orca worktree create`: branch orchestra/<spec name>, made from the branch the
+ * team's checkout is on and filed as its child in Orca. Returns the branch. An existing worktree of that branch
+ * (a start that failed after creating it) is used as it is.
+ */
+export async function createTaskWorktree(env: NodeJS.ProcessEnv, input: { repoRoot: string; specName: string }): Promise<string> {
+  const list = (await runOrca(['worktree', 'list'], env)) as { worktrees?: WorktreeRow[] }
+  const plan = worktreePlan(Array.isArray(list?.worktrees) ? list.worktrees : [], input.repoRoot, input.specName)
+  if (plan.args) await runOrca(plan.args, env, 120_000)
+  return plan.branch
+}
+
+/** What createTaskWorktree runs, from `orca worktree list`: nothing when the branch has a worktree already. */
+export function worktreePlan(rows: WorktreeRow[], repoRoot: string, specName: string): { branch: string; args: string[] | null } {
+  const branch = taskBranchName(specName)
+  const bare = (ref: string | null | undefined) => ref?.replace(/^refs\/heads\//, '') ?? ''
+  if (rows.some((row) => bare(row.branch) === branch)) return { branch, args: null }
+  const home = rows.find((row) => row.path && samePath(row.path, repoRoot))
+  if (!home?.repoId || !home.id) {
+    return fail(`No Orca worktree holds ${repoRoot}, so the board cannot make a branch for this task. Add the repository to Orca, or set Settings → Board → Where tasks run to the current checkout.`)
+  }
+  const args = ['worktree', 'create', '--name', specName, '--repo', `id:${home.repoId}`, '--branch', branch, '--parent-worktree', `id:${home.id}`, '--setup', 'inherit']
+  if (bare(home.branch)) args.push('--base-branch', bare(home.branch))
+  return { branch, args }
+}
+
+export function workerStartArgs(input: { agent: Agent; specPath: string; title: string; worktree: string; home: BoardHome }): string[] {
   return [
     'orchestration',
     'worker-start',
     ...launchFlags(input.agent),
     '--worktree',
-    `path:${input.repoRoot.replace(/\\/g, '/')}`,
+    input.worktree,
     '--task-title',
     `${input.agent.name}: ${input.title}`.slice(0, 120),
     '--spec-file',
@@ -263,7 +332,7 @@ export function workerStartArgs(input: { agent: Agent; specPath: string; title: 
 }
 
 /** Starts the agent on a spec in the repo's main workspace; its report sets the task status, which moves the card. */
-export async function startWorker(env: NodeJS.ProcessEnv, input: { agent: Agent; specPath: string; title: string; repoRoot: string; home: BoardHome }): Promise<StartedWorker> {
+export async function startWorker(env: NodeJS.ProcessEnv, input: { agent: Agent; specPath: string; title: string; worktree: string; home: BoardHome }): Promise<StartedWorker> {
   const result = (await runOrca(workerStartArgs(input), env, START_TIMEOUT_MS + 10_000)) as Partial<StartedWorker>
   if (!result?.taskId) throw new Error('Orca started no task.')
   return { runId: String(result.runId ?? input.home.runId), taskId: String(result.taskId), dispatchId: String(result.dispatchId ?? '') }
@@ -288,7 +357,8 @@ export async function drainBoardInbox(env: NodeJS.ProcessEnv, home: BoardHome): 
   return messages
 }
 
-export type RecordedRun = StartedWorker & { key: string; agent: string; kind: 'work' | 'review'; startedAt: string }
+/** `worktree` is the worker-start selector the task ran in (path:<checkout> or branch:<task branch>). */
+export type RecordedRun = StartedWorker & { key: string; agent: string; kind: 'work' | 'review'; worktree?: string; startedAt: string }
 
 const runsFile = (teamFolder: string) => join(teamFolder, 'state', 'orchestra-runs.json')
 
@@ -309,6 +379,25 @@ export async function recordRun(teamFolder: string, entry: Omit<RecordedRun, 'st
   runs.push({ ...entry, startedAt: now.toISOString() })
   await mkdir(dirname(file), { recursive: true })
   await writeFile(file, `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, 'utf8')
+}
+
+/** After an agent's new ID renamed its specs: the run records follow (spec names old → new, and the agent). */
+export async function renameRunRecords(teamFolder: string, renamed: Map<string, string>, oldId: string, newId: string): Promise<void> {
+  const runs = await readRuns(teamFolder)
+  if (!runs.length) return
+  let changed = false
+  for (const run of runs) {
+    const name = run.key.replace(/^spec:/, '')
+    if (renamed.has(name)) {
+      run.key = `spec:${renamed.get(name)}`
+      changed = true
+    }
+    if (run.agent === oldId) {
+      run.agent = newId
+      changed = true
+    }
+  }
+  if (changed) await writeFile(runsFile(teamFolder), `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, 'utf8')
 }
 
 export type ReviewTarget = {

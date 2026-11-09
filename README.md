@@ -1,7 +1,8 @@
 # Orchestra Board
 
-A Linear-style board for agent teams in [Orca](https://www.onorca.dev). Write a task, drag it to In Progress, and the board starts the agent you picked in Orca. When the agent reports, the board starts a reviewer, and you decide when the work is done.
+A Linear-style board for agent teams in [Orca](https://www.onorca.dev). Plan the work with an agent in a session, and the tasks it writes become cards: Jev picks the worker for each, and the board starts it. Or write a task yourself and drag it to In Progress. When the worker reports, the board starts a reviewer, and you decide when the work is done.
 
+- **Sessions:** start an agent from the board to brainstorm with you; the tasks you agree on come back as cards (see [Tasks from agents](#tasks-from-agents)).
 - **Board:** Backlog, In Progress, Under Review and Done, with drag and drop.
 - **Flow:** a canvas with one lane per agent, time from left to right, and dependency arrows.
 - **Card details:** the brief, activity, the worker's report, the reviewer's report and the review verdicts, plus status, assignee, priority and reviewer controls.
@@ -24,11 +25,17 @@ Status: early (0.4.0). Built and tested on Windows with Orca 1.4.
 orca plugin install IlyasArrafii/orchestra-board
 ```
 
-The plugin runs a worker, so Orca asks for approval and lists the access it needs (see [Access](#access)). Then set **Team folder** in Orca → Settings → Plugins → Orchestra Board, and run **Orchestra Board: Open board** from the command palette. The status bar item **Orchestra n · n · n** opens it too.
+The plugin runs a worker, so Orca asks for approval and lists the access it needs (see [Access](#access)). Then focus the workspace your agents work in and run **Orchestra Board: Open board** from the command palette. The status bar item **Orchestra n · n · n** (or **Orchestra: set up** before there are agents) opens it too.
+
+A new board has no team and still opens. It points to Settings, where you add the agents and teams. Nothing needs setting up first: the team is saved in `.orca-team` in the focused workspace unless you pick another folder (see [The team folder](#the-team-folder)).
 
 ## The team folder
 
-The board works on a folder of plain files at the root of the repository your agents work in, for example `<repo>/.orca-team`:
+The board saves the team as plain files in one folder, the team folder. Agents start in the folder that contains it, so it sits at the root of the repository they work in, for example `<repo>/.orca-team`.
+
+You never have to set it. Without one, **Open board** (or the first agent, team or task you save) uses `.orca-team` in the focused workspace, creates it, and saves that as **Team folder**. To use another folder, an existing team or any path, pick it in the board under Settings → Board → **Change folder**, or set **Team folder** in Orca → Settings → Plugins → Orchestra Board.
+
+The folder holds:
 
 ```
 .orca-team/
@@ -36,6 +43,8 @@ The board works on a folder of plain files at the root of the repository your ag
   agents/<id>.md            each agent's prompt
   teams/<id>.md             a prompt shared by a team's members (optional)
   tasks/<agent>-<name>.md   task specs; the board writes these, you can too
+  inbox/                    tasks agents propose, one file each (see Tasks from agents)
+  CREATING-TASKS.md         how agents write those files (written by the board)
   templates/task-brief.md   the brief New task starts from (optional)
   state/                    what the board remembers (written by the board)
   board.orchestraboard      the file the board opens in (created by the command)
@@ -51,49 +60,110 @@ A minimal `team.json`:
   "agents": [
     { "id": "ana", "name": "Ana", "role": "Senior Software Engineer", "team": "core", "agent": "claude", "model": "claude-opus-5-5", "effort": "high", "active": true, "color": "#2563eb", "note": "" },
     { "id": "ben", "name": "Ben", "role": "Principal Software Engineer", "team": "core", "agent": "claude", "model": "claude-opus-5-5", "effort": null, "active": true, "color": "#16a34a", "note": "" }
-  ]
+  ],
+  "board": { "picker": "jev", "lead": null, "branch": "new" }
 }
 ```
 
-An agent with `"agent": null` is a lead: it shows on the board but is never started as a worker.
+An agent with `"agent": null` is a lead: it shows on the board but is never started as a worker. An agent's ID comes from its name and names its files (`agents/<id>.md`, `tasks/<id>-<task>.md`); renaming an agent gives it a new ID and renames those files, and is refused while one of its tasks runs. `board` holds the team's decision rules (Settings → Decisions and Settings → Board).
 
-**Specs.** A spec is the team prompt, the agent prompt, a line with only `---`, then the brief. A spec with no assignee yet is `tasks/unassigned-<name>.md` and starts with the `---` line. The brief starts with `# Task: <title>` and an optional `**Priority:** P1|P2|P3` line. Do not put a line with only `---` in a prompt; use `***`.
+Settings → Agents → **Export JSON** saves the whole team (agents, teams, prompts and `board`) as one file; **Import JSON** adds the agents and teams of such a file (or a plain `team.json`) and updates the ones whose ID exists. Nothing is deleted, and a file with any invalid entry imports nothing.
+
+**Specs.** A spec is the team prompt, the agent prompt, a line with only `---`, then the brief. A spec with no assignee yet is `tasks/unassigned-<name>.md` and starts with the `---` line. The brief starts with `# Task: <title>` and an optional `**Priority:** P1|P2|P3` line. These lines in the brief are read too: `**Assignee:**` and `**Reviewer:**` (agent IDs or names, the lead's picks), `**Depends on:**` (task titles, `;` between them) and `**Branch:**` (`new`, `current` or a branch). Do not put a line with only `---` in a prompt; use `***`.
 
 **Verdicts.** Reviews are lines under `## Review` at the end of a spec. The board reads the last line that starts with `Approved`, `Merged`, `Closed`, `Changes requested`, `Interim` or `Rework`.
+
+## Who picks the agents
+
+Settings → Decisions → **Who picks the agents** sets the team's picker (team.json `board.picker`):
+
+| Picker | A task without an assignee | A reviewer |
+|---|---|---|
+| **Jev** (default) | Jev's pick when it is clear (60% or more, confidence 0.5 or more), else the best fit rated Good or Strong. Otherwise, or without a key, the board asks you. | Suggested by Jev. |
+| **A lead agent** | The agent on the task's `**Assignee:**` line, which the lead writes (for example in a session started with it). Without one, the board asks you. | Suggested from the task's `**Reviewer:**` line. |
+| **Me** | The board asks you, showing Jev's suggestion when there is one. | Suggested by Jev when there is a key. |
+
+"The board asks you" means the card waits in Backlog and the bar under the header says **N tasks have no assignee**; **Assign** lists them with the suggestion already chosen. Dragging such a card to In Progress asks the same question.
+
+## Tasks from agents
+
+Tasks can start as a conversation instead of a form:
+
+1. **Start session** in the board's header: pick an agent and, optionally, a topic. The board opens the agent's CLI in a new terminal of the workspace the team works in (Orca's `agent.launch`, so the CLI's default model; the agent's model applies when it works a task). The first message tells the agent who it is, where its prompts are, and to write tasks as `CREATING-TASKS.md` describes. When the agent is the team's lead picker, it is told to name the assignee and reviewer too.
+2. **Brainstorm** with it in that terminal. When you agree on work, the agent writes one file per task to `inbox/`. `CREATING-TASKS.md` gives it the team's brief template (`templates/task-brief.md`, when there is one), so these tasks read like tasks from New task, and the lines it may add (From, Assignee, Reviewer, Depends on, Branch).
+3. **The board imports** each file about two seconds after it last changed: it writes the spec in `tasks/`, moves the file to `inbox/processed/` (or `inbox/rejected/` without a title), and asks the picker who does it.
+4. **With a clear pick** the board assigns that worker and starts it at once: the card goes straight to In Progress. A task that waits for another (`**Depends on:**`) is assigned and starts by itself once that one is Done. Without a pick, the card waits for you. A toast says which.
+
+Any agent can do step 2, not only one the board started: point it at `CREATING-TASKS.md`. A session agent's own CLI does not matter; workers always start with the CLI, model and effort set for them in Settings.
+
+**The `orchestra-board` command.** Orca plugins cannot add terminal commands yet (plugin skills and MCP servers are reserved in Orca), so the command is typed into a CLI agent, which does it as `.orca-team/ORCHESTRA.md` says. Nothing is installed on the machine. While Settings → Board → **The orchestra-board command** is on (the default), the board keeps `ORCHESTRA.md` in the team folder and a Claude Code skill at `<repo>/.claude/skills/orchestra-board/SKILL.md`, so Claude Code started in the repository knows it without `@`:
+
+```text
+orchestra-board setup                          check the setup and say what is left to do
+orchestra-board agents                         list the agents
+orchestra-board agent budi plan billing        this session becomes Budi
+orchestra-board agent budi plan billing --new  Budi starts in a new Orca tab
+orchestra-board board                          the board's columns
+orchestra-board task Add the login endpoint    write a task for the board
+orchestra-board help                           this list
+```
+
+In another CLI, start with `@.orca-team/ORCHESTRA.md` (or ask it to read that file), then the command. Agents are found by name or ID. `--new` runs `session.ps1 -NewTab`, which opens the tab with `orca terminal create`. The skill is never written over one that is not the board's, and turning the setting off removes it.
+
+**Sessions in a plain terminal.** The board keeps `sessions/<id>.md` (each agent's session brief, the same first message Start session sends) and `session.ps1` in the team folder. From the repository root:
+
+```sh
+pwsh .orca-team/session.ps1 budi "plan the billing page"          # the agent's CLI and model, in this terminal
+pwsh .orca-team/session.ps1 budi "plan the billing page" -NewTab  # in a new Orca tab
+pwsh .orca-team/session.ps1 budi -Cli codex                       # another CLI, on its default model
+pwsh .orca-team/session.ps1 budi -PrintOnly                       # print the command instead of running it
+```
+
+`session.ps1` starts claude, codex and gemini with a first message; for other CLIs it prints the brief to paste.
+
+## Where tasks run
+
+Settings → Board → **Where tasks run** (team.json `board.branch`):
+
+- **A new branch for each task** (default): when a task starts, the board runs `orca worktree create` for branch `orchestra/<spec name>`, made from the branch the team's checkout is on and filed as its child in Orca, writes `**Branch:** orchestra/<spec name>` into the spec, and starts the worker in that worktree. Tasks that run at once never share files, and the review and any rework run in the same worktree. So when you make a branch in the workspace, its tasks become child branches of it.
+- **The current checkout**: every task works in the folder that holds the team folder.
+
+A task can override it: New task's **Branch** field, or a `**Branch:**` line (`new`, `current`, or an existing branch with an Orca worktree). The board never merges, pushes or removes worktrees.
 
 ## How cards move
 
 | From → to | What happens |
 |---|---|
-| Backlog → In Progress | The board starts the assignee in Orca on that spec. With no assignee, Jev picks the agent that fits best; when no pick is clear, the board asks you to choose. |
+| (a file in inbox/) | A new card. With a clear pick it starts at once in In Progress; otherwise it waits in Backlog. See [Tasks from agents](#tasks-from-agents). |
+| Backlog → In Progress | The board starts the assignee in Orca on that spec, in the task's worktree. With no assignee, you pick one (the picker's suggestion is chosen). |
+| (a dependency is Done) | A card that waited for it starts by itself, with its assignee or the picker's choice. |
 | (the agent reports) | The task is completed and the card moves to Under Review. See [Reviews](#reviews). |
 | Under Review → In Progress | Your note is written as `Changes requested`, followed by a `Rework` line, and the same agent starts again on the spec. When it reports, the next review round starts. |
 | Under Review → Done | You pick the verdict: `Merged`, `Approved` (PR open) or `Closed`. Done is always your call. |
 | Backlog → Done | `Closed`. |
-| Anything else | Refused, with the reason. |
+| Anything else | Refused, with the reason (a waiting card says what it waits for). |
 
-Leads and inactive agents are never started. The board never stops a worker, merges or pushes. Every agent works in the repository's main checkout, so run parallel implementers in their own worktrees yourself.
+Leads and inactive agents are never started. The board never stops a worker, merges or pushes.
 
 ## Reviews
 
-When a card the board started reaches Under Review, and **Start a review automatically** is on (the default) and a Jev key is saved, the board:
+A review never starts without you. When a worker reports, the bar under the header says **N cards need a reviewer**; **Choose reviewers** lists them with the picker's suggestion chosen (never the implementer). **Start review**:
 
-1. picks a reviewer: Jev's reviewer pick, never the implementer; without one, the best-fitting other agent;
-2. writes a read-only review spec, `tasks/<reviewer>-review-<name>.md` (`-r2`, `-r3` for later rounds), with the reviewer's prompts, a `**Reviews:** tasks/<spec>.md (round N)` line, the worker's report and the review's acceptance criteria;
-3. starts the reviewer.
+1. writes a read-only review spec, `tasks/<reviewer>-review-<name>.md` (`-r2`, `-r3` for later rounds), with the reviewer's prompts, a `**Reviews:** tasks/<spec>.md (round N)` line, the worker's report and the review's acceptance criteria;
+2. starts the reviewer in the task's worktree.
 
-The original card shows "In review: <name>", then "Reviewed by <name>", and the reviewer's report appears in its details. For other cards, or another reviewer, use **Review** in the card details.
+The card shows "In review: <name>", then "Reviewed by <name>", and the review appears in its details. There, **Send back to <worker> with the review** opens the Changes requested move with a note that points to the review, so the worker runs again with it. **Review** in the details starts another review with any agent.
 
 ## Jev (TypeSafe)
 
-With a key saved in Settings → Jev, the worker asks Jev one request per card at `https://api.typesafe.ai/v1/systemone` (model `jev-latest` by default):
+With a key saved in Settings → Decisions, the worker asks Jev one request per card at `https://api.typesafe.ai/v1/systemone` (model `jev-latest` by default):
 
 - `assignee`: which agent should do it (Choice);
 - `fit:<id>`: how well each active agent fits (Score: Poor, Partial, Good or Strong);
 - `reviewer`: which other agent should review it (Choice);
 - `priority`: a P1–P3 suggestion (Score).
 
-It sends the card's title and brief (up to 12,000 characters), and each active worker's name, role and the first 900 characters of its prompt. Answers are cached until the card, the agents, the prompts or the model change. The key is stored in Orca's encrypted plugin secrets and never reaches the editor page.
+It sends the card's title and brief (up to 12,000 characters), and each active worker's name, role and the first 900 characters of its prompt. Answers are cached until the card, the agents, the prompts or the model change. The key is stored in Orca's encrypted plugin secrets and never reaches the editor page. Jev picks only when it is the picker; otherwise its answers are suggestions.
 
 ## The board's own terminal and Run
 
@@ -105,17 +175,16 @@ So the board opens one terminal tab of its own, **Orchestra Board**, which runs 
 
 | Setting | Default | |
 |---|---|---|
-| Team folder | the folder the plugin sits in | The team folder described above. |
-| Auto refresh (seconds) | 60 | The board also refreshes when `tasks/`, `agents/` or `teams/` change and when an agent's status changes. |
+| Team folder | empty: `.orca-team` in the focused workspace | Optional; see [The team folder](#the-team-folder). Also in the board under Settings → Board. |
+| Auto refresh (seconds) | 60 | The board also refreshes when `tasks/`, `agents/`, `teams/` or `inbox/` change and when an agent's status changes. |
 | Assess cards with Jev automatically | on | Ask Jev about cards whose brief or agents changed. |
-| Start a review automatically | on | See [Reviews](#reviews). |
 | Jev model | `jev-latest` | |
 
 ## Access
 
-The plugin is a `trusted-worker`: a Node process with your user's access. Capabilities: `workspace:read`, `workspace:write`, `agent:read`, `settings:own`, `storage:own` and `secrets:own`.
+The plugin is a `trusted-worker`: a Node process with your user's access. Capabilities: `workspace:read`, `workspace:write`, `agent:read`, `agent:launch` (Start session), `settings:own`, `storage:own` and `secrets:own`.
 
-It writes only inside the team folder: specs and review specs in `tasks/`, `team.json`, `agents/`, `teams/`, `state/`, and `.trash/` for deleted prompts. It runs `pwsh scripts/board.ps1` and the `orca` CLI (`terminal create`, `terminal list`, and `orchestration run-create`, `run-use`, `run-list`, `task-list`, `worker-start`, `check` and `reply` for its own Run). It calls `api.typesafe.ai` only when a Jev key is saved.
+It writes only inside the team folder: specs and review specs in `tasks/`, `team.json`, `agents/`, `teams/`, `state/`, `inbox/processed/` and `inbox/rejected/`, `CREATING-TASKS.md`, and `.trash/` for deleted prompts. One exception: Orca opens files of a workspace only, so when the team folder is outside every Orca workspace, **Open board** writes `board.orchestraboard` to `.orca-team` in the focused workspace. It runs `pwsh scripts/board.ps1` and the `orca` CLI (`terminal create`, `terminal list`, `worktree list` and `worktree create` for a task's own branch, and `orchestration run-create`, `run-use`, `run-list`, `task-list`, `worker-start`, `check` and `reply` for its own Run). It calls `api.typesafe.ai` only when a Jev key is saved.
 
 ## Development
 

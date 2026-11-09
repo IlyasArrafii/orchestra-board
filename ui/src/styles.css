@@ -76,6 +76,20 @@
     @apply bg-background font-sans text-[13px] text-foreground antialiased;
     overflow: hidden;
   }
+  /* Tailwind's preflight gives buttons the default cursor; every enabled control shows it can be used. */
+  button:not(:disabled),
+  [role="button"],
+  [role="tab"],
+  [role="switch"],
+  [role="option"],
+  [role="menuitem"],
+  a[href],
+  summary,
+  select,
+  input[type="radio"]:not(:disabled),
+  input[type="checkbox"]:not(:disabled) {
+    cursor: pointer;
+  }
 }
 
 /* Long text in the detail dialog fades out until "Show more". */

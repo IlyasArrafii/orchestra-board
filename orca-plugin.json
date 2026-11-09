@@ -3,7 +3,7 @@
   "id": "orchestra-board",
   "name": "Orchestra Board",
   "version": "0.4.0",
-  "description": "A Linear-style board for Orca agent teams: Backlog, In Progress, Under Review and Done, a flow canvas, agents started straight from the board, Jev (TypeSafe) picks for assignee and reviewer, and team and prompt settings.",
+  "description": "A Linear-style board for Orca agent teams: plan in a session with an agent and its tasks become cards; Jev, a lead agent or you pick the worker; each task runs on its own branch; Backlog, In Progress, Under Review and Done, a flow canvas, and team settings with JSON import and export.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -50,7 +50,7 @@
       {
         "key": "teamFolder",
         "title": "Team folder",
-        "description": "The folder with team.json, agents/, teams/ and tasks/, at the root of the repository the agents work in (for example <repo>/.orca-team). Leave empty to use the folder this plugin sits in.",
+        "description": "Optional. Where the board saves team.json, agents/, teams/ and tasks/; agents work in the folder that contains it. Empty: Open board uses .orca-team in the focused workspace. You can also change it in the board, under Settings → Board.",
         "type": "string",
         "default": "",
         "placeholder": "C:\\path\\to\\repo\\.orca-team"
@@ -72,13 +72,6 @@
         "default": true
       },
       {
-        "key": "autoReview",
-        "title": "Start a review automatically",
-        "description": "When an agent the board started reports, Jev picks a reviewer (never the implementer) and the board starts it. You still decide Done.",
-        "type": "boolean",
-        "default": true
-      },
-      {
         "key": "jevModel",
         "title": "Jev model",
         "description": "Model name or alias for TypeSafe System One requests.",
@@ -96,6 +89,9 @@
     },
     {
       "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
     },
     {
       "kind": "settings:own"

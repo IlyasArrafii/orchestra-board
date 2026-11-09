@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import { CircleDashed, Loader2, Sparkles } from 'lucide-react'
+import { CircleDashed, GitBranch, Loader2, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
-import type { Agent } from '@protocol'
+import type { Agent, BoardItem, BoardPolicy } from '@protocol'
 import { slugify } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -14,33 +14,62 @@ import { AgentAvatar, PriorityIcon } from './icons'
 
 type Priority = 'P1' | 'P2' | 'P3'
 
-/** A new spec in tasks/, which lands in Backlog. Jev can pick the agent now, or when the task starts. */
-export function NewTaskDialog({ open, agents, jevReady, onClose, onCreated }: { open: boolean; agents: Agent[]; jevReady: boolean; onClose: () => void; onCreated: (key: string) => void }) {
+const DEFAULT_BRANCH = '__default'
+
+/** A new spec in tasks/, which lands in Backlog. Jev can pick the agent now, or you pick when it starts. */
+export function NewTaskDialog({
+  open,
+  agents,
+  items,
+  board,
+  jevReady,
+  onClose,
+  onCreated
+}: {
+  open: boolean
+  agents: Agent[]
+  items: BoardItem[]
+  board: BoardPolicy | undefined
+  jevReady: boolean
+  onClose: () => void
+  onCreated: (key: string) => void
+}) {
   const [title, setTitle] = useState('')
   const [priority, setPriority] = useState<Priority>('P2')
   const [assignee, setAssignee] = useState('later')
   const [brief, setBrief] = useState('')
+  const [branch, setBranch] = useState(DEFAULT_BRANCH)
+  const [branches, setBranches] = useState<{ current: string | null; branches: string[] }>({ current: null, branches: [] })
+  const [waitsFor, setWaitsFor] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const workers = agents.filter((agent) => agent.agent && agent.active)
+  // Tasks it can wait for: cards with a spec that are not Done yet (review cards excluded).
+  const open_ = items.filter((item) => item.specFile && !item.reviews && item.column !== 'Done')
 
   useEffect(() => {
     if (!open) return
     setTitle('')
     setPriority('P2')
     setAssignee(jevReady ? 'jev' : 'later')
+    setBranch(DEFAULT_BRANCH)
+    setWaitsFor([])
     setBusy(false)
     request('task.template')
       .then((result) => setBrief(result.brief))
       .catch(() => setBrief('## Goal\n\n## Context\n\n## Acceptance criteria\n- [ ] '))
+    request('task.branches')
+      .then(setBranches)
+      .catch(() => setBranches({ current: null, branches: [] }))
   }, [open, jevReady])
 
   const slug = slugify(title)
   const prefix = assignee === 'jev' || assignee === 'later' ? 'unassigned' : assignee
+  const defaultLabel = board?.branch === 'current' ? 'the current checkout' : 'a new branch'
 
   const create = async () => {
     setBusy(true)
     try {
-      const result = await request('task.create', { title, priority, assignee, brief })
+      const result = await request('task.create', { title, priority, assignee, brief, branch: branch === DEFAULT_BRANCH ? undefined : branch, dependsOn: waitsFor })
       toast.success(result.message)
       onCreated(result.key)
     } catch (error) {
@@ -106,7 +135,52 @@ export function NewTaskDialog({ open, agents, jevReady, onClose, onCreated }: { 
             <Label htmlFor="task-brief">Brief</Label>
             <Textarea id="task-brief" value={brief} onChange={(event) => setBrief(event.target.value)} className="min-h-[300px] font-mono text-xs leading-relaxed" spellCheck={false} />
             <p className="text-[11px] text-muted-foreground">The agent sees only this spec, so give it the context it needs. The agent's prompt is put above it.</p>
-            {assignee === 'later' && <p className="text-[11px] text-muted-foreground">With no assignee, Jev picks the agent that fits best when you drag the card to In Progress.</p>}
+            {assignee === 'later' && <p className="text-[11px] text-muted-foreground">With no assignee, you pick one when you drag the card to In Progress, with a suggestion.</p>}
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="grid gap-1.5">
+              <Label id="task-branch-label">Branch</Label>
+              <Select value={branch} onValueChange={setBranch}>
+                <SelectTrigger className="w-full" aria-labelledby="task-branch-label">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={DEFAULT_BRANCH}>Team default ({defaultLabel})</SelectItem>
+                  <SelectItem value="new">A new branch for this task</SelectItem>
+                  <SelectItem value="current">The current checkout{branches.current ? ` (${branches.current})` : ''}</SelectItem>
+                  {branches.branches.filter((name) => name !== branches.current).length > 0 && <SelectSeparator />}
+                  {branches.branches
+                    .filter((name) => name !== branches.current)
+                    .map((name) => (
+                      <SelectItem key={name} value={name}>
+                        <GitBranch aria-hidden="true" /> {name}
+                      </SelectItem>
+                    ))}
+                </SelectContent>
+              </Select>
+              <p className="text-[11px] text-muted-foreground">A new branch is made from {branches.current ?? 'the current branch'} when the task starts; review and rework run there too.</p>
+            </div>
+            <div className="grid gap-1.5">
+              <Label id="task-waits-label">Waits for</Label>
+              {open_.length ? (
+                <div className="max-h-28 divide-y overflow-y-auto rounded-md border" role="group" aria-labelledby="task-waits-label">
+                  {open_.map((item) => (
+                    <label key={item.key} className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-xs hover:bg-accent/50">
+                      <input
+                        type="checkbox"
+                        checked={waitsFor.includes(item.title)}
+                        onChange={(event) => setWaitsFor((current) => (event.target.checked ? [...current, item.title] : current.filter((title) => title !== item.title)))}
+                        className="accent-status-progress"
+                      />
+                      <span className="min-w-0 truncate">{item.title}</span>
+                    </label>
+                  ))}
+                </div>
+              ) : (
+                <p className="rounded-md border px-2.5 py-2 text-xs text-muted-foreground">No open tasks to wait for.</p>
+              )}
+              <p className="text-[11px] text-muted-foreground">Checked tasks must be Done first; then the board starts this one by itself.</p>
+            </div>
           </div>
         </div>
         <DialogFooter>

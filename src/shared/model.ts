@@ -1,9 +1,14 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, Column, Decision, FitScore, ItemState, Verdict } from '../protocol'
+import type { Agent, BoardItem, BoardSnapshot, Column, Decision, FitScore, ItemState, Verdict } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
+
+/** A board with no agents and no cards (no team folder yet, or a new one): it points to Settings. */
+export function isEmptyTeam(snapshot: Pick<BoardSnapshot, 'agents' | 'items'>): boolean {
+  return !snapshot.agents.length && !snapshot.items.length
+}
 const PRIORITY_RANK: Record<string, number> = { P1: 1, P2: 2, P3: 3 }
 const SAME_MOMENT_MS = 2 * 60_000
 
@@ -22,7 +27,7 @@ const rank = (item: BoardItem) => PRIORITY_RANK[item.priority] ?? 9
 export function stateTone(state: ItemState): Tone {
   if (state === 'failed') return 'danger'
   if (state === 'changes-requested' || state === 'interim') return 'warning'
-  if (state === 'queued-deps' || state === 'queued-ready' || state === 'start-requested') return 'queue'
+  if (state === 'queued-deps' || state === 'queued-ready' || state === 'waiting') return 'queue'
   if (state === 'approved' || state === 'merged' || state === 'closed') return 'ok'
   return ''
 }
@@ -122,7 +127,6 @@ export function parseReviewLine(line: string): { head: string; date: string | nu
  */
 export type MovePlan =
   | { action: 'start' }
-  | { action: 'unstart' }
   | { action: 'verdict'; options: Verdict[] }
   | { action: 'changes' }
   | { action: 'refuse'; reason: string }
@@ -138,10 +142,9 @@ export function planMove(item: BoardItem, to: Column): MovePlan {
     if (to === 'In Progress') return { action: 'start' }
     if (to === 'Done') return { action: 'verdict', options: ['Closed'] }
   }
-  if (item.state === 'start-requested') {
-    if (to === 'Backlog') return { action: 'unstart' }
+  if (item.state === 'waiting') {
     if (to === 'Done') return { action: 'verdict', options: ['Closed'] }
-    return { action: 'refuse', reason: 'An older board asked the coordinator to start this. Move it back to Backlog, then drag it to In Progress to start it now.' }
+    return { action: 'refuse', reason: `It waits for ${item.waitingFor.join('; ')}. The board starts it by itself once that is Done; assign it now if you like.` }
   }
   if (item.state === 'queued-deps' || item.state === 'queued-ready') {
     return { action: 'refuse', reason: 'The task is already queued in Orca. Its Run starts it when its dependencies finish.' }
@@ -160,9 +163,73 @@ export function planMove(item: BoardItem, to: Column): MovePlan {
 /** Assignee and priority can change only while the spec is not in Orca yet. */
 export function editableBeforeStart(item: BoardItem): { ok: true } | { ok: false; reason: string } {
   if (!item.specFile) return { ok: false, reason: 'Inline task: there is no spec file.' }
-  if (item.state === 'start-requested') return { ok: false, reason: 'An older board asked the coordinator to start it. Move it back to Backlog to change this.' }
-  if (item.taskId || item.state !== 'not-started') return { ok: false, reason: 'The task is already in Orca, which keeps its own copy of the spec.' }
+  if (item.taskId || (item.state !== 'not-started' && item.state !== 'waiting')) return { ok: false, reason: 'The task is already in Orca, which keeps its own copy of the spec.' }
   return { ok: true }
+}
+
+/**
+ * The agent a spec line names (`**Assignee:** bagas`, `Bagas`, or `Bagas (bagas)`): an active agent with a CLI,
+ * matched by ID or name. Null when it names no such agent.
+ */
+export function resolveAgentRef(ref: string | null | undefined, agents: Agent[]): Agent | null {
+  const raw = (ref ?? '').trim()
+  if (!raw) return null
+  const inParens = /\(([a-z][a-z0-9-]*)\)\s*$/i.exec(raw)?.[1]
+  const wanted = (inParens ?? raw).toLowerCase()
+  const workers = agents.filter((agent) => agent.active && agent.agent)
+  return workers.find((agent) => agent.id === wanted) ?? workers.find((agent) => agent.name.toLowerCase() === wanted) ?? null
+}
+
+/** A card that waits for a reviewer: the worker reported, and no review of this round exists yet. */
+export function needsReviewer(item: BoardItem): boolean {
+  if (item.column !== 'Under Review' || !item.specFile || item.reviews) return false
+  if (item.state !== 'not-reviewed' || item.status !== 'completed') return false
+  const round = item.taskId ? item.olderTaskIds.length + 1 : 1
+  return !(item.reviewer && item.reviewer.round === round)
+}
+
+/** Who should review a card, as the team's picker suggests: the lead's `**Reviewer:**`, else Jev's pick, else the best other fit. */
+export function suggestedReviewer(item: BoardItem, agents: Agent[], decision: Decision | undefined): string | null {
+  const named = resolveAgentRef(item.proposedReviewer, agents)
+  if (named && named.id !== item.persona) return named.id
+  const jev = decision?.reviewer?.agent
+  if (jev && jev !== item.persona && agents.some((agent) => agent.id === jev && agent.active && agent.agent)) return jev
+  return rankedFits(decision).find((fit) => fit.agent !== item.persona)?.agent ?? null
+}
+
+/** Who should do a card that has no assignee: the lead's `**Assignee:**`, else Jev's pick, else the best fit. */
+export function suggestedAssignee(item: BoardItem, agents: Agent[], decision: Decision | undefined): string | null {
+  const named = resolveAgentRef(item.proposedAssignee, agents)
+  if (named) return named.id
+  const jev = decision?.suggested.agent
+  if (jev && agents.some((agent) => agent.id === jev && agent.active && agent.agent)) return jev
+  return rankedFits(decision)[0]?.agent ?? null
+}
+
+/** An unused ID from a name: "Dewi Lestari" → "dewi-lestari", then "-2", "-3" if taken. */
+export function idFromName(name: string, taken: string[]): string {
+  const base = slugify(name, 28) || 'agent'
+  let id = base
+  for (let n = 2; taken.includes(id); n += 1) id = `${base}-${n}`
+  return id
+}
+
+/**
+ * The ID an agent has after a save. The ID names its files (agents/<id>.md, tasks/<id>-*.md), so it follows
+ * the name: a new agent gets one from its name, and a renamed agent gets a new one, unless the old ID already
+ * fits the name ("dewi-lestari" or "dewi-lestari-2" for "Dewi Lestari").
+ */
+export function nextAgentId(ids: string[], currentId: string | null, name: string): string {
+  const others = ids.filter((id) => id !== currentId)
+  if (!name.trim()) return currentId ?? ''
+  const slug = slugify(name, 28) || 'agent'
+  if (currentId && (currentId === slug || new RegExp(`^${slug}-\\d+$`).test(currentId)) && !others.includes(currentId)) return currentId
+  return idFromName(name, others)
+}
+
+/** The agent a spec file name belongs to: the longest agent ID it starts with, since IDs may hold dashes. */
+export function specOwner(name: string, ids: string[]): string | null {
+  return ids.filter((id) => name.startsWith(`${id}-`)).sort((a, b) => b.length - a.length)[0] ?? null
 }
 
 /** File-name form of a title or name: lowercase letters, digits and dashes. */
@@ -208,9 +275,6 @@ export function timelineSteps(item: BoardItem): Step[] {
   if (specSaved !== null && created === null) steps.push({ title: 'Spec written', when: specSaved, date: null, detail: '', tone: 'backlog' })
   if (specSaved !== null && created !== null && !together && !specLater) {
     steps.push({ title: 'Spec written', when: specSaved, date: null, detail: '', tone: 'backlog' })
-  }
-  if (item.startRequested) {
-    steps.push({ title: 'Start requested', when: null, date: item.startRequested.slice(0, 10), detail: 'Asked by an older version of the board; nothing runs until it is started', tone: 'progress' })
   }
   if (item.olderTaskIds.length) {
     steps.push({ title: `Started ${item.olderTaskIds.length + 1} times`, when: null, date: null, detail: `Earlier tasks: ${item.olderTaskIds.join(', ')}`, tone: 'note' })
