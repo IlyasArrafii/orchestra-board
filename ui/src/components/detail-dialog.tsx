@@ -47,23 +47,32 @@ function Locked({ reason, children }: { reason: string | null; children: ReactNo
   )
 }
 
-/** Copies text, through the async clipboard when the frame may use it, else a selected textarea. */
-async function copyText(text: string): Promise<void> {
+/** Copies text, through the async clipboard when the frame may use it, else a selected textarea beside `button`. */
+async function copyText(text: string, button: HTMLElement): Promise<void> {
   try {
     await navigator.clipboard.writeText(text)
     return
   } catch {
-    // An isolated frame may lack clipboard-write; the selection copy below works on a click.
+    // Orca's plugin frame denies clipboard-write; the selection copy below works on a click.
   }
+  // The textarea sits next to the button, inside the modal: its focus trap would pull focus back from one
+  // under document.body, and the copy would then find nothing selected.
   const area = document.createElement('textarea')
   area.value = text
   area.setAttribute('readonly', '')
-  area.style.position = 'fixed'
-  area.style.opacity = '0'
-  document.body.appendChild(area)
-  area.select()
-  const copied = document.execCommand('copy')
-  area.remove()
+  area.setAttribute('aria-hidden', 'true')
+  area.tabIndex = -1
+  Object.assign(area.style, { position: 'absolute', top: '0', left: '0', width: '1px', height: '1px', opacity: '0', pointerEvents: 'none' })
+  ;(button.parentElement ?? button).appendChild(area)
+  let copied = false
+  try {
+    area.focus({ preventScroll: true })
+    area.select()
+    copied = document.execCommand('copy')
+  } finally {
+    area.remove()
+    button.focus({ preventScroll: true })
+  }
   if (!copied) throw new Error('The clipboard is not available here.')
 }
 
@@ -76,8 +85,8 @@ function CopyButton({ text, label }: { text: string; label: string }) {
       className="size-6 shrink-0 text-muted-foreground"
       aria-label={label}
       title={label}
-      onClick={() =>
-        copyText(text).then(
+      onClick={(event) =>
+        copyText(text, event.currentTarget).then(
           () => {
             setCopied(true)
             setTimeout(() => setCopied(false), 1500)
@@ -154,6 +163,7 @@ function LinkCard({ item, onOpen }: { item: BoardItem; onOpen: (key: string) => 
 export function DetailDialog({
   item,
   detail,
+  detailError,
   snapshot,
   now,
   onClose,
@@ -163,6 +173,8 @@ export function DetailDialog({
 }: {
   item: BoardItem | null
   detail: BoardItem | null
+  /** Why `detail` could not load; the description and tabs show it instead of Loading. */
+  detailError: string | null
   snapshot: BoardSnapshot
   now: number
   onClose: () => void
@@ -175,6 +187,8 @@ export function DetailDialog({
   const [reviewerChoice, setReviewerChoice] = useState<string | undefined>()
   /** The review opened from the Reviewer tab; the left column shows it until Back. */
   const [openReviewKey, setOpenReviewKey] = useState<string | null>(null)
+  /** The open tab lives here, so Back from an opened review returns to the Reviewer tab. */
+  const [tab, setTab] = useState('report')
   if (!item) return null
   const agents = snapshot.agents
   const decision = snapshot.decisions[item.key]
@@ -209,7 +223,10 @@ export function DetailDialog({
   const reviewerState = (status: string | null) => (status === 'completed' ? 'reported' : status === 'failed' ? 'stopped' : 'reviewing')
   // The review of the current round opens inside these details; one the details do not have yet opens as its card, if it has one.
   const showReviewer = (key: string) => {
-    if (detail?.reviewTasks?.some((entry) => entry.key === key)) setOpenReviewKey(key)
+    if (detail?.reviewTasks?.some((entry) => entry.key === key)) {
+      setOpenReviewKey(key)
+      setTab('reviewer')
+    }
     else if (snapshot.items.some((entry) => entry.key === key)) onOpen(key)
   }
   const lockedReason = editable.ok ? null : editable.reason
@@ -269,8 +286,21 @@ export function DetailDialog({
             ) : (
               <>
                 <DialogTitle className="mb-3 text-lg leading-snug font-semibold [overflow-wrap:anywhere]">{item.title}</DialogTitle>
-                {brief ? <Markdown source={brief} /> : <p className="text-sm text-muted-foreground">{detail ? 'No brief.' : 'Loading…'}</p>}
-                <CardTabs card={card} loaded={Boolean(detail)} agents={agents} now={now} onOpenReview={(review) => setOpenReviewKey(review.key)} />
+                {brief ? (
+                  <Markdown source={brief} />
+                ) : (
+                  <p className="text-sm text-muted-foreground">{detail ? 'No brief.' : detailError ? 'The details could not load.' : 'Loading…'}</p>
+                )}
+                <CardTabs
+                  card={card}
+                  loaded={Boolean(detail)}
+                  error={detail ? null : detailError}
+                  agents={agents}
+                  now={now}
+                  tab={tab}
+                  onTab={setTab}
+                  onOpenReview={(review) => setOpenReviewKey(review.key)}
+                />
               </>
             )}
           </div>

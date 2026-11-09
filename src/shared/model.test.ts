@@ -179,6 +179,31 @@ test('history: spec, every round, every review and the review lines, oldest firs
   assert.equal(steps[11].date, null)
 })
 
+test('history: date-only Changes requested lines without Rework lines sit before the rounds they started, in order', () => {
+  const round = (n: number, start: string, end: string) => ({ round: n, taskId: `t${n}`, title: 'Bagas: x', status: 'completed', createdAt: start, completedAt: end, report: null, persona: 'bagas' })
+  const card = item({
+    key: 'spec:bagas-y',
+    specFile: 'tasks/bagas-y.md',
+    specModified: '2026-11-07T07:00:00Z',
+    rounds: [round(1, '2026-11-07T08:00:00Z', '2026-11-07T09:00:00Z'), round(2, '2026-11-08T08:00:00Z', '2026-11-08T09:00:00Z'), round(3, '2026-11-09T08:00:00Z', '2026-11-09T09:00:00Z')],
+    review: { verdict: 'Approved', lines: ['Changes requested — 2026-11-07 (Budi). One.', 'Changes requested — 2026-11-08 (Budi). Two.', 'Approved — 2026-11-09 (Budi).'] }
+  })
+  assert.deepEqual(
+    historySteps(card).map((step) => step.title),
+    ['Spec written', 'Started (round 1)', 'Reported (round 1)', 'Changes requested', 'Started (round 2)', 'Reported (round 2)', 'Changes requested', 'Started (round 3)', 'Reported (round 3)', 'Approved']
+  )
+  // All on one day, each Changes requested line still takes the next round.
+  const sameDay = historySteps({
+    ...card,
+    rounds: [round(1, '2026-11-09T08:00:00Z', '2026-11-09T08:30:00Z'), round(2, '2026-11-09T09:00:00Z', '2026-11-09T09:30:00Z'), round(3, '2026-11-09T10:00:00Z', '2026-11-09T10:30:00Z')],
+    review: { verdict: 'Approved', lines: ['Changes requested — 2026-11-09 (Budi). One.', 'Changes requested — 2026-11-09 (Budi). Two.', 'Approved — 2026-11-09 (Budi).'] }
+  })
+  assert.deepEqual(
+    sameDay.map((step) => step.title).slice(1),
+    ['Started (round 1)', 'Reported (round 1)', 'Changes requested', 'Started (round 2)', 'Reported (round 2)', 'Changes requested', 'Started (round 3)', 'Reported (round 3)', 'Approved']
+  )
+})
+
 test('history of a card not started, and of one before board.item answers', () => {
   const backlog = historySteps(item({ key: 'z', column: 'Backlog', specFile: 'tasks/z.md', specModified: '2026-11-08T02:20:00Z' }))
   assert.deepEqual(backlog.map((step) => [step.title, step.by, step.when]), [['Spec written', 'You', Date.parse('2026-11-08T02:20:00Z')]])
@@ -211,6 +236,12 @@ test('an indented line continues the review line above it and is never an entry 
   assert.equal(entries[0].by, 'user via Budi')
 })
 
+test('an unindented list under a review line stays with that line instead of disappearing', () => {
+  const entries = reviewEntries(['Changes requested — 2026-11-09 (user via Budi). Fix:', '1. The header wraps.', '2. Merged — still a finding, with no date.', 'Rework — 2026-11-09 (user via Orchestra Board).'])
+  assert.deepEqual(entries.map((entry) => entry.head), ['Changes requested', 'Rework'])
+  assert.equal(entries[0].note, 'Fix:\n1. The header wraps.\n2. Merged — still a finding, with no date.')
+})
+
 test('a review verdict comes from the start of the review report subject', () => {
   assert.equal(reviewVerdict('Approve with changes: two nits'), 'approve-with-changes')
   assert.equal(reviewVerdict('**APPROVED WITH MINOR CHANGES** — ok'), 'approve-with-changes')
@@ -220,6 +251,11 @@ test('a review verdict comes from the start of the review report subject', () =>
   assert.equal(reviewVerdict('Approved'), 'approve')
   assert.equal(reviewVerdict('Request changes — 3 findings'), 'request-changes')
   assert.equal(reviewVerdict('Changes requested: header wraps'), 'request-changes')
+  // Words joined by hyphens or commas, as agents/rizki.md writes approve-with-changes.
+  assert.equal(reviewVerdict('Approve-with-changes: two nits'), 'approve-with-changes')
+  assert.equal(reviewVerdict('Request-changes: the copy fails'), 'request-changes')
+  assert.equal(reviewVerdict('Verdict: request-changes'), 'request-changes')
+  assert.equal(reviewVerdict('Approve, with changes'), 'approve-with-changes')
   assert.equal(reviewVerdict('Review of the login flow'), null)
   assert.equal(reviewVerdict(null), null)
 })

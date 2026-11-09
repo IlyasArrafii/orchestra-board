@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { cardDetail, roundPersona } from './card-detail'
+import { cardDetail, checkDetailSize, roundPersona } from './card-detail'
 import type { GitRunner } from './git-history'
 import type { Agent, BoardItem, TaskRound } from './protocol'
 import type { RecordedRun } from './task-actions'
@@ -61,4 +61,22 @@ test('board.item adds who did each round, the commits of each round and every re
   // No branch of its own: the rounds keep no commits, so the details list the report's files instead.
   const current = await cardDetail({ ...card, branch: 'current' }, [card], { repoRoot: 'C:/repo', runs: [], agents, git: fakeGit })
   assert.deepEqual(current.rounds?.map((entry) => entry.commits), [undefined, undefined])
+})
+
+test('board.item sends each report body once and refuses an answer too large for Orca with a clear message', async () => {
+  const report = (body: string) => ({ outcome: 'succeeded', subject: 'Done', body, filesModified: ['a.ts'] })
+  const withReport = (n: number, body: string): TaskRound => ({ ...round(n, 'Bagas: X', '2026-11-09T08:00:00Z'), report: report(body) })
+  const card = item({ key: 'spec:bagas-x', specFile: 'tasks/bagas-x.md', taskId: 't2', report: report('latest'), rounds: [withReport(1, 'first'), withReport(2, 'latest')] })
+  const review = item({ key: 'spec:rizki-review-x', persona: 'rizki', reviews: 'tasks/bagas-x.md', reviewRound: 1, taskId: 't1', report: report('review'), rounds: [withReport(1, 'review')] })
+  const detail = await cardDetail(card, [card, review], { repoRoot: null, runs: [], agents })
+  assert.deepEqual([detail.report?.subject, detail.report?.body], ['Done', ''], 'the latest round holds the body')
+  assert.deepEqual(detail.rounds?.map((entry) => entry.report?.body), ['first', 'latest'])
+  assert.deepEqual([detail.reviewTasks?.[0].report?.body, detail.reviewTasks?.[0].rounds?.[0].report?.body], ['', 'review'])
+
+  // A card whose latest round is not its task keeps its own report.
+  const older = await cardDetail({ ...card, taskId: 't9' }, [], { repoRoot: null, runs: [], agents })
+  assert.equal(older.report?.body, 'latest')
+
+  checkDetailSize({ item: detail })
+  assert.throws(() => checkDetailSize({ item: { ...detail, brief: 'x'.repeat(2_000) } }, 1_000), /too large to show .*Orca passes at most 1 MiB/)
 })

@@ -125,9 +125,14 @@ export function parseReviewLine(line: string): { head: string; date: string | nu
 /** One `## Review` entry: a line and the indented lines under it, which continue its note. */
 export type ReviewEntry = { head: string; date: string | null; when: number | null; by: string | null; note: string }
 
+/** The words board.ps1 reads as a review line's verdict (scripts/board.ps1, Get-Verdict). */
+const REVIEW_HEAD = /^(Approved|Merged|Closed|Changes requested|Interim|Rework)\b/
+
 /**
  * The `## Review` lines as entries. An indented line continues the entry above (its note keeps the line breaks,
- * minus the two-space indent), so a numbered list of findings stays one entry. "(Krisna). note" gives the author.
+ * minus the two-space indent), so a numbered list of findings stays one entry. So does an unindented line that
+ * neither starts with a verdict word nor carries a date, such as a list written without the indent.
+ * "(Krisna). note" gives the author.
  */
 export function reviewEntries(lines: string[]): ReviewEntry[] {
   const entries: ReviewEntry[] = []
@@ -135,12 +140,13 @@ export function reviewEntries(lines: string[]): ReviewEntry[] {
     const line = raw.replace(/\s+$/, '')
     if (!line.trim()) continue
     const last = entries[entries.length - 1]
-    if (/^\s/.test(line) && last) {
+    const parsed = parseReviewLine(line.trim())
+    const startsEntry = !/^\s/.test(line) && parsed.head !== '' && (parsed.date !== null || REVIEW_HEAD.test(line))
+    if (last && !startsEntry) {
       const continued = line.replace(/^ {1,2}|^\t/, '')
       last.note = last.note ? `${last.note}\n${continued}` : continued.trim()
       continue
     }
-    const parsed = parseReviewLine(line.trim())
     const author = /^\(([^)]*)\)\.?\s*(.*)$/s.exec(parsed.text)
     entries.push({ head: parsed.head, date: parsed.date, when: parsed.when, by: author ? author[1].trim() || null : null, note: (author ? author[2] : parsed.text).trim() })
   }
@@ -155,9 +161,11 @@ export function reviewVerdict(subject: string | null | undefined): ReviewVerdict
     .toLowerCase()
     .replace(/^[\s*_`#>[\]-]+/, '')
     .replace(/^(?:verdict|review(?:\s+(?:round|r)\s*\d+)?)\s*[:—–-]\s*/, '')
-  if (/^approved?\s+(?:with|w\/)\s+(?:\w+\s+)?changes\b/.test(text)) return 'approve-with-changes'
+  // Words may be joined by spaces, hyphens or commas ("approve-with-changes", "Approve, with changes"). The
+  // approve-with-changes check runs before approve, which would match its first word.
+  if (/^approved?[\s,-]+(?:with|w\/)[\s,-]+(?:\w+[\s,-]+)?changes\b/.test(text)) return 'approve-with-changes'
   if (/^approved?\b/.test(text)) return 'approve'
-  if (/^(?:request(?:s|ed|ing)?\s+changes|changes\s+requested)\b/.test(text)) return 'request-changes'
+  if (/^(?:request(?:s|ed|ing)?[\s,-]+changes|changes[\s,-]+requested)\b/.test(text)) return 'request-changes'
   return null
 }
 
@@ -431,19 +439,30 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
   const lastKey = keys.length ? Math.max(...keys) : 0
   const lines: Keyed[] = []
   let previous = -Infinity
-  let reworks = 0
+  // The round the last Changes requested (or Rework) line led into, and whether its Rework line is still to come.
+  let roundIndex = 0
+  let awaitingRework = false
+  // The first round after `roundIndex` that starts on or after `from`, and after the line above.
+  const nextRound = (from: number) =>
+    starts.findIndex((start, index) => index > roundIndex && start !== null && start >= from && start - 1 >= previous)
   for (const entry of reviewEntries(item.review?.lines ?? [])) {
     if (!entry.head) continue
+    const reopens = /^(Changes requested|Rework)/.test(entry.head)
+    let round = -1
+    if (reopens) {
+      // A Rework line belongs to the round its Changes requested line opened; without one it opens the next round.
+      round = /^Rework/.test(entry.head) && awaitingRework ? roundIndex : nextRound(entry.when ?? (entry.date ? dayStart(entry.date) : previous))
+      awaitingRework = /^Changes requested/.test(entry.head) && round !== -1
+      if (round !== -1) roundIndex = round
+    }
     let key: number
     if (entry.when !== null) key = entry.when
     else if (entry.date) {
-      const nextStart = /^(Changes requested|Rework)/.test(entry.head) ? starts[reworks + 1] : null
       const sameDay = keys.filter((at) => at < dayStart(entry.date as string) + DAY_MS)
-      key = nextStart != null ? nextStart - 1 : sameDay.length ? Math.max(...sameDay) + 1 : dayStart(entry.date)
+      key = round !== -1 ? (starts[round] as number) - 1 : sameDay.length ? Math.max(...sameDay) + 1 : dayStart(entry.date)
     } else key = previous === -Infinity ? lastKey + 1 : previous
     key = Math.max(key, previous)
     previous = key
-    if (/^Rework/.test(entry.head)) reworks += 1
     lines.push({ key, title: entry.head, aside: '', when: entry.when, date: entry.when === null ? entry.date : null, by: entry.by, detail: entry.note, tone: lineTone(entry.head) })
   }
   // The sort is stable: a line keeps its place after a step of the same moment, and the lines their written order.

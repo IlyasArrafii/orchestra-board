@@ -12,6 +12,8 @@ A Linear-style board for agent teams in [Orca](https://www.onorca.dev). Plan the
 
 Status: early (0.4.0). Built and tested on Windows with Orca 1.4.
 
+Known limit: Report reads a round's commits from the task branch (`git log --numstat` since the branch left its base) and gives each commit to the round that was running at its commit time. A rebase rewrites those times, so after one, every rebased commit shows under the latest round. The board's own workflow never rebases a task branch.
+
 ## Requirements
 
 - Orca 1.4.248 or newer, with plugins turned on.

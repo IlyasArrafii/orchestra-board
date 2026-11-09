@@ -82,7 +82,7 @@ export function App() {
   const personas = snapshot ? personasOf(snapshot.items, snapshot.agents) : []
   const selected = snapshot?.items.find((item) => item.key === selectedKey) ?? null
   // The details load again when the card moves on (a new round, a report, a review, a verdict), not on every refresh.
-  const detail = useCardDetail(selectedKey, `${detailVersion}|${cardSignature(selected)}`)
+  const { item: detail, error: detailError } = useCardDetail(selectedKey, `${detailVersion}|${cardSignature(selected)}`)
 
   useEffect(() => {
     if (selectedKey && snapshot && !selected) setSelectedKey(null)
@@ -230,6 +230,7 @@ export function App() {
           key={selected.key}
           item={selected}
           detail={detail?.key === selected.key ? detail : null}
+          detailError={detailError?.key === selected.key ? detailError.message : null}
           snapshot={snapshot}
           now={now}
           onClose={() => setSelectedKey(null)}

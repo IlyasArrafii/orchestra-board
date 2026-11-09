@@ -32,9 +32,32 @@ export function reviewTasksOf(item: BoardItem, all: BoardItem[]): BoardItem[] {
     .sort((a, b) => (a.reviewRound ?? 0) - (b.reviewRound ?? 0) || (a.createdAt ?? '').localeCompare(b.createdAt ?? '') || a.key.localeCompare(b.key))
 }
 
+/**
+ * The latest round already carries the card's report in full, so the card's own copy leaves out the body
+ * (as board.load does); the details read every report from the rounds.
+ */
+function withoutDuplicateReport(item: BoardItem): BoardItem {
+  const latest = item.rounds?.at(-1)
+  if (!item.report?.body || !latest?.report || latest.taskId !== item.taskId) return item
+  return { ...item, report: { ...item.report, body: '' } }
+}
+
 export async function cardDetail(item: BoardItem, all: BoardItem[], context: DetailContext): Promise<BoardItem> {
   // Reviews are read-only, so only a task card's own branch holds commits of its rounds.
   const commits = context.repoRoot && item.specFile && !item.reviews ? await branchCommits(context.repoRoot, item.branch, context.git ?? runGit) : null
-  const reviewTasks = reviewTasksOf(item, all).map((review) => ({ ...review, rounds: withPersonas(review, context) }))
-  return { ...item, rounds: assignCommits(withPersonas(item, context), commits), reviewTasks }
+  const reviewTasks = reviewTasksOf(item, all).map((review) => withoutDuplicateReport({ ...review, rounds: withPersonas(review, context) }))
+  return withoutDuplicateReport({ ...item, rounds: assignCommits(withPersonas(item, context), commits), reviewTasks })
+}
+
+/** Orca refuses a panel answer over 1 MiB; board.item stops a little below it, leaving room for the envelope. */
+export const DETAIL_LIMIT_BYTES = 1_000_000
+
+/** Throws a message the details show when a card's answer would be too large for Orca to pass on. */
+export function checkDetailSize(answer: { item: BoardItem | null }, limit = DETAIL_LIMIT_BYTES): void {
+  const bytes = Buffer.byteLength(JSON.stringify(answer), 'utf8')
+  if (bytes <= limit) return
+  const megabytes = (bytes / 1_048_576).toFixed(1)
+  throw new Error(
+    `This card's details are too large to show (${megabytes} MiB; Orca passes at most 1 MiB). Read its reports with \`orca orchestration task-list --full\` and its commits with git log on its branch.`
+  )
 }

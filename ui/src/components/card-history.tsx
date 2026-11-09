@@ -88,14 +88,33 @@ function Clamp({ lines, toggle = 'button', className, children }: { lines: numbe
   }, [lines])
   const clamped = long && !open
   const flip = () => setOpen((value) => !value)
+  // The block itself is the toggle. It holds markdown (lists, paragraphs), which a <button> may not contain,
+  // so it takes the button role, focus and Enter or Space instead.
+  const clickable = long && toggle === 'click'
   return (
     <div className={className}>
       <div
         ref={outer}
-        className={cn('overflow-hidden leading-relaxed', clamped && '[mask-image:linear-gradient(#000_55%,transparent)]', long && toggle === 'click' && 'cursor-pointer')}
+        className={cn(
+          'overflow-hidden leading-relaxed',
+          clamped && '[mask-image:linear-gradient(#000_55%,transparent)]',
+          clickable && 'cursor-pointer rounded-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50'
+        )}
         style={{ maxHeight: clamped ? `${lines * 1.625}em` : undefined }}
-        onClick={long && toggle === 'click' ? flip : undefined}
-        title={long && toggle === 'click' ? (open ? 'Click to collapse' : 'Click to read all') : undefined}
+        role={clickable ? 'button' : undefined}
+        tabIndex={clickable ? 0 : undefined}
+        aria-expanded={clickable ? open : undefined}
+        onClick={clickable ? flip : undefined}
+        onKeyDown={
+          clickable
+            ? (event) => {
+                if (event.key !== 'Enter' && event.key !== ' ') return
+                event.preventDefault()
+                flip()
+              }
+            : undefined
+        }
+        title={clickable ? (open ? 'Click to collapse' : 'Click to read all') : undefined}
       >
         <div ref={inner}>{children}</div>
       </div>
@@ -110,6 +129,15 @@ function Clamp({ lines, toggle = 'button', className, children }: { lines: numbe
 
 function Empty({ children }: { children: ReactNode }) {
   return <p className="text-sm text-muted-foreground">{children}</p>
+}
+
+/** The details could not load (board.item failed, for example with an answer too large for Orca). */
+function Failed({ message }: { message: string }) {
+  return (
+    <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">
+      {message}
+    </p>
+  )
 }
 
 type FileTotal = { path: string; added: number | null; removed: number | null }
@@ -262,8 +290,9 @@ function RoundBlock({ round, persona, agents, now, loaded, changes }: { round: T
 }
 
 /** Every round of the work, the latest first, each with its report, commits and changed files (a review changes none). */
-export function ReportTab({ card, loaded, agents, now }: { card: BoardItem; loaded: boolean; agents: Agent[]; now: number }) {
+export function ReportTab({ card, loaded, error, agents, now }: { card: BoardItem; loaded: boolean; error?: string | null; agents: Agent[]; now: number }) {
   const rounds = [...roundsOf(card)].reverse()
+  if (error) return <Failed message={error} />
   if (!rounds.length) return <Empty>Not started yet. Each round of work shows here once an agent starts it.</Empty>
   return (
     <div className="space-y-3">
@@ -284,7 +313,9 @@ function VerdictBadge({ verdict }: { verdict: ReviewVerdict }) {
 
 function ReviewRow({ review, agents, now, onOpenReview }: { review: BoardItem; agents: Agent[]; now: number; onOpenReview: (review: BoardItem) => void }) {
   const [open, setOpen] = useState(false)
-  const verdict = reviewVerdict(review.report?.subject)
+  // board.item sends a review's report body once, in its latest round.
+  const report = roundsOf(review).at(-1)?.report ?? review.report
+  const verdict = reviewVerdict(report?.subject)
   const started = parseUtc(review.createdAt)
   const finished = parseUtc(review.completedAt)
   const name = personaName(review.persona, agents)
@@ -304,10 +335,10 @@ function ReviewRow({ review, agents, now, onOpenReview }: { review: BoardItem; a
       </button>
       {open && (
         <div className="space-y-2 border-t px-3 py-3">
-          {review.report?.subject && <p className="text-[13px] font-semibold [overflow-wrap:anywhere]">{review.report.subject}</p>}
-          {review.report?.body ? (
+          {report?.subject && <p className="text-[13px] font-semibold [overflow-wrap:anywhere]">{report.subject}</p>}
+          {report?.body ? (
             <Clamp lines={8} className="text-[13px]">
-              <Markdown source={review.report.body} />
+              <Markdown source={report.body} />
             </Clamp>
           ) : (
             <Empty>{finished !== null ? `${name} left no report.` : `${name} has not reported yet.`}</Empty>
@@ -322,7 +353,22 @@ function ReviewRow({ review, agents, now, onOpenReview }: { review: BoardItem; a
 }
 
 /** Every review round, the latest first; a row opens to its report, and Open review shows the whole review. */
-export function ReviewerTab({ card, loaded, agents, now, onOpenReview }: { card: BoardItem; loaded: boolean; agents: Agent[]; now: number; onOpenReview: (review: BoardItem) => void }) {
+export function ReviewerTab({
+  card,
+  loaded,
+  error,
+  agents,
+  now,
+  onOpenReview
+}: {
+  card: BoardItem
+  loaded: boolean
+  error?: string | null
+  agents: Agent[]
+  now: number
+  onOpenReview: (review: BoardItem) => void
+}) {
+  if (error) return <Failed message={error} />
   if (!loaded) return <Empty>Loading…</Empty>
   const reviews = [...(card.reviewTasks ?? [])].reverse()
   if (!reviews.length) {
@@ -384,23 +430,44 @@ export function HistoryTab({ card, agents, now }: { card: BoardItem; agents: Age
   )
 }
 
-/** Report, Reviewer and History, Report open first. A review shows only its own Report and History. */
-export function CardTabs({ card, loaded, agents, now, onOpenReview }: { card: BoardItem; loaded: boolean; agents: Agent[]; now: number; onOpenReview?: (review: BoardItem) => void }) {
+/**
+ * Report, Reviewer and History, Report open first. A review shows only its own Report and History.
+ * `tab` and `onTab` keep the open tab with the caller, so it outlives these tabs (an opened review and Back).
+ */
+export function CardTabs({
+  card,
+  loaded,
+  error,
+  agents,
+  now,
+  tab,
+  onTab,
+  onOpenReview
+}: {
+  card: BoardItem
+  loaded: boolean
+  error?: string | null
+  agents: Agent[]
+  now: number
+  tab?: string
+  onTab?: (tab: string) => void
+  onOpenReview?: (review: BoardItem) => void
+}) {
   const rounds = roundsOf(card).length
   const reviews = card.reviewTasks?.length ?? 0
   return (
-    <Tabs defaultValue="report" className="mt-6">
+    <Tabs defaultValue="report" value={tab} onValueChange={onTab} className="mt-6">
       <TabsList aria-label="Work on this task">
         <TabsTrigger value="report">Report{rounds > 0 && <Count n={rounds} />}</TabsTrigger>
         {onOpenReview && <TabsTrigger value="reviewer">Reviewer{reviews > 0 && <Count n={reviews} />}</TabsTrigger>}
         <TabsTrigger value="history">History</TabsTrigger>
       </TabsList>
       <TabsContent value="report">
-        <ReportTab card={card} loaded={loaded} agents={agents} now={now} />
+        <ReportTab card={card} loaded={loaded} error={error} agents={agents} now={now} />
       </TabsContent>
       {onOpenReview && (
         <TabsContent value="reviewer">
-          <ReviewerTab card={card} loaded={loaded} agents={agents} now={now} onOpenReview={onOpenReview} />
+          <ReviewerTab card={card} loaded={loaded} error={error} agents={agents} now={now} onOpenReview={onOpenReview} />
         </TabsContent>
       )}
       <TabsContent value="history">
