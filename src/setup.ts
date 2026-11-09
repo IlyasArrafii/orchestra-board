@@ -8,7 +8,10 @@ import type { FolderSuggestion } from './protocol'
 
 /** Where a repository keeps its team (README, "The team folder"). */
 export const TEAM_DIR = '.orca-team'
-export const BOARD_FILE = 'board.orchestraboard'
+/** The board's file. Its editor tab shows the file name: Orca has no tab-title API for custom editors. */
+export const BOARD_FILE = 'Orchestra Board.orchestraboard'
+/** The board's file in earlier versions, still opened where it exists: a file that may be open is never renamed. */
+export const LEGACY_BOARD_FILE = 'board.orchestraboard'
 
 /** One row of Orca's `workspace.list`. */
 export type WorkspaceEntry = { id: string; kind: 'worktree' | 'folder'; name: string; path: string; branch: string | null; hostId: string | null }
@@ -58,6 +61,13 @@ export function defaultTeamFolder(workspaces: WorkspaceEntry[], focused: Workspa
   return home ? join(home.path, TEAM_DIR) : null
 }
 
+/** The board's file in a folder: the old board.orchestraboard while only that one exists, else BOARD_FILE. */
+export function boardFileIn(folder: string, exists: (path: string) => boolean = existsSync): string {
+  const legacy = join(folder, LEGACY_BOARD_FILE)
+  const current = join(folder, BOARD_FILE)
+  return !exists(current) && exists(legacy) ? legacy : current
+}
+
 /**
  * Where the board's file goes. Orca opens files of a workspace only, so it sits in the team folder when a
  * workspace holds that folder, else in <focused workspace>/.orca-team. Null when Orca has no workspace.
@@ -66,12 +76,13 @@ export function boardFileTarget(
   teamFolder: string | null,
   workspaces: WorkspaceEntry[],
   focused: WorkspaceEntry | null,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  exists: (path: string) => boolean = existsSync
 ): { workspace: WorkspaceEntry; file: string } | null {
   const owner = teamFolder ? ownerOf(teamFolder, workspaces, platform) : null
-  if (teamFolder && owner) return { workspace: owner, file: join(teamFolder, BOARD_FILE) }
+  if (teamFolder && owner) return { workspace: owner, file: boardFileIn(teamFolder, exists) }
   const home = homeWorkspace(workspaces, focused)
-  return home ? { workspace: home, file: join(home.path, TEAM_DIR, BOARD_FILE) } : null
+  return home ? { workspace: home, file: boardFileIn(join(home.path, TEAM_DIR), exists) } : null
 }
 
 /**

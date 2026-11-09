@@ -8,7 +8,8 @@ import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
-import { readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type WorktreeRow } from './task-actions'
+import { readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type TerminalRow, type WorktreeRow } from './task-actions'
+import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
 const HEAD = '# Bagas\nYou build.\n\n---\n\n'
@@ -16,9 +17,18 @@ const HEAD = '# Bagas\nYou build.\n\n---\n\n'
 /**
  * `calls`: every command (`orchestration worker-start`, ...) as it arrives. `holds`: a command waits for its
  * promise before it answers, so a test can act while a start is inside it. `worktrees`: Orca's worktrees, the
- * team's checkout first.
+ * team's checkout first. `terminals` and `runs`: Orca's terminals and Runs, which create, close and run-use change.
  */
-type FakeOrca = { tasks: OrcaTaskRow[]; starts: string[][]; cutOff: boolean; calls: string[]; holds: Partial<Record<string, Promise<void>>>; worktrees: WorktreeRow[] }
+type FakeOrca = {
+  tasks: OrcaTaskRow[]
+  starts: string[][]
+  cutOff: boolean
+  calls: string[]
+  holds: Partial<Record<string, Promise<void>>>
+  worktrees: WorktreeRow[]
+  terminals: TerminalRow[]
+  runs: Array<{ id: string; coordinator_handle: string | null }>
+}
 
 /** The board's Run and terminal, and worker-start making a task from the spec file (then failing when cut off). */
 function fakeOrca(fake: FakeOrca): OrcaRunner {
@@ -27,8 +37,22 @@ function fakeOrca(fake: FakeOrca): OrcaRunner {
     fake.calls.push(command)
     if (command === 'orchestration worker-start') fake.starts.push(args)
     if (fake.holds[command]) await fake.holds[command]
-    if (command === 'terminal list') return { terminals: [{ handle: 'term_board', connected: true, orphaned: false }] }
-    if (command === 'orchestration run-list') return { runs: [{ id: 'run_board', coordinator_handle: 'term_board' }] }
+    const flag = (name: string) => args[args.indexOf(name) + 1]
+    if (command === 'terminal list') return { terminals: fake.terminals.map((row) => ({ ...row })) }
+    if (command === 'orchestration run-list') return { runs: fake.runs.map((row) => ({ ...row })) }
+    if (command === 'terminal create') {
+      const handle = `term_created_${fake.terminals.length + 1}`
+      fake.terminals.push({ handle, title: flag('--title'), worktreePath: flag('--worktree').replace(/^path:/, ''), connected: true, orphaned: false })
+      return { terminal: { handle } }
+    }
+    if (command === 'terminal close') {
+      fake.terminals = fake.terminals.filter((row) => row.handle !== flag('--terminal'))
+      return { closed: true }
+    }
+    if (command === 'orchestration run-use') {
+      for (const run of fake.runs) if (run.id === flag('--id')) run.coordinator_handle = flag('--from')
+      return { runId: flag('--id') }
+    }
     if (command === 'orchestration task-list') return { tasks: fake.tasks.map((task) => ({ ...task })) }
     if (command === 'orchestration check') return { messages: [] }
     if (command === 'worktree list') return { worktrees: fake.worktrees.map((row) => ({ ...row })) }
@@ -61,6 +85,8 @@ type BoardOptions = {
   tasks?: OrcaTaskRow[]
   /** More agents next to Bagas. */
   agents?: Array<{ id: string; name: string; role: string; agent: string; active: boolean }>
+  /** Orca's terminals, when not just the board's saved one (`term_board`); the team's checkout is `<repo>`. */
+  terminals?: (repo: string) => TerminalRow[]
   /** The repository is a git checkout on main, with one commit. */
   git?: boolean
   /** Files written in that checkout after its commit, before the worker starts: uncommitted work. */
@@ -76,7 +102,8 @@ function boardHost(dir: string, options: BoardOptions = {}) {
     results: {
       'workspace.list': { workspaces: [{ id: 'ws1', kind: 'folder', name: 'repo', path: dirname(dir), branch: null, hostId: null }], truncated: false },
       'workspace.readContext': null,
-      'statusBar.update': { ok: true }
+      'statusBar.update': { ok: true },
+      'editor.open': { opened: true }
     }
   })
 }
@@ -157,7 +184,16 @@ async function withBoard(
     writeFileSync(join(repo, path), text)
   }
   const home: WorktreeRow = { id: `repo1::${repo}`, repoId: 'repo1', path: repo, branch: 'refs/heads/main' }
-  const fake: FakeOrca = { tasks: [...(options.tasks ?? [])], starts: [], cutOff: false, calls: [], holds: { ...options.holds }, worktrees: [home] }
+  const fake: FakeOrca = {
+    tasks: [...(options.tasks ?? [])],
+    starts: [],
+    cutOff: false,
+    calls: [],
+    holds: { ...options.holds },
+    worktrees: [home],
+    terminals: options.terminals?.(repo) ?? [{ handle: 'term_board', connected: true, orphaned: false }],
+    runs: [{ id: 'run_board', coordinator_handle: 'term_board' }]
+  }
   setOrcaRunner(fakeOrca(fake))
   const host = boardHost(dir, options)
   const worker = await mountWorker(workerModule, { host })
@@ -610,3 +646,66 @@ test('an inbox card waiting for a clean checkout starts once after a reload betw
       inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n\nDocs.\n' }
     }
   ))
+
+const boardTerminal = (repo: string, handle: string, lastOutputAt = 0): TerminalRow => ({
+  handle,
+  title: 'Orchestra Board',
+  worktreePath: repo.replace(/\\/g, '/'),
+  connected: true,
+  orphaned: false,
+  lastOutputAt
+})
+const fromOf = (args: string[]) => args[args.indexOf('--from') + 1]
+
+test("after Orca restarts, a start reuses the board's terminal left open and moves the Run to it; no tab opens", () =>
+  withBoard(
+    { 'bagas-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` },
+    async ({ dir, fake, worker }) => {
+      await worker.request('task.move', { key: 'spec:bagas-build-the-api', to: 'In Progress' })
+      assert.equal(fake.starts.length, 1)
+      assert.equal(fromOf(fake.starts[0]), 'term_after_restart')
+      assert.ok(fake.calls.includes('orchestration run-use'))
+      assert.ok(!fake.calls.includes('terminal create'), 'no new tab')
+      assert.deepEqual(fake.runs, [{ id: 'run_board', coordinator_handle: 'term_after_restart' }])
+      assert.deepEqual(await readBoardHome(dir), { terminal: 'term_after_restart', runId: 'run_board' })
+    },
+    // The saved term_board is gone: Orca gave the tab that is still open a new handle.
+    { terminals: (repo) => [boardTerminal(repo, 'term_after_restart'), { handle: 'term_shell', title: 'Terminal 1', worktreePath: repo, connected: true, orphaned: false }] }
+  ))
+
+test('with two board terminals left over, a start keeps one and closes the other; a terminal that coordinates a Run stays', () =>
+  withBoard(
+    { 'bagas-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` },
+    async ({ fake, worker }) => {
+      fake.runs.push({ id: 'run_someone', coordinator_handle: 'term_coordinator' })
+      await worker.request('task.move', { key: 'spec:bagas-build-the-api', to: 'In Progress' })
+      assert.equal(fromOf(fake.starts[0]), 'term_newer')
+      assert.deepEqual(
+        fake.terminals.map((row) => row.handle),
+        ['term_newer', 'term_coordinator', 'term_shell']
+      )
+      assert.ok(!fake.calls.includes('terminal create'))
+    },
+    {
+      terminals: (repo) => [
+        boardTerminal(repo, 'term_older', 10),
+        boardTerminal(repo, 'term_newer', 20),
+        boardTerminal(repo, 'term_coordinator', 30),
+        { handle: 'term_shell', title: 'Terminal 1', worktreePath: repo, connected: true, orphaned: false }
+      ]
+    }
+  ))
+
+test('Open board creates Orchestra Board.orchestraboard; a team folder with the old board.orchestraboard keeps opening that one', () =>
+  withBoard({}, async ({ dir, host, worker }) => {
+    const opened = () => (host.calls.filter((call) => call.method === 'editor.open').at(-1)?.params as { path: string }).path
+    await worker.command('orchestra-board.open')
+    assert.equal(opened(), `.orca-team/${BOARD_FILE}`)
+    assert.ok(readdirSync(dir).includes('Orchestra Board.orchestraboard'))
+
+    rmSync(join(dir, BOARD_FILE))
+    writeFileSync(join(dir, LEGACY_BOARD_FILE), '{}\n')
+    await worker.command('orchestra-board.open')
+    assert.equal(opened(), `.orca-team/${LEGACY_BOARD_FILE}`)
+    assert.ok(!readdirSync(dir).includes(BOARD_FILE), 'the old file is not renamed or copied')
+  }))

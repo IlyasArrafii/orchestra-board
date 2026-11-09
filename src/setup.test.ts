@@ -1,6 +1,6 @@
 import { join, resolve } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { BOARD_FILE, boardFileTarget, checkTeamFolder, comparable, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, TEAM_DIR, type WorkspaceEntry } from './setup'
+import { BOARD_FILE, boardFileTarget, checkTeamFolder, comparable, defaultTeamFolder, focusedWorkspace, folderSuggestions, LEGACY_BOARD_FILE, ownerOf, TEAM_DIR, type WorkspaceEntry } from './setup'
 
 const win = process.platform === 'win32'
 const p = (unix: string) => (win ? `C:${unix.replace(/\//g, '\\')}` : unix)
@@ -80,4 +80,15 @@ test('a typed team folder must be a full path to a folder, or to a new folder in
   assert.throws(() => checkTeamFolder('.orca-team', exists, isDirectory), /full path/)
   assert.throws(() => checkTeamFolder(p('/code/app/readme.md'), exists, isDirectory), /is a file/)
   assert.throws(() => checkTeamFolder(p('/missing/deep/.orca-team'), exists, isDirectory), /does not exist/)
+})
+
+test('a new board file is named Orchestra Board; a folder that has only the old board.orchestraboard keeps opening it', () => {
+  const team = p('/code/app/.orca-team')
+  const legacy = join(team, LEGACY_BOARD_FILE)
+  assert.equal(BOARD_FILE, 'Orchestra Board.orchestraboard')
+  assert.equal(boardFileTarget(team, all, null, process.platform, () => false)?.file, join(team, BOARD_FILE))
+  assert.equal(boardFileTarget(team, all, null, process.platform, (path) => path === legacy)?.file, legacy)
+  assert.equal(boardFileTarget(team, all, null, process.platform, () => true)?.file, join(team, BOARD_FILE), 'with both, the new one opens')
+  const inDocs = join(p('/code/docs'), TEAM_DIR)
+  assert.equal(boardFileTarget(null, all, docs, process.platform, (path) => path === join(inDocs, LEGACY_BOARD_FILE))?.file, join(inDocs, LEGACY_BOARD_FILE))
 })

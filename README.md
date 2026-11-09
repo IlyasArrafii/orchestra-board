@@ -29,6 +29,8 @@ orca plugin install IlyasArrafii/orchestra-board
 
 The plugin runs a worker, so Orca asks for approval and lists the access it needs (see [Access](#access)). Then focus the workspace your agents work in and run **Orchestra Board: Open board** from the command palette. The status bar item **Orchestra n · n · n** (or **Orchestra: set up** before there are agents) opens it too.
 
+The board opens in an editor tab named after its file, `Orchestra Board.orchestraboard`: Orca shows a custom editor's file name on its tab and has no API to give the tab another title. A team folder from an earlier version keeps its `board.orchestraboard`, and the board goes on opening that file; to get the new tab name, close the board and rename the file.
+
 A new board has no team and still opens. It points to Settings, where you add the agents and teams. Nothing needs setting up first: the team is saved in `.orca-team` in the focused workspace unless you pick another folder (see [The team folder](#the-team-folder)).
 
 ## The team folder
@@ -49,7 +51,7 @@ The folder holds:
   CREATING-TASKS.md         how agents write those files (written by the board)
   templates/task-brief.md   the brief New task starts from (optional)
   state/                    what the board remembers (written by the board)
-  board.orchestraboard      the file the board opens in (created by the command)
+  Orchestra Board.orchestraboard  the file the board opens in (created by the command)
 ```
 
 A minimal `team.json`:
@@ -175,7 +177,7 @@ It sends the card's title and brief (up to 12,000 characters), and each active w
 
 Every Orca orchestration Run needs a coordinator terminal, and a plugin worker has none. Without `--from`, Orca attributes the worker's orchestration calls to some live terminal, which can put the board's tasks into another session's Run, or bind a new Run to that session.
 
-So the board opens one terminal tab of its own, **Orchestra Board**, which runs `inbox.ps1`. It binds a Run named "Orchestra Board" to that terminal and passes `--run` and `--from` on every start. Agent reports go to that Run and nowhere else. After each refresh the board marks its messages read and answers questions from agents, telling them to decide from the spec or to stop with a failed `worker_done` that says what they need. Closing the tab is fine: the next start opens a new one and moves the board's Run there. Both are recorded in `state/orchestra-board.json`; the tasks the board started are in `state/orchestra-runs.json`.
+So the board opens one terminal tab of its own, **Orchestra Board**, which runs `inbox.ps1`. It binds a Run named "Orchestra Board" to that terminal and passes `--run` and `--from` on every start. Agent reports go to that Run and nowhere else. After each refresh the board marks its messages read and answers questions from agents, telling them to decide from the spec or to stop with a failed `worker_done` that says what they need. The tab opens without taking focus and says in one line what it is for. Orca gives the terminal a new handle when it restarts or reconnects while the tab stays open, so before opening another tab the board takes the newest **Orchestra Board** terminal left in the checkout and moves its Run there; it opens a new one only when there is none. It keeps one: any other **Orchestra Board** tab in the checkout is closed, unless it coordinates a Run. Closing the tab is fine: the next start opens a new one and moves the board's Run there. Both are recorded in `state/orchestra-board.json`; the tasks the board started are in `state/orchestra-runs.json`.
 
 A refresh only reads. Everything that changes a card (a start, an assign, a priority, a review, a verdict, an inbox task the picker assigns, a card whose dependencies are Done) waits its turn on that card, so two actions on one card never overlap. Before a start the board asks Orca: when the board's Run already has a task for the spec, or `state/orchestra-runs.json` or that Run shows a start of it in the last 10 minutes, the start is refused as already started; closing a card that has not started is refused the same way. An inbox task a person assigned, started or closed before the picker got to it is left alone and listed as changed on the board meanwhile. A repeated or cut-off request does not start a second worker once Orca has the task.
 
@@ -192,7 +194,7 @@ A refresh only reads. Everything that changes a card (a start, an assign, a prio
 
 The plugin is a `trusted-worker`: a Node process with your user's access. Capabilities: `workspace:read`, `workspace:write`, `agent:read`, `agent:launch` (Start session), `settings:own`, `storage:own` and `secrets:own`.
 
-It writes only inside the team folder: specs and review specs in `tasks/`, `team.json`, `agents/`, `teams/`, `state/`, `inbox/processed/` and `inbox/rejected/`, `CREATING-TASKS.md`, and `.trash/` for deleted prompts. One exception: Orca opens files of a workspace only, so when the team folder is outside every Orca workspace, **Open board** writes `board.orchestraboard` to `.orca-team` in the focused workspace. It runs `pwsh scripts/board.ps1` and the `orca` CLI (`terminal create`, `terminal list`, `worktree list` and `worktree create` for a task's own branch, and `orchestration run-create`, `run-use`, `run-list`, `task-list`, `worker-start`, `check` and `reply` for its own Run). It calls `api.typesafe.ai` only when a Jev key is saved.
+It writes only inside the team folder: specs and review specs in `tasks/`, `team.json`, `agents/`, `teams/`, `state/`, `inbox/processed/` and `inbox/rejected/`, `CREATING-TASKS.md`, and `.trash/` for deleted prompts. One exception: Orca opens files of a workspace only, so when the team folder is outside every Orca workspace, **Open board** writes `Orchestra Board.orchestraboard` to `.orca-team` in the focused workspace. It runs `pwsh scripts/board.ps1` and the `orca` CLI (`terminal create`, `terminal list` and `terminal close` for its own terminal, `worktree list` and `worktree create` for a task's own branch, and `orchestration run-create`, `run-use`, `run-list`, `task-list`, `worker-start`, `check` and `reply` for its own Run). It calls `api.typesafe.ai` only when a Jev key is saved.
 
 ## Development
 

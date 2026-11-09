@@ -214,28 +214,73 @@ async function writeBoardHome(teamFolder: string, home: BoardHome): Promise<void
   await writeFile(homeFile(teamFolder), `${JSON.stringify({ ...home, updatedAt: new Date().toISOString() }, null, 2)}\n`, 'utf8')
 }
 
-type TerminalRow = { handle?: string; connected?: boolean; orphaned?: boolean }
+/** A row of `orca terminal list`; `lastOutputAt` is in milliseconds. */
+export type TerminalRow = { handle?: string; connected?: boolean; orphaned?: boolean; title?: string; worktreePath?: string; lastOutputAt?: number }
 type RunRow = { id?: string; coordinator_handle?: string | null }
 
+/** The title of the board's terminal tab, which is how the board finds it again after Orca issues new handles. */
+export const BOARD_TERMINAL_TITLE = 'Orchestra Board'
+
+const isLive = (row: TerminalRow) => Boolean(row.connected) && !row.orphaned
+
+/** The board's terminals in the team's checkout: tabs titled "Orchestra Board" there, live or not. */
+export function boardTerminals(rows: TerminalRow[], repoRoot: string): TerminalRow[] {
+  return rows.filter((row) => row.handle && row.title === BOARD_TERMINAL_TITLE && row.worktreePath && samePath(row.worktreePath, repoRoot))
+}
+
+/** The terminals that coordinate a Run other than the board's: the board neither adopts nor closes them. */
+function otherCoordinators(runs: RunRow[], boardRunId: string | undefined): Set<string> {
+  return new Set(runs.filter((run) => run.id !== boardRunId && run.coordinator_handle).map((run) => run.coordinator_handle as string))
+}
+
 /**
- * The board's terminal and Run, reusing them while the terminal is alive. A closed terminal gets a new
- * one, and the board's Run is moved to it with `run-use --from`; that Run belongs to the board, so this
- * never takes a Run from anyone else.
+ * The terminal the board keeps: the saved one while Orca lists it, else a live board terminal left in the checkout
+ * that coordinates no other Run (one that already coordinates the board's Run first, then the newest by its last
+ * output). Undefined when there is none.
+ */
+export function pickBoardTerminal(rows: TerminalRow[], repoRoot: string, saved: Partial<BoardHome>, runs: RunRow[]): string | undefined {
+  if (saved.terminal && rows.some((row) => row.handle === saved.terminal && isLive(row))) return saved.terminal
+  const busy = otherCoordinators(runs, saved.runId)
+  const boardCoordinator = runs.find((run) => saved.runId && run.id === saved.runId)?.coordinator_handle
+  const ranked = boardTerminals(rows, repoRoot)
+    .filter((row) => isLive(row) && !busy.has(row.handle as string))
+    .sort((a, b) => Number(b.handle === boardCoordinator) - Number(a.handle === boardCoordinator) || (b.lastOutputAt ?? 0) - (a.lastOutputAt ?? 0))
+  return ranked[0]?.handle
+}
+
+/**
+ * The board terminals to close once `keep` is the board's: every other one in the checkout, apart from any that
+ * coordinates a Run. `runs` is read before the board's Run moved to `keep`, so that Run counts as `keep`'s.
+ */
+export function extraBoardTerminals(rows: TerminalRow[], repoRoot: string, keep: string, runs: RunRow[], boardRunId: string): string[] {
+  const busy = otherCoordinators(runs, boardRunId)
+  return boardTerminals(rows, repoRoot)
+    .map((row) => row.handle as string)
+    .filter((handle) => handle !== keep && !busy.has(handle))
+}
+
+/**
+ * The board's terminal and Run. The saved terminal is reused while Orca lists it. Orca issues new handles when it
+ * restarts or reconnects while the tab stays open, so a board terminal left in the checkout is adopted before a new
+ * one is opened, and the board's Run is moved to it with `run-use --from`; that Run belongs to the board, so this
+ * never takes a Run from anyone else. Other board terminals that coordinate no Run are closed, leaving one.
  */
 export async function ensureBoardHome(env: NodeJS.ProcessEnv, input: { teamFolder: string; repoRoot: string; inboxScript: string }): Promise<BoardHome> {
   const saved = await readBoardHome(input.teamFolder)
   const terminals = ((await runOrca(['terminal', 'list'], env)) as { terminals?: TerminalRow[] }).terminals ?? []
-  let terminal = saved.terminal && terminals.some((row) => row.handle === saved.terminal && row.connected && !row.orphaned) ? saved.terminal : undefined
+  const runs = ((await runOrca(['orchestration', 'run-list', '--full'], env)) as { runs?: RunRow[] }).runs ?? []
+  const run = saved.runId ? runs.find((row) => row.id === saved.runId) : undefined
+  let terminal = pickBoardTerminal(terminals, input.repoRoot, saved, runs)
   if (!terminal) {
+    // Without --focus: Orca opens the tab without switching to it. The host API's terminal.create opens a tab as
+    // well (and drops its title), so it would not keep the terminal out of the tab bar either.
     const created = (await runOrca(
-      ['terminal', 'create', '--worktree', `path:${input.repoRoot.replace(/\\/g, '/')}`, '--title', 'Orchestra Board', '--command', `pwsh -NoLogo -NoProfile -File "${input.inboxScript}"`],
+      ['terminal', 'create', '--worktree', `path:${input.repoRoot.replace(/\\/g, '/')}`, '--title', BOARD_TERMINAL_TITLE, '--command', `pwsh -NoLogo -NoProfile -File "${input.inboxScript}"`],
       env
     )) as { terminal?: { handle?: string } }
     terminal = created.terminal?.handle
     if (!terminal) throw new Error('Orca did not open a terminal for the board.')
   }
-  const runs = ((await runOrca(['orchestration', 'run-list', '--full'], env)) as { runs?: RunRow[] }).runs ?? []
-  const run = saved.runId ? runs.find((row) => row.id === saved.runId) : undefined
   let runId: string
   if (run) {
     if (run.coordinator_handle !== terminal) await runOrca(['orchestration', 'run-use', '--id', run.id as string, '--from', terminal], env)
@@ -247,6 +292,10 @@ export async function ensureBoardHome(env: NodeJS.ProcessEnv, input: { teamFolde
   }
   const home = { terminal, runId }
   if (home.terminal !== saved.terminal || home.runId !== saved.runId) await writeBoardHome(input.teamFolder, home)
+  for (const extra of extraBoardTerminals(terminals, input.repoRoot, terminal, runs, runId)) {
+    // A tab that will not close is left open: the start goes on with the board's own terminal.
+    await runOrca(['terminal', 'close', '--terminal', extra, '--tab'], env).catch(() => undefined)
+  }
   return home
 }
 

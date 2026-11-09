@@ -7,10 +7,12 @@ import type { TeamConfig } from './protocol'
 import {
   appendReview,
   assignSpec,
+  BOARD_TERMINAL_TITLE,
   briefTemplate,
   createReviewSpec,
   createSpec,
   createTaskWorktree,
+  ensureBoardHome,
   launchFlags,
   orcaCandidates,
   porcelainPaths,
@@ -26,6 +28,7 @@ import {
   setSpecLine,
   splitSpec,
   taskBranchName,
+  type TerminalRow,
   uncommittedFiles,
   workerStartArgs,
   worktreeLine,
@@ -211,6 +214,173 @@ test('the board home reads as empty until the board has opened one', () =>
     writeFileSync(join(dir, 'state', 'orchestra-board.json'), JSON.stringify({ terminal: 'term_1', runId: 'run_1' }))
     assert.deepEqual(await readBoardHome(dir), { terminal: 'term_1', runId: 'run_1' })
   }))
+
+/** Orca's terminals and Runs for ensureBoardHome: create, run-use and close change them as Orca would. */
+type HomeOrca = { terminals: TerminalRow[]; runs: Array<{ id: string; coordinator_handle: string | null }>; calls: string[][]; refuseClose?: boolean }
+
+const REPO = 'C:\\code\\app'
+const boardTab = (handle: string, extra: Partial<TerminalRow> = {}): TerminalRow => ({
+  handle,
+  title: BOARD_TERMINAL_TITLE,
+  worktreePath: 'C:/code/app',
+  connected: true,
+  orphaned: false,
+  lastOutputAt: 0,
+  ...extra
+})
+
+async function withHomeOrca(
+  orca: Omit<HomeOrca, 'calls'>,
+  run: (dir: string, state: HomeOrca) => Promise<void>,
+  saved: object = { terminal: 'term_gone', runId: 'run_board' }
+): Promise<void> {
+  const state: HomeOrca = { ...orca, calls: [] }
+  const flag = (args: string[], name: string) => args[args.indexOf(name) + 1]
+  setOrcaRunner(async (args) => {
+    state.calls.push(args)
+    const command = args.slice(0, 2).join(' ')
+    if (command === 'terminal list') return { terminals: state.terminals.map((row) => ({ ...row })) }
+    if (command === 'orchestration run-list') return { runs: state.runs.map((row) => ({ ...row })) }
+    if (command === 'terminal create') {
+      state.terminals.push(boardTab('term_new'))
+      return { terminal: { handle: 'term_new' } }
+    }
+    if (command === 'terminal close') {
+      if (state.refuseClose) throw new Error('terminal_not_found')
+      state.terminals = state.terminals.filter((row) => row.handle !== flag(args, '--terminal'))
+      return { closed: true }
+    }
+    if (command === 'orchestration run-use') {
+      const target = state.runs.find((row) => row.id === flag(args, '--id'))
+      if (target) target.coordinator_handle = flag(args, '--from')
+      return { runId: flag(args, '--id') }
+    }
+    if (command === 'orchestration run-create') {
+      state.runs.push({ id: 'run_created', coordinator_handle: flag(args, '--from') })
+      return { runId: 'run_created' }
+    }
+    throw new Error(`The stand-in orca has no answer for: ${args.join(' ')}`)
+  })
+  try {
+    await withFolder(async (dir) => {
+      mkdirSync(join(dir, 'state'), { recursive: true })
+      writeFileSync(join(dir, 'state', 'orchestra-board.json'), JSON.stringify(saved))
+      await run(dir, state)
+    })
+  } finally {
+    setOrcaRunner(null)
+  }
+}
+
+const commands = (state: HomeOrca) => state.calls.map((args) => args.slice(0, 2).join(' '))
+const closed = (state: HomeOrca) => state.calls.filter((args) => args[0] === 'terminal' && args[1] === 'close').map((args) => args[args.indexOf('--terminal') + 1])
+const homeInput = (dir: string) => ({ teamFolder: dir, repoRoot: REPO, inboxScript: 'C:\\plugin\\inbox.ps1' })
+
+test('after Orca issues new handles, the board adopts its terminal left in the checkout and moves its Run there; no tab opens', () =>
+  withHomeOrca(
+    {
+      terminals: [
+        boardTab('term_after'),
+        { handle: 'term_shell', title: 'Terminal 1', worktreePath: 'C:/code/app', connected: true, orphaned: false },
+        boardTab('term_other_repo', { worktreePath: 'C:/code/docs', lastOutputAt: 9 })
+      ],
+      runs: [{ id: 'run_board', coordinator_handle: 'term_gone' }]
+    },
+    async (dir, state) => {
+      assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_after', runId: 'run_board' })
+      assert.ok(!commands(state).includes('terminal create'), 'no new tab')
+      assert.deepEqual(
+        state.calls.find((args) => args[1] === 'run-use'),
+        ['orchestration', 'run-use', '--id', 'run_board', '--from', 'term_after']
+      )
+      assert.deepEqual(closed(state), [], "another checkout's board terminal and other tabs are left alone")
+      assert.deepEqual(await readBoardHome(dir), { terminal: 'term_after', runId: 'run_board' })
+    }
+  ))
+
+test('with two leftover board terminals the newest is kept and the other closed; one that coordinates a Run is never closed', () =>
+  withHomeOrca(
+    {
+      terminals: [
+        boardTab('term_older', { lastOutputAt: 100 }),
+        boardTab('term_newest', { lastOutputAt: 300 }),
+        boardTab('term_coordinator', { lastOutputAt: 400 }),
+        boardTab('term_dead', { connected: false, lastOutputAt: 900 })
+      ],
+      runs: [
+        { id: 'run_board', coordinator_handle: 'term_gone' },
+        { id: 'run_someone', coordinator_handle: 'term_coordinator' }
+      ]
+    },
+    async (dir, state) => {
+      assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_newest', runId: 'run_board' }, "neither a disconnected tab nor one that coordinates another Run is adopted")
+      assert.deepEqual(closed(state), ['term_older', 'term_dead'])
+      assert.ok(
+        state.calls.filter((args) => args[1] === 'close').every((args) => args.includes('--tab')),
+        'the whole tab closes'
+      )
+      assert.deepEqual(
+        state.terminals.map((row) => row.handle),
+        ['term_newest', 'term_coordinator']
+      )
+      // The next start finds the saved terminal and changes nothing.
+      state.calls.length = 0
+      assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_newest', runId: 'run_board' })
+      assert.deepEqual(commands(state), ['terminal list', 'orchestration run-list'])
+    }
+  ))
+
+test("the saved terminal stays the board's while Orca lists it; the board terminal it replaced as the Run's coordinator closes", () =>
+  withHomeOrca(
+    {
+      terminals: [boardTab('term_saved'), boardTab('term_board_run', { lastOutputAt: 1 }), boardTab('term_newer', { lastOutputAt: 5 })],
+      runs: [{ id: 'run_board', coordinator_handle: 'term_board_run' }]
+    },
+    async (dir, state) => {
+      assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_saved', runId: 'run_board' })
+      assert.deepEqual(state.calls.find((args) => args[1] === 'run-use')?.slice(-2), ['--from', 'term_saved'])
+      assert.deepEqual(closed(state), ['term_board_run', 'term_newer'])
+    },
+    { terminal: 'term_saved', runId: 'run_board' }
+  ))
+
+test("a board terminal that still coordinates the board's Run is adopted before a newer one", () =>
+  withHomeOrca(
+    {
+      terminals: [boardTab('term_board_run', { lastOutputAt: 1 }), boardTab('term_newer', { lastOutputAt: 5 })],
+      runs: [{ id: 'run_board', coordinator_handle: 'term_board_run' }]
+    },
+    async (dir, state) => {
+      assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_board_run', runId: 'run_board' })
+      assert.ok(!commands(state).includes('orchestration run-use'), 'the Run is already there')
+      assert.deepEqual(closed(state), ['term_newer'])
+    }
+  ))
+
+test('without a board terminal the board opens one without focus, titled Orchestra Board, and moves its Run there', () =>
+  withHomeOrca(
+    {
+      terminals: [{ handle: 'term_shell', title: 'Terminal 1', worktreePath: 'C:/code/app', connected: true, orphaned: false }],
+      runs: [{ id: 'run_board', coordinator_handle: 'term_gone' }]
+    },
+    async (dir, state) => {
+      assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_new', runId: 'run_board' })
+      const create = state.calls.find((args) => args[1] === 'create') ?? []
+      assert.equal(create[create.indexOf('--title') + 1], 'Orchestra Board')
+      assert.equal(create[create.indexOf('--worktree') + 1], 'path:C:/code/app')
+      assert.ok(!create.includes('--focus'), 'the tab opens without taking focus')
+      assert.deepEqual(state.calls.find((args) => args[1] === 'run-use')?.slice(-2), ['--from', 'term_new'])
+    }
+  ))
+
+test('a board terminal that will not close does not stop the start', () =>
+  withHomeOrca(
+    { terminals: [boardTab('term_a', { lastOutputAt: 2 }), boardTab('term_b', { lastOutputAt: 1 })], runs: [{ id: 'run_board', coordinator_handle: 'term_a' }], refuseClose: true },
+    async (dir, state) => {
+      assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_a', runId: 'run_board' })
+      assert.deepEqual(closed(state), ['term_b'])
+    }
+  ))
 
 test("a task's own worktree is a child of the team's checkout, made from the branch it is on", () => {
   const rows = [
