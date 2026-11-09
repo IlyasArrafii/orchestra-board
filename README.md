@@ -100,7 +100,7 @@ Tasks can start as a conversation instead of a form:
 1. **Start session** in the board's header: pick an agent and, optionally, a topic. The board opens the agent's CLI in a new terminal of the workspace the team works in (Orca's `agent.launch`, so the CLI's default model; the agent's model applies when it works a task). The first message tells the agent who it is, where its prompts are, and to write tasks as `CREATING-TASKS.md` describes. When the agent is the team's lead picker, it is told to name the assignee and reviewer too.
 2. **Brainstorm** with it in that terminal. When you agree on work, the agent writes one file per task to `inbox/`. `CREATING-TASKS.md` gives it the team's brief template (`templates/task-brief.md`, when there is one), so these tasks read like tasks from New task, and the lines it may add (From, Assignee, Reviewer, Depends on, Branch).
 3. **The board imports** each file about two seconds after it last changed: it writes the spec in `tasks/`, moves the file to `inbox/processed/` (or `inbox/rejected/` without a title), and asks the picker who does it.
-4. **With a clear pick** the board assigns that worker and starts it at once: the card goes straight to In Progress. A task that waits for another (`**Depends on:**`) is assigned and starts by itself once that one is Done. Without a pick, the card waits for you. A toast says which.
+4. **With a clear pick** the board assigns that worker and starts it at once: the card goes straight to In Progress. A task that waits for another (`**Depends on:**`) is assigned and starts by itself once that one is Done. Without a pick, the card waits in Backlog and the board asks the picker again after each refresh and each new Jev answer: as soon as the choice is clear (Jev assesses the card, also after a key is saved later, or the lead's Assignee line names an active worker) it assigns and starts the card the same way. A card you assign, start or close in the meantime is yours, and so is every card made with New task. The board keeps the waiting cards in the plugin storage, so a reload during the import does not lose them. A toast says which.
 
 Any agent can do step 2, not only one the board started: point it at `CREATING-TASKS.md`. A session agent's own CLI does not matter; workers always start with the CLI, model and effort set for them in Settings.
 
@@ -146,7 +146,7 @@ A task can override it: New task's **Branch** field, or a `**Branch:**` line (`n
 
 | From → to | What happens |
 |---|---|
-| (a file in inbox/) | A new card. With a clear pick it starts at once in In Progress; otherwise it waits in Backlog. See [Tasks from agents](#tasks-from-agents). |
+| (a file in inbox/) | A new card. With a clear pick it starts at once in In Progress; otherwise it waits in Backlog until the picker's choice is clear or you act on it. See [Tasks from agents](#tasks-from-agents). |
 | Backlog → In Progress | The board starts the assignee in Orca on that spec, in the task's worktree. With no assignee, you pick one (the picker's suggestion is chosen). |
 | (a dependency is Done) | A card that waited for it starts by itself, with its assignee or the picker's choice. |
 | (the agent reports) | The task is completed and the card moves to Under Review. See [Reviews](#reviews). |

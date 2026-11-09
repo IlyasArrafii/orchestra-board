@@ -10,7 +10,7 @@ import { detectAgents } from './agents-detect'
 import { CardQueue, type CardLock } from './card-queue'
 import { cardDetail, checkDetailSize } from './card-detail'
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, runBoard, statusBarView } from './board-source'
-import { CheckoutWait, unstarted } from './checkout-wait'
+import { awaitingPick, CheckoutWait, PickWait, unstarted } from './card-wait'
 import { DecisionEngine } from './decisions'
 import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt } from './inbox'
 import { DEFAULT_MODEL } from './jev'
@@ -114,12 +114,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     storage: orca.storage as never,
     fetch: globalThis.fetch as never,
     log: (message) => orca.log(message),
-    changed: () => void republish(),
+    changed: () => {
+      void republish()
+      void pickDecided()
+    },
     status: (status) => orca.panels.post('jev.changed', status)
   })
   const ready = engine.init().catch((error) => orca.log(`Jev cache could not be read: ${errorMessage(error)}`))
   /** Cards whose automatic start waits for a clean team checkout (see startReady), kept across reloads. */
   const checkoutWait = new CheckoutWait(orca.storage as never, (message) => orca.log(message))
+  /** Inbox cards whose worker the team's picker has not chosen yet (see retryPicks), kept across reloads. */
+  const pickWait = new PickWait(orca.storage as never, (message) => orca.log(message))
 
   /**
    * The files the team folder keeps for agents: CREATING-TASKS.md, sessions/, session.ps1, ORCHESTRA.md (the
@@ -303,13 +308,19 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /**
    * The board's own work once a refresh is done, one pass at a time: answer the board Run's questions, import
-   * inbox/, start the cards whose dependencies are Done. Card changes go through the card queue like a person's.
-   * A refresh during a pass (the pass's own included) asks for one more pass when it ends.
+   * inbox/, ask the picker again about the inbox cards it had no choice for, start the cards whose dependencies are
+   * Done. Card changes go through the card queue like a person's. A refresh during a pass (the pass's own included)
+   * asks for one more pass when it ends.
    */
   let automatic: Promise<void> | null = null
   let again = false
   function afterRefresh(result: BoardResult): void {
-    if (!result.ok || !result.snapshot.teamFolder || stopped) return
+    if (!result.ok || !result.snapshot.teamFolder) return
+    boardPass()
+  }
+
+  function boardPass(): void {
+    if (stopped) return
     if (automatic) {
       again = true
       return
@@ -321,6 +332,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (!folder || stopped) return
         await drainInbox(folder)
         await importInbox(folder)
+        await retryPicks(folder)
         await startReady(folder)
       } while (again && !stopped)
     })()
@@ -673,11 +685,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     await renameCard(folder, lock, (await assignSpec(folder, config, lock.key, agentId)).key)
   }
 
-  /** Moves the card's lock to its new spec name, and its wait for a clean checkout with it. */
+  /**
+   * Moves the card's lock to its new spec name, and its wait for a clean checkout with it. A card renamed by an
+   * assign has its worker, so the picker is not asked about it again.
+   */
   async function renameCard(folder: string, lock: CardLock, next: string): Promise<void> {
     const before = lock.key
     lock.renamed(next)
-    if (before !== next) await checkoutWait.rename(folder, before, next)
+    if (before === next) return
+    await checkoutWait.rename(folder, before, next)
+    await pickWait.delete(folder, before)
   }
 
   /**
@@ -762,9 +779,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     return worktreeSelector(branch, repoRoot)
   }
 
-  /** Jev's worker for a card: its pick when that is clear, else the best fit when Good or Strong; else why not. */
-  async function jevWorker(key: string): Promise<{ agent: string | null; why: string }> {
-    const { decision, error } = await engine.decide(key, AbortSignal.timeout(JEV_PICK_TIMEOUT_MS))
+  /**
+   * Jev's worker for a card: its pick when that is clear, else the best fit when Good or Strong; else why not.
+   * `ask` false takes only the decision Jev has for the card as it is now, and does not wait for Jev.
+   */
+  async function jevWorker(key: string, ask: boolean): Promise<{ agent: string | null; why: string }> {
+    const { decision, error } = ask ? await engine.decide(key, AbortSignal.timeout(JEV_PICK_TIMEOUT_MS)) : { decision: engine.current()[key] ?? null, error: 'no current decision' }
     if (!decision) return { agent: null, why: `Jev could not decide: ${error ?? 'no decision'}` }
     const pick = decision.suggested
     if (pick.agent && pick.probability >= JEV_ASSIGN_PROBABILITY && pick.confidence >= JEV_ASSIGN_CONFIDENCE) return { agent: pick.agent, why: 'Jev picked it' }
@@ -776,15 +796,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   /**
    * Who does a card that has no assignee, by the team's picker (Settings → Decisions): Jev's clear pick, the
    * lead agent's `**Assignee:**` line, or nobody when you pick. Null with the reason: the board asks you.
+   * `ask` false: Jev's current decision only (see jevWorker).
    */
-  async function chooseWorker(item: BoardItem, config: TeamConfig): Promise<{ agent: string | null; why: string }> {
+  async function chooseWorker(item: BoardItem, config: TeamConfig, ask = true): Promise<{ agent: string | null; why: string }> {
     if (config.board.picker === 'lead') {
       const named = resolveAgentRef(item.proposedAssignee, config.agents, config.renamed)
       if (named) return { agent: named.id, why: 'the lead picked them' }
       return { agent: null, why: item.proposedAssignee ? `the lead named "${item.proposedAssignee}", who is not an active agent with a CLI` : 'the lead named no assignee' }
     }
     if (config.board.picker === 'me') return { agent: null, why: 'you pick the assignees (Settings → Decisions)' }
-    return jevWorker(item.key)
+    return jevWorker(item.key, ask)
   }
 
   /** Who starts a card: the agent you chose, else its assignee, else the team's picker. */
@@ -822,6 +843,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           continue
         }
         const spec = await createSpec(folder, config, { title: task.title, priority: task.priority, agentId: null, brief: inboxBrief(task, config.agents) })
+        // Before the pick: an import cut off from here on (a reload) leaves the card to retryPicks.
+        await pickWait.add(folder, spec.key)
         await archiveInboxFile(folder, entry, 'processed')
         created.push({ key: spec.key, title: task.title })
       }
@@ -844,16 +867,8 @@ export default function activate(orca: OrcaWorkerApi): void {
               const choice = await chooseWorker(item, config)
               const agentId = choice.agent
               if (!agentId) return { list: parked, line: `"${task.title}" (${choice.why})` }
-              const name = config.agents.find((agent) => agent.id === agentId)?.name ?? agentId
-              if (item.state === 'waiting') {
-                await refuseEditAfterStart(folder, lock, item)
-                await assignCard(folder, config, lock, item, agentId)
-                return { list: queued, line: `"${task.title}" for ${name}, after ${item.waitingFor.join('; ')}` }
-              }
-              const run = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId)).catch(async (error: unknown) => {
-                throw await waitForCheckout(error, folder, lock.key)
-              })
-              return { list: started, line: `"${task.title}" by ${run.name}` }
+              const done = await applyPick(folder, config, lock, item, agentId)
+              return done.waits ? { list: queued, line: `"${task.title}" for ${done.name}, after ${item.waitingFor.join('; ')}` } : { list: started, line: `"${task.title}" by ${done.name}` }
             })
             outcome.list.push(outcome.line)
           } catch (error) {
@@ -884,6 +899,86 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch (error) {
       orca.log(`Inbox import failed: ${errorMessage(error)}`)
     }
+  }
+
+  /**
+   * Puts the picker's choice on an inbox card, under the card's lock: assigns it and starts it, or only assigns it
+   * when it waits for another task (`waits`).
+   */
+  async function applyPick(folder: string, config: TeamConfig, lock: CardLock, item: BoardItem, agentId: string): Promise<{ name: string; waits: boolean }> {
+    if (item.state === 'waiting') {
+      await refuseEditAfterStart(folder, lock, item)
+      await assignCard(folder, config, lock, item, agentId)
+      return { name: config.agents.find((agent) => agent.id === agentId)?.name ?? agentId, waits: true }
+    }
+    const run = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId)).catch(async (error: unknown) => {
+      throw await waitForCheckout(error, folder, lock.key)
+    })
+    return { name: run.name, waits: false }
+  }
+
+  /** The last error each retried pick reported, by card: a pick that fails the same way every pass says so once. */
+  const pickErrors = new Map<string, string>()
+
+  /**
+   * Each pass: the inbox cards that still have no worker (pickWait) get it once the team's picker has a clear
+   * choice: Jev's current decision (Jev assesses cards by itself, also after a key is saved later) or the lead's
+   * `**Assignee:**` line. The board then assigns and starts the card as the import does. The retry never waits for
+   * Jev. A card a person assigned, started or closed meanwhile, or whose spec is gone, leaves the list. Cards made
+   * with New task are never on it: the person decides those.
+   */
+  async function retryPicks(folder: string): Promise<void> {
+    await pickWait.settle(folder, fullItems)
+    const keys = await pickWait.keys(folder)
+    if (!keys.length) return
+    const config = await readConfig(folder)
+    const started: string[] = []
+    const queued: string[] = []
+    for (const key of keys) {
+      const seen = fullItems.get(key)
+      // Not on the board yet (made since its last read), or a person's Start is queued on it: a later pass.
+      if (!seen || cards.busy(key, 'start')) continue
+      // No clear choice yet: the card is not locked for nothing.
+      if (!(await chooseWorker(seen, config, false)).agent) continue
+      try {
+        const done = await onCard(key, AUTOMATIC, seen, async (item, lock) => {
+          if (!awaitingPick(item)) {
+            await pickWait.delete(folder, key)
+            return null
+          }
+          const agentId = (await chooseWorker(item, config, false)).agent
+          return agentId ? { ...(await applyPick(folder, config, lock, item, agentId)), after: item.waitingFor } : null
+        })
+        if (!done) continue
+        await pickWait.delete(folder, key)
+        pickErrors.delete(key)
+        if (done.waits) queued.push(`"${seen.title}" for ${done.name}, after ${done.after.join('; ')}`)
+        else started.push(`"${seen.title}" by ${done.name}`)
+      } catch (error) {
+        const flags = error as { started?: boolean; changed?: boolean; uncommitted?: boolean }
+        const text = errorMessage(error)
+        // A person got to the card first; the next board read takes it off the list.
+        if (flags.started || flags.changed) orca.log(text)
+        else if (pickErrors.get(key) !== text) {
+          pickErrors.set(key, text)
+          if (flags.uncommitted) notice(`Not started: "${seen.title}" (${text.replace(/\.$/, '')}). ${startsOnceClean(1)}`, 'warning')
+          else notice(`The picker chose a worker for "${seen.title}", but it did not start: ${text}`, 'warning')
+        }
+      }
+    }
+    const parts = [started.length ? `Started ${started.join(', ')}.` : '', queued.length ? `Assigned and waiting: ${queued.join(', ')}.` : ''].filter(Boolean)
+    if (!parts.length) return
+    notice(`Tasks from inbox/ have their worker. ${parts.join(' ')}`, 'success')
+    void load(true)
+  }
+
+  /** A new Jev decision may be the clear pick an inbox card waits for: a pass then acts on it without a refresh. */
+  async function pickDecided(): Promise<void> {
+    if (!cache?.ok || stopped) return
+    const folder = await teamFolder()
+    if (!folder) return
+    const decided = engine.current()
+    if ((await pickWait.keys(folder)).some((key) => decided[key])) boardPass()
   }
 
   /** Who reviews a card: the chosen reviewer, else Jev's pick, else the best fit; never the implementer. */

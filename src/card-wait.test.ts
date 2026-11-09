@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { CheckoutWait } from './checkout-wait'
+import { CheckoutWait, PickWait } from './card-wait'
 import type { BoardItem } from './protocol'
 
 /** The plugin's storage as Orca keeps it: what one worker writes, the next one (after a reload) reads. */
@@ -79,4 +79,24 @@ test('stored keys that are not spec keys are dropped, and unreadable storage sta
     const broken = new CheckoutWait({ get: async () => Promise.reject(new Error('storage is down')), set: async () => undefined }, (message) => logged.push(message))
     assert.deepEqual(await broken.keys(folder), [])
     assert.match(logged[0], /could not be read: storage is down/)
+  }))
+
+test('an inbox card stops waiting for the picker once it has an assignee or a worker, or is closed; one that waits for a task waits on', () =>
+  withFolder(async (folder) => {
+    const storage = memoryStorage()
+    const wait = new PickWait(storage, () => undefined)
+    const names = ['unassigned-new', 'unassigned-waits', 'unassigned-assigned', 'unassigned-started', 'unassigned-closed', 'unassigned-gone']
+    for (const name of names) await wait.add(folder, `spec:${name}`)
+    for (const name of names.slice(0, 5)) spec(folder, name)
+    const listed = [
+      card('spec:unassigned-new', { persona: '-' }),
+      card('spec:unassigned-waits', { persona: '-', state: 'waiting' }),
+      card('spec:unassigned-assigned', { persona: 'bagas' }),
+      card('spec:unassigned-started', { persona: '-', taskId: 'task_1', state: 'working' }),
+      card('spec:unassigned-closed', { persona: '-', state: 'closed' })
+    ]
+    await wait.settle(folder, new Map(listed.map((item) => [item.key, item])))
+    assert.deepEqual(await new PickWait(storage, () => undefined).keys(folder), ['spec:unassigned-new', 'spec:unassigned-waits'])
+    // A list of its own in the storage, next to the cards waiting for a clean checkout.
+    assert.deepEqual(Object.keys(storage.data), ['pickWait'])
   }))

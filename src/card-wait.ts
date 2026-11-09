@@ -1,6 +1,7 @@
-// Cards whose automatic start waits for the team's checkout to be clean, by team folder and card key. They live in
-// the plugin's storage, not the team folder (a write there reloads a dev plugin loaded from it), so a reload or an
-// Orca restart between the refusal and the commit still starts them.
+// Cards the board acts on by itself later, by team folder and card key: a start that waits for the team's checkout
+// to be clean (CheckoutWait), and an inbox card that waits for the team's picker to choose its worker (PickWait).
+// They live in the plugin's storage, not the team folder (a write there reloads a dev plugin loaded from it), so a
+// reload or an Orca restart in between does not lose them.
 
 import { existsSync } from 'node:fs'
 import type { BoardItem } from './protocol'
@@ -8,25 +9,36 @@ import { specPathOf } from './task-actions'
 
 type Storage = { get(key: string): Promise<unknown>; set(key: string, value: never): Promise<void> }
 
-const STORAGE_KEY = 'checkoutWait'
-
 /** A task card no worker started yet. */
 export const unstarted = (item: BoardItem) => item.state === 'not-started' && Boolean(item.specFile) && !item.taskId
 
-export class CheckoutWait {
+/** A task card with no assignee and no worker yet; it may wait for another task (waiting). */
+export const awaitingPick = (item: BoardItem) => item.persona === '-' && Boolean(item.specFile) && !item.taskId && (item.state === 'not-started' || item.state === 'waiting')
+
+type Kind = {
+  /** The plugin storage key. */
+  key: string
+  /** What the cards wait for, in a log line: "the cards waiting for ...". */
+  what: string
+  /** Whether a card the board lists still waits. */
+  waits: (item: BoardItem) => boolean
+}
+
+class CardWait {
   private byFolder: Record<string, string[]> = {}
   private readonly loaded: Promise<void>
   private saving: Promise<void> = Promise.resolve()
 
   constructor(
     private readonly storage: Storage,
-    private readonly log: (message: string) => void
+    private readonly log: (message: string) => void,
+    private readonly kind: Kind
   ) {
-    this.loaded = storage.get(STORAGE_KEY).then(
+    this.loaded = storage.get(kind.key).then(
       (stored) => {
         this.byFolder = parse(stored)
       },
-      (error: unknown) => log(`The cards waiting for a clean checkout could not be read: ${message(error)}`)
+      (error: unknown) => log(`The cards waiting for ${kind.what} could not be read: ${message(error)}`)
     )
   }
 
@@ -54,13 +66,14 @@ export class CheckoutWait {
   }
 
   /**
-   * After a board read (`listed`): a card stops waiting once it started or its spec is gone. One the read does not
-   * list may be newer than it (an assign renamed it since), so it waits on while its spec is there.
+   * After a board read (`listed`): a card stops waiting once the read shows it no longer does, or its spec is gone.
+   * One the read does not list may be newer than it (an import or an assign made it since), so it waits on while its
+   * spec is there.
    */
   async settle(folder: string, listed: ReadonlyMap<string, BoardItem>): Promise<void> {
     await this.prune(folder, (key) => {
       const item = listed.get(key)
-      return item ? unstarted(item) : existsSync(specPathOf(folder, key).file)
+      return item ? this.kind.waits(item) : existsSync(specPathOf(folder, key).file)
     })
   }
 
@@ -84,9 +97,26 @@ export class CheckoutWait {
     if (!keys.length) delete snapshot[folder]
     this.byFolder = snapshot
     this.saving = this.saving
-      .then(() => this.storage.set(STORAGE_KEY, snapshot as never))
-      .catch((error: unknown) => this.log(`The cards waiting for a clean checkout could not be saved: ${message(error)}`))
+      .then(() => this.storage.set(this.kind.key, snapshot as never))
+      .catch((error: unknown) => this.log(`The cards waiting for ${this.kind.what} could not be saved: ${message(error)}`))
     return this.saving
+  }
+}
+
+/** Cards whose automatic start was refused for uncommitted work in the team's checkout. */
+export class CheckoutWait extends CardWait {
+  constructor(storage: Storage, log: (message: string) => void) {
+    super(storage, log, { key: 'checkoutWait', what: 'a clean checkout', waits: unstarted })
+  }
+}
+
+/**
+ * Cards the inbox import made whose worker the team's picker has not chosen yet (no clear choice, or the import was
+ * cut off before it asked). An assign takes a card off the list: it has its worker then.
+ */
+export class PickWait extends CardWait {
+  constructor(storage: Storage, log: (message: string) => void) {
+    super(storage, log, { key: 'pickWait', what: "the picker's choice", waits: awaitingPick })
   }
 }
 

@@ -92,6 +92,8 @@ type BoardOptions = {
   git?: boolean
   /** Files written in that checkout after its commit, before the worker starts: uncommitted work. */
   uncommitted?: Record<string, string>
+  /** Inbox cards the plugin's storage holds as waiting for the picker (an import before the worker started). */
+  pickWait?: string[]
 }
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { stdio: 'pipe' })
@@ -100,6 +102,7 @@ function boardHost(dir: string, options: BoardOptions = {}) {
   return mockHost({
     settings: { teamFolder: dir, refreshSeconds: 3600, ...options.settings },
     secrets: options.secrets,
+    storage: options.pickWait ? { pickWait: { [dir]: options.pickWait } } : undefined,
     results: {
       'workspace.list': { workspaces: [{ id: 'ws1', kind: 'folder', name: 'repo', path: dirname(dir), branch: null, hostId: null }], truncated: false },
       'workspace.readContext': null,
@@ -490,7 +493,7 @@ test('closing a card while it starts is refused as already started, and the spec
   })
 })
 
-test('a board that cannot be read during the import leaves the next card needing an assignee, not changed by a person', () => {
+test('a board that cannot be read during the import leaves the next card needing an assignee, not changed by a person; a later pass starts it', () => {
   const hold = deferred()
   return withBoard(
     {},
@@ -506,8 +509,13 @@ test('a board that cannot be read during the import leaves the next card needing
       assert.equal(tone, 'warning', message)
       assert.ok(message.includes(`Need an assignee: "Write ${other}"`), message)
       assert.ok(!message.includes('Changed on the board meanwhile'), message)
-      assert.equal(fake.starts.length, 1)
-      assert.ok(readdirSync(join(dir, 'tasks')).includes(`unassigned-write-${other}.md`))
+      // The lead's pick still stands, so the next pass gives the card its worker (retryPicks).
+      assert.equal(
+        await waitFor(() => notices(worker).find((entry) => entry.startsWith('Tasks from inbox/ have their worker.'))),
+        `Tasks from inbox/ have their worker. Started "Write ${other}" by Bagas.`
+      )
+      assert.equal(fake.starts.length, 2)
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'bagas-write-tests.md'])
     },
     { board: { picker: 'lead', lead: 'bagas' }, inbox: TWO_INBOX_TASKS, holds: { 'orchestration worker-start': hold.promise } }
   )
@@ -784,3 +792,130 @@ test('the team check lists cards naming a deleted agent or a missing task right 
     },
     { agents: [{ id: 'dewi', name: 'Dewi', role: 'QA Engineer', agent: 'claude', active: true }] }
   ))
+
+/** Jev on a stand-in fetch, clear about every card: `pick` does it. `asked` counts its requests. */
+function clearJev(pick: string): { asked: () => number; restore: () => void } {
+  const saved = globalThis.fetch
+  let asked = 0
+  const answer = {
+    model: 'jev-test',
+    answers: { assignee: { type: 'choice', choice: pick, confidence: 0.9, probabilities: { [pick]: 0.95 } }, priority: { type: 'score', score: 1, confidence: 0.8 } }
+  }
+  globalThis.fetch = (async () => {
+    asked += 1
+    return new Response(JSON.stringify(answer), { status: 200 })
+  }) as typeof fetch
+  return {
+    asked: () => asked,
+    restore: () => {
+      globalThis.fetch = saved
+    }
+  }
+}
+
+/** Once Jev was asked and has nothing left to assess: a refresh, and time for the pass it runs. */
+async function afterJev(worker: Awaited<ReturnType<typeof mountWorker>>, asked: () => number): Promise<void> {
+  await waitFor(() => asked() > 0 || undefined)
+  const end = Date.now() + 45_000
+  while (((await worker.request('jev.status')) as { pending: number }).pending > 0) {
+    if (Date.now() > end) throw new Error('Jev did not finish')
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  await worker.request('board.load', { force: true })
+  await new Promise((resolve) => setTimeout(resolve, 1000))
+}
+
+/** A spec as the inbox import writes it, before the picker chose a worker. */
+const inboxSpec = (title: string, lines = '') => `---\n\n# Task: ${title}\n\n**Priority:** P2\n${lines}\n**From:** Bagas (bagas), through inbox/\n\n${title}.\n`
+
+test("inbox cards whose import stopped before the pick get Jev's clear pick later: started, or assigned when they wait; a New task card stays the person's", async () => {
+  const jev = clearJev('bagas')
+  try {
+    await withBoard(
+      {
+        'unassigned-write-docs.md': inboxSpec('Write docs'),
+        'unassigned-build-the-api.md': inboxSpec('Build the API', '**Depends on:** Design the schema\n'),
+        'unassigned-write-tests.md': '---\n\n# Task: Write tests\n\n**Priority:** P2\n\nTests.\n'
+      },
+      async ({ dir, fake, worker, host }) => {
+        await waitFor(() => notices(worker).find((message) => message.includes('Started "Write docs" by Bagas.')))
+        await waitFor(() => notices(worker).find((message) => message.includes('Assigned and waiting: "Build the API" for Bagas, after Design the schema (no such task).')))
+        await afterJev(worker, jev.asked)
+        assert.ok(notices(worker).every((message) => !message.includes('Write tests')))
+        assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-build-the-api.md', 'bagas-write-docs.md', 'unassigned-write-tests.md'])
+        assert.deepEqual(host.data().storage.pickWait, {})
+      },
+      { board: { picker: 'jev' }, secrets: { jevToken: 'test-token' }, pickWait: ['spec:unassigned-write-docs', 'spec:unassigned-build-the-api'] }
+    )
+  } finally {
+    jev.restore()
+  }
+})
+
+test('an inbox card that needed an assignee for want of a Jev key starts once the key is saved', async () => {
+  const jev = clearJev('bagas')
+  try {
+    await withBoard(
+      {},
+      async ({ dir, fake, worker, host }) => {
+        const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
+        assert.match(notice, /Need an assignee: "Write docs" \(Jev could not decide: No TypeSafe API token/)
+        // The card waits in the plugin's storage, not in the team folder.
+        assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:unassigned-write-docs'] })
+        await worker.request('task.create', { title: 'Write tests', priority: 'P2', assignee: 'later', brief: 'Tests.' })
+        await worker.request('board.load', { force: true })
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        assert.equal(fake.starts.length, 0)
+
+        await worker.request('jev.setToken', { token: 'test-token' })
+        assert.equal(
+          await waitFor(() => notices(worker).find((message) => message.startsWith('Tasks from inbox/ have their worker.'))),
+          'Tasks from inbox/ have their worker. Started "Write docs" by Bagas.'
+        )
+        await afterJev(worker, jev.asked)
+        assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'unassigned-write-tests.md'])
+        assert.deepEqual(host.data().storage.pickWait, {})
+      },
+      { board: { picker: 'jev' }, inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n' } }
+    )
+  } finally {
+    jev.restore()
+  }
+})
+
+test('inbox cards a person assigned, started or closed while they waited for the picker are left alone', async () => {
+  const jev = clearJev('rizki')
+  try {
+    await withBoard(
+      {},
+      async ({ dir, fake, worker, host }) => {
+        await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
+        assert.equal((host.data().storage.pickWait as Record<string, string[]>)[dir].length, 3)
+        await worker.request('task.assign', { key: 'spec:unassigned-write-docs', agent: 'bagas' })
+        await worker.request('task.move', { key: 'spec:unassigned-write-tests', to: 'In Progress', agent: 'bagas' })
+        await worker.request('task.move', { key: 'spec:unassigned-write-notes', to: 'Done', verdict: 'Closed' })
+        await worker.request('board.load', { force: true })
+        await waitFor(() => JSON.stringify(host.data().storage.pickWait) === '{}' || undefined)
+
+        await worker.request('jev.setToken', { token: 'test-token' })
+        await afterJev(worker, jev.asked)
+        assert.deepEqual(fake.starts.map(specArg), ['bagas-write-tests.md'])
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'bagas-write-tests.md', 'unassigned-write-notes.md'])
+        assert.ok(notices(worker).every((message) => !message.startsWith('Tasks from inbox/ have their worker.')))
+      },
+      {
+        board: { picker: 'jev' },
+        agents: [{ id: 'rizki', name: 'Rizki', role: 'Principal', agent: 'claude', active: true }],
+        inbox: {
+          'a.md': '# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n',
+          'b.md': '# Task: Write tests\n\n**Priority:** P2\n\nTests.\n',
+          'c.md': '# Task: Write notes\n\n**Priority:** P2\n\nNotes.\n'
+        }
+      }
+    )
+  } finally {
+    jev.restore()
+  }
+})
