@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { Agent } from './protocol'
-import { agentIdAfterSave, deleteAgent, deleteTeam, idFromName, normalizePrompt, PRESET_ROLES, readTeamState, saveAgent, saveTeam } from './team-store'
+import { agentIdAfterSave, deleteAgent, deleteTeam, followRename, idFromName, normalizePrompt, normalizeRenamed, PRESET_ROLES, readConfig, readTeamState, renameAgentLines, renamePromptHeading, saveAgent, saveTeam } from './team-store'
 
 function folder(): string {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-team-'))
@@ -110,3 +110,70 @@ test('a team with members cannot be deleted, and an empty team prompt leaves no 
     await saveAgent(dir, agent({ team: 'qa' }), '# Dewi\n', true)
     await assert.rejects(() => deleteTeam(dir, 'qa'), /Move Dewi/)
   }))
+
+test('a rename rewrites the Assignee and Reviewer lines of specs not started, and leaves started specs byte for byte', () =>
+  withFolder(async (dir) => {
+    await saveAgent(dir, agent({ id: '', name: 'Rizki', role: 'Principal Software Engineer' }), '# Rizki — Principal Software Engineer\n\nYou review.', true)
+    const open = '# Bagas\n\n---\n\n# Task: Plan\n\n**Priority:** P1\n**Assignee:** Rizki\n**Reviewer:** rizki\n\nPlan.\n\n## Review\n**Reviewer:** rizki stays in the review\n'
+    const started = '# Bagas\r\n\r\n---\r\n\r\n# Task: Ship\r\n\r\n**Reviewer:** rizki\r\n'
+    const recorded = '# Bagas\n\n---\n\n# Task: Run\n\n**Reviewer:** rizki\n'
+    writeFileSync(join(dir, 'tasks', 'bagas-plan.md'), open)
+    writeFileSync(join(dir, 'tasks', 'bagas-ship.md'), started)
+    writeFileSync(join(dir, 'tasks', 'bagas-run.md'), recorded)
+    mkdirSync(join(dir, 'state'))
+    writeFileSync(join(dir, 'state', 'orchestra-runs.json'), JSON.stringify({ runs: [{ runId: 'r', taskId: 't1', dispatchId: 'd', key: 'spec:bagas-run', agent: 'bagas', kind: 'work', startedAt: 'x' }] }))
+    const rizki = (await readConfig(dir)).agents.find((entry) => entry.id === 'rizki') as Agent
+    // bagas-run is listed as not started, but a run record says Orca has it.
+    const state = await saveAgent(dir, { ...rizki, name: 'Tris' }, '# Rizki — Principal Software Engineer\n\nYou review.', false, new Set(['bagas-plan', 'bagas-run']))
+    assert.equal(readFileSync(join(dir, 'tasks', 'bagas-plan.md'), 'utf8'), open.replace('**Assignee:** Rizki', '**Assignee:** Tris').replace('**Reviewer:** rizki\n\nPlan', '**Reviewer:** tris\n\nPlan'))
+    assert.equal(readFileSync(join(dir, 'tasks', 'bagas-ship.md'), 'utf8'), started)
+    assert.equal(readFileSync(join(dir, 'tasks', 'bagas-run.md'), 'utf8'), recorded)
+    assert.equal(readFileSync(join(dir, 'agents', 'tris.md'), 'utf8'), '# Tris — Principal Software Engineer\n\nYou review.\n')
+    assert.deepEqual(state.config.renamed, { rizki: 'tris' })
+  }))
+
+test('renaming twice resolves both old IDs to the last one; deleting the agent drops its entries, and a new agent may take an old ID', () =>
+  withFolder(async (dir) => {
+    await saveAgent(dir, agent({ id: '', name: 'Ana' }), '# Ana', true)
+    const ana = (await readConfig(dir)).agents.find((entry) => entry.id === 'ana') as Agent
+    await saveAgent(dir, { ...ana, name: 'Bea' }, '# Ana', false)
+    const bea = (await readConfig(dir)).agents.find((entry) => entry.id === 'bea') as Agent
+    const twice = await saveAgent(dir, { ...bea, name: 'Cici' }, '# Bea', false)
+    assert.deepEqual(twice.config.renamed, { ana: 'cici', bea: 'cici' })
+    assert.equal(readFileSync(join(dir, 'agents', 'cici.md'), 'utf8'), '# Cici\n')
+    const back = await saveAgent(dir, { ...(twice.config.agents.find((entry) => entry.id === 'cici') as Agent), name: 'Ana' }, '# Cici', false)
+    assert.deepEqual(back.config.renamed, { bea: 'ana', cici: 'ana' }, 'renaming back to an old ID drops its entry')
+    const deleted = await deleteAgent(dir, 'ana')
+    assert.deepEqual(deleted.config.renamed, {})
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8')).renamed, {})
+    await saveAgent(dir, agent({ id: '', name: 'Dodi' }), '# Dodi', true)
+    const dodi = (await readConfig(dir)).agents.find((entry) => entry.id === 'dodi') as Agent
+    await saveAgent(dir, { ...dodi, name: 'Eka' }, '# Dodi', false)
+    const reused = await saveAgent(dir, agent({ id: '', name: 'Dodi' }), '# Dodi', true)
+    assert.deepEqual(reused.config.renamed, {}, 'the new Dodi is meant by dodi now')
+  }))
+
+test('the rename map keeps only entries that lead to an agent, and follows a chain', () => {
+  const agents = [{ id: 'tris' }, { id: 'bagas' }]
+  assert.deepEqual(normalizeRenamed({ rizki: 'tris', Old: 'TRIS', gone: 'nobody', bagas: 'tris', 'bad id': 'tris' }, agents), { rizki: 'tris', old: 'tris' })
+  assert.deepEqual(normalizeRenamed(['rizki'], agents), {})
+  assert.deepEqual(followRename({ a: 'b' }, 'b', 'c'), { a: 'c', b: 'c' })
+  assert.deepEqual(followRename({ a: 'b' }, 'b', 'a'), { b: 'a' })
+})
+
+test('only the first heading of a prompt takes the new name, and only when it names the old one', () => {
+  assert.equal(renamePromptHeading('# Rizki — Principal Software Engineer\n\nRizki reviews.', 'Rizki', 'Tris'), '# Tris — Principal Software Engineer\n\nRizki reviews.')
+  assert.equal(renamePromptHeading('# Rizki\nYou review.', 'Rizki', 'Tris'), '# Tris\nYou review.')
+  assert.equal(renamePromptHeading('# Rizki Pratama - Reviewer\n', 'Rizki Pratama', 'Tris'), '# Tris - Reviewer\n')
+  assert.equal(renamePromptHeading('You are Rizki.\n# Rizki — Reviewer', 'Rizki', 'Tris'), 'You are Rizki.\n# Tris — Reviewer', 'the first heading, not the first line')
+  assert.equal(renamePromptHeading('## Role\n# Rizki — Reviewer', 'Rizki', 'Tris'), '## Role\n# Rizki — Reviewer', 'the first heading names someone else')
+  assert.equal(renamePromptHeading('# Rizkiana — Reviewer', 'Rizki', 'Tris'), '# Rizkiana — Reviewer')
+})
+
+test('renameAgentLines rewrites the brief lines that name the agent in any form, and nothing else', () => {
+  const from = { ids: ['rizki', 'old-rizki'], name: 'Rizki' }
+  const to = { id: 'tris', name: 'Tris' }
+  const spec = '**Reviewer:** rizki\n\n---\n\n**Assignee:** Rizki (rizki)\r\n**Reviewer:** old-rizki\n**Reviewer:** krisna\n**Reviewers:** rizki\n\n## Review\n**Reviewer:** rizki\n'
+  assert.equal(renameAgentLines(spec, from, to), '**Reviewer:** rizki\n\n---\n\n**Assignee:** Tris (tris)\r\n**Reviewer:** tris\n**Reviewer:** krisna\n**Reviewers:** rizki\n\n## Review\n**Reviewer:** rizki\n')
+  assert.equal(renameAgentLines('---\n\n**reviewer:** RIZKI  \n', from, to), '---\n\n**reviewer:** Tris  \n', 'an upper-case value reads as the name')
+})

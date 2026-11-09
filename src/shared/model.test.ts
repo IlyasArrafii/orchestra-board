@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem } from '../protocol'
-import { boardCards, briefBody, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
+import { boardCards, briefBody, cardsNaming, currentAgentId, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -429,4 +429,51 @@ test('agent references, waiting cards, and who the board suggests for work and r
   assert.equal(suggestedAssignee(open, team, decision), 'bagas', "the task's own line comes before Jev")
   assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, decision), 'rizki')
   assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, undefined), null)
+})
+
+const team: Agent[] = [
+  { id: 'tris', name: 'Tris', role: 'Principal', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
+  { id: 'bagas', name: 'Bagas', role: 'Senior', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
+  { id: 'lena', name: 'Lena', role: 'Lead', team: null, agent: null, model: null, effort: null, active: true, color: '#000000', note: '' },
+  { id: 'old', name: 'Old', role: 'Senior', team: null, agent: 'claude', model: null, effort: null, active: false, color: '#000000', note: '' }
+]
+
+test('an old ID or name follows team.json renamed to the agent', () => {
+  const renamed = { rizki: 'tris', 'rizki-pratama': 'tris', bagas: 'tris' }
+  for (const ref of ['rizki', 'Rizki', 'Rizki (rizki)', 'Rizki Pratama', 'tris']) assert.equal(resolveAgentRef(ref, team, renamed)?.id, 'tris', ref)
+  assert.equal(resolveAgentRef('rizki', team), null, 'without the map')
+  assert.equal(resolveAgentRef('bagas', team, renamed)?.id, 'bagas', 'an agent that has the ID wins over the map')
+  assert.equal(resolveAgentRef('toString', team, renamed), null)
+  assert.equal(currentAgentId('rizki', team, renamed), 'tris')
+  assert.equal(currentAgentId('ghost', team, renamed), 'ghost')
+  assert.equal(findAgent('RIZKI', team, renamed)?.name, 'Tris')
+  assert.deepEqual(renamedFrom('tris', renamed), ['rizki', 'rizki-pratama', 'bagas'])
+  assert.equal(nameFromId('rizki-pratama'), 'Rizki Pratama')
+  const reviewed = item({ key: 'spec:bagas-x', column: 'Under Review', state: 'not-reviewed', specFile: 'tasks/bagas-x.md', proposedReviewer: 'rizki' })
+  assert.equal(suggestedReviewer(reviewed, team, undefined, { rizki: 'tris' }), 'tris')
+  assert.equal(suggestedAssignee({ ...reviewed, proposedAssignee: 'Rizki' }, team, undefined, { rizki: 'tris' }), 'tris')
+})
+
+test('the team check flags cards not Done naming no active agent, a missing task, or an agent with no prompt', () => {
+  const prompts = { tris: '# Tris', bagas: '', lena: '', old: '# Old' }
+  const backlog = { column: 'Backlog' as const, state: 'not-started' as const, persona: '-' }
+  const cards = [
+    item({ key: 'spec:a', ...backlog, title: 'A', specFile: 'tasks/a.md', proposedAssignee: 'ghost', proposedReviewer: 'rizki', dependsOn: ['B', 'tasks/b.md', 'Nope'] }),
+    item({ key: 'spec:b', ...backlog, title: 'B', specFile: 'tasks/b.md', proposedReviewer: 'old' }),
+    item({ key: 'spec:c', column: 'In Progress', state: 'working', persona: 'bagas', title: 'C', specFile: 'tasks/c.md', taskId: 't1', proposedReviewer: 'lena' }),
+    item({ key: 'spec:d', column: 'Done', state: 'closed', title: 'D', specFile: 'tasks/d.md', proposedReviewer: 'ghost' })
+  ]
+  const problems = teamProblems(cards, team, { rizki: 'tris' }, prompts)
+  assert.deepEqual(
+    problems.map((problem) => [problem.key, problem.fixable, problem.issues.map((issue) => issue.text)]),
+    [
+      ['spec:a', true, ['Assignee names "ghost", an agent that does not exist', 'Depends on "Nope", which is not on the board']],
+      ['spec:b', true, ['Reviewer names Old, who is inactive']],
+      ['spec:c', false, ['Reviewer names Lena, a lead who is never started', 'Bagas has no prompt (agents/bagas.md)']]
+    ]
+  )
+  assert.deepEqual(teamProblems(cards, team, { rizki: 'tris' }, { ...prompts, bagas: '# Bagas' }).length, 3)
+  assert.deepEqual(cardsNaming('tris', cards, team, { rizki: 'tris' }), { notStarted: 1, started: 0 })
+  assert.deepEqual(cardsNaming('lena', cards, team), { notStarted: 0, started: 1 })
+  assert.deepEqual(cardsNaming('bagas', cards, team), { notStarted: 0, started: 0 })
 })

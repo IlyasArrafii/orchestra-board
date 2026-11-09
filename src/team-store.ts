@@ -5,8 +5,8 @@ import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Agent, BoardPolicy, BranchMode, Picker, Team, TeamConfig, TeamExport, TeamState } from './protocol'
-import { idFromName, nextAgentId, specOwner } from './shared/model'
-import { renameRunRecords } from './task-actions'
+import { idFromName, nextAgentId, renamedFrom, specOwner } from './shared/model'
+import { readRuns, renameRunRecords } from './task-actions'
 
 export { idFromName }
 
@@ -93,13 +93,40 @@ function randomColor(used: string[]): string {
 function parseConfig(raw: unknown): TeamConfig {
   const value = raw && typeof raw === 'object' ? (raw as Partial<TeamConfig>) : {}
   const roles = Array.isArray(value.roles) ? value.roles.map((role) => text(role, 120)).filter(Boolean) : []
+  const agents = Array.isArray(value.agents) ? value.agents.map((agent, index) => normalizeAgent(agent, index)) : []
   return {
     version: 1,
     roles: [...new Set([...PRESET_ROLES, ...roles])],
     teams: Array.isArray(value.teams) ? value.teams.map((team) => normalizeTeam(team)) : [],
-    agents: Array.isArray(value.agents) ? value.agents.map((agent, index) => normalizeAgent(agent, index)) : [],
-    board: normalizeBoard(value.board)
+    agents,
+    board: normalizeBoard(value.board),
+    renamed: normalizeRenamed(value.renamed, agents)
   }
+}
+
+/**
+ * team.json `renamed` (old ID -> current ID) as the board keeps it: only entries that lead to an agent, and none for
+ * an ID an agent has (that agent is meant), so a deleted agent's entries go and a new agent may take an old ID.
+ */
+export function normalizeRenamed(input: unknown, agents: Pick<Agent, 'id'>[]): Record<string, string> {
+  const ids = new Set(agents.map((agent) => agent.id))
+  const renamed: Record<string, string> = {}
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return renamed
+  for (const [old, next] of Object.entries(input as Record<string, unknown>)) {
+    const from = old.trim().toLowerCase()
+    const to = text(next, 32).toLowerCase()
+    if (ID_PATTERN.test(from) && ids.has(to) && !ids.has(from)) renamed[from] = to
+  }
+  return renamed
+}
+
+/** The map after `oldId` became `newId`: what led to `oldId` leads to `newId` now (A -> B -> C resolves A and B to C). */
+export function followRename(renamed: Record<string, string>, oldId: string, newId: string): Record<string, string> {
+  const next: Record<string, string> = {}
+  for (const [old, to] of Object.entries(renamed)) next[old] = to === oldId ? newId : to
+  next[oldId] = newId
+  delete next[newId]
+  return next
 }
 
 /** Jev picks, every task gets its own branch, and the repository has the orchestra-board command, until Settings says otherwise. */
@@ -157,7 +184,8 @@ async function writeAtomic(file: string, content: string): Promise<void> {
 }
 
 export async function writeConfig(teamFolder: string, config: TeamConfig): Promise<void> {
-  await writeAtomic(join(teamFolder, TEAM_FILE), `${JSON.stringify(config, null, 2)}\n`)
+  const saved: TeamConfig = { ...config, renamed: normalizeRenamed(config.renamed, config.agents) }
+  await writeAtomic(join(teamFolder, TEAM_FILE), `${JSON.stringify(saved, null, 2)}\n`)
 }
 
 const promptFile = (teamFolder: string, kind: 'agents' | 'teams', id: string) =>
@@ -220,6 +248,96 @@ export function agentIdAfterSave(config: TeamConfig, input: Partial<Agent>, crea
   return ids.includes(requested) ? nextAgentId(ids, requested, text(input.name, 60)) : requested
 }
 
+type AgentName = { id: string; name: string }
+type FormerName = { ids: string[]; name: string }
+
+/** The first heading of a prompt and that line with the new name, when it is `# <old name> — <role>` or `# <old name>`. */
+export function headingRename(prompt: string, oldName: string, newName: string): { before: string; after: string } | null {
+  const line = prompt.split('\n').find((entry) => /^#{1,6}\s/.test(entry))
+  const match = line === undefined ? null : /^(#[ \t]+)(.+?)([ \t]+[—–-][ \t]+.*?)?([ \t]*\r?)$/.exec(line)
+  if (!line || !match || match[2].trim().toLowerCase() !== oldName.trim().toLowerCase()) return null
+  return { before: line, after: `${match[1]}${newName}${match[3] ?? ''}${match[4]}` }
+}
+
+/** The prompt with its first heading naming the agent's new name; the rest stays as it is. */
+export function renamePromptHeading(prompt: string, oldName: string, newName: string): string {
+  const change = headingRename(prompt, oldName, newName)
+  if (!change) return prompt
+  const lines = prompt.split('\n')
+  lines[lines.indexOf(change.before)] = change.after
+  return lines.join('\n')
+}
+
+/** A line's agent after a rename (`rizki` → `tris`, `Rizki` → `Tris`, `Rizki (rizki)` → `Tris (tris)`); null when it names someone else. */
+function renamedRef(value: string, from: FormerName, to: AgentName): string | null {
+  const raw = value.trim()
+  const inParens = /\(([a-z][a-z0-9-]*)\)$/i.exec(raw)?.[1]
+  if (inParens) return from.ids.includes(inParens.toLowerCase()) ? `${to.name} (${to.id})` : null
+  if (from.ids.includes(raw)) return to.id
+  if (raw.toLowerCase() === from.name.toLowerCase()) return to.name
+  return from.ids.includes(raw.toLowerCase()) ? to.id : null
+}
+
+const AGENT_LINE = /^(\*\*(?:Assignee|Reviewer):\*\*[ \t]*)(.*?)([ \t]*)$/gim
+
+/**
+ * The spec with its `**Assignee:**` and `**Reviewer:**` lines naming the renamed agent (by an ID it had or its old
+ * name) rewritten to the new one. Only the brief is read (below the first `---`, above `## Review`), as board.ps1
+ * reads these lines; every other byte stays.
+ */
+export function renameAgentLines(spec: string, from: FormerName, to: AgentName): string {
+  const separator = /^---[ \t]*$/m.exec(spec)
+  const start = separator ? separator.index + separator[0].length : 0
+  const review = /^## Review[ \t]*$/m.exec(spec.slice(start))
+  const end = review ? start + review.index : spec.length
+  const brief = spec.slice(start, end).replace(AGENT_LINE, (whole: string, lead: string, value: string, tail: string) => {
+    const next = renamedRef(value, from, to)
+    return next === null ? whole : `${lead}${next}${tail}`
+  })
+  return spec.slice(0, start) + brief + spec.slice(end)
+}
+
+/** The spec with the prompt heading in its head (above the first `---`) renamed; unchanged without that line. */
+function renameHeadHeading(spec: string, heading: { before: string; after: string }): string {
+  const separator = /^---[ \t]*$/m.exec(spec)
+  if (!separator) return spec
+  const bare = (line: string) => line.replace(/\r$/, '')
+  const lines = spec.slice(0, separator.index).split('\n')
+  const index = lines.findIndex((line) => bare(line) === bare(heading.before))
+  if (index === -1) return spec
+  lines[index] = bare(heading.after) + (lines[index].endsWith('\r') ? '\r' : '')
+  return lines.join('\n') + spec.slice(separator.index)
+}
+
+/**
+ * After a rename, the specs not started yet (`notStarted`, by spec name, as the board saw them) follow the new name:
+ * their Assignee and Reviewer lines, and in the agent's own specs the prompt heading. A spec in Orca (a run record
+ * names it) is left as it is even when listed: Orca links its task to the card only while its copy is the start of
+ * the file, and the old ID still reaches the agent through team.json `renamed`.
+ */
+async function renameInSpecs(
+  teamFolder: string,
+  from: FormerName,
+  to: AgentName,
+  heading: { before: string; after: string } | null,
+  notStarted: ReadonlySet<string>,
+  ids: string[]
+): Promise<void> {
+  const tasks = join(teamFolder, 'tasks')
+  if (!existsSync(tasks) || !notStarted.size) return
+  const started = new Set((await readRuns(teamFolder)).map((run) => run.key))
+  for (const file of await readdir(tasks)) {
+    if (!file.endsWith('.md')) continue
+    const name = file.slice(0, -3)
+    if (!notStarted.has(name) || started.has(`spec:${name}`)) continue
+    const path = join(tasks, file)
+    const before = await readFile(path, 'utf8')
+    let after = renameAgentLines(before, from, to)
+    if (heading && from.ids.includes(specOwner(name, ids) ?? '')) after = renameHeadHeading(after, heading)
+    if (after !== before) await writeFile(path, after, 'utf8')
+  }
+}
+
 /**
  * Moves an agent to a new ID: its specs (<old>-*.md become <new>-*.md), the `**Reviews:**` links that point
  * at them, and the board's run records. The prompt file is moved by saveAgent.
@@ -252,9 +370,11 @@ async function moveAgentSpecs(teamFolder: string, oldId: string, newId: string, 
 /**
  * A new agent gets its ID from its name and a random colour from the palette. A renamed agent gets a new ID
  * from its new name (nextAgentId) and its files move with it: agents/<new>.md replaces agents/<old>.md, and
- * its specs are renamed. A role typed in the Role picker is added to team.json's roles.
+ * its specs are renamed. team.json `renamed` maps the old ID to the new one; the prompt's first heading takes the
+ * new name, and so do the Assignee and Reviewer lines of the specs in `notStarted` (spec names the board saw not
+ * started). A role typed in the Role picker is added to team.json's roles.
  */
-export async function saveAgent(teamFolder: string, input: Partial<Agent>, prompt: string, create: boolean): Promise<TeamState> {
+export async function saveAgent(teamFolder: string, input: Partial<Agent>, prompt: string, create: boolean, notStarted: ReadonlySet<string> = new Set()): Promise<TeamState> {
   const config = await readConfig(teamFolder)
   const ids = config.agents.map((agent) => agent.id)
   const requested = text(input.id, 32).toLowerCase()
@@ -271,10 +391,18 @@ export async function saveAgent(teamFolder: string, input: Partial<Agent>, promp
   if (index === -1) config.agents.push(agent)
   else config.agents[index] = agent
   if (agent.role && !config.roles.includes(agent.role)) config.roles.push(agent.role)
-  if (current && current !== agent.id && config.board.lead === current) config.board = { ...config.board, lead: agent.id }
-  await writePrompt(teamFolder, 'agents', agent.id, prompt)
+  const movesId = current !== null && current !== agent.id
+  const renamed = previous !== null && (movesId || previous.name !== agent.name)
+  const from = previous ? { ids: [previous.id, ...renamedFrom(previous.id, config.renamed)], name: previous.name } : null
+  if (current && movesId) {
+    if (config.board.lead === current) config.board = { ...config.board, lead: agent.id }
+    config.renamed = followRename(config.renamed, current, agent.id)
+  }
+  const heading = renamed && previous ? headingRename(await readPrompt(teamFolder, 'agents', previous.id), previous.name, agent.name) : null
+  await writePrompt(teamFolder, 'agents', agent.id, renamed && previous ? renamePromptHeading(prompt, previous.name, agent.name) : prompt)
   await writeConfig(teamFolder, config)
-  if (current && current !== agent.id) {
+  if (renamed && from) await renameInSpecs(teamFolder, from, agent, heading, notStarted, ids)
+  if (current && movesId) {
     await moveAgentSpecs(teamFolder, current, agent.id, [...ids, agent.id])
     const old = promptFile(teamFolder, 'agents', current)
     if (existsSync(old)) await rm(old)

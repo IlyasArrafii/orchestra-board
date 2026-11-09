@@ -50,7 +50,7 @@ test('counts and the status bar view', () => {
     { key: 'r3', column: 'Done', specFile: 'tasks/r3.md', reviews: 'tasks/gone.md' }
   ] as BoardItem[]
   assert.deepEqual(countColumns(reviewed), { Backlog: 0, 'In Progress': 0, 'Under Review': 1, Done: 1 })
-  const ok: BoardResult = { ok: true, loadedAt: 1, snapshot: { generatedAt: '', teamFolder: '', columns: [], items: list, agents: [], teams: [], board: BOARD, decisions: {} } }
+  const ok: BoardResult = { ok: true, loadedAt: 1, snapshot: { generatedAt: '', teamFolder: '', columns: [], items: list, agents: [], teams: [], board: BOARD, renamed: {}, problems: [], decisions: {} } }
   assert.deepEqual(statusBarView(ok).text, 'Orchestra 1 · 0 · 2')
   assert.equal(statusBarView(ok).tone, 'warning')
   const busy: BoardResult = { ...ok, snapshot: { ...ok.snapshot, items: items(['In Progress']) } }
@@ -60,7 +60,7 @@ test('counts and the status bar view', () => {
 })
 
 test('before a team exists the status bar asks for setup instead of an error', () => {
-  const base = { ...emptySnapshot(null, new Date(0)), agents: [], teams: [], board: BOARD, decisions: {} }
+  const base = { ...emptySnapshot(null, new Date(0)), agents: [], teams: [], board: BOARD, renamed: {}, problems: [], decisions: {} }
   assert.equal(base.generatedAt, '1970-01-01T00:00:00.000Z')
   assert.deepEqual(base.items, [])
   const noFolder: BoardResult = { ok: true, loadedAt: 1, snapshot: base }

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import { Loader2 } from 'lucide-react'
+import { AlertTriangle, Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
-import type { BoardItem, BoardSnapshot } from '@protocol'
+import type { BoardItem, BoardSnapshot, CardIssue, CardProblem } from '@protocol'
 import { needsReviewer, personaName, suggestedAssignee, suggestedReviewer } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -16,19 +16,44 @@ export function unassignedCards(items: BoardItem[]): BoardItem[] {
   return items.filter((item) => item.specFile && !item.reviews && item.persona === '-' && (item.state === 'not-started' || item.state === 'waiting'))
 }
 
+/** What the team check found, as the bar says it: one phrase per kind of problem. */
+export function problemSummary(problems: CardProblem[]): string[] {
+  const cards = (test: (issue: CardIssue) => boolean) => problems.filter((problem) => problem.issues.some(test))
+  const agents = cards((issue) => issue.line === 'Assignee' || issue.line === 'Reviewer')
+  const missing = agents.every((problem) => problem.issues.every((issue) => (issue.line !== 'Assignee' && issue.line !== 'Reviewer') || issue.text.endsWith('does not exist')))
+  const depends = cards((issue) => issue.line === 'Depends on')
+  const prompts = cards((issue) => issue.line === 'Prompt')
+  return [
+    agents.length ? `${plural(agents.length, 'card names', 'cards name')} ${missing ? 'an agent that does not exist' : 'an agent the board cannot start'}` : '',
+    depends.length ? `${plural(depends.length, 'card depends', 'cards depend')} on a task that is not on the board` : '',
+    prompts.length ? `${plural(prompts.length, 'card has', 'cards have')} an agent with no prompt` : ''
+  ].filter(Boolean)
+}
+
 /**
- * The board's open questions to you: work that reported and needs a reviewer, and tasks with no assignee. The
- * team's picker (Jev, the lead, or nobody) only suggests; you confirm, so nothing starts without you here.
+ * The board's open questions to you: work that reported and needs a reviewer, tasks with no assignee, and cards the
+ * team check flagged. The team's picker (Jev, the lead, or nobody) only suggests; you confirm, so nothing starts
+ * without you here, and the check never edits a spec by itself.
  */
 export function DecisionsBar({ snapshot, onChanged }: { snapshot: BoardSnapshot; onChanged: () => Promise<void> }) {
-  const [open, setOpen] = useState<'assign' | 'review' | null>(null)
+  const [open, setOpen] = useState<'assign' | 'review' | 'fix' | null>(null)
   const unassigned = unassignedCards(snapshot.items)
   const reviews = snapshot.items.filter(needsReviewer)
-  if (!unassigned.length && !reviews.length && !open) return null
+  const problems = snapshot.problems
+  if (!unassigned.length && !reviews.length && !problems.length && !open) return null
   return (
     <>
-      {(unassigned.length > 0 || reviews.length > 0) && (
+      {(unassigned.length > 0 || reviews.length > 0 || problems.length > 0) && (
         <div className="mx-4 mt-2 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-md border px-3 py-2 text-[13px]" role="status">
+          {problems.length > 0 && (
+            <span className="flex flex-wrap items-center gap-2">
+              <AlertTriangle className="size-3.5 text-status-review" aria-hidden />
+              {problemSummary(problems).join('; ')}
+              <Button size="xs" variant="outline" onClick={() => setOpen('fix')}>
+                Review
+              </Button>
+            </span>
+          )}
           {reviews.length > 0 && (
             <span className="flex flex-wrap items-center gap-2">
               <ColumnDot column="Under Review" />
@@ -69,7 +94,129 @@ export function DecisionsBar({ snapshot, onChanged }: { snapshot: BoardSnapshot;
         onClose={() => setOpen(null)}
         onChanged={onChanged}
       />
+      <Dialog open={open === 'fix'} onOpenChange={(next) => !next && setOpen(null)}>
+        <DialogContent className="flex max-h-[88vh] flex-col sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Cards that need a fix</DialogTitle>
+            <DialogDescription>
+              The team changed under these cards. For a card not started yet, pick the agent or drop the line. A started card keeps its spec as Orca has it.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="min-h-0 divide-y overflow-y-auto rounded-lg border">
+            {problems.map((problem) => (
+              <ProblemRow key={problem.key} problem={problem} snapshot={snapshot} onChanged={onChanged} />
+            ))}
+            {!problems.length && <p className="px-4 py-6 text-center text-sm text-muted-foreground">Nothing left to fix.</p>}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setOpen(null)}>
+              Close
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
+  )
+}
+
+/** One flagged card: each problem, and its fix while the card is not in Orca yet. */
+function ProblemRow({ problem, snapshot, onChanged }: { problem: CardProblem; snapshot: BoardSnapshot; onChanged: () => Promise<void> }) {
+  const item = snapshot.items.find((entry) => entry.key === problem.key)
+  const [busy, setBusy] = useState<string | null>(null)
+  const fix = async (label: string, line: 'Assignee' | 'Reviewer' | 'Depends on', value: string | null) => {
+    setBusy(label)
+    try {
+      const result = await request('task.fixLine', { key: problem.key, line, value })
+      toast.success(result.message)
+      await onChanged()
+    } catch (error) {
+      toast.error(messageOf(error))
+    } finally {
+      setBusy(null)
+    }
+  }
+  return (
+    <div className="grid gap-2 px-4 py-3">
+      <p className="flex items-center gap-1.5 text-[13px] font-medium">
+        {item && <PriorityIcon priority={item.priority} />}
+        <span className="truncate">{problem.title}</span>
+        {item && <span className="text-xs font-normal text-muted-foreground">· {item.column}</span>}
+      </p>
+      {problem.issues.map((issue, index) => (
+        <IssueRow key={`${issue.line}-${issue.ref}-${index}`} issue={issue} item={item} fixable={problem.fixable} snapshot={snapshot} busy={busy} onFix={fix} id={`${problem.key}-${index}`} />
+      ))}
+      {!problem.fixable && <p className="text-[11px] text-muted-foreground">Started: Orca keeps its own copy of the spec, so its lines stay. A review that names no agent asks you to pick one.</p>}
+    </div>
+  )
+}
+
+function IssueRow({
+  issue,
+  item,
+  fixable,
+  snapshot,
+  busy,
+  onFix,
+  id
+}: {
+  issue: CardIssue
+  item: BoardItem | undefined
+  fixable: boolean
+  snapshot: BoardSnapshot
+  busy: string | null
+  onFix: (label: string, line: 'Assignee' | 'Reviewer' | 'Depends on', value: string | null) => Promise<void>
+  id: string
+}) {
+  const [agent, setAgent] = useState('')
+  const labelId = `issue-${id.replace(/[^a-z0-9]/gi, '-')}`
+  const line = issue.line
+  const text = <p id={labelId} className="text-xs text-muted-foreground">{issue.text}.</p>
+  if (line === 'Prompt') {
+    return (
+      <div className="grid gap-0.5">
+        {text}
+        <p className="text-[11px] text-muted-foreground">Add the prompt in Settings → Agents.</p>
+      </div>
+    )
+  }
+  if (!fixable) return text
+  if (line === 'Depends on') {
+    const rest = (item?.dependsOn ?? []).filter((ref) => ref !== issue.ref)
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {text}
+        <Button size="xs" variant="outline" disabled={busy !== null} onClick={() => onFix(`drop-${id}`, line, rest.length ? rest.join('; ') : null)}>
+          {busy === `drop-${id}` && <Loader2 className="animate-spin" />}
+          {rest.length ? `Drop "${issue.ref}"` : 'Drop the line'}
+        </Button>
+      </div>
+    )
+  }
+  return (
+    <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,220px)_auto] sm:items-start">
+      {text}
+      <AgentSelect
+        agents={snapshot.agents}
+        value={agent}
+        onChange={setAgent}
+        suggested={null}
+        source={null}
+        exclude={line === 'Reviewer' ? item?.persona : undefined}
+        labelledBy={labelId}
+        disabled={busy !== null}
+        size="sm"
+      />
+      <div className="flex gap-1.5">
+        <Button size="sm" disabled={!agent || busy !== null} onClick={() => onFix(`set-${id}`, line, agent)}>
+          {busy === `set-${id}` && <Loader2 className="animate-spin" />}
+          Set {line.toLowerCase()}
+        </Button>
+        <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => onFix(`drop-${id}`, line, null)}>
+          {busy === `drop-${id}` && <Loader2 className="animate-spin" />}
+          Drop the line
+        </Button>
+      </div>
+    </div>
   )
 }
 
@@ -117,7 +264,7 @@ function ChoiceDialog({
 
 function ChoiceRow({ item, snapshot, kind, onChanged }: { item: BoardItem; snapshot: BoardSnapshot; kind: 'assign' | 'review'; onChanged: () => Promise<void> }) {
   const decision = snapshot.decisions[item.key]
-  const suggested = kind === 'review' ? suggestedReviewer(item, snapshot.agents, decision) : suggestedAssignee(item, snapshot.agents, decision)
+  const suggested = kind === 'review' ? suggestedReviewer(item, snapshot.agents, decision, snapshot.renamed) : suggestedAssignee(item, snapshot.agents, decision, snapshot.renamed)
   const [agent, setAgent] = useState(suggested ?? '')
   const [busy, setBusy] = useState<string | null>(null)
   useEffect(() => {
@@ -163,7 +310,7 @@ function ChoiceRow({ item, snapshot, kind, onChanged }: { item: BoardItem; snaps
         value={agent}
         onChange={setAgent}
         suggested={suggested}
-        source={suggestionSource(kind === 'review' ? item.proposedReviewer : item.proposedAssignee, snapshot.agents, suggested, decision)}
+        source={suggestionSource(kind === 'review' ? item.proposedReviewer : item.proposedAssignee, snapshot.agents, suggested, decision, snapshot.renamed)}
         exclude={kind === 'review' ? item.persona : undefined}
         labelledBy={labelId}
         disabled={busy !== null}

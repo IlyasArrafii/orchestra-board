@@ -9,6 +9,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type TerminalRow, type WorktreeRow } from './task-actions'
+import type { Agent, BoardResult, TeamState } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
@@ -709,3 +710,72 @@ test('Open board creates Orchestra Board.orchestraboard; a team folder with the 
     assert.equal(opened(), `.orca-team/${LEGACY_BOARD_FILE}`)
     assert.ok(!readdirSync(dir).includes(BOARD_FILE), 'the old file is not renamed or copied')
   }))
+
+test('renaming Rizki to Tris: specs not started follow, a started one stays as Orca copied it, and starts and reviews naming rizki reach Tris', () => {
+  const rizkiPrompt = '# Rizki — Principal Software Engineer\n\nYou review. Rizki signs off.'
+  const shipped = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** rizki\n\nShip it.\n`
+  const plan = `${HEAD}# Task: Plan it\n\n**Priority:** P2\n**Reviewer:** rizki\n\nPlan it.\n`
+  const check = `${rizkiPrompt}\n\n---\n\n# Task: Check it\n\n**Priority:** P2\n\nCheck it.\n`
+  return withBoard(
+    { 'bagas-ship-it.md': shipped, 'bagas-plan-it.md': plan, 'rizki-check-it.md': check, 'unassigned-write-docs.md': '---\n\n# Task: Write docs\n\n**Priority:** P3\n\nDocs.\n' },
+    async ({ dir, bin, fake, worker }) => {
+      writeFileSync(join(dir, 'agents', 'rizki.md'), `${rizkiPrompt}\n`)
+      const round1: OrcaTaskRow = { id: 'task_1', spec: shipped, status: 'completed', task_title: 'Ship it', created_at: '2026-11-09 08:00:00' }
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await worker.request('board.load', { force: true })
+      const team = (await worker.request('team.load')) as TeamState
+      const rizki = team.config.agents.find((agent) => agent.id === 'rizki') as Agent
+      assert.deepEqual(team.namedOnCards?.rizki, { notStarted: 1, started: 1 })
+
+      const state = (await worker.request('team.saveAgent', { agent: { ...rizki, name: 'Tris' }, prompt: rizkiPrompt, create: false })) as TeamState
+      assert.deepEqual(state.config.renamed, { rizki: 'tris' })
+      assert.deepEqual(JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8')).renamed, { rizki: 'tris' })
+      assert.equal(readFileSync(join(dir, 'agents', 'tris.md'), 'utf8'), '# Tris — Principal Software Engineer\n\nYou review. Rizki signs off.\n', 'only the first heading changes')
+      assert.equal(readFileSync(join(dir, 'tasks', 'bagas-plan-it.md'), 'utf8'), plan.replace('**Reviewer:** rizki', '**Reviewer:** tris'))
+      assert.equal(readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8'), shipped, 'a started spec stays byte for byte')
+      assert.ok(readFileSync(join(dir, 'tasks', 'tris-check-it.md'), 'utf8').startsWith('# Tris — Principal Software Engineer\n\nYou review. Rizki signs off.\n\n---\n'))
+      assert.deepEqual(state.namedOnCards?.tris, { notStarted: 1, started: 1 })
+
+      const loaded = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.ok(loaded.ok && loaded.snapshot.problems.length === 0, 'rizki on a started spec still names an agent')
+
+      const review = (await worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer: 'rizki' })) as { message: string }
+      assert.match(review.message, /^Tris is reviewing it/)
+      assert.equal(specArg(fake.starts.at(-1) as string[]), 'tris-review-ship-it.md')
+      const start = (await worker.request('task.move', { key: 'spec:unassigned-write-docs', to: 'In Progress', agent: 'rizki' })) as { message: string }
+      assert.match(start.message, /^Tris started on it/)
+      assert.ok(readdirSync(join(dir, 'tasks')).includes('tris-write-docs.md'))
+    },
+    { agents: [{ id: 'rizki', name: 'Rizki', role: 'Principal Software Engineer', agent: 'claude', active: true }] }
+  )
+})
+
+test('the team check lists cards naming a deleted agent or a missing task right after the change and after a refresh; a fix drops the line', () =>
+  withBoard(
+    {
+      'bagas-test-it.md': `${HEAD}# Task: Test it\n\n**Priority:** P2\n**Reviewer:** dewi\n**Depends on:** Nope\n\nTest it.\n`,
+      'bagas-done.md': `${HEAD}# Task: Done one\n\n**Priority:** P2\n**Reviewer:** ghost\n\nDone.\n\n## Review\nClosed — 2026-11-08 (user via Orchestra Board).\n`
+    },
+    async ({ dir, worker }) => {
+      const problems = async (force: boolean) => {
+        const result = (await worker.request('board.load', { force })) as BoardResult
+        return result.ok ? result.snapshot.problems : []
+      }
+      const first = await problems(true)
+      assert.deepEqual(first.map((problem) => [problem.key, problem.fixable, problem.issues.map((issue) => issue.line)]), [['spec:bagas-test-it', true, ['Depends on']]], 'a Done card is never flagged')
+
+      await worker.request('team.deleteAgent', { id: 'dewi' })
+      const after = await problems(false)
+      assert.deepEqual(after[0]?.issues.map((issue) => issue.text), ['Reviewer names "dewi", an agent that does not exist', 'Depends on "Nope", which is not on the board'])
+      assert.deepEqual((await problems(true))[0]?.issues.length, 2, 'and after a refresh')
+      assert.match(readFileSync(join(dir, 'tasks', 'bagas-test-it.md'), 'utf8'), /\*\*Reviewer:\*\* dewi/, 'the check never edits a spec')
+
+      const fixed = (await worker.request('task.fixLine', { key: 'spec:bagas-test-it', line: 'Reviewer', value: null })) as { message: string }
+      assert.match(fixed.message, /Dropped the Reviewer line/)
+      await worker.request('task.fixLine', { key: 'spec:bagas-test-it', line: 'Depends on', value: null })
+      assert.deepEqual(await problems(true), [])
+      assert.ok(!/Reviewer|Depends on/.test(readFileSync(join(dir, 'tasks', 'bagas-test-it.md'), 'utf8')))
+    },
+    { agents: [{ id: 'dewi', name: 'Dewi', role: 'QA Engineer', agent: 'claude', active: true }] }
+  ))

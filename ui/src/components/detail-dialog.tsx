@@ -217,7 +217,7 @@ export function DetailDialog({
   const reviewers = workers.filter((entry) => entry.id !== item.persona)
   const jevReviewer = decision?.reviewer?.agent && decision.reviewer.agent !== item.persona ? decision.reviewer.agent : null
   // The suggestion (the lead's **Reviewer:** line, else Jev) only prefills; the review starts with whoever you pick.
-  const suggestedBy = suggestedReviewer(item, agents, decision)
+  const suggestedBy = suggestedReviewer(item, agents, decision, snapshot.renamed)
   const canReview = !isReview && Boolean(item.specFile) && item.column === 'Under Review'
   const chosenReviewer = reviewerChoice ?? suggestedBy ?? reviewers[0]?.id
   // A finished review can go back to the implementer as the note of a Changes requested round.

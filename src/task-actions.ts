@@ -7,7 +7,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import type { Agent, Priority, TeamConfig } from './protocol'
-import { slugify, specOwner } from './shared/model'
+import { findAgent, slugify, specOwner } from './shared/model'
 
 export const UNASSIGNED = 'unassigned'
 const SPEC_KEY = /^spec:([a-z0-9][a-z0-9-]*)$/
@@ -77,7 +77,7 @@ export async function createSpec(
   if (!title) fail('Title is required.')
   const slug = slugify(title)
   if (!slug) fail('The title needs at least one letter or digit.')
-  const agent = input.agentId ? config.agents.find((entry) => entry.id === input.agentId) : null
+  const agent = input.agentId ? findAgent(input.agentId, config.agents, config.renamed) : null
   if (input.agentId && !agent) fail(`There is no agent "${input.agentId}".`)
   const head = agent ? await promptHead(teamFolder, agent) : ''
   const name = uniqueName(teamFolder, agent ? agent.id : UNASSIGNED, slug)
@@ -92,7 +92,7 @@ export async function createSpec(
 export async function assignSpec(teamFolder: string, config: TeamConfig, key: string, agentId: string | null): Promise<{ key: string }> {
   const { name, file } = specPathOf(teamFolder, key)
   if (!existsSync(file)) fail(`Spec not found: tasks/${name}.md`)
-  const agent = agentId ? config.agents.find((entry) => entry.id === agentId) : null
+  const agent = agentId ? findAgent(agentId, config.agents, config.renamed) : null
   if (agentId && !agent) fail(`There is no agent "${agentId}".`)
   // Agent IDs may hold dashes ("dewi-lestari"), so the owner is the longest ID the file name starts with.
   const owner = specOwner(name, [...config.agents.map((entry) => entry.id), UNASSIGNED])
@@ -341,7 +341,7 @@ export async function readSpecBranch(teamFolder: string, key: string): Promise<s
   return /^\*\*Branch:\*\*\s*(.+?)\s*$/im.exec(body)?.[1] ?? null
 }
 
-type SpecLineName = 'Branch' | 'Depends on' | 'Worktree'
+export type SpecLineName = 'Branch' | 'Depends on' | 'Worktree' | 'Assignee' | 'Reviewer'
 const BRANCH_LINE = /^\*\*Branch:\*\*.*$/im
 const PRIORITY_LINE = /^\*\*Priority:\*\*.*$/m
 
@@ -363,12 +363,13 @@ export async function setSpecLine(teamFolder: string, key: string, name: SpecLin
   await writeFile(file, joinSpec(head, next), 'utf8')
 }
 
-/** Removes a `**Name:**` line from a spec's brief, when it has one. */
+/** Removes the `**Name:**` lines from a spec's brief (board.ps1 adds up several Depends on lines), when it has any. */
 export async function removeSpecLine(teamFolder: string, key: string, name: SpecLineName): Promise<void> {
   const { file } = specPathOf(teamFolder, key)
   const { head, body } = splitSpec(await readFile(file, 'utf8'))
-  const existing = new RegExp(`^\\*\\*${name}:\\*\\*.*\\n?`, 'im')
-  if (existing.test(body)) await writeFile(file, joinSpec(head, body.replace(existing, '')), 'utf8')
+  const existing = new RegExp(`^\\*\\*${name}:\\*\\*.*\\n?`, 'gim')
+  const next = body.replace(existing, '')
+  if (next !== body) await writeFile(file, joinSpec(head, next), 'utf8')
 }
 
 /**
@@ -609,7 +610,7 @@ const REPORT_EXCERPT = 4000
  * at the original spec and quotes the worker's report. `**Reviews:**` links it back to the card.
  */
 export async function createReviewSpec(teamFolder: string, config: TeamConfig, target: ReviewTarget, reviewerId: string): Promise<{ key: string; specPath: string; title: string }> {
-  const reviewer = config.agents.find((agent) => agent.id === reviewerId)
+  const reviewer = findAgent(reviewerId, config.agents, config.renamed)
   if (!reviewer) fail(`There is no agent "${reviewerId}".`)
   const implementer = config.agents.find((agent) => agent.id === target.persona)
   const head = await promptHead(teamFolder, reviewer as Agent)

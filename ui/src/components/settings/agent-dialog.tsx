@@ -95,6 +95,11 @@ export function AgentDialog({
   )
   const renaming = Boolean(agent && id && id !== agent.id)
   const specs = agent ? state.specCounts[agent.id] ?? 0 : 0
+  // Cards whose Assignee or Reviewer line names this agent: a rename rewrites the ones not started, a delete leaves them all.
+  const naming = agent ? state.namedOnCards?.[agent.id] : undefined
+  const namingTotal = naming ? naming.notStarted + naming.started : 0
+  const cards = (count: number) => `${count} card${count === 1 ? '' : 's'}`
+  const nameChanges = Boolean(agent && name.trim() && name.trim() !== agent.name)
 
   const save = async () => {
     setBusy(true)
@@ -149,6 +154,13 @@ export function AgentDialog({
                 {renaming
                   ? `New ID "${id}" (was "${agent?.id}"): agents/${agent?.id}.md becomes agents/${id}.md${specs ? `, and its ${specs} spec file${specs === 1 ? '' : 's'} in tasks/ are renamed` : ''}. The old ID is removed.`
                   : `ID "${id}": it names agents/${id}.md and this agent's specs, tasks/${id}-<task>.md.`}
+              </p>
+            )}
+            {agent && nameChanges && naming && namingTotal > 0 && (
+              <p className="text-[11px] text-status-review" role="status">
+                {cards(namingTotal)} {namingTotal === 1 ? 'names' : 'name'} {agent.name} on an Assignee or Reviewer line.
+                {naming.notStarted ? ` ${naming.notStarted} not started will name ${name.trim()}.` : ''}
+                {naming.started ? ` ${naming.started} started keep${naming.started === 1 ? 's' : ''} the old name, which still reaches this agent.` : ''}
               </p>
             )}
           </div>
@@ -274,7 +286,10 @@ export function AgentDialog({
               <AlertDialogContent>
                 <AlertDialogHeader>
                   <AlertDialogTitle>Delete {agent.name}?</AlertDialogTitle>
-                  <AlertDialogDescription>The agent leaves team.json and its prompt moves to agents/.trash/.</AlertDialogDescription>
+                  <AlertDialogDescription>
+                    The agent leaves team.json and its prompt moves to agents/.trash/.
+                    {namingTotal > 0 && ` ${cards(namingTotal)} ${namingTotal === 1 ? 'names' : 'name'} ${agent.name} on an Assignee or Reviewer line; they show in the decisions bar until you pick another agent.`}
+                  </AlertDialogDescription>
                 </AlertDialogHeader>
                 <AlertDialogFooter>
                   <AlertDialogCancel>Cancel</AlertDialogCancel>

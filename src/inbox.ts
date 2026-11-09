@@ -338,6 +338,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $team = Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot 'team.json') | ConvertFrom-Json
 $entry = @($team.agents) | Where-Object { $_.id -eq $Agent -or $_.name -eq $Agent } | Select-Object -First 1
+if (-not $entry -and $team.renamed) {
+  # An agent renamed in Settings: its old ID leads to the new one (team.json renamed).
+  $renamedTo = @($team.renamed.PSObject.Properties) | Where-Object { $_.Name -eq $Agent.ToLower() } | Select-Object -First 1
+  if ($renamedTo) { $entry = @($team.agents) | Where-Object { $_.id -eq $renamedTo.Value } | Select-Object -First 1 }
+}
 if (-not $entry) { throw "There is no agent '$Agent'. The agents are: $((@($team.agents) | ForEach-Object { $_.id }) -join ', ')." }
 if ($NewTab -and -not $PrintOnly) {
   # The new tab's shell may be cmd or PowerShell: double quotes, and no characters either one reads.

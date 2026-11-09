@@ -1,12 +1,12 @@
 import type { Agent, Decision } from '@protocol'
-import { personaName, resolveAgentRef } from '@shared/model'
+import { personaName, resolveAgentRef, type RenameMap } from '@shared/model'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { AgentAvatar } from './icons'
 
 /** Where a suggested agent comes from, said under the picker so the choice stays yours. */
-export function suggestionSource(proposed: string | null, agents: Agent[], suggested: string | null, decision: Decision | undefined): string | null {
+export function suggestionSource(proposed: string | null, agents: Agent[], suggested: string | null, decision: Decision | undefined, renamed: RenameMap = {}): string | null {
   if (!suggested) return null
-  if (resolveAgentRef(proposed, agents)?.id === suggested) return 'named in the task'
+  if (resolveAgentRef(proposed, agents, renamed)?.id === suggested) return 'named in the task'
   if (decision) return 'from Jev'
   return null
 }

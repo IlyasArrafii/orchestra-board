@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardSnapshot, Column, Decision, FitScore, ItemState, TaskRound, Verdict } from '../protocol'
+import type { Agent, BoardItem, BoardSnapshot, CardIssue, CardProblem, Column, Decision, FitScore, ItemState, TaskRound, Verdict } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -289,17 +289,124 @@ export function editableBeforeStart(item: BoardItem): { ok: true } | { ok: false
   return { ok: true }
 }
 
+/** Old agent ID → the ID the agent has now (team.json `renamed`). */
+export type RenameMap = Record<string, string>
+
+const renamedTo = (renamed: RenameMap, old: string): string | undefined => (Object.hasOwn(renamed, old) ? renamed[old] : undefined)
+
 /**
- * The agent a spec line names (`**Assignee:** bagas`, `Bagas`, or `Bagas (bagas)`): an active agent with a CLI,
- * matched by ID or name. Null when it names no such agent.
+ * The ID an agent has now: `id` itself while an agent has it, else the ID the agent was renamed to (team.json
+ * `renamed`), else `id` unchanged. Specs started before a rename, briefs and requests may still name the old ID.
  */
-export function resolveAgentRef(ref: string | null | undefined, agents: Agent[]): Agent | null {
+export function currentAgentId(id: string, agents: Pick<Agent, 'id'>[], renamed: RenameMap = {}): string {
+  const wanted = id.trim().toLowerCase()
+  if (agents.some((agent) => agent.id === wanted)) return wanted
+  const next = renamedTo(renamed, wanted)
+  return next && agents.some((agent) => agent.id === next) ? next : id
+}
+
+/** The agent with this ID, or the one it was renamed to; null when there is none. */
+export function findAgent(id: string, agents: Agent[], renamed: RenameMap = {}): Agent | null {
+  const current = currentAgentId(id, agents, renamed)
+  return agents.find((agent) => agent.id === current) ?? null
+}
+
+/** The old IDs that now lead to `id`, for "Renamed from …". */
+export function renamedFrom(id: string, renamed: RenameMap = {}): string[] {
+  return Object.keys(renamed).filter((old) => renamed[old] === id)
+}
+
+/** A name for an ID no agent has any more: "dewi-lestari" → "Dewi Lestari". */
+export function nameFromId(id: string): string {
+  return id
+    .split('-')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ')
+}
+
+/**
+ * The agent a spec line names (`**Assignee:** bagas`, `Bagas`, or `Bagas (bagas)`), matched by ID or name, active
+ * or not. An ID or name no agent has any more follows `renamed` (an old name by its ID form: an ID comes from the name).
+ */
+function namedAgent(ref: string | null | undefined, agents: Agent[], renamed: RenameMap): Agent | null {
   const raw = (ref ?? '').trim()
   if (!raw) return null
   const inParens = /\(([a-z][a-z0-9-]*)\)\s*$/i.exec(raw)?.[1]
   const wanted = (inParens ?? raw).toLowerCase()
-  const workers = agents.filter((agent) => agent.active && agent.agent)
-  return workers.find((agent) => agent.id === wanted) ?? workers.find((agent) => agent.name.toLowerCase() === wanted) ?? null
+  const direct = agents.find((agent) => agent.id === wanted) ?? agents.find((agent) => agent.name.toLowerCase() === wanted)
+  if (direct) return direct
+  for (const old of [wanted, slugify(wanted, 32)]) {
+    const next = renamedTo(renamed, old)
+    const found = next ? agents.find((agent) => agent.id === next) : undefined
+    if (found) return found
+  }
+  return null
+}
+
+/**
+ * The agent a spec line names, when the board can start it: an active agent with a CLI. Null when the line names
+ * no such agent. An old ID or name reaches the agent it was renamed to (team.json `renamed`).
+ */
+export function resolveAgentRef(ref: string | null | undefined, agents: Agent[], renamed: RenameMap = {}): Agent | null {
+  const agent = namedAgent(ref, agents, renamed)
+  return agent && agent.active && agent.agent ? agent : null
+}
+
+/** Why a spec line's agent cannot be started: not on the team, inactive, or a lead. */
+function refProblem(ref: string, agents: Agent[], renamed: RenameMap): string {
+  const agent = namedAgent(ref, agents, renamed)
+  if (!agent) return `names "${ref}", an agent that does not exist`
+  if (!agent.active) return `names ${agent.name}, who is inactive`
+  return `names ${agent.name}, a lead who is never started`
+}
+
+/** Whether a `**Depends on:**` entry (a title or a spec file) names another card on the board, as board.ps1 matches it. */
+function dependencyFound(ref: string, item: BoardItem, items: BoardItem[]): boolean {
+  const wanted = ref.trim().toLowerCase()
+  const file = `tasks/${wanted.replace(/^tasks\//, '').replace(/\.md$/, '')}.md`
+  return items.some((other) => other.key !== item.key && (other.title.toLowerCase() === wanted || other.specFile?.toLowerCase() === file))
+}
+
+/**
+ * The team check: every card not Done whose `**Assignee:**` or `**Reviewer:**` line names no active agent (after
+ * renames), whose `**Depends on:**` names no card on the board, or whose agent has no prompt. `prompts` holds each
+ * agent's prompt by ID ('' when it has no file). It only reads; fixing a card is the person's call.
+ */
+export function teamProblems(items: BoardItem[], agents: Agent[], renamed: RenameMap, prompts: Record<string, string>): CardProblem[] {
+  const problems: CardProblem[] = []
+  for (const item of items) {
+    if (item.column === 'Done') continue
+    const issues: CardIssue[] = []
+    const named: Agent[] = []
+    for (const [line, ref] of [['Assignee', item.proposedAssignee], ['Reviewer', item.proposedReviewer]] as const) {
+      if (!ref) continue
+      const agent = resolveAgentRef(ref, agents, renamed)
+      if (agent) named.push(agent)
+      else issues.push({ line, ref, text: `${line} ${refProblem(ref, agents, renamed)}` })
+    }
+    for (const ref of item.dependsOn) {
+      if (!dependencyFound(ref, item, items)) issues.push({ line: 'Depends on', ref, text: `Depends on "${ref}", which is not on the board` })
+    }
+    const own = item.persona === '-' ? undefined : agents.find((agent) => agent.id === item.persona)
+    for (const agent of new Set([...(own ? [own] : []), ...named])) {
+      if (!(prompts[agent.id] ?? '').trim()) issues.push({ line: 'Prompt', ref: agent.id, text: `${agent.name} has no prompt (agents/${agent.id}.md)` })
+    }
+    if (issues.length) problems.push({ key: item.key, title: item.title, fixable: editableBeforeStart(item).ok, issues })
+  }
+  return problems
+}
+
+/** Cards not Done whose `**Assignee:**` or `**Reviewer:**` line names the agent (by ID, name or an old ID), by whether they started. */
+export function cardsNaming(id: string, items: BoardItem[], agents: Agent[], renamed: RenameMap = {}): { notStarted: number; started: number } {
+  const count = { notStarted: 0, started: 0 }
+  for (const item of items) {
+    if (item.column === 'Done') continue
+    if ([item.proposedAssignee, item.proposedReviewer].some((ref) => ref && namedAgent(ref, agents, renamed)?.id === id)) {
+      count[editableBeforeStart(item).ok ? 'notStarted' : 'started'] += 1
+    }
+  }
+  return count
 }
 
 /** A card that waits for a reviewer: the worker reported, and no review of this round exists yet. */
@@ -311,8 +418,8 @@ export function needsReviewer(item: BoardItem): boolean {
 }
 
 /** Who should review a card, as the team's picker suggests: the lead's `**Reviewer:**`, else Jev's pick, else the best other fit. */
-export function suggestedReviewer(item: BoardItem, agents: Agent[], decision: Decision | undefined): string | null {
-  const named = resolveAgentRef(item.proposedReviewer, agents)
+export function suggestedReviewer(item: BoardItem, agents: Agent[], decision: Decision | undefined, renamed: RenameMap = {}): string | null {
+  const named = resolveAgentRef(item.proposedReviewer, agents, renamed)
   if (named && named.id !== item.persona) return named.id
   const jev = decision?.reviewer?.agent
   if (jev && jev !== item.persona && agents.some((agent) => agent.id === jev && agent.active && agent.agent)) return jev
@@ -320,8 +427,8 @@ export function suggestedReviewer(item: BoardItem, agents: Agent[], decision: De
 }
 
 /** Who should do a card that has no assignee: the lead's `**Assignee:**`, else Jev's pick, else the best fit. */
-export function suggestedAssignee(item: BoardItem, agents: Agent[], decision: Decision | undefined): string | null {
-  const named = resolveAgentRef(item.proposedAssignee, agents)
+export function suggestedAssignee(item: BoardItem, agents: Agent[], decision: Decision | undefined, renamed: RenameMap = {}): string | null {
+  const named = resolveAgentRef(item.proposedAssignee, agents, renamed)
   if (named) return named.id
   const jev = decision?.suggested.agent
   if (jev && agents.some((agent) => agent.id === jev && agent.active && agent.agent)) return jev

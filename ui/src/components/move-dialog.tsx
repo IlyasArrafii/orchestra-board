@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ArrowRight, Loader2 } from 'lucide-react'
 import type { Agent, BoardItem, Column, Decision, Verdict } from '@protocol'
-import { personaName, suggestedAssignee, type MovePlan } from '@shared/model'
+import { personaName, suggestedAssignee, type MovePlan, type RenameMap } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
@@ -23,12 +23,15 @@ const VERDICT_TEXT: Record<Verdict, { title: string; detail: string }> = {
 export function MoveDialog({
   pending,
   agents,
+  renamed,
   decision,
   onCancel,
   onConfirm
 }: {
   pending: PendingMove | null
   agents: Agent[]
+  /** team.json `renamed`, so an Assignee line naming an old ID still suggests the agent. */
+  renamed: RenameMap
   decision?: Decision
   onCancel: () => void
   onConfirm: (input: { verdict?: Verdict; note: string; agent?: string }) => Promise<void>
@@ -41,7 +44,7 @@ export function MoveDialog({
   useEffect(() => {
     setVerdict(pending?.plan.action === 'verdict' ? pending.plan.options[0] : undefined)
     setNote(pending?.note ?? '')
-    setAgent(pending && pending.item.persona === '-' ? suggestedAssignee(pending.item, agents, decision) ?? '' : '')
+    setAgent(pending && pending.item.persona === '-' ? suggestedAssignee(pending.item, agents, decision, renamed) ?? '' : '')
     setBusy(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pending])
@@ -92,8 +95,8 @@ export function MoveDialog({
               agents={agents}
               value={agent}
               onChange={setAgent}
-              suggested={suggestedAssignee(item, agents, decision)}
-              source={suggestionSource(item.proposedAssignee, agents, suggestedAssignee(item, agents, decision), decision)}
+              suggested={suggestedAssignee(item, agents, decision, renamed)}
+              source={suggestionSource(item.proposedAssignee, agents, suggestedAssignee(item, agents, decision, renamed), decision, renamed)}
               labelledBy="move-agent-label"
             />
           </div>

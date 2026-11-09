@@ -137,7 +137,12 @@ export type BranchMode = 'new' | 'current'
  */
 export type BoardPolicy = { picker: Picker; lead: string | null; branch: BranchMode; commands: boolean }
 
-export type TeamConfig = { version: 1; roles: string[]; teams: Team[]; agents: Agent[]; board: BoardPolicy }
+/**
+ * `renamed`: old agent ID → the ID the agent has now, written when an agent is renamed (chained on repeated renames,
+ * dropped when the agent is deleted). Specs started before the rename, inbox briefs and run records may still name
+ * the old ID; the board follows the map to the agent.
+ */
+export type TeamConfig = { version: 1; roles: string[]; teams: Team[]; agents: Agent[]; board: BoardPolicy; renamed: Record<string, string> }
 
 export type FitLevel = 'Poor fit' | 'Partial fit' | 'Good fit' | 'Strong fit'
 
@@ -158,6 +163,12 @@ export type Decision = {
 
 export type FitScore = { level: FitLevel; score: number; confidence: number }
 
+/** A spec line the team check flags: an Assignee or Reviewer naming no active agent, a Depends on naming no card, an agent with no prompt. */
+export type CardIssue = { line: 'Assignee' | 'Reviewer' | 'Depends on' | 'Prompt'; ref: string; text: string }
+
+/** A card not Done that the team check flagged. `fixable`: not in Orca yet, so its lines can still change. */
+export type CardProblem = { key: string; title: string; fixable: boolean; issues: CardIssue[] }
+
 export type BoardSnapshot = {
   generatedAt: string
   /** Null until a team folder is chosen; the board then shows Setup. */
@@ -167,6 +178,10 @@ export type BoardSnapshot = {
   agents: Agent[]
   teams: Team[]
   board: BoardPolicy
+  /** team.json `renamed`: old agent ID → current ID. */
+  renamed: Record<string, string>
+  /** The team check, run on each refresh and after each team change; the decisions bar lists these cards. */
+  problems: CardProblem[]
   /** Current Jev decisions by card key; stale ones (spec, brief or agents changed) are left out. */
   decisions: Record<string, Decision>
 }
@@ -193,6 +208,11 @@ export type TeamState = {
   prompts: { agents: Record<string, string>; teams: Record<string, string> }
   /** Spec files per agent id, so the UI can say why an agent cannot be deleted. */
   specCounts: Record<string, number>
+  /**
+   * Cards not Done whose Assignee or Reviewer line names the agent, by agent id, so Settings can warn before a rename
+   * or a delete. The worker fills it from the board; left out when the board has not loaded.
+   */
+  namedOnCards?: Record<string, { notStarted: number; started: number }>
 }
 
 /** A model Orca discovered for an agent CLI (agent-model-catalog.json). `id` is what --model takes. */
@@ -280,6 +300,11 @@ declare module 'orca' {
     'task.branches': { output: { current: string | null; branches: string[] } }
     /** Reassign a spec that is not in Orca yet; null leaves it for Jev to pick at start. */
     'task.assign': { input: { key: string; agent: string | null }; output: { key: string } }
+    /**
+     * The team check's fixes, for a card not in Orca yet: `value` sets the line (an agent for Assignee or Reviewer, the
+     * remaining titles for Depends on) and null drops it.
+     */
+    'task.fixLine': { input: { key: string; line: 'Assignee' | 'Reviewer' | 'Depends on'; value: string | null }; output: { key: string; message: string } }
     'task.priority': { input: { key: string; priority: Exclude<Priority, '-'> }; output: { key: string } }
     /** Move a card to another column, as planMove allows. `agent` is who starts it when the card has no assignee. */
     'task.move': { input: { key: string; to: Column; verdict?: Verdict; note?: string; agent?: string }; output: { message: string; started: boolean } }

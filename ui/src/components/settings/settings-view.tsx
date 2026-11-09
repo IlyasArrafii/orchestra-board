@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { Bot, Gauge, Loader2, Plus, Sparkles, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import type { Agent, BoardPolicy, DetectedAgent, JevStatus, Team, TeamState } from '@protocol'
-import { relativeTime } from '@shared/model'
+import { nameFromId, relativeTime, renamedFrom } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -226,6 +226,11 @@ function AgentsPanel({ state, onState }: { state: TeamState; onState: (state: Te
             <span className="min-w-0">
               <span className="block truncate text-[13px] font-medium">{agent.name}</span>
               <span className="block truncate text-xs text-muted-foreground">{agent.role}</span>
+              {renamedFrom(agent.id, state.config.renamed).length > 0 && (
+                <span className="block truncate text-[11px] text-muted-foreground" title="Specs and briefs that still name the old ID reach this agent.">
+                  Renamed from {renamedFrom(agent.id, state.config.renamed).map(nameFromId).join(', ')}
+                </span>
+              )}
             </span>
             <span className="truncate text-xs text-muted-foreground">{agent.team ? teams.get(agent.team) ?? agent.team : 'No team'}</span>
             <span className="truncate font-mono text-[11px] text-muted-foreground" title={flagsOf(agent)}>

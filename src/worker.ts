@@ -18,7 +18,7 @@ import { earlierStart } from './start-guard'
 import { stepTimer } from './timing'
 import type { BoardItem, BoardResult, BoardSnapshot, DetectedAgent, TeamConfig, TeamState } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { editableBeforeStart, planMove, rankedFits, resolveAgentRef } from './shared/model'
+import { cardsNaming, currentAgentId, editableBeforeStart, findAgent, planMove, rankedFits, resolveAgentRef, teamProblems } from './shared/model'
 import {
   appendReview,
   assignSpec,
@@ -54,7 +54,7 @@ const FILE_EVENT_DELAY_MS = 1_500
 const DEFAULT_REFRESH_SECONDS = 60
 const MIN_REFRESH_SECONDS = 15
 /** What the board shows before a team folder is set. */
-const NO_TEAM: TeamState = { config: { version: 1, roles: [], teams: [], agents: [], board: DEFAULT_BOARD }, prompts: { agents: {}, teams: {} }, specCounts: {} }
+const NO_TEAM: TeamState = { config: { version: 1, roles: [], teams: [], agents: [], board: DEFAULT_BOARD, renamed: {} }, prompts: { agents: {}, teams: {} }, specCounts: {} }
 const BOARD_FILE_TEXT = '{ "note": "Opened by the Orchestra Board plugin. The content of this file is not used." }\n'
 const STATUS_ITEM = 'summary'
 const TOKEN_SECRET = 'jevToken'
@@ -217,20 +217,41 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  /**
+   * The team check runs here, so on each refresh and after each team change (republish): cards that name an agent
+   * the board cannot start, a dependency not on the board, or an agent with no prompt. It only reads.
+   */
   function snapshotFrom(base: Pick<BoardSnapshot, 'generatedAt' | 'teamFolder' | 'columns'>, state: TeamState): BoardSnapshot {
+    const items = [...fullItems.values()]
     return {
       ...base,
-      items: [...fullItems.values()].map(lightItem),
+      items: items.map(lightItem),
       agents: state.config.agents,
       teams: state.config.teams,
       board: state.config.board,
+      renamed: state.config.renamed,
+      problems: teamProblems(items, state.config.agents, state.config.renamed, state.prompts.agents),
       decisions: engine.current()
     }
   }
 
+  /** The team with how many cards name each agent, for Settings' warning before a rename or a delete. */
+  function withCardCounts(state: TeamState): TeamState {
+    if (!cache?.ok) return state
+    const items = [...fullItems.values()]
+    const namedOnCards = Object.fromEntries(state.config.agents.map((agent) => [agent.id, cardsNaming(agent.id, items, state.config.agents, state.config.renamed)]))
+    return { ...state, namedOnCards }
+  }
+
+  /** Spec names of the cards not in Orca yet: the specs a rename may rewrite. */
+  function notStartedSpecs(): Set<string> {
+    const names = [...fullItems.values()].filter((item) => item.specFile && editableBeforeStart(item).ok).map((item) => (item.specFile as string).replace(/^tasks\//, '').replace(/\.md$/, ''))
+    return new Set(names)
+  }
+
   function post(result: BoardResult): void {
     const next = result.ok
-      ? `${result.snapshot.teamFolder}\n${boardSignature(result.snapshot.items)}\n${JSON.stringify(result.snapshot.decisions)}\n${JSON.stringify(result.snapshot.agents)}\n${JSON.stringify(result.snapshot.board)}`
+      ? `${result.snapshot.teamFolder}\n${boardSignature(result.snapshot.items)}\n${JSON.stringify(result.snapshot.decisions)}\n${JSON.stringify(result.snapshot.agents)}\n${JSON.stringify(result.snapshot.board)}\n${JSON.stringify(result.snapshot.renamed)}\n${JSON.stringify(result.snapshot.problems)}`
       : `error:${result.error}`
     if (next === signature) return
     signature = next
@@ -353,7 +374,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       // A new, renamed or removed agent changes sessions/<id>.md and CREATING-TASKS.md.
       await writeTeamFiles(folder, state.config)
       if (!hadFolder) void load(true)
-      return state
+      return withCardCounts(state)
     } catch (error) {
       throw asHostError(error)
     }
@@ -414,7 +435,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('team.load', async () => {
     try {
       const folder = await teamFolder()
-      return folder ? await readTeamState(folder) : NO_TEAM
+      return folder ? withCardCounts(await readTeamState(folder)) : NO_TEAM
     } catch (error) {
       throw asHostError(error)
     }
@@ -433,8 +454,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         // job may involve this agent: an unassigned card the picker gives them, a review that launches them.
         if (cards.busyWhere(() => true)) throw codedError('invalid_params', `The board is starting or changing a task. Rename ${input.agent?.name ?? before} once it is done, since the rename renames their spec files.`)
       }
-      const state = await saveAgent(folder, input.agent, String(input.prompt ?? ''), create)
-      if (!create && after !== before) void load(true)
+      // The specs a rename may rewrite (Assignee and Reviewer lines) are the ones not in Orca yet, as the board sees them.
+      if (!create && !fullItems.size) await load(false)
+      const state = await saveAgent(folder, input.agent, String(input.prompt ?? ''), create, create ? new Set() : notStartedSpecs())
+      if (!create && after !== before) {
+        // The cards under their new names, so the team check and the counts Settings shows read them.
+        if (inflight) await inflight.catch(() => undefined)
+        await load(true)
+      }
       return state
     })
   )
@@ -457,7 +484,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       await afterTeamChange(result.state)
       await writeTeamFiles(folder, result.state.config)
       void load(true)
-      return result
+      return { ...result, state: withCardCounts(result.state) }
     } catch (error) {
       throw asHostError(error)
     }
@@ -691,7 +718,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   ): Promise<{ name: string; taskId: string }> {
     refuseIfStopped(title)
     const config = await readConfig(folder)
-    const agent = config.agents.find((entry) => entry.id === agentId)
+    const agent = findAgent(agentId, config.agents, config.renamed)
     if (!agent) throw codedError('invalid_params', `There is no agent "${agentId}".`)
     if (!agent.active) throw codedError('invalid_params', `${agent.name} is inactive. Activate the agent in Settings first.`)
     const home = options.home ?? (await boardHome(folder))
@@ -747,7 +774,7 @@ export default function activate(orca: OrcaWorkerApi): void {
    */
   async function chooseWorker(item: BoardItem, config: TeamConfig): Promise<{ agent: string | null; why: string }> {
     if (config.board.picker === 'lead') {
-      const named = resolveAgentRef(item.proposedAssignee, config.agents)
+      const named = resolveAgentRef(item.proposedAssignee, config.agents, config.renamed)
       if (named) return { agent: named.id, why: 'the lead picked them' }
       return { agent: null, why: item.proposedAssignee ? `the lead named "${item.proposedAssignee}", who is not an active agent with a CLI` : 'the lead named no assignee' }
     }
@@ -758,8 +785,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Who starts a card: the agent you chose, else its assignee, else the team's picker. */
   async function pickAssignee(item: BoardItem, config: TeamConfig, chosen?: string): Promise<string> {
     if (chosen) {
-      if (!resolveAgentRef(chosen, config.agents)) throw codedError('invalid_params', `"${chosen}" is not an active agent with a CLI.`)
-      return chosen
+      const named = resolveAgentRef(chosen, config.agents, config.renamed)
+      if (!named) throw codedError('invalid_params', `"${chosen}" is not an active agent with a CLI.`)
+      return named.id
     }
     if (item.persona !== '-') return item.persona
     const choice = await chooseWorker(item, config)
@@ -854,12 +882,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /** Who reviews a card: the chosen reviewer, else Jev's pick, else the best fit; never the implementer. */
-  async function pickReviewer(item: BoardItem, chosen?: string): Promise<string> {
+  async function pickReviewer(item: BoardItem, config: TeamConfig, chosen?: string): Promise<string> {
     if (chosen) {
-      if (chosen === item.persona) throw codedError('invalid_params', 'The implementer cannot review their own work.')
-      return chosen
+      const id = currentAgentId(chosen, config.agents, config.renamed)
+      if (id === item.persona) throw codedError('invalid_params', 'The implementer cannot review their own work.')
+      return id
     }
-    const named = resolveAgentRef(item.proposedReviewer, teamState?.config.agents ?? [])
+    const named = resolveAgentRef(item.proposedReviewer, config.agents, config.renamed)
     if (named && named.id !== item.persona) return named.id
     const { decision, error } = await engine.decide(item.key)
     const pick = decision?.reviewer?.agent
@@ -884,11 +913,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     try {
       const folder = await requireFolder()
-      const reviewerId = await pickReviewer(item, chosen)
+      const config = await readConfig(folder)
+      const reviewerId = await pickReviewer(item, config, chosen)
       const full = fullItems.get(item.key) ?? item
       const spec = await createReviewSpec(
         folder,
-        await readConfig(folder),
+        config,
         {
           name: item.specFile.replace(/^tasks\//, '').replace(/\.md$/, ''),
           specFile: item.specFile,
@@ -1033,8 +1063,39 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!editable.ok) throw codedError('invalid_params', editable.reason)
     return cardCall(seen, 'assign', async (item, lock, folder) => {
       await refuseEditAfterStart(folder, lock, item)
-      await renameCard(folder, lock, (await assignSpec(folder, await readConfig(folder), lock.key, input.agent ? String(input.agent) : null)).key)
+      const config = await readConfig(folder)
+      const agent = input.agent ? currentAgentId(String(input.agent), config.agents, config.renamed) : null
+      await renameCard(folder, lock, (await assignSpec(folder, config, lock.key, agent)).key)
       return { key: lock.key }
+    })
+  })
+
+  // The team check's fixes (the decisions bar): set or drop an Assignee, Reviewer or Depends on line before the start.
+  orca.panels.handle('task.fixLine', async (input) => {
+    const line = input?.line
+    if (line !== 'Assignee' && line !== 'Reviewer' && line !== 'Depends on') throw codedError('invalid_params', 'Only an Assignee, Reviewer or Depends on line can be fixed here.')
+    const seen = await currentItem(String(input.key))
+    const editable = editableBeforeStart(seen)
+    if (!editable.ok) throw codedError('invalid_params', editable.reason)
+    return cardCall(seen, 'fix', async (item, lock, folder) => {
+      await refuseEditAfterStart(folder, lock, item)
+      const value = typeof input.value === 'string' ? input.value.replace(/\s+/g, ' ').trim() : ''
+      if (!value) {
+        await removeSpecLine(folder, lock.key, line)
+        return { key: lock.key, message: `Dropped the ${line} line of "${item.title}".` }
+      }
+      if (line === 'Depends on') {
+        const titles = value.split(';').map((title) => title.trim()).filter(Boolean)
+        await removeSpecLine(folder, lock.key, line)
+        await setSpecLine(folder, lock.key, line, titles.join('; '))
+        return { key: lock.key, message: `"${item.title}" depends on ${titles.join('; ')} now.` }
+      }
+      const config = await readConfig(folder)
+      const agent = resolveAgentRef(value, config.agents, config.renamed)
+      if (!agent) throw codedError('invalid_params', `"${value}" is not an active agent with a CLI.`)
+      if (line === 'Reviewer' && agent.id === item.persona) throw codedError('invalid_params', 'The implementer cannot review their own work.')
+      await setSpecLine(folder, lock.key, line, agent.id)
+      return { key: lock.key, message: `The ${line} of "${item.title}" is ${agent.name} now.` }
     })
   })
 
@@ -1059,7 +1120,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const folder = await timer.step('folder', () => ensureFolder())
       const config = await timer.step('config', () => readConfig(folder))
       const id = String(input?.agent ?? '')
-      const agent = config.agents.find((entry) => entry.id === id)
+      const agent = findAgent(id, config.agents, config.renamed)
       if (!agent) throw codedError('invalid_params', `There is no agent "${id}".`)
       if (!agent.agent) throw codedError('invalid_params', `${agent.name} has no Agent CLI (a lead). Give it one in Settings → Agents to start a session.`)
       if (!agent.active) throw codedError('invalid_params', `${agent.name} is inactive. Activate the agent in Settings first.`)
