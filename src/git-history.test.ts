@@ -36,7 +36,7 @@ test('a commit belongs to the round whose task was running when it was made, and
 })
 
 function git(cwd: string, args: string[], at?: string): string {
-  const env = { ...process.env, GIT_AUTHOR_DATE: at ?? '', GIT_COMMITTER_DATE: at ?? '' }
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_AUTHOR_DATE: at ?? '', GIT_COMMITTER_DATE: at ?? '' }
   if (!at) {
     delete env.GIT_AUTHOR_DATE
     delete env.GIT_COMMITTER_DATE
