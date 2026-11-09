@@ -523,7 +523,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** The card as the board last saw it; actions refuse cards that are gone or changed state. */
   async function currentItem(key: string): Promise<BoardItem> {
     const result = await load(true)
-    const item = result.ok ? fullItems.get(key) : undefined
+    // A board that did not load says nothing about the card, so this is not a change someone made.
+    if (!result.ok) throw codedError('action_failed', 'The board could not be read, so nothing changed. The plugin log has the error.')
+    const item = fullItems.get(key)
     if (!item) throw changedError(codedError('invalid_params', `The card ${key} is no longer on the board.`))
     return item
   }

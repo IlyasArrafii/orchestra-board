@@ -69,17 +69,18 @@ function boardHost(dir: string, options: BoardOptions = {}) {
 /** A repository whose .orca-team holds `specs` in tasks/ and the board's Run in state/, with the worker mounted. */
 async function withBoard(
   specs: Record<string, string>,
-  run: (ctx: { dir: string; fake: FakeOrca; worker: Awaited<ReturnType<typeof mountWorker>> }) => Promise<void>,
+  run: (ctx: { dir: string; bin: string; fake: FakeOrca; worker: Awaited<ReturnType<typeof mountWorker>> }) => Promise<void>,
   options: BoardOptions = {}
 ): Promise<void> {
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-repo-'))
   const dir = join(repo, '.orca-team')
   const bin = mkdtempSync(join(tmpdir(), 'orchestra-bin-'))
   const savedPath = process.env.PATH
+  // The stand-in fails while bin/fail.flag exists, as Orca's CLI does when it errors for a moment.
   if (process.platform === 'win32') {
-    writeFileSync(join(bin, 'orca.cmd'), `@echo off\r\necho ${NO_RUNS}\r\n`)
+    writeFileSync(join(bin, 'orca.cmd'), `@echo off\r\nif exist "%~dp0fail.flag" exit /b 1\r\necho ${NO_RUNS}\r\n`)
   } else {
-    writeFileSync(join(bin, 'orca'), `#!/bin/sh\necho '${NO_RUNS}'\n`)
+    writeFileSync(join(bin, 'orca'), `#!/bin/sh\n[ -f "$(dirname "$0")/fail.flag" ] && exit 1\necho '${NO_RUNS}'\n`)
     chmodSync(join(bin, 'orca'), 0o755)
   }
   process.env.PATH = `${bin}${delimiter}${savedPath ?? ''}`
@@ -111,8 +112,9 @@ async function withBoard(
   setOrcaRunner(fakeOrca(fake))
   const worker = await mountWorker(workerModule, { host: boardHost(dir, options) })
   try {
-    await run({ dir, fake, worker })
+    await run({ dir, bin, fake, worker })
   } finally {
+    rmSync(join(bin, 'fail.flag'), { force: true })
     // A refresh still running has board.ps1 open in the repository, which Windows will not delete under it.
     await worker.request('board.load', { force: true }).catch(() => undefined)
     // A test may have stopped the worker itself (a reload).
@@ -388,4 +390,27 @@ test('closing a card while it starts is refused as already started, and the spec
     assert.ok(!/Closed/.test(readFileSync(join(dir, 'tasks', 'bagas-build-the-api.md'), 'utf8')))
     assert.equal(fake.starts.length, 1)
   })
+})
+
+test('a board that cannot be read during the import leaves the next card needing an assignee, not changed by a person', () => {
+  const hold = deferred()
+  return withBoard(
+    {},
+    async ({ dir, bin, fake, worker }) => {
+      await waitFor(() => fake.starts.length === 1 || undefined)
+      const other = specArg(fake.starts[0]).includes('docs') ? 'tests' : 'docs'
+      // Nobody touches the other card; Orca's CLI fails for a moment, so board.ps1 cannot read the board.
+      writeFileSync(join(bin, 'fail.flag'), '')
+      hold.resolve()
+      const post = await waitFor(() => worker.posts.find((entry) => entry.event === 'board.notice' && (entry.payload as { message: string }).message.startsWith('New tasks from inbox/.')))
+      const { message, tone } = post.payload as { message: string; tone: string }
+      rmSync(join(bin, 'fail.flag'))
+      assert.equal(tone, 'warning', message)
+      assert.ok(message.includes(`Need an assignee: "Write ${other}"`), message)
+      assert.ok(!message.includes('Changed on the board meanwhile'), message)
+      assert.equal(fake.starts.length, 1)
+      assert.ok(readdirSync(join(dir, 'tasks')).includes(`unassigned-write-${other}.md`))
+    },
+    { board: { picker: 'lead', lead: 'bagas' }, inbox: TWO_INBOX_TASKS, holds: { 'orchestration worker-start': hold.promise } }
+  )
 })

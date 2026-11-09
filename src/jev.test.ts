@@ -122,7 +122,14 @@ test('a decision that waits past its signal ends as Jev did not answer in time',
   // A TypeSafe that never answers: only the signal ends the request, as fetch does.
   const fetch = ((_url: string, init: { signal?: AbortSignal }) => {
     signals.push(init.signal)
-    return new Promise((_resolve, reject) => init.signal?.addEventListener('abort', () => reject(init.signal?.reason)))
+    return new Promise((_resolve, reject) => {
+      // Fails the test instead of hanging it when the signal never reaches fetch.
+      const fallback = setTimeout(() => reject(new Error('the signal never reached fetch')), 5_000)
+      init.signal?.addEventListener('abort', () => {
+        clearTimeout(fallback)
+        reject(init.signal?.reason)
+      })
+    })
   }) as never
   const engine = new DecisionEngine({
     token: async () => 'tok',
