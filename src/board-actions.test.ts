@@ -1309,7 +1309,7 @@ test('a Merged card that still holds sessions or its worktree offers Clean up, w
       boardSees(bin, [task])
       const left = async () => ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item.cleanup ?? null
       await worker.request('board.load', { force: true })
-      assert.deepEqual(await left(), { sessions: 1, worktree: wt })
+      assert.deepEqual(await left(), { sessions: 1, worktree: wt, branch: null })
       await worker.request('board.load', { force: true })
       assert.deepEqual(cleanupCalls(fake), [], 'neither a refresh nor the details clean up')
       assert.equal(workerState(fake).task_1, 'retained')
@@ -1318,7 +1318,7 @@ test('a Merged card that still holds sessions or its worktree offers Clean up, w
       // Merged on the board, but the branch never reached main: the sessions close, the worktree stays.
       const first = (await worker.request('task.cleanup', { key: 'spec:bagas-ship-it' })) as { message: string }
       assert.equal(first.message, "Closed 1 session of the task. Kept the worktree and the branch orchestra/bagas-ship-it: it is not merged into main (README.md differs in main's checkout).")
-      assert.deepEqual(await left(), { sessions: 0, worktree: wt })
+      assert.deepEqual(await left(), { sessions: 0, worktree: wt, branch: null })
 
       git(repo, 'merge', '-q', '--no-edit', 'orchestra/bagas-ship-it')
       await worker.request('board.load', { force: true })
@@ -1351,7 +1351,7 @@ Closed — 2026-11-09 10:00 UTC (user via Orchestra Board).
       boardSees(bin, [task])
       const left = async () => ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item.cleanup ?? null
       await worker.request('board.load', { force: true })
-      assert.deepEqual(await left(), { sessions: 1, worktree: null }, 'only Merged offers to remove the worktree')
+      assert.deepEqual(await left(), { sessions: 1, worktree: null, branch: null }, 'only Merged offers to remove the worktree')
       assert.deepEqual(cleanupCalls(fake), [])
       const cleaned = (await worker.request('task.cleanup', { key: 'spec:bagas-ship-it' })) as { message: string }
       assert.equal(cleaned.message, 'Closed 1 session of the task.')

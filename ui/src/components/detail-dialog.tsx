@@ -469,8 +469,14 @@ export function DetailDialog({
               {cleanup && (
                 <Row label="Left over">
                   <div className="space-y-1">
-                    <span className="block truncate text-xs text-muted-foreground" title={cleanup.worktree ?? undefined}>
-                      {[cleanup.sessions ? `${cleanup.sessions} open ${cleanup.sessions === 1 ? 'session' : 'sessions'}` : '', cleanup.worktree ? 'its worktree' : ''].filter(Boolean).join(' · ')}
+                    <span className="block truncate text-xs text-muted-foreground" title={cleanup.worktree ?? cleanup.branch ?? undefined}>
+                      {[
+                        cleanup.sessions ? `${cleanup.sessions} open ${cleanup.sessions === 1 ? 'session' : 'sessions'}` : '',
+                        cleanup.worktree ? 'its worktree' : '',
+                        cleanup.branch ? 'its branch' : ''
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
                     </span>
                     <Button
                       variant="outline"

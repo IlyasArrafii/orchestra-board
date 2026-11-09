@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { cardDetail, checkDetailSize, roundPersona } from './card-detail'
+import { cardDetail, cardTaskIds, checkDetailSize, roundPersona } from './card-detail'
 import type { GitRunner } from './git-history'
 import type { Agent, BoardItem, TaskRound } from './protocol'
 import type { RecordedRun } from './task-actions'
@@ -93,4 +93,15 @@ test('board.item sends each report body once and refuses an answer too large for
 
   checkDetailSize({ item: detail })
   assert.throws(() => checkDetailSize({ item: { ...detail, brief: 'x'.repeat(2_000) } }, 1_000), /too large to show .*Orca passes at most 1 MiB/)
+})
+
+test("a card's task IDs: every round of its work and of its reviews, a review linked by its agent's old ID, and the board's recorded starts", () => {
+  // Rizki became Tris; a review started before that keeps **Reviews:** tasks/rizki-x.md.
+  const card = item({ key: 'spec:tris-x', persona: 'tris', specFile: 'tasks/tris-x.md', taskId: 't_w2', olderTaskIds: ['t_w1'] })
+  const review = item({ key: 'spec:bagas-review-x', persona: 'bagas', specFile: 'tasks/bagas-review-x.md', reviews: 'tasks/rizki-x.md', reviewRound: 1, taskId: 't_r1' })
+  const other = item({ key: 'spec:bagas-review-y', persona: 'bagas', specFile: 'tasks/bagas-review-y.md', reviews: 'tasks/tris-y.md', reviewRound: 1, taskId: 't_other' })
+  const runs: RecordedRun[] = [{ ...run('t_w3', 'tris'), key: 'spec:tris-x' }, { ...run('t_y', 'tris'), key: 'spec:tris-y' }]
+  const all = [card, review, other]
+  assert.deepEqual(cardTaskIds(card, all, runs, { rizki: 'tris' }), ['t_w2', 't_w1', 't_r1', 't_w3'])
+  assert.deepEqual(cardTaskIds(card, all, runs), ['t_w2', 't_w1', 't_w3'], 'without the map the old link reaches nothing')
 })

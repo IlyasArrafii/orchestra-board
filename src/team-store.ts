@@ -6,6 +6,7 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promise
 import { dirname, join } from 'node:path'
 import type { Agent, BoardPolicy, BranchMode, Picker, Team, TeamConfig, TeamExport, TeamState } from './protocol'
 import { idFromName, namesAgent, nextAgentId, renamedFrom, specOwner } from './shared/model'
+import { renameCardHistories } from './card-detail'
 import { readRuns, renameRunRecords } from './task-actions'
 
 export { idFromName }
@@ -375,9 +376,9 @@ async function planSpecMoves(teamFolder: string, oldId: string, newId: string, i
 
 /**
  * Moves an agent to a new ID: its specs (`moves`, from planSpecMoves), the `**Reviews:**` links that point at them
- * in the specs not started yet (`notStarted`, by spec name before the move), and the board's run records. A spec in
- * Orca keeps its text, as renameInSpecs leaves it: its old link still reaches the card through team.json `renamed`
- * (linkedSpecFile, board.ps1). The prompt file is moved by saveAgent.
+ * in the specs not started yet (`notStarted`, by spec name before the move), the board's run records and the cards'
+ * state/history/ files. A spec in Orca keeps its text, as renameInSpecs leaves it: its old link still reaches the card
+ * through team.json `renamed` (linkedSpecFile, board.ps1). The prompt file is moved by saveAgent.
  * The link rewrite is best effort, as in renameInSpecs: a spec that cannot be read or written is logged and skipped,
  * so the run records still move; its old link keeps reaching the card through `renamed`.
  */
@@ -411,6 +412,7 @@ async function moveAgentSpecs(
     }
   }
   await renameRunRecords(teamFolder, new Map(moves), oldId, newId)
+  await renameCardHistories(teamFolder, moves, log)
 }
 
 /**

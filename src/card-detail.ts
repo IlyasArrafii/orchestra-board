@@ -1,6 +1,6 @@
 // What `board.item` sends for one card on top of board.ps1's item: who did each round, the commits of each
 // round on the task's branch, and the card's review tasks in full. Node only.
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Agent, BoardItem, RoundCommit, TaskRound } from './protocol'
 import { linkedSpecFile, type RenameMap } from './shared/model'
@@ -44,8 +44,8 @@ export function reviewTasksOf(item: BoardItem, all: BoardItem[], renamed: Rename
  * Every Orca task of a card, in any Run: each round of its work and of each of its reviews (board.ps1 links them by
  * task ID), and the starts the board recorded for those cards that the board has not linked yet.
  */
-export function cardTaskIds(item: BoardItem, all: BoardItem[], runs: RecordedRun[]): string[] {
-  const cards = [item, ...reviewTasksOf(item, all)]
+export function cardTaskIds(item: BoardItem, all: BoardItem[], runs: RecordedRun[], renamed: RenameMap = {}): string[] {
+  const cards = [item, ...reviewTasksOf(item, all, renamed)]
   const keys = new Set(cards.map((card) => card.key))
   const ids = [...cards.flatMap((card) => [card.taskId, ...card.olderTaskIds]), ...runs.filter((run) => keys.has(run.key)).map((run) => run.taskId)]
   return [...new Set(ids.filter((id): id is string => Boolean(id)))]
@@ -102,6 +102,30 @@ export async function readCardHistory(teamFolder: string, key: string): Promise<
     return null
   }
 }
+
+/**
+ * After an agent's new ID renamed its specs (`moves`, old spec name -> new): each moved spec's state/history/ file
+ * follows. A file whose new name is taken already stays; one that does not move is logged and kept.
+ */
+export async function renameCardHistories(teamFolder: string, moves: ReadonlyMap<string, string>, log: (message: string) => void): Promise<void> {
+  const dir = join(teamFolder, 'state', 'history')
+  for (const [name, next] of moves) {
+    const from = join(dir, `${name}.json`)
+    const to = join(dir, `${next}.json`)
+    if (!(await exists(from))) continue
+    if (await exists(to)) {
+      log(`state/history/${name}.json stays: state/history/${next}.json is there already.`)
+      continue
+    }
+    try {
+      await rename(from, to)
+    } catch (error) {
+      log(`state/history/${name}.json was not renamed to ${next}.json (${error instanceof Error ? error.message : String(error)}).`)
+    }
+  }
+}
+
+const exists = (path: string) => access(path).then(() => true, () => false)
 
 /** Each round with the commits saved for its task; a round the history does not know keeps what it has. */
 function withSavedCommits(rounds: TaskRound[], history: CardHistory): TaskRound[] {

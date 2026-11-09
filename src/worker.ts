@@ -430,7 +430,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const answer = { item: await cardDetail(item, [...fullItems.values()], { repoRoot: folder ? dirname(folder) : null, teamFolder: folder, runs, agents: teamState?.config.agents ?? [], renamed: teamState?.config.renamed }) }
     // What a Done card still holds, for Clean up: open sessions, and on Merged its worktree. Reading it changes nothing.
     if (folder && item.column === 'Done') {
-      const input = { repoRoot: dirname(folder), taskIds: cardTaskIds(item, [...fullItems.values()], runs), branch: item.branch, merged: item.state === 'merged' }
+      const input = { repoRoot: dirname(folder), taskIds: cardTaskIds(item, [...fullItems.values()], runs, teamState?.config.renamed), branch: item.branch, merged: item.state === 'merged' }
       answer.item.cleanup = await cleanupLeft(cleanupDeps(), input).catch((error: unknown) => {
         orca.log(`What "${item.title}" still holds was not read: ${errorMessage(error)}`)
         return null
@@ -631,11 +631,11 @@ export default function activate(orca: OrcaWorkerApi): void {
    */
   async function cleanUpCard(folder: string, item: BoardItem, key: string, merged: boolean): Promise<string> {
     try {
-      const taskIds = cardTaskIds(item, [...fullItems.values()], await readRuns(folder))
+      const taskIds = cardTaskIds(item, [...fullItems.values()], await readRuns(folder), teamState?.config.renamed)
       const repoRoot = dirname(folder)
       // Before the branch goes, each round's commits are kept in state/history/ for the Report tab.
       const saveHistory = (branch: string) => saveCardHistory(folder, item, { repoRoot, branch })
-      return await cleanUpTask(cleanupDeps(), { repoRoot, taskIds, branch: await readSpecBranch(folder, key), merged, saveHistory })
+      return await cleanUpTask(cleanupDeps(), { repoRoot, teamFolder: folder, taskIds, branch: await readSpecBranch(folder, key), merged, saveHistory })
     } catch (error) {
       return `The board could not clean up after the task: ${errorMessage(error)}`
     }
