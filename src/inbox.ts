@@ -4,6 +4,7 @@
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
+import { CLIS_WITHOUT_EFFORT, launchFlags, SCRIPT_CLIS } from './launch'
 import type { Agent, BoardPolicy, Priority } from './protocol'
 
 export const INBOX_DIR = 'inbox'
@@ -131,6 +132,7 @@ ${roster}
 - Write each brief so one worker can finish it alone: workers do not see your conversation.
 - Name files by their path from the repository root, such as src/worker.ts, never by the absolute path of a checkout. A worker may run in a worktree of its own, and an absolute path sends it to edit another checkout.
 - Do not write to tasks/ yourself, and do not put a line that is only --- in a brief.
+- ${START_RULE}
 `
 }
 
@@ -165,14 +167,16 @@ Written by the Orchestra Board plugin; it rewrites this file. When the person ty
 - Team folder: ${teamFolder}
 - Repository: ${repo}
 
+Starting agents: ${START_RULE}
+
 ## help
 
 Show this list, as it is:
 
     orchestra-board setup                        check the setup and say what is left to do
     orchestra-board agents                       list the agents
-    orchestra-board agent <name> [topic]         this session becomes that agent
-    orchestra-board agent <name> [topic] --new   start that agent in a new Orca tab
+    orchestra-board agent <name> [topic]         this session becomes that agent, on this session's CLI and model
+    orchestra-board agent <name> [topic] --new   start that agent in a new Orca tab, on its own CLI, model and effort
     orchestra-board board                        show the board's columns
     orchestra-board task <title>                 write a task for the board, as CREATING-TASKS.md says
     orchestra-board help                         this list
@@ -198,13 +202,15 @@ Read ${join(teamFolder, 'team.json')} and list every agent: name, ID, role, CLI 
 
 Find the agent by name or ID in team.json. Read ${join(teamFolder, SESSIONS_DIR)}/<id>.md and follow it from now on: in this session you are that agent. Start on the topic if there is one; otherwise ask what we are working on.
 
+This session keeps the CLI, model and effort it already runs on, not the ones set for the agent in Settings → Agents. To run on the agent's own CLI, model and effort, use \`agent <name> [topic] --new\` instead.
+
 ## agent <name> [topic] --new
 
 Find the agent's ID in team.json, then run exactly this one command (leave out any " \` $ % in the topic):
 
     pwsh -NoLogo -NoProfile -File "${session}" <id> "<topic>" -NewTab
 
-Then say in one line that the agent started in a new tab. Do not do that agent's work in this session.
+Do not add -Cli, -Model or -Effort: the script reads the agent's CLI, model and effort from Settings. Then say in one line that the agent started in a new tab. Do not do that agent's work in this session.
 
 ## board
 
@@ -274,6 +280,14 @@ export async function archiveInboxFile(teamFolder: string, entry: InboxEntry, ki
   await rename(entry.file, join(dir, `${now.toISOString().replace(/[:.]/g, '-')}-${entry.name}`))
 }
 
+/**
+ * How agent sessions start teammates: only through the board, which passes each agent's CLI, model and effort
+ * from Settings → Agents. A session that typed its own worker-start drifted from Settings (a hand-typed
+ * `--effort max` after Settings said xhigh).
+ */
+export const START_RULE =
+  'Start teammates only through the board (Start or Review on a card, or the orchestra-board commands): never run `orca orchestration worker-start` or `orca agent launch` yourself, and never pass --model or --effort; the board starts each agent with the CLI, model and effort set for it under Agents in the board settings.'
+
 export type SessionAgent = { agent: Agent; teamFolder: string; hasTeamPrompt: boolean; picksAgents: boolean }
 
 /**
@@ -292,7 +306,8 @@ export function sessionBrief(input: SessionAgent): string {
     `When you agree on work for the team, write it as board tasks as ${join(teamFolder, GUIDE_FILE)} describes, with "**From:** ${agent.id}".`,
     input.picksAgents
       ? 'You pick the worker and the reviewer of each task (the **Assignee:** and **Reviewer:** lines); the board starts the worker at once.'
-      : 'The board picks the worker of each task and starts it, so write each brief for a worker who has not seen this conversation.'
+      : 'The board picks the worker of each task and starts it, so write each brief for a worker who has not seen this conversation.',
+    START_RULE
   ].join(' ')
 }
 
@@ -310,19 +325,45 @@ export function sessionPrompt(input: SessionAgent & { topic: string }): string {
 export const SESSIONS_DIR = 'sessions'
 export const SESSION_SCRIPT = 'session.ps1'
 
+/** A PowerShell string literal: single quotes, a quote inside doubled. */
+const psString = (text: string) => `'${text.replace(/'/g, "''")}'`
+
+/**
+ * session.ps1's flags for each CLI it starts, built by launchFlags (the one source of every start's flags) with
+ * {model} and {effort} in place of the values, which the script fills in from team.json when it runs. So a change
+ * in Settings → Agents applies to the next session at once, before the board rewrites any file.
+ */
+function scriptFlagTable(): string {
+  const rows = SCRIPT_CLIS.map((cli) => {
+    const model = launchFlags({ name: cli, agent: cli, model: '{model}', effort: null }, 'cli').slice(1)
+    const effort = launchFlags({ name: cli, agent: cli, model: '{model}', effort: '{effort}' }, 'cli').slice(1)
+    const list = (flags: string[]) => `@(${flags.map(psString).join(', ')})`
+    return `  ${psString(cli)} = @{ model = ${list(model)}; effort = ${list(effort)} }`
+  })
+  return `$launchFlags = @{\n${rows.join('\n')}\n}`
+}
+
+/** The help's line on CLIs with no effort flag, from the same table. */
+const noEffortHelp = CLIS_WITHOUT_EFFORT.length
+  ? `\n${CLIS_WITHOUT_EFFORT.join(' and ')} take${CLIS_WITHOUT_EFFORT.length === 1 ? 's' : ''} no effort flag, so ${CLIS_WITHOUT_EFFORT.length === 1 ? 'it starts' : 'they start'} on the agent's model without its effort.`
+  : ''
+
 /**
  * session.ps1: a session in the terminal you are in, as Start session does in a new tab. It reads the agent's
- * CLI and model from team.json and its brief from sessions/<id>.md, so the brief has one source (sessionBrief).
+ * CLI, model and effort from team.json and its brief from sessions/<id>.md, so the brief has one source
+ * (sessionBrief), and builds the flags from the table launchFlags made (scriptFlagTable).
  */
 export const SESSION_SCRIPT_TEXT = `<#
 Starts a working session with an Orchestra Board agent in this terminal, as Start session on the board does
-in a new tab: the agent's CLI (claude, codex or gemini) and model, with its brief from sessions/<agent>.md as
-the first message. Written by the Orchestra Board plugin; it rewrites this file.
+in a new tab: the agent's CLI (claude, codex or gemini), model and effort from the board's agent settings, with its brief
+from sessions/<agent>.md as the first message. Written by the Orchestra Board plugin; it rewrites this file.${noEffortHelp}
 
-  pwsh .orca-team/session.ps1 budi                        the agent's CLI and model, in this terminal
+  pwsh .orca-team/session.ps1 budi                        the agent's CLI, model and effort, in this terminal
   pwsh .orca-team/session.ps1 budi "plan the billing page"
   pwsh .orca-team/session.ps1 budi "plan billing" -NewTab  in a new Orca tab
-  pwsh .orca-team/session.ps1 budi -Cli codex             another CLI, on its default model
+  pwsh .orca-team/session.ps1 budi -Cli codex             another CLI, on its default model and effort
+  pwsh .orca-team/session.ps1 budi -Model m -Effort high  another model (and effort) on the agent's CLI
+                                                         (-Effort needs a model: with -Cli, pass -Model too)
   pwsh .orca-team/session.ps1 budi -PrintOnly             print the command instead of running it
 
 Inside a CLI agent, \`orchestra-board agent budi\` does this for you (ORCHESTRA.md).
@@ -332,6 +373,7 @@ param(
   [Parameter(Position = 1)][string]$Topic = '',
   [string]$Cli = '',
   [string]$Model = '',
+  [string]$Effort = '',
   [switch]$NewTab,
   [switch]$PrintOnly
 )
@@ -351,6 +393,7 @@ if ($NewTab -and -not $PrintOnly) {
   if ($Topic) { $rest += $Topic }
   if ($Cli) { $rest += @('-Cli', $Cli) }
   if ($Model) { $rest += @('-Model', $Model) }
+  if ($Effort) { $rest += @('-Effort', $Effort) }
   $line = "pwsh -NoLogo -NoProfile -File $(& $quote $PSCommandPath) " + (($rest | ForEach-Object { & $quote $_ }) -join ' ')
   $repo = (Split-Path -Parent $PSScriptRoot) -replace '\\\\', '/'
   & orca terminal create --worktree "path:$repo" --title "Agent: $($entry.name)" --command $line --focus | Out-Null
@@ -365,19 +408,24 @@ $topicText = ($Topic -replace '\\s+', ' ').Trim()
 $prompt += if ($topicText) { " Topic: $topicText" } else { ' Start by asking what we are working on.' }
 $command = if ($Cli) { $Cli } elseif ($entry.agent) { "$($entry.agent)" } else { throw "$($entry.name) has no Agent CLI. Pass one, for example -Cli claude." }
 $useModel = if ($Model) { $Model } elseif (-not $Cli -and $entry.model) { "$($entry.model)" } else { '' }
-$modelArgs = @(if ($useModel) { '--model', $useModel })
-$arguments = switch ($command) {
-  'claude' { $modelArgs + @($prompt) }
-  'codex' { $modelArgs + @($prompt) }
-  'gemini' { $modelArgs + @('-i', $prompt) }
-  default { $null }
+# The agent's effort goes with the agent's own model; -Effort sets one for -Model. Without a model there is no effort.
+$useEffort = if ($Effort) { $Effort } elseif (-not $Cli -and -not $Model -and $entry.effort) { "$($entry.effort)" } else { '' }
+if ($useEffort -and -not $useModel) {
+  # On stderr: -PrintOnly prints the command on stdout.
+  [Console]::Error.WriteLine("Warning: -Effort goes with a model, and $command has none here, so it starts without the effort. Pass -Model as well.")
+  $useEffort = ''
 }
-if ($null -eq $arguments) {
+${scriptFlagTable()}
+$flags = $launchFlags[$command]
+if ($null -eq $flags) {
   Write-Host "Orchestra Board cannot start '$command' with a first message. Start it yourself and paste this:"
   Write-Host ''
   Write-Host $prompt
   return
 }
+$template = if ($useModel -and $useEffort) { $flags.effort } elseif ($useModel) { $flags.model } else { @() }
+$cliArgs = @($template | ForEach-Object { $_.Replace('{model}', $useModel).Replace('{effort}', $useEffort) })
+$arguments = if ($command -eq 'gemini') { $cliArgs + @('-i', $prompt) } else { $cliArgs + @($prompt) }
 if ($PrintOnly) {
   ConvertTo-Json -Compress -InputObject @(@($command) + $arguments)
   return

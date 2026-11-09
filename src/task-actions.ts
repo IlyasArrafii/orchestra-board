@@ -7,7 +7,9 @@ import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:f
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { safeBranch } from './git-history'
+import { launchFlags, type LaunchSettings } from './launch'
 import type { Agent, CleanupLeft, Priority, TeamConfig } from './protocol'
+import type { WorkspaceEntry } from './setup'
 import { currentAgentId, findAgent, linkedSpecFile, slugify, specOwner, type RenameMap } from './shared/model'
 
 export const UNASSIGNED = 'unassigned'
@@ -156,6 +158,17 @@ export function setOrcaRunner(runner: OrcaRunner | null): void {
   standIn = runner
 }
 
+/** A refused or failed orca CLI call: `data` is the error's data from `--json`; `timedOut` when the board stopped waiting. */
+export class OrcaError extends Error {
+  data: unknown
+  timedOut: boolean
+  constructor(message: string, details: { data?: unknown; timedOut?: boolean } = {}) {
+    super(message)
+    this.data = details.data
+    this.timedOut = details.timedOut ?? false
+  }
+}
+
 export function runOrca(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 30_000): Promise<unknown> {
   if (standIn) return standIn(args, env, timeoutMs)
   const childEnv = { ...env }
@@ -166,24 +179,19 @@ export function runOrca(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 30_0
       if (!bin) return reject(new Error('The orca CLI was not found.'))
       execFile(bin, [...args, '--json'], { env: childEnv, cwd: tmpdir(), timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
         if (error && (error as NodeJS.ErrnoException).code === 'ENOENT') return tryNext(rest)
-        let parsed: { ok?: boolean; result?: unknown; error?: { message?: string } } | null = null
+        let parsed: { ok?: boolean; result?: unknown; error?: { message?: string; data?: unknown } } | null = null
         try {
           parsed = JSON.parse(String(stdout))
         } catch {
           // fall through to the error below
         }
         if (parsed?.ok) return resolve(parsed.result)
-        reject(new Error(parsed?.error?.message || String(stderr).trim() || (error as Error | null)?.message || 'orca failed'))
+        const message = parsed?.error?.message || String(stderr).trim() || (error as Error | null)?.message || 'orca failed'
+        reject(new OrcaError(message, { data: parsed?.error?.data, timedOut: Boolean((error as { killed?: boolean } | null)?.killed) }))
       })
     }
     tryNext(orcaCandidates())
   })
-}
-
-/** The Orca flags for an agent, from team.json: `--agent`, then `--model` and `--effort` when set. */
-export function launchFlags(agent: Agent): string[] {
-  if (!agent.agent) fail(`${agent.name} is the lead and is never started as a worker. Pick another agent.`)
-  return ['--agent', agent.agent as string, ...(agent.model ? ['--model', agent.model] : []), ...(agent.model && agent.effort ? ['--effort', agent.effort] : [])]
 }
 
 export type StartedWorker = { runId: string; taskId: string; dispatchId: string }
@@ -523,6 +531,73 @@ export function workerStartArgs(input: { agent: Agent; specPath: string; title: 
   ]
 }
 
+/** How long Start session waits for `orca agent launch`: under the editor's 110 s request timeout. */
+export const SESSION_LAUNCH_TIMEOUT_MS = 60_000
+
+/**
+ * The selector of the workspace a session starts in. A folder workspace goes by its id: older Orca runtimes read a
+ * `path:` selector as a git worktree only. The host lists a folder's id with or without its `folder:` prefix.
+ */
+export function sessionWorkspaceSelector(owner: Pick<WorkspaceEntry, 'kind' | 'id' | 'path'>): string {
+  if (owner.kind === 'folder') return owner.id.startsWith('folder:') ? owner.id : `folder:${owner.id}`
+  return worktreeSelector('current', owner.path)
+}
+
+/**
+ * Start session's `orca agent launch`: the agent's CLI, model and effort (launchFlags), in a new terminal of the
+ * workspace `owner`, with the session's first message, which Orca types into the agent once it is ready.
+ */
+export function sessionLaunchArgs(agent: Agent, owner: Pick<WorkspaceEntry, 'kind' | 'id' | 'path'>, prompt: string): string[] {
+  return ['agent', 'launch', ...launchFlags(agent), '--worktree', sessionWorkspaceSelector(owner), '--surface', 'terminal', '--prompt', prompt]
+}
+
+/**
+ * Launches whose outcome Orca could not confirm, by agent and workspace: the command and the operationId Orca gave
+ * for it. Orca may have started such a launch, so the next Start session of that agent there replays it with
+ * --retry-launch, which never opens a second session, instead of launching again.
+ */
+const unconfirmedLaunches = new Map<string, { args: string[]; operationId: string }>()
+
+/** The operationId an `orca agent launch` error names for --retry-launch, if any. */
+function launchOperationId(error: unknown): string | null {
+  const data = error instanceof OrcaError ? error.data : null
+  const id = data && typeof data === 'object' ? (data as { operationId?: unknown }).operationId : null
+  return typeof id === 'string' && id ? id : null
+}
+
+/**
+ * Runs Start session's launch (`args`, from sessionLaunchArgs) for the agent and workspace `key`. A launch whose
+ * outcome is unknown, because Orca lost the reply or the board stopped waiting, may still have started the session,
+ * so the error says to look at the workspace's tabs before starting again; a later start replays it when Orca gave
+ * an operationId.
+ */
+export async function launchSession(env: NodeJS.ProcessEnv, key: string, args: string[]): Promise<{ retried: boolean }> {
+  const pending = unconfirmedLaunches.get(key)
+  const run = pending ? [...pending.args, '--retry-launch', pending.operationId] : args
+  try {
+    await runOrca(run, env, SESSION_LAUNCH_TIMEOUT_MS)
+    unconfirmedLaunches.delete(key)
+    return { retried: Boolean(pending) }
+  } catch (error) {
+    const operationId = launchOperationId(error) ?? (error instanceof OrcaError && error.timedOut ? pending?.operationId : null)
+    if (operationId) {
+      unconfirmedLaunches.set(key, { args: pending?.args ?? args, operationId })
+      throw new Error(
+        `Orca could not confirm that the session started, so it may be running already: check the workspace's tabs before you start it again. ` +
+          `Start session again resumes this launch (--retry-launch ${operationId}) and does not open a second session.`
+      )
+    }
+    unconfirmedLaunches.delete(key)
+    if (error instanceof OrcaError && error.timedOut) {
+      throw new Error(
+        `Orca did not answer within ${SESSION_LAUNCH_TIMEOUT_MS / 1000} s, and the session may have started anyway: check the workspace's tabs before you start it again.`
+      )
+    }
+    if (pending) throw new Error(`${error instanceof Error ? error.message : String(error)} The earlier launch is no longer resumed: Start session again opens a new session.`)
+    throw error
+  }
+}
+
 /** Starts the agent on a spec in the repo's main workspace; its report sets the task status, which moves the card. */
 export async function startWorker(env: NodeJS.ProcessEnv, input: { agent: Agent; specPath: string; title: string; worktree: string; home: BoardHome }): Promise<StartedWorker> {
   const result = (await runOrca(workerStartArgs(input), env, START_TIMEOUT_MS + 10_000)) as Partial<StartedWorker>
@@ -565,8 +640,19 @@ export async function drainBoardInbox(env: NodeJS.ProcessEnv, home: BoardHome): 
   return messages
 }
 
-/** `worktree` is the worker-start selector the task ran in (path:<checkout> or branch:<task branch>). */
-export type RecordedRun = StartedWorker & { key: string; agent: string; kind: 'work' | 'review'; worktree?: string; startedAt: string }
+/**
+ * `worktree` is the worker-start selector the task ran in (path:<checkout> or branch:<task branch>); `model` and
+ * `effort` are what it was started with (records written before the board kept them have neither).
+ */
+export type RecordedRun = StartedWorker & {
+  key: string
+  agent: string
+  kind: 'work' | 'review'
+  worktree?: string
+  model?: LaunchSettings['model']
+  effort?: LaunchSettings['effort']
+  startedAt: string
+}
 
 const runsFile = (teamFolder: string) => join(teamFolder, 'state', 'orchestra-runs.json')
 

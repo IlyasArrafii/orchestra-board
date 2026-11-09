@@ -28,8 +28,14 @@ export function roundPersona(round: TaskRound, runs: RecordedRun[], agents: Agen
   return agent?.id ?? fallback
 }
 
+/** What the board started a round with, from its run record; nothing for a round without one or one recorded before. */
+export function roundLaunch(round: TaskRound, runs: RecordedRun[]): Pick<TaskRound, 'model' | 'effort'> {
+  const run = runs.find((entry) => entry.taskId === round.taskId)
+  return run && 'model' in run ? { model: run.model ?? null, effort: run.effort ?? null } : {}
+}
+
 const withPersonas = (item: BoardItem, context: DetailContext): TaskRound[] =>
-  (item.rounds ?? []).map((round) => ({ ...round, persona: roundPersona(round, context.runs, context.agents, item.persona) }))
+  (item.rounds ?? []).map((round) => ({ ...round, persona: roundPersona(round, context.runs, context.agents, item.persona), ...roundLaunch(round, context.runs) }))
 
 /** Review tasks of a card, every round, oldest first; a `**Reviews:**` line naming the card's spec by its agent's old ID counts. */
 export function reviewTasksOf(item: BoardItem, all: BoardItem[], renamed: RenameMap = {}): BoardItem[] {

@@ -19,7 +19,6 @@ import {
   ensureBoardHome,
   findTaskWorktree,
   gitCall,
-  launchFlags,
   listAllWorkers,
   openSessions,
   orcaCandidates,
@@ -45,11 +44,16 @@ import {
   type WorkerRow,
   type WorktreeRow,
   uncommittedFiles,
+  launchSession,
+  OrcaError,
+  sessionLaunchArgs,
+  sessionWorkspaceSelector,
   workerStartArgs,
   worktreeLine,
   worktreePlan,
   worktreeSelector
 } from './task-actions'
+import { launchFlags, launchSettings } from './launch'
 
 const config: TeamConfig = {
   version: 1,
@@ -179,17 +183,87 @@ test('launch flags come from team.json, and the lead is never started', () => {
   const [bagas] = config.agents
   assert.deepEqual(launchFlags(bagas), ['--agent', 'claude', '--model', 'm'])
   assert.deepEqual(launchFlags({ ...bagas, effort: 'xhigh' }), ['--agent', 'claude', '--model', 'm', '--effort', 'xhigh'])
-  assert.deepEqual(launchFlags({ ...bagas, model: null, effort: 'xhigh' }), ['--agent', 'claude'])
+  assert.deepEqual(launchFlags({ ...bagas, model: null, effort: 'xhigh' }), ['--agent', 'claude'], 'Orca refuses --effort without --model')
+  assert.deepEqual(launchSettings({ ...bagas, effort: 'xhigh' }), { cli: 'claude', model: 'm', effort: 'xhigh' })
+  assert.deepEqual(launchSettings({ ...bagas, model: null, effort: 'xhigh' }), { cli: 'claude', model: null, effort: null })
   assert.throws(() => launchFlags({ ...bagas, name: 'Krisna', agent: null }), /lead/)
+})
+
+test("an agent CLI's own flags for a model and an effort; a CLI without an effort flag starts without it", () => {
+  const [bagas] = config.agents
+  assert.deepEqual(launchFlags({ ...bagas, effort: 'xhigh' }, 'cli'), ['claude', '--model', 'm', '--effort', 'xhigh'])
+  assert.deepEqual(launchFlags({ ...bagas, agent: 'codex', effort: 'high' }, 'cli'), ['codex', '--model', 'm', '-c', 'model_reasoning_effort=high'])
+  assert.deepEqual(launchFlags({ ...bagas, agent: 'gemini', effort: 'high' }, 'cli'), ['gemini', '--model', 'm'])
+  assert.deepEqual(launchFlags({ ...bagas, model: null }, 'cli'), ['claude'])
+  assert.deepEqual(launchFlags({ ...bagas, agent: 'aider', effort: 'high' }, 'cli'), ['aider'], 'a CLI session.ps1 does not know gets no flags')
+})
+
+test("Start session launches the agent with its model and effort, in the team's workspace, with the first message", () => {
+  const [bagas] = config.agents
+  const repo = { kind: 'worktree' as const, id: 'repo1::C:/repo', path: 'C:\\repo' }
+  const args = sessionLaunchArgs({ ...bagas, effort: 'xhigh' }, repo, 'You are Bagas. Topic: plan')
+  const flag = (name: string) => args[args.indexOf(name) + 1]
+  assert.deepEqual(args.slice(0, 2), ['agent', 'launch'])
+  assert.deepEqual([flag('--agent'), flag('--model'), flag('--effort')], ['claude', 'm', 'xhigh'])
+  assert.equal(flag('--worktree'), 'path:C:/repo')
+  assert.equal(flag('--surface'), 'terminal')
+  assert.equal(flag('--prompt'), 'You are Bagas. Topic: plan')
+  assert.ok(!sessionLaunchArgs(bagas, repo, 'x').includes('--effort'))
+})
+
+test('Start session names a folder workspace by its id and a git worktree by its path', () => {
+  assert.equal(sessionWorkspaceSelector({ kind: 'worktree', id: 'repo1::C:/repo', path: 'C:\\repo' }), 'path:C:/repo')
+  assert.equal(sessionWorkspaceSelector({ kind: 'folder', id: 'f1', path: 'C:\\notes' }), 'folder:f1')
+  assert.equal(sessionWorkspaceSelector({ kind: 'folder', id: 'folder:f1', path: 'C:\\notes' }), 'folder:f1', 'an id with its prefix keeps it')
+})
+
+test('a Start session launch Orca could not confirm is resumed with --retry-launch, never launched again', async () => {
+  const calls: string[][] = []
+  let answer: () => unknown = () => ({})
+  setOrcaRunner(async (args) => {
+    calls.push(args)
+    return answer()
+  })
+  try {
+    const args = ['agent', 'launch', '--agent', 'claude', '--prompt', 'hi']
+    answer = () => {
+      throw new OrcaError('Orca could not confirm the launch outcome', { data: { operationId: '1760000000000-abc' } })
+    }
+    await assert.rejects(launchSession({}, 'bagas/w1', args), /may be running already: check the workspace's tabs.*--retry-launch 1760000000000-abc/)
+    answer = () => {
+      throw new OrcaError('timed out', { timedOut: true })
+    }
+    await assert.rejects(launchSession({}, 'bagas/w1', [...args.slice(0, -1), 'changed topic']), /may be running already/) // a timed-out replay keeps the operationId
+    answer = () => ({})
+    assert.deepEqual(await launchSession({}, 'bagas/w1', ['ignored']), { retried: true })
+    assert.deepEqual(calls[1], [...args, '--retry-launch', '1760000000000-abc'], 'the same command, with the operationId')
+    assert.deepEqual(calls[2], calls[1])
+    assert.deepEqual(await launchSession({}, 'bagas/w1', args), { retried: false }, 'a confirmed launch is forgotten')
+    assert.deepEqual(calls[3], args)
+  } finally {
+    setOrcaRunner(null)
+  }
+})
+
+test('a Start session launch that times out without an operationId says the session may have started', async () => {
+  setOrcaRunner(async () => {
+    throw new OrcaError('killed', { timedOut: true })
+  })
+  try {
+    await assert.rejects(launchSession({}, 'tris/w1', ['agent', 'launch']), /did not answer within 60 s, and the session may have started anyway: check the workspace's tabs/)
+  } finally {
+    setOrcaRunner(null)
+  }
 })
 
 test('runs the board started are kept in state/orchestra-runs.json', () =>
   withFolder(async (dir) => {
     assert.deepEqual(await readRuns(dir), [])
     await recordRun(dir, { runId: 'run_1', taskId: 'task_1', dispatchId: 'd_1', key: 'spec:bagas-x', agent: 'bagas', kind: 'work' }, new Date('2026-11-08T00:00:00Z'))
-    await recordRun(dir, { runId: 'run_2', taskId: 'task_2', dispatchId: 'd_2', key: 'spec:rizki-review-x', agent: 'rizki', kind: 'review' })
+    await recordRun(dir, { runId: 'run_2', taskId: 'task_2', dispatchId: 'd_2', key: 'spec:rizki-review-x', agent: 'rizki', kind: 'review', model: 'm', effort: 'high' })
     const runs = await readRuns(dir)
     assert.deepEqual(runs.map((run) => run.taskId), ['task_1', 'task_2'])
+    assert.deepEqual([runs[1].model, runs[1].effort], ['m', 'high'], 'what the start ran with')
     assert.equal(runs[0].startedAt, '2026-11-08T00:00:00.000Z')
     writeFileSync(join(dir, 'state', 'orchestra-runs.json'), 'not json')
     assert.deepEqual(await readRuns(dir), [])

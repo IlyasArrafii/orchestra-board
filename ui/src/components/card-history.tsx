@@ -12,6 +12,7 @@ import {
   personaName,
   relativeTime,
   reviewVerdict,
+  roundLaunchLabel,
   roundStatus,
   roundsOf,
   type ReviewVerdict,
@@ -238,6 +239,7 @@ function RoundBlock({ round, persona, agents, now, loaded, changes }: { round: T
   const finished = parseUtc(round.completedAt)
   const status = roundStatus(round)
   const who = round.persona ?? persona
+  const launch = roundLaunchLabel(round)
   const report = round.report
   return (
     <section className="rounded-md border">
@@ -246,6 +248,14 @@ function RoundBlock({ round, persona, agents, now, loaded, changes }: { round: T
         <span aria-hidden="true">·</span>
         <AgentAvatar persona={who} agents={agents} className="size-4 text-[9px]" />
         <span className="text-foreground">{personaName(who, agents)}</span>
+        {launch && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono text-[11px]" title="The model and effort this round ran with">
+              {launch}
+            </span>
+          </>
+        )}
         <span aria-hidden="true">·</span>
         <span className={STATUS_CLASS[status]}>{status}</span>
         {finished !== null ? (
@@ -314,7 +324,9 @@ function VerdictBadge({ verdict }: { verdict: ReviewVerdict }) {
 function ReviewRow({ review, agents, now, onOpenReview }: { review: BoardItem; agents: Agent[]; now: number; onOpenReview: (review: BoardItem) => void }) {
   const [open, setOpen] = useState(false)
   // board.item sends a review's report body once, in its latest round.
-  const report = roundsOf(review).at(-1)?.report ?? review.report
+  const latest = roundsOf(review).at(-1)
+  const report = latest?.report ?? review.report
+  const launch = latest ? roundLaunchLabel(latest) : null
   const verdict = reviewVerdict(report?.subject)
   const started = parseUtc(review.createdAt)
   const finished = parseUtc(review.completedAt)
@@ -327,6 +339,11 @@ function ReviewRow({ review, agents, now, onOpenReview }: { review: BoardItem; a
         <AgentAvatar persona={review.persona} agents={agents} className="size-4 text-[9px]" />
         <span className="min-w-0 truncate text-[13px] font-medium">{name}</span>
         <span className="shrink-0 text-xs text-muted-foreground">Round {review.reviewRound ?? 1}</span>
+        {launch && (
+          <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground" title={`Ran with ${launch}`}>
+            · {launch}
+          </span>
+        )}
         {verdict && <VerdictBadge verdict={verdict} />}
         {state && <span className={cn('shrink-0 text-xs', state === 'stopped' ? 'text-destructive' : 'text-muted-foreground')}>{state}</span>}
         <span className="ml-auto shrink-0 pl-2 text-xs text-muted-foreground">

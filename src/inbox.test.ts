@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { archiveInboxFile, COMMANDS_FILE, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath } from './inbox'
+import { archiveInboxFile, COMMANDS_FILE, START_RULE, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath } from './inbox'
 import type { Agent } from './protocol'
 
 const ana: Agent = { id: 'ana', name: 'Ana', role: 'Project Manager', team: 'core', agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' }
@@ -40,6 +40,7 @@ test('the guide names the inbox folder and is rewritten only when it changes', a
   try {
     assert.match(guideText(dir, { ...jevTeam, template: null }), new RegExp(join(dir, INBOX_DIR).replace(/\\/g, '\\\\')))
     assert.match(guideText(dir, { ...jevTeam, template: null }), /Name files by their path from the repository root, such as src\/worker\.ts, never by the absolute path of a checkout/)
+    assert.ok(guideText(dir, { ...jevTeam, template: null }).includes(`- ${START_RULE}`), 'every task-writing session reads that it never starts teammates itself')
     await ensureGuide(dir, jevTeam)
     assert.ok(existsSync(join(dir, INBOX_DIR)))
     assert.equal(readFileSync(join(dir, GUIDE_FILE), 'utf8'), guideText(dir, { ...jevTeam, template: null }))
@@ -106,6 +107,8 @@ test('a session prompt is one line: who the agent is, where its prompts are, and
   assert.match(prompt, /"\*\*From:\*\* ana"/)
   assert.match(prompt, /Topic: plan the billing page$/)
   assert.match(prompt, /You pick the worker and the reviewer of each task/)
+  assert.ok(prompt.includes(START_RULE), 'a session starts teammates only through the board')
+  assert.match(START_RULE, /never run `orca orchestration worker-start`.*never pass --model or --effort/)
   const noTopic = sessionPrompt({ agent: ana, teamFolder: 'x', hasTeamPrompt: false, topic: '', picksAgents: false })
   assert.match(noTopic, /The board picks the worker of each task/)
   assert.ok(!noTopic.includes('teams'))
@@ -116,7 +119,7 @@ test('sessions/<id>.md and session.ps1 start the same session in any terminal; -
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-session-'))
   try {
     const lead: Agent = { ...ana, id: 'lena', name: 'Lena', role: 'Lead', agent: null, team: null }
-    const team = { board: { picker: 'lead' as const, lead: 'ana', branch: 'new' as const, commands: false, reviews: 'auto' as const }, agents: [{ ...ana, model: 'claude-opus-5-5' }, bagas, lead] }
+    const team = { board: { picker: 'lead' as const, lead: 'ana', branch: 'new' as const, commands: false, reviews: 'auto' as const }, agents: [{ ...ana, model: 'claude-opus-5-5', effort: 'high' }, bagas, lead] }
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, roles: [], teams: [], agents: team.agents, board: team.board }))
     mkdirSync(join(dir, 'sessions'))
     writeFileSync(join(dir, 'sessions', 'gone.md'), 'old agent')
@@ -125,21 +128,41 @@ test('sessions/<id>.md and session.ps1 start the same session in any terminal; -
     const brief = readFileSync(join(dir, 'sessions', 'ana.md'), 'utf8')
     assert.equal(brief, `${sessionBrief({ agent: team.agents[0], teamFolder: dir, hasTeamPrompt: false, picksAgents: true })}\n`)
     assert.match(brief, /You pick the worker and the reviewer/)
-    assert.ok(readFileSync(join(dir, 'session.ps1'), 'utf8').includes('param('))
-    const run = (...args: string[]) =>
-      new Promise<string>((resolve, reject) =>
-        execFile('pwsh', ['-NoProfile', '-NonInteractive', '-File', join(dir, 'session.ps1'), ...args], { windowsHide: true }, (error, stdout, stderr) => (error ? reject(new Error(String(stderr || error.message))) : resolve(String(stdout).trim())))
+    const script = readFileSync(join(dir, 'session.ps1'), 'utf8')
+    assert.ok(script.includes('param('))
+    assert.ok(script.includes("gemini takes no effort flag, so it starts on the agent's model without its effort."), 'the help says which CLI starts without the effort')
+    const runBoth = (...args: string[]) =>
+      new Promise<{ stdout: string; stderr: string }>((resolve, reject) =>
+        execFile('pwsh', ['-NoProfile', '-NonInteractive', '-File', join(dir, 'session.ps1'), ...args], { windowsHide: true }, (error, stdout, stderr) =>
+          error ? reject(new Error(String(stderr || error.message))) : resolve({ stdout: String(stdout).trim(), stderr: String(stderr).trim() })
+        )
       )
+    const run = async (...args: string[]) => (await runBoth(...args)).stdout
     const own = JSON.parse(await run('ana', 'plan  the billing page', '-PrintOnly')) as string[]
-    assert.deepEqual(own.slice(0, 3), ['claude', '--model', 'claude-opus-5-5'])
-    assert.equal(own[3], sessionPrompt({ agent: team.agents[0], teamFolder: dir, hasTeamPrompt: false, picksAgents: true, topic: 'plan the billing page' }), 'the same first message as Start session')
+    assert.deepEqual(own.slice(0, 5), ['claude', '--model', 'claude-opus-5-5', '--effort', 'high'], "the agent's model and effort from team.json")
+    assert.equal(own.length, 6)
+    assert.equal(own[5], sessionPrompt({ agent: team.agents[0], teamFolder: dir, hasTeamPrompt: false, picksAgents: true, topic: 'plan the billing page' }), 'the same first message as Start session')
     const other = JSON.parse(await run('Ana', '-Cli', 'codex', '-PrintOnly')) as string[]
     assert.equal(other[0], 'codex')
-    assert.ok(!other.includes('--model'), "another CLI starts on its own default model, not the agent's")
+    assert.ok(!other.includes('--model') && !other.includes('-c'), "another CLI starts on its own default model and effort, not the agent's")
+    const chosen = JSON.parse(await run('ana', '-Model', 'claude-sonnet-5-5', '-PrintOnly')) as string[]
+    assert.deepEqual(chosen.slice(0, 3), ['claude', '--model', 'claude-sonnet-5-5'], "another model leaves out the agent's effort")
+    assert.ok(!chosen.includes('--effort'))
+    const codex = JSON.parse(await run('ana', '-Cli', 'codex', '-Model', 'gpt-6', '-Effort', 'xhigh', '-PrintOnly')) as string[]
+    assert.deepEqual(codex.slice(0, 5), ['codex', '--model', 'gpt-6', '-c', 'model_reasoning_effort=xhigh'], 'codex takes its effort as a setting')
+    const gemini = JSON.parse(await run('ana', '-Cli', 'gemini', '-Model', 'gemini-3', '-Effort', 'high', '-PrintOnly')) as string[]
+    assert.deepEqual(gemini.slice(0, 4), ['gemini', '--model', 'gemini-3', '-i'], 'gemini has no effort flag')
+    const noModel = await runBoth('ana', '-Cli', 'codex', '-Effort', 'high', '-PrintOnly')
+    assert.deepEqual((JSON.parse(noModel.stdout) as string[]).slice(0, 1), ['codex'])
+    assert.ok(!noModel.stdout.includes('model_reasoning_effort'), 'no effort without a model')
+    assert.match(noModel.stderr, /-Effort goes with a model, and codex has none here, so it starts without the effort\. Pass -Model as well\./, 'and the script says so')
+    assert.equal((await runBoth('ana', '-PrintOnly')).stderr, '', "the agent's own model and effort start without a warning")
     assert.match(other[1], /Start by asking what we are working on\.$/)
     await assert.rejects(() => run('lena', '-PrintOnly'), /Lena has no Agent CLI/)
     assert.deepEqual(JSON.parse(await run('lena', '-Cli', 'gemini', '-PrintOnly')).slice(0, 2), ['gemini', '-i'])
     await assert.rejects(() => run('nobody', '-PrintOnly'), /There is no agent 'nobody'/)
+    writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, roles: [], teams: [], agents: [{ ...team.agents[0], effort: 'max' }], board: team.board }))
+    assert.deepEqual((JSON.parse(await run('ana', '-PrintOnly')) as string[]).slice(0, 5), ['claude', '--model', 'claude-opus-5-5', '--effort', 'max'], 'a change to team.json applies to the next start')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -154,6 +177,10 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     await ensureGuide(team, on)
     const manual = readFileSync(join(team, COMMANDS_FILE), 'utf8')
     assert.ok(manual.includes('orchestra-board agent <name> [topic] --new'))
+    assert.ok(manual.includes(`Starting agents: ${START_RULE}`), 'ORCHESTRA.md tells agents never to type the flags')
+    assert.ok(manual.includes('Do not add -Cli, -Model or -Effort'))
+    assert.ok(manual.includes('This session keeps the CLI, model and effort it already runs on, not the ones set for the agent in Settings → Agents.'), "in-session agent keeps this session's model")
+    assert.ok(manual.includes("use `agent <name> [topic] --new` instead"), "--new runs on the agent's own")
     assert.ok(manual.includes(`pwsh -NoLogo -NoProfile -File "${join(team, 'session.ps1')}" <id> "<topic>" -NewTab`))
     assert.ok(manual.includes(`-File "${on.boardScript}" -TeamFolder "${team}"`), 'board shows the columns with the plugin\'s own board.ps1')
     const skill = readFileSync(skillPath(repo), 'utf8')

@@ -123,7 +123,7 @@ export function SessionDialog({
               </Select>
               {chosen && (
                 <p className="text-[11px] text-muted-foreground">
-                  Runs {chosen.agent} on its default model{chosen.model ? ` (Orca starts sessions without --model, so ${chosen.model} applies only when ${chosen.name} works a task)` : ''}. {chosen.name} reads its prompt from the team folder.
+                  Runs {chosen.agent} on {chosen.model ? `${chosen.model}${chosen.effort ? ` with ${chosen.effort} effort` : ''}` : 'its default model'}, as set in Settings → Agents. {chosen.name} reads its prompt from the team folder.
                 </p>
               )}
             </div>

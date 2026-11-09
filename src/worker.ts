@@ -14,6 +14,7 @@ import { awaitingPick, awaitingWorker, CheckoutWait, PickWait, ReviewWait, revie
 import { DecisionEngine } from './decisions'
 import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt } from './inbox'
 import { DEFAULT_MODEL } from './jev'
+import { launchFlags, launchSettings } from './launch'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import type { BoardItem, BoardResult, BoardSnapshot, Decision, DetectedAgent, TeamConfig, TeamState } from './protocol'
@@ -44,6 +45,8 @@ import {
   reviewsRound,
   sendDispatchNote,
   roundReviewSpecs,
+  launchSession,
+  sessionLaunchArgs,
   setPriority,
   setSpecBranch,
   setSpecLine,
@@ -827,7 +830,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         notice(`${agent.name} started on "${title}", but did not get this note: ${options.note?.body} (${errorMessage(error)})`, 'warning')
       )
     }
-    await recordRun(folder, { ...started, key, agent: agent.id, kind, worktree: where })
+    const { model, effort } = launchSettings(agent)
+    await recordRun(folder, { ...started, key, agent: agent.id, kind, worktree: where, model, effort })
     return { name: agent.name, taskId: started.taskId }
   }
 
@@ -1531,7 +1535,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   // A working session: the agent's CLI in a new terminal of the workspace the team works in, told who it is
-  // and how to write tasks. Orca's agent.launch takes no model, so the CLI starts on its default model.
+  // and how to write tasks. It starts through `orca agent launch`, which takes the agent's model and effort
+  // (launchFlags, as every start) and types the first message; the host's agent.launch takes neither.
   // It writes no file: every refresh and team edit keeps the team files current, and a write here would make
   // Orca reload a development plugin whose folder holds the team, in the middle of this request.
   orca.panels.handle('session.start', async (input) => {
@@ -1552,8 +1557,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const picksAgents = config.board.picker === 'lead' && config.board.lead === agent.id
       const prompt = sessionPrompt({ agent, teamFolder: folder, hasTeamPrompt, topic: String(input?.topic ?? ''), picksAgents })
       const cli = agent.agent
-      await timer.step('agent.launch', () => orca.host.call('agent.launch', { workspaceId: owner.id, agent: cli, prompt }))
-      orca.log(`Session started: ${agent.name} (${cli}) in ${owner.path} (${timer.summary()})`)
+      const { retried } = await timer.step('agent launch', () => launchSession(childEnv(process.env), `${agent.id}@${owner.id}`, sessionLaunchArgs(agent, owner, prompt)))
+      orca.log(`Session ${retried ? 'resumed' : 'started'}: ${agent.name} (${launchFlags(agent).join(' ')}) in ${owner.path} (${timer.summary()})`)
       return { message: `${agent.name} started in a new ${cli} terminal in ${basename(owner.path)}. Tasks it writes to inbox/ come to the board.` }
     } catch (error) {
       orca.log(`Session not started: ${errorMessage(error)} (${timer.summary()})`)

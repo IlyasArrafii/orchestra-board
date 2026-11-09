@@ -59,6 +59,12 @@ export type TaskRound = {
   /** Only `board.item`: the agent who did the round (from the board's run records or the task title), else the card's. */
   persona?: string
   /**
+   * Only `board.item`: the model and effort the board started the round with (its run record). Left out for a
+   * round the board did not start or recorded before it kept them; null when the agent had none set.
+   */
+  model?: string | null
+  effort?: string | null
+  /**
    * Only `board.item`: the commits on the task's branch made while this round's task ran (the latest round
    * started before the commit). Left out when there is no branch or git could not read it.
    */

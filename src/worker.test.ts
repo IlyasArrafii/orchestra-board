@@ -3,9 +3,10 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
-import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
 import { SKILL_MARKER } from './inbox'
+import { setOrcaRunner } from './task-actions'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
 
@@ -45,7 +46,7 @@ async function withWorker(
       roles: [],
       teams: [],
       agents: [
-        { id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', agent: 'claude', active: true },
+        { id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', agent: 'claude', model: 'claude-opus-5-5', effort: 'high', active: true },
         { id: 'lead', name: 'Lena', role: 'Lead', agent: null, active: true }
       ],
       board
@@ -114,19 +115,42 @@ test('inbox files become cards; without a clear Jev pick they wait in Backlog, a
     assert.deepEqual(card && { column: card.column, persona: card.persona, priority: card.priority }, { column: 'Backlog', persona: '-', priority: 'P1' })
   }))
 
-test('a session opens the agent CLI in the workspace that holds the team, told how to write tasks', () =>
+/**
+ * `orca agent launch` calls (Start session) go to `launches`; `failLaunch` makes them fail. Every other orca call
+ * answers as the stand-in on PATH does (no runs).
+ */
+function captureLaunches(options: { failLaunch?: string } = {}): string[][] {
+  const launches: string[][] = []
+  setOrcaRunner(async (args) => {
+    if (args[0] !== 'agent' || args[1] !== 'launch') return { runs: [] }
+    launches.push(args)
+    if (options.failLaunch) throw new Error(options.failLaunch)
+    return { outcome: { kind: 'terminal' } }
+  })
+  return launches
+}
+
+test('a session opens the agent CLI in the workspace that holds the team, on its model and effort, told how to write tasks', () =>
   withWorker({}, async ({ dir, worker }) => {
-    const result = (await worker.request('session.start', { agent: 'bagas', topic: 'plan billing' })) as { message: string }
-    assert.match(result.message, /^Bagas started in a new claude terminal/)
-    const calls = worker.host.callsOf('agent.launch')
-    assert.equal(calls.length, 1)
-    const params = calls[0] as { workspaceId: string; agent: string; prompt: string }
-    assert.equal(params.workspaceId, 'ws1')
-    assert.equal(params.agent, 'claude')
-    assert.ok(params.prompt.includes(join(dir, 'CREATING-TASKS.md')))
-    assert.match(params.prompt, /Topic: plan billing$/)
-    await assert.rejects(() => worker.request('session.start', { agent: 'lead' }), /Lena has no Agent CLI/)
-    await assert.rejects(() => worker.request('session.start', { agent: 'nobody' }), /There is no agent "nobody"/)
+    const launches = captureLaunches()
+    try {
+      const result = (await worker.request('session.start', { agent: 'bagas', topic: 'plan billing' })) as { message: string }
+      assert.match(result.message, /^Bagas started in a new claude terminal/)
+      assert.equal(launches.length, 1)
+      const args = launches[0]
+      const flag = (name: string) => args[args.indexOf(name) + 1]
+      assert.equal(flag('--agent'), 'claude')
+      assert.equal(flag('--worktree'), 'folder:ws1', 'the folder workspace that holds the team, by its id')
+      assert.deepEqual([flag('--model'), flag('--effort')], ['claude-opus-5-5', 'high'])
+      assert.ok(flag('--prompt').includes(join(dir, 'CREATING-TASKS.md')))
+      assert.match(flag('--prompt'), /Topic: plan billing$/)
+      assert.equal(worker.host.callsOf('agent.launch').length, 0, "the host's agent.launch, which takes no model, is not used")
+      await assert.rejects(() => worker.request('session.start', { agent: 'lead' }), /Lena has no Agent CLI/)
+      await assert.rejects(() => worker.request('session.start', { agent: 'nobody' }), /There is no agent "nobody"/)
+      assert.equal(launches.length, 1)
+    } finally {
+      setOrcaRunner(null)
+    }
   }))
 
 /** Every file under `root` with its modification time. */
@@ -148,15 +172,17 @@ test('a session start writes no file and asks Orca only for the workspaces; a fa
     rmSync(join(dir, 'CREATING-TASKS.md'))
     const before = filesWithTimes(repo)
     const contextReads = worker.host.callsOf('workspace.readContext').length
-    await worker.request('session.start', { agent: 'bagas', topic: '' })
-    assert.deepEqual(filesWithTimes(repo), before)
-    assert.equal(worker.host.callsOf('workspace.readContext').length, contextReads)
-    assert.equal(worker.host.callsOf('agent.launch').length, 1)
-
-    worker.host.respond('agent.launch', () => {
-      throw hostError('action_failed', 'claude is not installed')
-    })
-    await assert.rejects(() => worker.request('session.start', { agent: 'bagas', topic: '' }), /claude is not installed/)
+    const launches = captureLaunches()
+    try {
+      await worker.request('session.start', { agent: 'bagas', topic: '' })
+      assert.deepEqual(filesWithTimes(repo), before)
+      assert.equal(worker.host.callsOf('workspace.readContext').length, contextReads)
+      assert.equal(launches.length, 1)
+      captureLaunches({ failLaunch: 'claude is not installed' })
+      await assert.rejects(() => worker.request('session.start', { agent: 'bagas', topic: '' }), /claude is not installed/)
+    } finally {
+      setOrcaRunner(null)
+    }
   }))
 
 test("with the lead as picker, the lead's **Assignee:** line assigns the task; a task with an open dependency waits", () =>

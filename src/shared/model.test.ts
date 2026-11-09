@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem } from '../protocol'
-import { automaticReviewer, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
+import { automaticReviewer, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -573,4 +573,11 @@ test('the team check flags cards not Done naming no active agent, a missing task
   assert.deepEqual(cardsNaming('bagas', cards, team), { notStarted: 0, started: 0 })
   const owned = item({ key: 'spec:e', column: 'In Progress', state: 'working', persona: 'bagas', title: 'E', specFile: 'tasks/e.md', taskId: 't2', proposedAssignee: 'tris' })
   assert.deepEqual(cardsNaming('tris', [owned], team), { notStarted: 0, started: 0 }, 'the Assignee line of a card with an owner is not read')
+})
+
+test('a round header names the model and effort it ran with, when the board kept them', () => {
+  assert.equal(roundLaunchLabel({ model: 'claude-opus-5-5', effort: 'high' }), 'claude-opus-5-5 · high')
+  assert.equal(roundLaunchLabel({ model: 'claude-opus-5-5', effort: null }), 'claude-opus-5-5')
+  assert.equal(roundLaunchLabel({ model: null, effort: null }), 'default model')
+  assert.equal(roundLaunchLabel({}), null)
 })

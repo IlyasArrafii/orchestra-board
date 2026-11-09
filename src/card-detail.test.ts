@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { cardDetail, cardTaskIds, checkDetailSize, roundPersona } from './card-detail'
+import { cardDetail, cardTaskIds, checkDetailSize, roundLaunch, roundPersona } from './card-detail'
 import type { GitRunner } from './git-history'
 import type { Agent, BoardItem, TaskRound } from './protocol'
 import type { RecordedRun } from './task-actions'
@@ -24,6 +24,19 @@ test("a round's agent: the board's run record, else the agent its Orca title nam
   assert.equal(roundPersona(round(1, 'Dewi Lestari: x', ''), [], agents, 'bagas'), 'dewi-lestari')
   assert.equal(roundPersona(round(1, 'Somebody: x', ''), [], agents, 'bagas'), 'bagas')
   assert.equal(roundPersona(round(1, 'no prefix', ''), [], agents, 'bagas'), 'bagas')
+})
+
+test('a round shows the model and effort its run record kept; an older record or no record shows none', async () => {
+  const kept: RecordedRun = { ...run('t1', 'bagas'), model: 'claude-opus-5-5', effort: 'high' }
+  assert.deepEqual(roundLaunch(round(1, 'Bagas: x', ''), [kept]), { model: 'claude-opus-5-5', effort: 'high' })
+  assert.deepEqual(roundLaunch(round(1, 'Bagas: x', ''), [{ ...run('t1', 'bagas'), model: null, effort: null }]), { model: null, effort: null })
+  assert.deepEqual(roundLaunch(round(1, 'Bagas: x', ''), [run('t1', 'bagas')]), {}, 'a record from before the board kept them')
+  assert.deepEqual(roundLaunch(round(1, 'Bagas: x', ''), []), {})
+  const card = item({ key: 'spec:bagas-x', specFile: 'tasks/bagas-x.md', rounds: [round(1, 'Bagas: X', '')] })
+  const review = item({ key: 'spec:rizki-review-x', persona: 'rizki', reviews: 'tasks/bagas-x.md', reviewRound: 1, rounds: [{ ...round(1, 'Rizki: Review — X', ''), taskId: 'r1' }] })
+  const detail = await cardDetail(card, [card, review], { repoRoot: null, runs: [kept, { ...run('r1', 'rizki'), kind: 'review', model: 'gpt-6', effort: 'xhigh' }], agents })
+  assert.deepEqual([detail.rounds?.[0].model, detail.rounds?.[0].effort], ['claude-opus-5-5', 'high'])
+  assert.deepEqual([detail.reviewTasks?.[0].rounds?.[0].model, detail.reviewTasks?.[0].rounds?.[0].effort], ['gpt-6', 'xhigh'])
 })
 
 test('board.item adds who did each round, the commits of each round and every review of the card', async () => {

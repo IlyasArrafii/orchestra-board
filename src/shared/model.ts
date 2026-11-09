@@ -605,6 +605,15 @@ export function roundStatus(round: Pick<TaskRound, 'status' | 'report'>): string
   }
 }
 
+/**
+ * What a round ran with, for the Report and Reviewer headers: "claude-opus-5-5 · high", or "default model" when the
+ * agent had none set. Null for a round the board has no record of (not started by the board, or started before it kept them).
+ */
+export function roundLaunchLabel(round: Pick<TaskRound, 'model' | 'effort'>): string | null {
+  if (round.model === undefined) return null
+  return [round.model ?? 'default model', round.effort].filter(Boolean).join(' · ')
+}
+
 /** The card's rounds, oldest first; before `board.item` answers, the latest one from the card itself. */
 export function roundsOf(item: BoardItem): TaskRound[] {
   if (item.rounds?.length) return item.rounds

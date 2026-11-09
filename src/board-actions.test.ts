@@ -35,6 +35,8 @@ type FakeOrca = {
   workers: WorkerRow[]
   /** Every `orchestration send` (a message on a worker's dispatch), as its arguments. */
   sent: string[][]
+  /** Every `orca agent launch` (Start session), as it arrived. */
+  launches: string[][]
 }
 
 /** The board's Run and terminal, and worker-start making a task from the spec file (then failing when cut off). */
@@ -71,6 +73,10 @@ function fakeOrca(fake: FakeOrca): OrcaRunner {
       const branch = args[args.indexOf('--branch') + 1]
       fake.worktrees.push({ id: `repo1::${branch}`, repoId: 'repo1', path: `${fake.worktrees[0]?.path}-${branch.replace(/\//g, '-')}`, branch: `refs/heads/${branch}` })
       return { worktree: {} }
+    }
+    if (command === 'agent launch') {
+      fake.launches.push(args)
+      return { outcome: { kind: 'terminal' } }
     }
     if (command === 'orchestration worker-list') return { workers: fake.workers.map((row) => ({ ...row })), scope: { source: 'all' } }
     if (command === 'orchestration worker-release') {
@@ -117,7 +123,7 @@ type BoardOptions = {
   /** Orca tasks on the board's Run from the start, which board.ps1 does not see. */
   tasks?: OrcaTaskRow[]
   /** More agents next to Bagas. */
-  agents?: Array<{ id: string; name: string; role: string; agent: string; active: boolean }>
+  agents?: Array<{ id: string; name: string; role: string; agent: string; active: boolean; model?: string; effort?: string }>
   /** Orca's terminals, when not just the board's saved one (`term_board`); the team's checkout is `<repo>`. */
   terminals?: (repo: string) => TerminalRow[]
   /** The repository is a git checkout on main, with one commit. */
@@ -240,7 +246,8 @@ async function withBoard(
     runs: [{ id: 'run_board', coordinator_handle: 'term_board' }],
     failStart: options.failStart,
     workers: [...(options.workers ?? [])],
-    sent: []
+    sent: [],
+    launches: []
   }
   setOrcaRunner(fakeOrca(fake))
   const host = boardHost(dir, options)
@@ -1796,3 +1803,54 @@ test('an automatic review whose start fails keeps its card in the decisions bar;
     },
     { board: { picker: 'lead', lead: 'tris' }, agents: [TRIS], failStart: 'Orca could not open a terminal.' }
   ))
+
+test('after an effort change in Settings → Agents, the next task start, review, Start session and session.ps1 run on the new model and effort', () => {
+  const shipped = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n\nShip it.\n`
+  return withBoard(
+    { 'bagas-ship-it.md': shipped, 'unassigned-write-docs.md': '---\n\n# Task: Write docs\n\n**Priority:** P3\n\nDocs.\n' },
+    async ({ dir, bin, fake, worker }) => {
+      const round1: OrcaTaskRow = { id: 'task_1', spec: shipped, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await worker.request('board.load', { force: true })
+      const team = (await worker.request('team.load')) as TeamState
+      const tris = team.config.agents.find((agent) => agent.id === 'tris') as Agent
+      assert.equal(tris.effort, 'max')
+      await worker.request('team.saveAgent', { agent: { ...tris, effort: 'xhigh' }, prompt: '# Tris', create: false })
+      const ranWith = (args: string[] | undefined) => {
+        const value = (name: string) => (args?.includes(name) ? args[args.indexOf(name) + 1] : null)
+        return [value('--agent'), value('--model'), value('--effort')]
+      }
+      const expected = ['claude', 'claude-opus-5-5', 'xhigh']
+
+      await worker.request('task.move', { key: 'spec:unassigned-write-docs', to: 'In Progress', agent: 'tris' })
+      assert.equal(specArg(fake.starts.at(-1) as string[]), 'tris-write-docs.md')
+      assert.deepEqual(ranWith(fake.starts.at(-1)), expected, 'the task start')
+
+      await worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer: 'tris' })
+      assert.equal(specArg(fake.starts.at(-1) as string[]), 'tris-review-ship-it.md')
+      assert.deepEqual(ranWith(fake.starts.at(-1)), expected, 'the review start')
+
+      await worker.request('session.start', { agent: 'tris', topic: 'plan billing' })
+      assert.equal(fake.launches.length, 1)
+      assert.deepEqual(fake.launches[0].slice(0, 2), ['agent', 'launch'])
+      assert.deepEqual(ranWith(fake.launches[0]), expected, 'Start session')
+      assert.equal(fake.launches[0][fake.launches[0].indexOf('--worktree') + 1], 'folder:ws1', 'a folder workspace goes by its id')
+      assert.match(fake.launches[0][fake.launches[0].indexOf('--prompt') + 1], /^You are Tris, .* Topic: plan billing$/, 'the first message goes with the launch')
+
+      const printed = JSON.parse(execFileSync('pwsh', ['-NoProfile', '-NonInteractive', '-File', join(dir, 'session.ps1'), 'tris', '-PrintOnly'], { encoding: 'utf8', windowsHide: true })) as string[]
+      assert.deepEqual(printed.slice(0, 5), ['claude', '--model', 'claude-opus-5-5', '--effort', 'xhigh'], 'the orchestra-board command (session.ps1)')
+
+      const runs = await readRuns(dir)
+      assert.deepEqual(
+        runs.map((run) => [run.kind, run.agent, run.model, run.effort]),
+        [
+          ['work', 'tris', 'claude-opus-5-5', 'xhigh'],
+          ['review', 'tris', 'claude-opus-5-5', 'xhigh']
+        ],
+        'each run keeps what it ran with, for Report and Reviewer'
+      )
+    },
+    { agents: [{ id: 'tris', name: 'Tris', role: 'Principal Software Engineer', agent: 'claude', model: 'claude-opus-5-5', effort: 'max', active: true }] }
+  )
+})

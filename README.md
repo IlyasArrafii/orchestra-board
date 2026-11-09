@@ -6,7 +6,7 @@ A Linear-style board for agent teams in [Orca](https://www.onorca.dev). Plan the
 - **Board:** Backlog, In Progress, Under Review and Done, with drag and drop.
 - **Flow:** a canvas with one lane per agent, time from left to right, and dependency arrows.
 - **Card details:** the brief as the ticket body, then three tabs: **Report** (every round of work with its report, its commits on the task branch and the files they changed), **Reviewer** (every review round with its verdict; Open review shows the whole review) and **History** (every step with its time and who did it), plus status, assignee, priority, reviewer and branch in the side panel.
-- **Agents started from the board:** `orca orchestration worker-start` with each agent's CLI, model and effort.
+- **Agents started from the board:** every start (a task, a review, Start session, the orchestra-board command) runs on the CLI, model and effort set for the agent in Settings → Agents, and a change there applies to the next start. Report and Reviewer show what each round ran with ("Round 2 · Bagas · claude-opus-5-5 · high").
 - **Jev decisions (optional):** [TypeSafe](https://typesafe.ai)'s Jev picks the best agent for a task, rates how well every agent fits, and picks a reviewer who is not the implementer.
 - **Settings:** agents (CLI, model and effort detected from Orca), roles, teams, prompts, the Jev key and automation switches.
 
@@ -97,7 +97,7 @@ Settings → Decisions → **Who picks the agents** sets the team's picker (team
 
 Tasks can start as a conversation instead of a form:
 
-1. **Start session** in the board's header: pick an agent and, optionally, a topic. The board opens the agent's CLI in a new terminal of the workspace the team works in (Orca's `agent.launch`, so the CLI's default model; the agent's model applies when it works a task). The first message tells the agent who it is, where its prompts are, and to write tasks as `CREATING-TASKS.md` describes. When the agent is the team's lead picker, it is told to name the assignee and reviewer too.
+1. **Start session** in the board's header: pick an agent and, optionally, a topic. The board opens the agent's CLI in a new terminal of the workspace the team works in, on its model and effort (`orca agent launch --model --effort`). The first message tells the agent who it is, where its prompts are, to write tasks as `CREATING-TASKS.md` describes, and to start teammates only through the board, never with a `worker-start`, `--model` or `--effort` of its own. When the agent is the team's lead picker, it is told to name the assignee and reviewer too.
 2. **Brainstorm** with it in that terminal. When you agree on work, the agent writes one file per task to `inbox/`. `CREATING-TASKS.md` gives it the team's brief template (`templates/task-brief.md`, when there is one), so these tasks read like tasks from New task, and the lines it may add (From, Assignee, Reviewer, Depends on, Branch).
 3. **The board imports** each file about two seconds after it last changed: it writes the spec in `tasks/`, moves the file to `inbox/processed/` (or `inbox/rejected/` without a title), and asks the picker who does it.
 4. **With a clear pick** the board assigns that worker and starts it at once: the card goes straight to In Progress. A task that waits for another (`**Depends on:**`) is assigned and starts by itself once that one is Done. Without a pick, the card waits in Backlog. A toast says which. When Jev or the lead picks (Settings → Decisions), the board asks the picker again after each refresh and each Jev answer that makes the choice clear: as soon as it is (Jev assesses the card, also after a key is saved later or with automatic assessment off, or the lead's Assignee line names an active worker) it assigns and starts the card the same way. A card it assigned that then did not start (the worker or its worktree failed) stays assigned and is started again with the next timed refresh (Auto refresh) or when you refresh the board, not on the refreshes its own tries cause. A card you assign, start or close in the meantime is yours, and so is every card made with New task, and every inbox card while you pick the assignees: switching the picker to Jev or the lead later does not start those. The board keeps the waiting cards in the plugin storage, so a reload during the import does not lose them.
@@ -121,13 +121,14 @@ In another CLI, start with `@.orca-team/ORCHESTRA.md` (or ask it to read that fi
 **Sessions in a plain terminal.** The board keeps `sessions/<id>.md` (each agent's session brief, the same first message Start session sends) and `session.ps1` in the team folder. From the repository root:
 
 ```sh
-pwsh .orca-team/session.ps1 budi "plan the billing page"          # the agent's CLI and model, in this terminal
+pwsh .orca-team/session.ps1 budi "plan the billing page"          # the agent's CLI, model and effort, in this terminal
 pwsh .orca-team/session.ps1 budi "plan the billing page" -NewTab  # in a new Orca tab
-pwsh .orca-team/session.ps1 budi -Cli codex                       # another CLI, on its default model
+pwsh .orca-team/session.ps1 budi -Cli codex                       # another CLI, on its default model and effort
+pwsh .orca-team/session.ps1 budi -Model m -Effort high            # another model (and effort) on the agent's CLI
 pwsh .orca-team/session.ps1 budi -PrintOnly                       # print the command instead of running it
 ```
 
-`session.ps1` starts claude, codex and gemini with a first message; for other CLIs it prints the brief to paste.
+`session.ps1` starts claude, codex and gemini with a first message; for other CLIs it prints the brief to paste. It reads the agent from `team.json` when it runs and passes the effort the way each CLI takes it (`--effort` for claude, `-c model_reasoning_effort=` for codex); gemini has no effort flag, so it starts on the agent's model without the effort.
 
 ## Where tasks run
 
