@@ -20,7 +20,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import type { BoardItem, BoardResult, BoardSnapshot, Decision, DetectedAgent, TeamConfig, TeamState } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { automaticReviewer, cardsNaming, currentAgentId, editableBeforeStart, findAgent, JEV_CLEAR_CONFIDENCE, JEV_CLEAR_PROBABILITY, needsReviewer, planMove, rankedFits, resolveAgentRef, teamProblems } from './shared/model'
+import { automaticReviewer, cardsNaming, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, JEV_CLEAR_CONFIDENCE, JEV_CLEAR_PROBABILITY, needsReviewer, planMove, rankedFits, resolveAgentRef, teamProblems } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -1027,10 +1027,23 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  /**
+   * The Orca tasks the board last saw blocked with their worker ended and no gate pending (board.ps1's workerEnded),
+   * every round of every card: Orca's own task list says only `blocked` for them, and the board handles them as failed.
+   */
+  function endedTasks(): Set<string> {
+    const ended = new Set<string>()
+    for (const item of fullItems.values()) {
+      if (item.taskId && item.workerEnded) ended.add(item.taskId)
+      for (const round of item.rounds ?? []) if (round.workerEnded) ended.add(round.taskId)
+    }
+    return ended
+  }
+
   /** Refuses when the card's spec is in Orca already or was started lately (see earlierStart). */
   async function refuseIfStarted(folder: string, lock: CardLock, item: BoardItem, kind: 'start' | 'rework', tasks: OrcaTaskRow[], after = ''): Promise<void> {
     const specText = await readCardSpec(folder, lock, item)
-    const reason = earlierStart({ kind, item, specText, keys: lock.names, runs: await readRuns(folder), tasks, now: Date.now() })
+    const reason = earlierStart({ kind, item, specText, keys: lock.names, runs: await readRuns(folder), tasks, ended: endedTasks(), now: Date.now() })
     if (reason) throw startedError(`"${item.title}" is already started: ${reason}.${after}`)
   }
 
@@ -1494,12 +1507,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     tasks = tasks.filter((task) => task.spec && reviewsRound(task.spec, item.specFile as string, round, linked))
     const runs = await readRuns(folder)
     const now = Date.now()
+    const ended = endedTasks()
     const specs = (await roundReviewSpecs(folder, config, item.specFile, round)).map((spec) => {
       const shown = fullItems.get(spec.key)
       const own = tasksOfSpec(tasks, spec.text)
       // Orca's own tasks of the spec, when it has any, are newer than the board's last read (a failed review started again).
       const started = earlierStart({ kind: 'start', item: { taskId: own.length ? null : (shown?.taskId ?? null) }, specText: spec.text, keys: [spec.key], runs, tasks, now })
-      const stoppedOnly = own.length ? own.every((task) => task.status === 'failed') : shown?.status === 'failed'
+      // A review whose worker ended blocked (no gate pending) is stopped, as a failed one is.
+      const stoppedOnly = own.length ? own.every((task) => countsAsFailed({ status: task.status ?? null, workerEnded: ended.has(task.id) })) : countsAsFailed(shown)
       return { ...spec, own, started, stopped: Boolean(started) && stoppedOnly }
     })
     const name = (id: string) => config.agents.find((agent) => agent.id === id)?.name ?? id

@@ -590,8 +590,17 @@ export function briefField(brief: string | undefined, name: string): string | nu
   return new RegExp(`^\\*\\*${escaped}:\\*\\*\\s*(.+?)\\s*$`, 'im').exec(brief ?? '')?.[1] ?? null
 }
 
+/**
+ * Whether the board handles an Orca task as failed: Orca says `failed`, or `blocked` while its worker ended with no
+ * decision gate pending (board.ps1's `workerEnded`). A review that does counts as stopped.
+ */
+export function countsAsFailed(task: { status: string | null; workerEnded?: boolean } | null | undefined): boolean {
+  return task?.status === 'failed' || (task?.status === 'blocked' && task.workerEnded === true)
+}
+
 /** How a round ended, or where it is: "succeeded", "failed", "working", … */
-export function roundStatus(round: Pick<TaskRound, 'status' | 'report'>): string {
+export function roundStatus(round: Pick<TaskRound, 'status' | 'report' | 'workerEnded'>): string {
+  if (countsAsFailed(round)) return 'failed'
   switch (round.status) {
     case 'completed':
       return round.report?.outcome ?? 'completed'
@@ -618,7 +627,7 @@ export function roundLaunchLabel(round: Pick<TaskRound, 'model' | 'effort'>): st
 export function roundsOf(item: BoardItem): TaskRound[] {
   if (item.rounds?.length) return item.rounds
   if (!item.taskId) return []
-  return [{ round: item.olderTaskIds.length + 1, taskId: item.taskId, title: null, status: item.status, createdAt: item.createdAt, completedAt: item.completedAt, report: item.report, persona: item.persona }]
+  return [{ round: item.olderTaskIds.length + 1, taskId: item.taskId, title: null, status: item.status, workerEnded: item.workerEnded, createdAt: item.createdAt, completedAt: item.completedAt, report: item.report, persona: item.persona }]
 }
 
 export type StepTone = 'backlog' | 'progress' | 'review' | 'done' | 'danger' | 'note'
@@ -675,7 +684,7 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     const finished = parseUtc(round.completedAt)
     if (started !== null) timed.push({ key: started, title: `Started${label}`, aside: '', when: started, date: null, by: name(round.persona), detail: '', tone: 'progress' })
     if (finished === null) return
-    const failed = round.status === 'failed' || round.report?.outcome === 'failed'
+    const failed = countsAsFailed(round) || round.report?.outcome === 'failed'
     timed.push({
       key: finished,
       title: `${failed ? 'Reported failure' : 'Reported'}${label}`,
@@ -694,7 +703,7 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     if (started !== null) timed.push({ key: started, title: `Review started${label}`, aside: '', when: started, date: null, by: name(review.persona), detail: '', tone: 'review' })
     if (finished === null) continue
     const verdict = reviewVerdict(review.report?.subject)
-    const stopped = review.status === 'failed'
+    const stopped = countsAsFailed(review)
     timed.push({
       key: finished,
       title: `${stopped ? 'Review stopped' : 'Review delivered'}${label}`,

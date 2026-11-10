@@ -3,6 +3,7 @@
 // request can be cut off after Orca made the task but before the board recorded it, so the answer comes from
 // Orca's task list for the board Run and from state/orchestra-runs.json, not from the card alone.
 import type { BoardItem } from './protocol'
+import { countsAsFailed } from './shared/model'
 import { aboveReview, REVIEWS_LINE, type OrcaTaskRow, type RecordedRun } from './task-actions'
 
 /** A start recorded this recently counts as "started", whatever the board shows yet. */
@@ -50,17 +51,20 @@ export type StartCheck = {
   runs: RecordedRun[]
   /** The board Run's tasks (`orca orchestration task-list --run <board run> --full`). */
   tasks: OrcaTaskRow[]
+  /** Tasks board.ps1 saw blocked with their worker ended and no gate pending (workerEnded): finished, as failed ones are. */
+  ended?: ReadonlySet<string>
   now: number
 }
 
 /**
  * Why the card must not start (or change) now, as "Orca task <id> (<status>)", or null when it may. A card that
- * never ran may have no task at all. A rework may follow its own finished task, but not a task still running or
- * a recent start Orca does not show as finished.
+ * never ran may have no task at all. A rework may follow its own finished task (one whose worker ended blocked counts,
+ * see `ended`), but not a task still running or a recent start Orca does not show as finished.
  */
 export function earlierStart(check: StartCheck): string | null {
   const status = (id: string) => check.tasks.find((task) => task.id === id)?.status ?? null
-  const blocks = (id: string) => check.kind === 'start' || !FINISHED.has(status(id) ?? '')
+  const finished = (id: string) => FINISHED.has(status(id) ?? '') || countsAsFailed({ status: status(id), workerEnded: check.ended?.has(id) })
+  const blocks = (id: string) => check.kind === 'start' || !finished(id)
   const describe = (id: string) => `Orca task ${id}${status(id) ? ` (${status(id)})` : ''}`
   if (check.kind === 'start' && check.item.taskId) return describe(check.item.taskId)
   const matched = tasksOfSpec(check.tasks, check.specText).filter((task) => blocks(task.id))

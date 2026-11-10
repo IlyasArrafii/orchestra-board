@@ -11,6 +11,7 @@ export type ItemState =
   | 'queued-ready'
   | 'working'
   | 'blocked'
+  | 'blocked-no-gate'
   | 'cancelled'
   | 'failed'
   | 'failed-resolved'
@@ -53,6 +54,8 @@ export type TaskRound = {
   /** Orca's task title ("<agent name>: <title>"). */
   title: string | null
   status: string | null
+  /** See BoardItem.workerEnded. */
+  workerEnded?: boolean
   createdAt: string | null
   completedAt: string | null
   report: BoardReport | null
@@ -87,7 +90,14 @@ export type BoardItem = {
   olderTaskIds: string[]
   runId: string | null
   runObjective: string | null
+  /** Orca's task status, as Orca says it. */
   status: string | null
+  /**
+   * Orca says `blocked`, but no decision gate is pending and the task's latest dispatch stopped, failed or exited
+   * (Orca leaves a task blocked after worker-stop and worker-abandon): the board handles it as a failed task
+   * (countsAsFailed). False or left out otherwise, and when board.ps1 could not read gate-list or worker-list.
+   */
+  workerEnded?: boolean
   deps: string[]
   createdAt: string | null
   completedAt: string | null
@@ -105,7 +115,7 @@ export type BoardItem = {
   reviews: string | null
   reviewRound: number | null
   /** Original cards: the review of their current round, when one exists. */
-  reviewer: { key: string; persona: string; round: number; status: string | null } | null
+  reviewer: { key: string; persona: string; round: number; status: string | null; workerEnded?: boolean } | null
   /** The task brief (the spec below its persona prompt). Only `board.item` sends it. */
   brief?: string
   /** Every Orca task of the card, oldest first (`taskId` is the last one). Only `board.item` sends it. */

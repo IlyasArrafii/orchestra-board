@@ -1,7 +1,7 @@
 <#
 The Orchestra Board columns: Backlog, In Progress, Under Review, Done.
-Built from the specs in <team folder>/tasks and the Orca tasks. Read-only: it calls run-list and task-list and
-never `check`, because `check` marks messages as read. It never writes a spec: the plugin's worker does, for New task
+Built from the specs in <team folder>/tasks and the Orca tasks. Read-only: it calls run-list, task-list, and for a Run
+with a blocked task gate-list and worker-list, and never `check`, because `check` marks messages as read. It never writes a spec: the plugin's worker does, for New task
 and for the tasks agents write to <team folder>/inbox (src/task-actions.ts, src/inbox.ts).
 
   pwsh scripts/board.ps1 -TeamFolder <path>        every column; Done shows the newest only
@@ -44,6 +44,7 @@ $StateLabels = @{
   'queued-ready'      = 'Queued: ready to start'
   'working'           = 'Working'
   'blocked'           = 'Blocked by decision gate'
+  'blocked-no-gate'   = 'Blocked'
   'cancelled'         = 'Cancelled'
   'failed'            = 'Failed: needs a look'
   'reviewing'         = 'In review'
@@ -80,7 +81,67 @@ function Invoke-Orca {
   $parsed.result
 }
 
-# Each task comes back with the objective of its Run.
+# Every row under $Property of a list Orca answers in pages (`nextCursor`).
+function Get-OrcaPages([string[]]$Arguments, [string]$Property) {
+  $rows = [System.Collections.Generic.List[object]]::new()
+  $cursor = $null
+  do {
+    $arguments = $Arguments
+    if ($cursor) { $arguments += '--cursor', $cursor }
+    $page = Invoke-Orca $arguments
+    foreach ($row in @($page.$Property | Where-Object { $_ })) { $rows.Add($row) }
+    $previous = $cursor
+    $cursor = $page.nextCursor
+  } while ($cursor -and $cursor -ne $previous)
+  , $rows
+}
+
+# What a Run says about its blocked tasks: the task IDs with a pending decision gate, and each task's latest dispatch
+# (worker-list is newest first). Either is $null when Orca could not list it; a blocked task then keeps
+# "Blocked by decision gate", so a failed call never moves a card.
+function Get-RunBlockers([string]$RunId) {
+  $gated = [System.Collections.Generic.HashSet[string]]::new()
+  try {
+    foreach ($gate in (Get-OrcaPages @('orchestration', 'gate-list', '--run', $RunId, '--status', 'pending') 'gates')) {
+      $taskId = "$($gate.taskId ?? $gate.task_id)"
+      if ($taskId) { [void]$gated.Add($taskId) }
+    }
+  } catch { $gated = $null }
+  $latest = @{}
+  try {
+    foreach ($worker in (Get-OrcaPages @('orchestration', 'worker-list', '--run', $RunId) 'workers')) {
+      $taskId = "$($worker.taskId)"
+      if ($taskId -and -not $latest.ContainsKey($taskId)) { $latest[$taskId] = $worker }
+    }
+  } catch { $latest = $null }
+  [pscustomobject]@{ Gated = $gated; Latest = $latest }
+}
+
+# Worker states after which a worker can no longer report (Orca retries from them: `worker-start --retry-of`).
+$EndedWorkerStates = 'stopped', 'failed', 'abandoned'
+
+# Why an Orca task is `blocked`: 'gate' (a pending decision gate), 'ended' (no gate, and its latest dispatch stopped,
+# failed or exited: Orca leaves a task blocked after worker-stop and worker-abandon), 'live' (no gate, and a dispatch
+# still on it or none), or $null when gate-list or worker-list could not be read.
+function Get-BlockedCause($Task, $Blockers) {
+  if (-not $Blockers -or $null -eq $Blockers.Gated) { return $null }
+  if ($Blockers.Gated.Contains("$($Task.id)")) { return 'gate' }
+  if ($null -eq $Blockers.Latest) { return $null }
+  $worker = $Blockers.Latest["$($Task.id)"]
+  if ($worker -and ("$($worker.state)" -in $EndedWorkerStates -or "$($worker.liveness)" -eq 'exited')) { return 'ended' }
+  'live'
+}
+
+function Get-BlockedCauseOf($Task) {
+  if ($Task -and $Task.PSObject.Properties['blockedCause']) { $Task.blockedCause } else { $null }
+}
+
+# A task the board treats as failed although Orca says `blocked`: its worker ended and no gate is pending.
+function Test-WorkerEnded($Task) {
+  [bool]($Task -and $Task.status -eq 'blocked' -and (Get-BlockedCauseOf $Task) -eq 'ended')
+}
+
+# Each task comes back with the objective of its Run, and a blocked one with why it is blocked (Get-BlockedCause).
 function Get-OrcaTasks {
   $tasks = [System.Collections.Generic.List[object]]::new()
   $cursor = $null
@@ -89,7 +150,11 @@ function Get-OrcaTasks {
     if ($cursor) { $arguments += '--cursor', $cursor }
     $page = Invoke-Orca $arguments
     foreach ($run in @($page.runs | Where-Object { $_ -and -not $_.legacy })) {
-      foreach ($task in @((Invoke-Orca 'orchestration', 'task-list', '--run', $run.id, '--full').tasks | Where-Object { $_ })) {
+      $runTasks = @((Invoke-Orca 'orchestration', 'task-list', '--run', $run.id, '--full').tasks | Where-Object { $_ })
+      # Only a Run with a blocked task is asked why.
+      $blockers = if (@($runTasks | Where-Object { $_.status -eq 'blocked' }).Count) { Get-RunBlockers $run.id } else { $null }
+      foreach ($task in $runTasks) {
+        if ($task.status -eq 'blocked') { $task | Add-Member -NotePropertyName blockedCause -NotePropertyValue (Get-BlockedCause $task $blockers) -Force }
         $tasks.Add([pscustomobject]@{ Task = $task; RunObjective = "$($run.objective)" })
       }
     }
@@ -240,6 +305,7 @@ function New-Round($Task, [int]$Number) {
     status      = $Task.status
     createdAt   = Get-UtcIso $Task.created_at
     completedAt = Get-UtcIso $Task.completed_at
+    workerEnded = Test-WorkerEnded $Task
     report      = Get-Report (Get-TaskResult $Task)
   }
 }
@@ -259,11 +325,15 @@ function Get-Placement($Task, $Spec) {
     'pending' { return 'Backlog', 'queued-deps' }
     'ready' { return 'Backlog', 'queued-ready' }
     'dispatched' { return 'In Progress', 'working' }
-    'blocked' { return 'In Progress', 'blocked' }
-    'failed' {
+    # A blocked task whose worker ended with no gate pending is handled as a failed one (Test-WorkerEnded).
+    { $_ -eq 'failed' -or (Test-WorkerEnded $Task) } {
       if (Test-Cancelled $Task) { return 'Done', 'cancelled' }
       if ($Spec -and $Spec.Verdict -in $DoneVerdicts) { return 'Done', 'failed-resolved' }
       return 'Under Review', 'failed'
+    }
+    'blocked' {
+      if ((Get-BlockedCauseOf $Task) -eq 'live') { return 'In Progress', 'blocked-no-gate' }
+      return 'In Progress', 'blocked'
     }
     'completed' {
       if (-not $Spec) { return 'Done', 'inline-done' }
@@ -339,6 +409,7 @@ function New-Item-Record($Entry, $Spec) {
     runId        = $task.run_id
     runObjective = if ($task) { $Entry.RunObjective } else { $null }
     status       = $task.status
+    workerEnded  = Test-WorkerEnded $task
     deps         = $deps
     createdAt    = if ($task) { Get-UtcIso $task.created_at } else { $null }
     completedAt  = if ($task) { Get-UtcIso $task.completed_at } else { $null }
@@ -409,7 +480,7 @@ foreach ($reviewItem in @($items | Where-Object { $_.reviews })) {
     if ($previousStarted -and -not $started) { continue }
     if ($previousStarted -eq $started -and $previous.key -gt $reviewItem.key) { continue }
   }
-  $original.reviewer = [pscustomobject]@{ key = $reviewItem.key; persona = $reviewItem.persona; round = $round; status = $reviewItem.status }
+  $original.reviewer = [pscustomobject]@{ key = $reviewItem.key; persona = $reviewItem.persona; round = $round; status = $reviewItem.status; workerEnded = $reviewItem.workerEnded }
   if ($original.column -eq 'Under Review' -and $original.state -in 'not-reviewed', 'reviewing', 'reviewed') {
     $name = if ($AgentNames[$reviewItem.persona]) { $AgentNames[$reviewItem.persona] } else { $reviewItem.persona }
     if (-not $reviewItem.taskId) {
