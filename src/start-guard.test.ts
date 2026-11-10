@@ -61,3 +61,18 @@ test('a rework follows its own finished task, but not a running one or a recent 
   assert.equal(earlierStart(check({ kind: 'rework', item: { taskId: 'task_1' }, specText: reworked, tasks: [finished, second] })), 'Orca task task_2 (dispatched)')
   assert.match(earlierStart(check({ kind: 'rework', item: { taskId: 'task_1' }, specText: reworked, runs: [run({}), run({ taskId: 'task_3' })], tasks: [finished] })) ?? '', /task_3/)
 })
+
+test('a rework follows its own task that Orca left blocked after its worker ended, as it follows a failed one; not one blocked otherwise', () => {
+  const reworked = `${SPEC}
+## Review
+Changes requested — note
+Rework — Bagas restarted.
+`
+  const blocked: OrcaTaskRow = { id: 'task_1', spec: SPEC, status: 'blocked', created_at: '2026-11-09 06:25:00' }
+  const rework = (over: Partial<StartCheck>) => earlierStart(check({ kind: 'rework', item: { taskId: 'task_1' }, specText: reworked, runs: [run({})], tasks: [blocked], ...over }))
+  assert.equal(rework({ ended: new Set(['task_1']) }), null)
+  assert.equal(rework({ tasks: [{ ...blocked, status: 'failed' }] }), null)
+  assert.equal(rework({}), 'Orca task task_1 (blocked)', 'a gate, or a worker still on it')
+  assert.equal(rework({ ended: new Set(['task_9']) }), 'Orca task task_1 (blocked)')
+  assert.equal(earlierStart(check({ item: { taskId: 'task_1' }, tasks: [blocked], ended: new Set(['task_1']) })), 'Orca task task_1 (blocked)', 'a first start still refuses')
+})

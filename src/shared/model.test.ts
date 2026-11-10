@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel } from '../protocol'
-import { automaticReviewer, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
+import { automaticReviewer, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -400,6 +400,25 @@ test('a round reads as its outcome or where it is', () => {
   assert.equal(roundStatus({ status: 'ready', report: null }), 'queued')
   assert.deepEqual(roundsOf(item({ key: 'x', taskId: 't3', olderTaskIds: ['t1', 't2'], status: 'dispatched' })).map((round) => [round.round, round.taskId]), [[3, 't3']])
   assert.deepEqual(roundsOf(item({ key: 'y' })), [])
+})
+
+test('a task Orca leaves blocked after its worker ended counts as failed; one blocked by a gate or with a live worker does not', () => {
+  assert.equal(countsAsFailed({ status: 'failed' }), true)
+  assert.equal(countsAsFailed({ status: 'blocked', workerEnded: true }), true)
+  assert.equal(countsAsFailed({ status: 'blocked', workerEnded: false }), false, 'a gate, or a worker still on it')
+  assert.equal(countsAsFailed({ status: 'blocked' }), false, 'board.ps1 could not tell')
+  assert.equal(countsAsFailed({ status: 'dispatched', workerEnded: true }), false, 'started again since')
+  assert.equal(countsAsFailed(null), false)
+  assert.equal(roundStatus({ status: 'blocked', workerEnded: true, report: null }), 'failed')
+  assert.equal(roundStatus({ status: 'blocked', report: null }), 'blocked')
+  assert.deepEqual(roundsOf(item({ key: 'z', taskId: 't1', status: 'blocked', workerEnded: true })).map((round) => roundStatus(round)), ['failed'])
+
+  const review = (status: string, workerEnded: boolean) =>
+    item({ key: `r-${status}-${workerEnded}`, persona: 'tris', reviews: 'tasks/x.md', reviewRound: 1, status, workerEnded, createdAt: '2026-11-09T09:00:00Z', completedAt: '2026-11-09T09:30:00Z' })
+  const titles = (entry: BoardItem) => historySteps(item({ key: 'x', specFile: 'tasks/x.md', reviewTasks: [entry] })).map((step) => [step.title, step.tone])
+  assert.deepEqual(titles(review('blocked', true)), titles(review('failed', false)))
+  assert.deepEqual(titles(review('blocked', true)).at(-1), ['Review stopped (round 1)', 'danger'])
+  assert.deepEqual(titles(review('blocked', false)).at(-1), ['Review delivered (round 1)', 'review'])
 })
 
 test('moves follow the team workflow: start, request changes, verdicts; the rest is refused', () => {

@@ -64,7 +64,7 @@ export function useBoard(): BoardState {
 /** What changes on a card when its work moves on; the details reload when it does. */
 export function cardSignature(item: BoardItem | null): string {
   if (!item) return ''
-  return [item.taskId, item.status, item.completedAt, item.specModified, item.review?.lines.length ?? 0, item.reviewer?.key, item.reviewer?.status].join('|')
+  return [item.taskId, item.status, item.workerEnded, item.completedAt, item.specModified, item.review?.lines.length ?? 0, item.reviewer?.key, item.reviewer?.status, item.reviewer?.workerEnded].join('|')
 }
 
 export type CardDetail = {

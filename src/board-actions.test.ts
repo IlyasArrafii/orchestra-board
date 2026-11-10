@@ -339,13 +339,15 @@ async function withBoard(
   const bin = mkdtempSync(join(tmpdir(), 'orchestra-bin-'))
   const savedPath = process.env.PATH
   // The stand-in fails while bin/fail.flag exists, as Orca's CLI does when it errors for a moment. With
-  // bin/runs.json and bin/tasks.json (boardSees) it answers run-list and task-list from them.
+  // bin/runs.json and bin/tasks.json (boardSees) it answers run-list and task-list from them, and with
+  // bin/workers.json (boardSeesWorkers) worker-list.
   if (process.platform === 'win32') {
     const lines = [
       '@echo off',
       'if exist "%~dp0fail.flag" exit /b 1',
       'if "%2"=="run-list" if exist "%~dp0runs.json" goto runs',
       'if "%2"=="task-list" if exist "%~dp0tasks.json" goto tasks',
+      'if "%2"=="worker-list" if exist "%~dp0workers.json" goto workers',
       `echo ${NO_RUNS}`,
       'exit /b 0',
       ':runs',
@@ -353,6 +355,9 @@ async function withBoard(
       'exit /b 0',
       ':tasks',
       'type "%~dp0tasks.json"',
+      'exit /b 0',
+      ':workers',
+      'type "%~dp0workers.json"',
       'exit /b 0'
     ]
     writeFileSync(join(bin, 'orca.cmd'), `${lines.join('\r\n')}\r\n`)
@@ -363,6 +368,7 @@ async function withBoard(
       '[ -f "$d/fail.flag" ] && exit 1',
       '[ "$2" = run-list ] && [ -f "$d/runs.json" ] && exec cat "$d/runs.json"',
       '[ "$2" = task-list ] && [ -f "$d/tasks.json" ] && exec cat "$d/tasks.json"',
+      '[ "$2" = worker-list ] && [ -f "$d/workers.json" ] && exec cat "$d/workers.json"',
       `echo '${NO_RUNS}'`
     ]
     writeFileSync(join(bin, 'orca'), `${lines.join('\n')}\n`)
@@ -505,6 +511,11 @@ async function refreshUntil<T>(worker: Awaited<ReturnType<typeof mountWorker>>, 
 function boardSees(bin: string, tasks: OrcaTaskRow[]): void {
   writeFileSync(join(bin, 'runs.json'), JSON.stringify({ ok: true, result: { runs: [{ id: 'run_board', objective: 'Orchestra Board' }] } }))
   writeFileSync(join(bin, 'tasks.json'), JSON.stringify({ ok: true, result: { tasks: tasks.map((task) => ({ run_id: 'run_board', ...task })) } }))
+}
+
+/** What board.ps1 reads from `worker-list` (the worker's own Orca calls answer from fake.workers). */
+function boardSeesWorkers(bin: string, workers: object[]): void {
+  writeFileSync(join(bin, 'workers.json'), JSON.stringify({ ok: true, result: { workers } }))
 }
 
 const notices = (worker: { posts: readonly { event: string; payload?: unknown }[] }) =>
@@ -1932,6 +1943,31 @@ test("after a rename, a review spec the board wrote but never started is started
       assert.ok(body.includes(`\`${join(dir, 'tasks', 'bagus-ship-it.md')}\``), body)
     },
     { board: { picker: 'lead', lead: 'tris' }, agents: [TRIS], failStart: 'Orca could not open a terminal.' }
+  ))
+
+test('a review Orca left blocked after its worker stopped counts as stopped: not started again by itself, and Start review with the same reviewer starts its spec again', () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': reviewSpec(1) },
+    async ({ dir, bin, fake, worker }) => {
+      const review1: OrcaTaskRow = { id: 'task_2', spec: reviewSpec(1), status: 'blocked', task_title: 'Review — Ship it', created_at: '2026-11-09 08:30:00' }
+      fake.tasks.push(shippedTask('task_1', '2026-11-09 08:00:00'), review1)
+      boardSees(bin, fake.tasks)
+      boardSeesWorkers(bin, [{ dispatchId: 'ctx_task_2', taskId: 'task_2', state: 'stopped', liveness: 'exited', terminalState: 'released' }])
+      for (let pass = 0; pass < 3; pass += 1) {
+        await worker.request('board.load', { force: true })
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+      }
+      const card = await shipItCard(worker)
+      assert.deepEqual([card?.reviewer?.status, card?.reviewer?.workerEnded], ['blocked', true])
+      assert.equal(fake.starts.length, 0, 'as a failed review: not started again by itself')
+      assert.deepEqual(reviewStarted(worker), [])
+
+      const reply = (await worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer: 'tris' })) as { message: string }
+      assert.ok(reply.message.startsWith('Tris is reviewing it (Orca task task_3)'), reply.message)
+      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'], 'its own spec, started again')
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-ship-it.md', 'tris-review-ship-it.md'], 'no new spec')
+    },
+    { board: { picker: 'lead', lead: 'tris', reviews: 'auto' }, agents: [TRIS] }
   ))
 
 test('a waiting review whose reviewer started before a reload and failed since is not started again by itself', () =>

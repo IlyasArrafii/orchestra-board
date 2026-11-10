@@ -5,6 +5,7 @@ import type { BoardItem, BoardSnapshot, Column, ItemState, Priority } from '@pro
 import {
   COLUMNS,
   briefBody,
+  countsAsFailed,
   dependentsOf,
   editableBeforeStart,
   formatDuration,
@@ -228,7 +229,8 @@ export function DetailDialog({
   // A finished review can go back to the implementer as the note of a Changes requested round.
   const reviewDone = !isReview && item.column === 'Under Review' && item.persona !== '-' && item.reviewer?.status === 'completed'
   const reviewNote = `Address the review in ${reviewCard?.specFile ?? 'the review spec'}${reviewCard?.report?.subject ? `: ${reviewCard.report.subject}` : ''}.`
-  const reviewerState = (status: string | null) => (status === 'completed' ? 'reported' : status === 'failed' ? 'stopped' : status ? 'reviewing' : 'not started')
+  const reviewerState = (reviewer: { status: string | null; workerEnded?: boolean }) =>
+    reviewer.status === 'completed' ? 'reported' : countsAsFailed(reviewer) ? 'stopped' : reviewer.status ? 'reviewing' : 'not started'
   // The review of the current round opens inside these details (a review is never a card of its own), as soon as the details have it.
   const showReviewer = (key: string) => {
     setOpenReviewKey(key)
@@ -418,7 +420,7 @@ export function DetailDialog({
                         <AgentAvatar persona={item.reviewer.persona} agents={agents} className="size-4 text-[9px]" />
                         <span className="truncate">{personaName(item.reviewer.persona, agents)}</span>
                         <span className="shrink-0 text-muted-foreground">
-                          · {reviewerState(item.reviewer.status)}
+                          · {reviewerState(item.reviewer)}
                           {item.reviewer.round > 1 ? ` · round ${item.reviewer.round}` : ''}
                         </span>
                       </button>

@@ -6,6 +6,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import type { BoardItem, ItemAttention, WatchStatus } from './protocol'
+import { countsAsFailed } from './shared/model'
 import { orcaCandidates, type BoardHome, type InboxMessage, type OrcaCall } from './task-actions'
 
 export type WatchTiming = {
@@ -408,8 +409,8 @@ export type AttentionEntry = ItemAttention & { taskId: string; dispatchId?: stri
 type Storage = { get(key: string): Promise<unknown>; set(key: string, value: never): Promise<void> }
 const STORAGE_KEY = 'attention'
 
-/** Where a task's worker is still on it: Orca has not settled the task. */
-const unsettled = (item: BoardItem) => item.status === 'dispatched' || item.status === 'blocked'
+/** Where a task's worker is still on it: Orca has not settled the task, and its worker did not end blocked (countsAsFailed). */
+const unsettled = (item: BoardItem) => (item.status === 'dispatched' || item.status === 'blocked') && !countsAsFailed(item)
 
 /**
  * The marks by team folder and Orca task ID, in the plugin's storage (not the team folder, whose writes reload a dev

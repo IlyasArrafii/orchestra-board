@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
 import { runBoard } from './board-source'
 import { reviewTasksOf } from './card-detail'
-import type { Agent } from './protocol'
-import { ownerOf } from './shared/model'
+import type { Agent, BoardItem } from './protocol'
+import { countsAsFailed, ownerOf, planMove } from './shared/model'
 import { readConfig, saveAgent } from './team-store'
 
 const SCRIPT = fileURLToPath(new URL('../scripts/board.ps1', import.meta.url))
@@ -134,6 +134,120 @@ test('after a rename, the specs in Orca keep their text, each review round keeps
     assert.equal(released.items.find((entry) => entry.key === 'spec:bagus-wrap')?.column, 'Done')
     const free = released.items.find((entry) => entry.key === 'spec:tris-next')
     assert.deepEqual([free?.state, free?.waitingFor], ['not-started', []], 'the renamed card being Done releases it')
+  } finally {
+    process.env.PATH = savedPath
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+/**
+ * A stand-in `orca` that answers run-list, task-list, gate-list and worker-list from `answers` (worker-list in two pages:
+ * `--cursor next` reads the second), and exits 1 for every command named in `failing`.
+ */
+function pagedOrca(bin: string, answers: { runs: unknown; tasks: unknown; gates: unknown[]; workers: unknown[][] }, failing: string[] = []): void {
+  const [first = [], second = []] = answers.workers
+  const replies = {
+    'run-list': { runs: answers.runs },
+    'task-list': { tasks: answers.tasks },
+    'gate-list': { gates: answers.gates, runId: 'run_1' },
+    'worker-list': { workers: first, ...(second.length ? { nextCursor: 'next' } : {}) },
+    'worker-list next': { workers: second }
+  }
+  writeFileSync(join(bin, 'answers.json'), JSON.stringify({ replies, failing }))
+  writeFileSync(
+    join(bin, 'orca.cjs'),
+    [
+      "const { readFileSync, appendFileSync } = require('node:fs')",
+      "const { join } = require('node:path')",
+      'const args = process.argv.slice(2)',
+      "appendFileSync(join(__dirname, 'calls.txt'), args.join(' ') + '\\n')",
+      "const { replies, failing } = JSON.parse(readFileSync(join(__dirname, 'answers.json'), 'utf8'))",
+      "if (failing.includes(args[1])) { process.stderr.write('orca: the host did not answer'); process.exit(1) }",
+      "const cursor = args.includes('--cursor') ? ' ' + args[args.indexOf('--cursor') + 1] : ''",
+      'process.stdout.write(JSON.stringify({ ok: true, result: replies[args[1] + cursor] || {} }))'
+    ].join('\n')
+  )
+  if (process.platform === 'win32') {
+    writeFileSync(join(bin, 'orca.cmd'), '@echo off\r\nnode "%~dp0orca.cjs" %*\r\n')
+  } else {
+    writeFileSync(join(bin, 'orca'), '#!/bin/sh\nexec node "$(dirname "$0")/orca.cjs" "$@"\n')
+    chmodSync(join(bin, 'orca'), 0o755)
+  }
+}
+
+test('a blocked task reads "Blocked by decision gate" only with a pending gate; one whose worker ended is failed, a review stopped; one with a live worker is "Blocked"; a failed gate-list or worker-list keeps the gate label', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orchestra-script-'))
+  const team = join(root, '.orca-team')
+  const bin = join(root, 'bin')
+  const savedPath = process.env.PATH
+  try {
+    for (const dir of [join(team, 'tasks'), join(team, 'agents'), bin]) mkdirSync(dir, { recursive: true })
+    const agents = [
+      { id: 'bagas', name: 'Bagas', role: 'Engineer', agent: 'claude', active: true },
+      { id: 'tris', name: 'Tris', role: 'Reviewer', agent: 'claude', active: true }
+    ]
+    writeFileSync(join(team, 'team.json'), JSON.stringify({ version: 1, roles: [], teams: [], agents }))
+    const work = (title: string) => `# Bagas\nYou build.\n\n---\n\n# Task: ${title}\n\n**Priority:** P2\n\n## Goal\nGo`
+    const reviewSpec = '# Tris\nYou review.\n\n---\n\n# Task: Review — Shipped\n\n**Priority:** P2\n**Reviews:** tasks/bagas-shipped.md (round 1)\n\n## Goal\nReview.'
+    const specs: Record<string, string> = { 'bagas-gated': work('Gated'), 'bagas-ended': work('Ended'), 'bagas-live': work('Live'), 'bagas-shipped': work('Shipped'), 'tris-review-shipped': reviewSpec }
+    for (const [name, text] of Object.entries(specs)) writeFileSync(join(team, 'tasks', `${name}.md`), `${text}\n`)
+    const done = JSON.stringify({ outcome: 'succeeded', subject: 'Shipped', body: 'Shipped.', filesModified: [] })
+    const task = (id: string, spec: string, status: string, extra: object = {}) => ({ id, run_id: 'run_1', spec, status, task_title: id, created_at: '2026-11-10 08:00:00', completed_at: null, ...extra })
+    const tasks = [
+      task('task_gated', specs['bagas-gated'], 'blocked'),
+      task('task_ended', specs['bagas-ended'], 'blocked'),
+      task('task_live', specs['bagas-live'], 'blocked'),
+      task('task_shipped', specs['bagas-shipped'], 'completed', { result: done, completed_at: '2026-11-10 09:00:00' }),
+      task('task_review', reviewSpec, 'blocked', { created_at: '2026-11-10 09:05:00' })
+    ]
+    const worker = (dispatchId: string, taskId: string, state: string, liveness: string) => ({ dispatchId, taskId, state, liveness, terminalState: 'released' })
+    const answers = {
+      runs: [{ id: 'run_1', objective: 'Orchestra Board' }],
+      tasks,
+      // Orca's concise gate row has taskId, its --full row task_id.
+      gates: [{ id: 'gate_1', task_id: 'task_gated', status: 'pending', question: 'Which schema?' }],
+      workers: [
+        [worker('ctx_g', 'task_gated', 'ready', 'live'), worker('ctx_e2', 'task_ended', 'stopped', 'exited'), worker('ctx_l', 'task_live', 'ready', 'live')],
+        // Older dispatches, on the second page: the newest one of a task decides.
+        [worker('ctx_e1', 'task_ended', 'ready', 'live'), worker('ctx_l0', 'task_live', 'stopped', 'exited'), worker('ctx_r', 'task_review', 'ready', 'exited')]
+      ]
+    }
+    process.env.PATH = `${bin}${delimiter}${savedPath ?? ''}`
+    const view = async (failing: string[] = []) => {
+      pagedOrca(bin, answers, failing)
+      const snapshot = await runBoard(team, SCRIPT)
+      const card = (name: string) => snapshot.items.find((entry) => entry.key === `spec:${name}`)
+      return { snapshot, card }
+    }
+
+    const { snapshot, card } = await view()
+    const placed = (name: string) => [card(name)?.column, card(name)?.state, card(name)?.label, card(name)?.status, card(name)?.workerEnded]
+    assert.deepEqual(placed('bagas-gated'), ['In Progress', 'blocked', 'Blocked by decision gate', 'blocked', false])
+    assert.deepEqual(placed('bagas-ended'), ['Under Review', 'failed', 'Failed: needs a look', 'blocked', true], 'placed as a failed task, while Orca still says blocked')
+    assert.deepEqual(placed('bagas-live'), ['In Progress', 'blocked-no-gate', 'Blocked', 'blocked', false])
+    assert.deepEqual(placed('tris-review-shipped'), ['Under Review', 'failed', 'Failed: needs a look', 'blocked', true], 'an exited review worker')
+    assert.equal(card('bagas-ended')?.rounds?.[0].workerEnded, true)
+    const shipped = card('bagas-shipped')
+    assert.deepEqual(shipped?.reviewer && [shipped.reviewer.status, shipped.reviewer.workerEnded], ['blocked', true])
+    assert.equal(countsAsFailed(shipped?.reviewer), true, 'the details call the review stopped')
+    const review = card('tris-review-shipped') as BoardItem
+    assert.equal(ownerOf(review, snapshot.items), null, 'a stopped review stays a card of its own, as a failed one does')
+    assert.equal(planMove(review, 'Done').action, 'verdict', 'it can be closed')
+    assert.equal(planMove(card('bagas-ended') as BoardItem, 'Done').action, 'verdict')
+    assert.equal(planMove(card('bagas-gated') as BoardItem, 'Done').action, 'refuse')
+    const calls = readFileSync(join(bin, 'calls.txt'), 'utf8')
+    assert.match(calls, /^orchestration gate-list --run run_1 --status pending --json$/m)
+    assert.match(calls, /^orchestration worker-list --run run_1 --cursor next --json$/m)
+
+    for (const failing of ['gate-list', 'worker-list']) {
+      const { snapshot: failed, card: cardOf } = await view([failing])
+      assert.equal(failed.items.length, snapshot.items.length, `${failing} failing: the board still loads`)
+      for (const name of ['bagas-gated', 'bagas-ended', 'bagas-live', 'tris-review-shipped']) {
+        const entry = cardOf(name)
+        assert.deepEqual([entry?.column, entry?.state, entry?.label, entry?.workerEnded], ['In Progress', 'blocked', 'Blocked by decision gate', false], `${failing} failing: ${name} keeps today's label`)
+      }
+      assert.equal(cardOf('bagas-shipped')?.reviewer?.workerEnded, false)
+    }
   } finally {
     process.env.PATH = savedPath
     rmSync(root, { recursive: true, force: true })

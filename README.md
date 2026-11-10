@@ -152,6 +152,7 @@ A task can override it: New task's **Branch** field, or a `**Branch:**` line (`n
 | (a dependency is Done) | A card that waited for it starts by itself, with its assignee or the picker's choice. |
 | (the agent reports) | The task is completed and the card moves to Under Review within seconds. See [Reviews](#reviews). |
 | (the agent dies without a report) | The board stops its dispatch and the card reads "Worker stopped"; Retry starts it again. See [The board's own terminal and Run](#the-boards-own-terminal-and-run). |
+| (Orca leaves the task `blocked`) | With a pending decision gate (`gate-list`), the card stays in In Progress as "Blocked by decision gate". With no gate and a worker that stopped, failed or exited (`worker-list`; Orca leaves a task blocked after `worker-stop` and `worker-abandon`), the card is handled as a failed task: Under Review, "Failed: needs a look", and a review counts as stopped. With no gate and a worker still on it, it reads "Blocked". When Orca cannot list the gates or the workers, every blocked card reads "Blocked by decision gate" as before. |
 | Under Review → In Progress | Your note is written as `Changes requested`, followed by a `Rework` line, and the same agent starts again on the spec. When it reports, the next review round starts. |
 | Under Review → Done | You pick the verdict: `Merged`, `Approved` (PR open) or `Closed`. Done is always your call. See [When a card is Done](#when-a-card-is-done). |
 | Backlog → Done | `Closed`. |

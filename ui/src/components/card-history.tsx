@@ -6,6 +6,7 @@ import type { Agent, BoardItem, RoundCommit, TaskRound } from '@protocol'
 import {
   VERDICT_LABEL,
   briefBody,
+  countsAsFailed,
   formatDuration,
   historySteps,
   parseUtc,
@@ -331,7 +332,7 @@ function ReviewRow({ review, agents, now, onOpenReview }: { review: BoardItem; a
   const started = parseUtc(review.createdAt)
   const finished = parseUtc(review.completedAt)
   const name = personaName(review.persona, agents)
-  const state = review.status === 'failed' ? 'stopped' : finished === null ? (started === null ? 'not started' : 'reviewing') : verdict ? null : 'no verdict'
+  const state = countsAsFailed(review) ? 'stopped' : finished === null ? (started === null ? 'not started' : 'reviewing') : verdict ? null : 'no verdict'
   return (
     <li className="rounded-md border">
       <button type="button" className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left hover:bg-accent/50" aria-expanded={open} onClick={() => setOpen(!open)}>
