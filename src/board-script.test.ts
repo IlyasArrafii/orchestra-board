@@ -6,6 +6,7 @@ import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
 import { runBoard } from './board-source'
+import { recordOutsideMerge } from './task-actions'
 import { reviewTasksOf } from './card-detail'
 import type { Agent, BoardItem } from './protocol'
 import { countsAsFailed, ownerOf, planMove } from './shared/model'
@@ -248,6 +249,34 @@ test('a blocked task reads "Blocked by decision gate" only with a pending gate; 
       }
       assert.equal(cardOf('bagas-shipped')?.reviewer?.workerEnded, false)
     }
+  } finally {
+    process.env.PATH = savedPath
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the Merged line written for a merge made outside the board takes the card from Under Review to Done · Merged', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orchestra-script-'))
+  const team = join(root, '.orca-team')
+  const bin = join(root, 'bin')
+  const savedPath = process.env.PATH
+  try {
+    for (const dir of [join(team, 'tasks'), join(team, 'agents'), bin]) mkdirSync(dir, { recursive: true })
+    writeFileSync(join(team, 'team.json'), JSON.stringify({ version: 1, roles: [], teams: [], agents: [{ id: 'bagas', name: 'Bagas', role: 'Engineer', agent: 'claude', active: true }] }))
+    const spec = '# Bagas\nYou build.\n\n---\n\n# Task: Ship\n\n**Priority:** P2\n**Branch:** orchestra/bagas-ship\n\n## Goal\nGo\n'
+    writeFileSync(join(team, 'tasks', 'bagas-ship.md'), spec)
+    const result = JSON.stringify({ outcome: 'succeeded', subject: 'Shipped', body: 'Shipped.', filesModified: [] })
+    standInOrca(bin, [{ id: 'run_1', objective: 'Orchestra Board' }], [
+      { id: 'task_1', status: 'completed', spec, task_title: 'Bagas: Ship', created_at: '2026-11-10 08:00:00', completed_at: '2026-11-10 09:00:00', result }
+    ])
+    process.env.PATH = `${bin}${delimiter}${savedPath ?? ''}`
+    const before = (await runBoard(team, SCRIPT)).items.find((entry) => entry.key === 'spec:bagas-ship')
+    assert.deepEqual([before?.column, before?.branch], ['Under Review', 'orchestra/bagas-ship'])
+
+    await recordOutsideMerge(team, 'spec:bagas-ship', { branch: 'orchestra/bagas-ship', base: 'fix/0.5.0', merge: 'edb9de8' }, new Date('2026-11-10T10:00:00Z'))
+    const after = (await runBoard(team, SCRIPT)).items.find((entry) => entry.key === 'spec:bagas-ship')
+    assert.deepEqual([after?.column, after?.state, after?.review?.verdict], ['Done', 'merged', 'Merged'])
+    assert.deepEqual(after?.review?.lines, ['Merged — 2026-11-10 10:00 UTC (detected by Orchestra Board: orchestra/bagas-ship is in fix/0.5.0 at edb9de8).'])
   } finally {
     process.env.PATH = savedPath
     rmSync(root, { recursive: true, force: true })

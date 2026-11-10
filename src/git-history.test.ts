@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { assignCommits, branchCommits, parseNumstatLog, safeBranch } from './git-history'
-import type { RoundCommit, TaskRound } from './protocol'
+import { saveCardHistory } from './card-detail'
+import { assignCommits, branchCommits, landingMerge, parseNumstatLog, runGit, safeBranch } from './git-history'
+import type { BoardItem, RoundCommit, TaskRound } from './protocol'
 
 const RS = '\u001e'
 const US = '\u001f'
@@ -76,6 +77,71 @@ test('the commits of a task branch since it left its base, before and after it i
     assert.equal(await branchCommits(repo, 'orchestra/missing'), null)
     assert.equal(await branchCommits(repo, 'new'), null)
     assert.equal(await branchCommits(join(repo, 'nowhere'), 'orchestra/x'), null, 'a folder git cannot read gives no commits')
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('after a rebase onto a moved base and a --no-ff merge, the Report and the saved history hold only the task\'s own commit', async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'orchestra-git-'))
+  try {
+    git(repo, ['init', '-q', '-b', 'main'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n')
+    git(repo, ['add', '.'])
+    git(repo, ['commit', '-q', '-m', 'Base'], '2026-11-09T07:00:00Z')
+    // The branch is made here, so its reflog's first entry is this commit.
+    git(repo, ['branch', 'orchestra/x'])
+    writeFileSync(join(repo, 'other.txt'), 'another task\n')
+    git(repo, ['add', '.'])
+    git(repo, ['commit', '-q', '-m', 'Another task'], '2026-11-09T08:00:00Z')
+    git(repo, ['checkout', '-q', 'orchestra/x'])
+    writeFileSync(join(repo, 'task.txt'), 'the task\n')
+    git(repo, ['add', '.'])
+    git(repo, ['commit', '-q', '-m', 'The task'], '2026-11-09T09:00:00Z')
+    git(repo, ['rebase', '-q', 'main'], '2026-11-09T09:30:00Z')
+    git(repo, ['checkout', '-q', 'main'])
+    writeFileSync(join(repo, 'later.txt'), 'main moves on\n')
+    git(repo, ['add', '.'])
+    git(repo, ['commit', '-q', '-m', 'Main moves on'], '2026-11-09T10:00:00Z')
+    git(repo, ['merge', '-q', '--no-ff', '-m', 'Merge orchestra/x', 'orchestra/x'], '2026-11-09T11:00:00Z')
+
+    const expected = [{ subject: 'The task', files: [{ path: 'task.txt', added: 1, removed: 0 }] }]
+    const listed = await branchCommits(repo, 'orchestra/x')
+    assert.deepEqual(listed?.map(({ subject, files }) => ({ subject, files })), expected, 'not "Another task", which the stale reflog entry would add')
+
+    const team = join(repo, '.orca-team')
+    mkdirSync(team)
+    const card = { key: 'spec:bagas-x', title: 'X', rounds: [{ round: 1, taskId: 't1', title: null, status: 'completed', createdAt: '2026-11-09T08:30:00Z', completedAt: null, report: null }] } as unknown as BoardItem
+    const file = await saveCardHistory(team, card, { repoRoot: repo, branch: 'orchestra/x' })
+    const saved = JSON.parse(readFileSync(file, 'utf8')) as { rounds: Array<{ commits: RoundCommit[] }> }
+    assert.deepEqual(saved.rounds[0].commits.map(({ subject, files }) => ({ subject, files })), expected)
+
+    const tip = git(repo, ['rev-parse', 'orchestra/x'])
+    const landed = await landingMerge(runGit, repo, tip, 'main')
+    assert.deepEqual(landed, { merge: git(repo, ['rev-parse', 'HEAD']), fork: git(repo, ['rev-parse', 'HEAD~1~1']) })
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('a cherry-picked or squashed branch has no merge that landed it', async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'orchestra-git-'))
+  try {
+    git(repo, ['init', '-q', '-b', 'main'])
+    writeFileSync(join(repo, 'a.txt'), 'one\n')
+    git(repo, ['add', '.'])
+    git(repo, ['commit', '-q', '-m', 'Base'])
+    git(repo, ['checkout', '-q', '-b', 'orchestra/x'])
+    writeFileSync(join(repo, 'a.txt'), 'one\ntwo\n')
+    git(repo, ['commit', '-q', '-am', 'The task'])
+    git(repo, ['checkout', '-q', 'main'])
+    const tip = git(repo, ['rev-parse', 'orchestra/x'])
+    git(repo, ['cherry-pick', 'orchestra/x'])
+    assert.equal(await landingMerge(runGit, repo, tip, 'main'), null)
+    git(repo, ['reset', '-q', '--hard', 'HEAD~1'])
+    git(repo, ['merge', '-q', '--squash', 'orchestra/x'])
+    git(repo, ['commit', '-q', '-m', 'Squashed'])
+    assert.equal(await landingMerge(runGit, repo, tip, 'main'), null)
   } finally {
     rmSync(repo, { recursive: true, force: true })
   }

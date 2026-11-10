@@ -1493,6 +1493,63 @@ test("Merged closes every session of the card (each round, the lead's session, t
   ).finally(() => rmSync(wt, { recursive: true, force: true }))
 })
 
+test('a --no-ff merge made outside the board moves the Under Review card to Done · Merged on the next refresh and cleans it up', () => {
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipWorktree(repo, fake)
+      fake.tasks.push(task)
+      boardSees(bin, [task])
+      const open = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.equal(open.ok && open.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')?.column, 'Under Review')
+      git(repo, 'merge', '-q', '--no-ff', '-m', 'Merge orchestra/bagas-ship-it', 'orchestra/bagas-ship-it')
+      const merge = String(git(repo, 'rev-parse', '--short', 'HEAD')).trim()
+
+      await worker.request('board.load', { force: true })
+      const notice = await waitFor(() => notices(worker).find((text) => text.includes('is Done · Merged')))
+      assert.ok(
+        notice.startsWith(`"Ship it" is Done · Merged: orchestra/bagas-ship-it was merged into main outside the board (${merge}). Closed 1 session of the task. Removed the worktree and deleted the branch orchestra/bagas-ship-it`),
+        notice
+      )
+      const review = readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8').split('\n## Review\n')[1] ?? ''
+      assert.ok(review.startsWith('Merged — ') && review.endsWith(` UTC (detected by Orchestra Board: orchestra/bagas-ship-it is in main at ${merge}).\n`), review)
+      assert.deepEqual(workerState(fake), { task_1: 'released' })
+      assert.ok(!hasShipBranch(repo) && !existsSync(wt), 'the worktree and the branch are gone')
+      // The notice comes before the board reads the card again.
+      await worker.request('board.load', { force: true })
+      const detail = (await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }
+      assert.deepEqual([detail.item.column, detail.item.state], ['Done', 'merged'])
+      assert.deepEqual((detail.item.rounds ?? []).flatMap((round) => (round.commits ?? []).map((commit) => commit.subject)), ['ship it'], "the saved history holds the task's commit")
+    },
+    { git: true, workers: [retained('task_1')] }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test('a card In Progress whose branch is merged is not marked Merged; a refresh only reads', () => {
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'running', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipWorktree(repo, fake)
+      git(repo, 'merge', '-q', '--no-ff', '-m', 'Merge orchestra/bagas-ship-it', 'orchestra/bagas-ship-it')
+      fake.tasks.push(task)
+      boardSees(bin, [task])
+      const board = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.equal(board.ok && board.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')?.column, 'In Progress')
+      await worker.request('board.load', { force: true })
+      assert.ok(!readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8').includes('## Review'))
+      assert.deepEqual(cleanupCalls(fake), [])
+      assert.ok(hasShipBranch(repo) && existsSync(wt))
+    },
+    { git: true, workers: [retained('task_1')] }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
 test('Closed closes the sessions of the card and keeps its worktree and branch', () => {
   const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
   let wt = ''
