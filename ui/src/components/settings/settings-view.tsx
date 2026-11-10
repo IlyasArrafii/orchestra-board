@@ -217,11 +217,13 @@ function AgentsPanel({ state, onState }: { state: TeamState; onState: (state: Te
   const [editing, setEditing] = useState<{ agent: Agent | null } | null>(null)
   const [detected, setDetected] = useState<DetectedAgent[]>([])
   const [detectError, setDetectError] = useState<string | null>(null)
+  const [catalogError, setCatalogError] = useState<string | null>(null)
   const detect = useCallback((refresh: boolean) => {
     request('agents.detect', { refresh })
       .then((result) => {
         setDetected(result.agents)
         setDetectError(result.error)
+        setCatalogError(result.catalogError ?? null)
       })
       .catch((error) => setDetectError(messageOf(error)))
   }, [])
@@ -275,6 +277,7 @@ function AgentsPanel({ state, onState }: { state: TeamState; onState: (state: Te
         state={state}
         detected={detected}
         detectError={detectError}
+        catalogError={catalogError}
         onRedetect={() => detect(true)}
         onClose={() => setEditing(null)}
         onSaved={(next) => {

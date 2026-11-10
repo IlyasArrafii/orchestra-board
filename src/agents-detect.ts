@@ -1,5 +1,5 @@
 // Agent CLIs as Orca knows them, without asking the CLI: Orca's model catalog
-// (<userData>/agent-model-catalog.json: models and effort levels per agent), its disabled list and
+// (<userData>/agent-model-catalog.db, or .json before Orca 1.4.255: models and effort levels per agent), its disabled list and
 // default agent (<userData>/profiles/<profile>/orca-data.json), and which agent binaries are on PATH,
 // which is how Orca's Settings → Agents finds "installed" agents. Node only.
 import { execFile } from 'node:child_process'
@@ -96,6 +96,89 @@ function readJson(file: string): unknown {
   }
 }
 
+type ReadOnlyDatabase = { prepare(sql: string): { get(...args: unknown[]): unknown; all(...args: unknown[]): unknown[] }; close(): void }
+
+/** Opens an Orca SQLite file read-only. Throws when this Node has no node:sqlite or the file cannot be opened. */
+async function openReadOnly(file: string): Promise<ReadOnlyDatabase> {
+  const { DatabaseSync } = (await import('node:sqlite')) as { DatabaseSync: new (path: string, options: { readOnly: boolean; timeout?: number }) => ReadOnlyDatabase }
+  // `timeout` waits briefly while Orca holds a write lock instead of failing at once.
+  return new DatabaseSync(file, { readOnly: true, timeout: 1000 })
+}
+
+/**
+ * The catalog rows of agent-model-catalog.db: each `value` is one old JSON entry, several per agent.
+ * Rows go newest `seq` first so that, at equal `discovered.at`, parseCatalog keeps the later row.
+ */
+export function catalogFromRows(rows: unknown[]): Map<string, CatalogModel[]> {
+  const entries = rows
+    .map((row) => row as { seq?: unknown; value?: unknown })
+    .filter((row) => typeof row.value === 'string')
+    .sort((a, b) => Number(b.seq ?? 0) - Number(a.seq ?? 0))
+    .map((row) => {
+      try {
+        return JSON.parse(row.value as string) as unknown
+      } catch {
+        return null
+      }
+    })
+    .filter((entry) => entry && typeof entry === 'object')
+  return parseCatalog({ entries })
+}
+
+const reason = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
+async function readCatalogDatabase(file: string): Promise<Map<string, CatalogModel[]>> {
+  let db: ReadOnlyDatabase
+  try {
+    db = await openReadOnly(file)
+  } catch (error) {
+    throw new Error(/node:sqlite/.test(reason(error)) ? `this Orca's Node has no node:sqlite (${reason(error)})` : `agent-model-catalog.db did not open: ${reason(error)}`)
+  }
+  try {
+    let rows: unknown[]
+    try {
+      rows = db.prepare('select seq, value from rows').all()
+    } catch (error) {
+      // A lock, or a file that is not a database, is not a schema problem.
+      if (!/no such (table|column)/i.test(reason(error))) throw new Error(`agent-model-catalog.db could not be read: ${reason(error)}`)
+      const version = (() => {
+        try {
+          return String((db.prepare("select value from meta where key = 'schema_version'").get() as { value?: unknown } | undefined)?.value ?? 'none')
+        } catch {
+          return 'none'
+        }
+      })()
+      throw new Error(`agent-model-catalog.db has a schema this board does not know (schema_version ${version}): ${reason(error)}`)
+    }
+    const catalog = catalogFromRows(rows)
+    if (rows.length && !catalog.size) throw new Error('agent-model-catalog.db has rows, but none in the format this board knows')
+    return catalog
+  } finally {
+    db.close()
+  }
+}
+
+/**
+ * Orca's model catalog: agent-model-catalog.db (Orca 1.4.255 on), else agent-model-catalog.json.
+ * `error` says why neither could be read; the catalog is then empty.
+ */
+export async function readCatalog(userData: string | null): Promise<{ catalog: Map<string, CatalogModel[]>; error: string | null }> {
+  if (!userData) return { catalog: new Map(), error: "Orca's user-data folder was not found" }
+  const database = join(userData, 'agent-model-catalog.db')
+  if (existsSync(database)) {
+    try {
+      return { catalog: await readCatalogDatabase(database), error: null }
+    } catch (error) {
+      return { catalog: new Map(), error: reason(error) }
+    }
+  }
+  const json = join(userData, 'agent-model-catalog.json')
+  if (!existsSync(json)) return { catalog: new Map(), error: `neither agent-model-catalog.db nor agent-model-catalog.json is in ${userData}` }
+  const raw = readJson(json)
+  if (!raw) return { catalog: new Map(), error: 'agent-model-catalog.json is not valid JSON' }
+  return { catalog: parseCatalog(raw), error: null }
+}
+
 type AgentSettings = { disabled: string[]; defaultAgent: string | null }
 
 function settingsFrom(raw: unknown): AgentSettings | null {
@@ -116,8 +199,7 @@ async function readSettings(userData: string): Promise<AgentSettings> {
     const database = join(profiles, name, 'profile-state.db')
     if (existsSync(database)) {
       try {
-        const { DatabaseSync } = (await import('node:sqlite')) as { DatabaseSync: new (path: string, options: { readOnly: boolean }) => { prepare(sql: string): { get(...args: unknown[]): unknown }; close(): void } }
-        const db = new DatabaseSync(database, { readOnly: true })
+        const db = await openReadOnly(database)
         try {
           const row = db.prepare("select payload from profile_state_documents where domain = 'settings'").get() as { payload?: unknown } | undefined
           const parsed = settingsFrom(typeof row?.payload === 'string' ? JSON.parse(row.payload) : null)
@@ -141,12 +223,17 @@ function onPath(bin: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform):
   })
 }
 
-export async function detectAgents(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, home: string = homedir()): Promise<DetectedAgent[]> {
+/** The agents, and why Orca's model catalog could not be read (null when it was). */
+export async function detectAgents(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  home: string = homedir()
+): Promise<{ agents: DetectedAgent[]; catalogError: string | null }> {
   const userData = userDataCandidates(env, platform, home).find((dir) => existsSync(dir)) ?? null
-  const catalog = userData ? parseCatalog(readJson(join(userData, 'agent-model-catalog.json'))) : new Map<string, CatalogModel[]>()
+  const { catalog, error: catalogError } = await readCatalog(userData)
   const settings = userData ? await readSettings(userData) : { disabled: [], defaultAgent: null }
   const installed = await Promise.all(KNOWN_AGENTS.map(async (known) => catalog.has(known.id) || (await Promise.all(known.bins.map((bin) => onPath(bin, env, platform)))).some(Boolean)))
-  return KNOWN_AGENTS.map((known, index) => ({
+  const agents = KNOWN_AGENTS.map((known, index) => ({
     id: known.id,
     label: known.label,
     installed: installed[index],
@@ -155,4 +242,5 @@ export async function detectAgents(env: NodeJS.ProcessEnv = process.env, platfor
     takes: known.takes,
     models: known.takes === 'none' ? [] : catalog.get(known.id) ?? []
   })).sort((a, b) => Number(b.installed && b.enabled) - Number(a.installed && a.enabled))
+  return { agents, catalogError }
 }

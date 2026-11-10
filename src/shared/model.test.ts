@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
-import type { Agent, BoardItem } from '../protocol'
-import { automaticReviewer, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
+import type { Agent, BoardItem, CatalogModel } from '../protocol'
+import { automaticReviewer, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -580,4 +580,28 @@ test('a round header names the model and effort it ran with, when the board kept
   assert.equal(roundLaunchLabel({ model: 'claude-opus-5-5', effort: null }), 'claude-opus-5-5')
   assert.equal(roundLaunchLabel({ model: null, effort: null }), 'default model')
   assert.equal(roundLaunchLabel({}), null)
+})
+
+const catalogModel = (id: string, efforts: string[]): CatalogModel => ({ id, label: id, description: '', isDefault: false, efforts: efforts.map((value) => ({ value, label: value })), defaultEffort: null })
+
+test("Effort with no model list: the CLI's known levels next to a typed model, and a saved level is never dropped", () => {
+  assert.deepEqual(effortChoices([], 'claude', 'claude-opus-5-5', null).map((entry) => entry.value), ['low', 'medium', 'high', 'xhigh', 'max'])
+  assert.deepEqual(effortChoices([], 'codex', 'gpt-6.1-sol', null).map((entry) => entry.value), ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(effortChoices([], 'claude', '  ', 'high'), [], 'no model typed yet: nothing to pick')
+  assert.deepEqual(effortChoices([], 'cursor', 'gpt-x', null), [], 'a CLI the board knows no levels for')
+  assert.deepEqual(effortChoices([], 'cursor', 'gpt-x', 'turbo'), [{ value: 'turbo', label: 'turbo' }], 'its saved level stays a choice')
+  assert.deepEqual(effortChoices([], 'codex', 'gpt-6.1-sol', 'max').at(-1), { value: 'max', label: 'max' }, 'a saved level outside the known ones is kept')
+  assert.equal(effortChoices([], 'claude', 'm', 'high').length, KNOWN_EFFORTS.claude.length, 'a known saved level is not listed twice')
+  assert.equal(keepsEffort([], 'anything', 'xhigh'), true, 'an empty model list never resets the effort')
+})
+
+test('Effort with a model list: the chosen model levels; a listed model without the level drops it', () => {
+  const models = [catalogModel('opus', ['low', 'high', 'max']), catalogModel('haiku', [])]
+  assert.deepEqual(effortChoices(models, 'claude', 'opus', null).map((entry) => entry.value), ['low', 'high', 'max'])
+  assert.deepEqual(effortChoices(models, 'claude', 'opus', 'xhigh').map((entry) => entry.value), ['low', 'high', 'max', 'xhigh'], 'the saved level shows until the model changes')
+  assert.deepEqual(effortChoices(models, 'claude', 'haiku', null), [])
+  assert.deepEqual(effortChoices(models, 'claude', 'unlisted', null), [], 'the known levels are only for an empty list')
+  assert.equal(keepsEffort(models, 'opus', 'high'), true)
+  assert.equal(keepsEffort(models, 'opus', 'xhigh'), false)
+  assert.equal(keepsEffort(models, 'haiku', 'high'), false)
 })
