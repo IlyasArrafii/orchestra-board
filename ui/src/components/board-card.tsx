@@ -17,10 +17,21 @@ const TONE_CLASS: Record<string, string> = {
   '': 'text-muted-foreground'
 }
 
+/** A card whose worker needs you (stopped with no report, or escalated) reads as a problem whatever its state. */
 export function StateBadge({ item, className }: { item: BoardItem; className?: string }) {
   return (
-    <Badge variant="outline" className={cn('h-5 max-w-full truncate rounded-full px-2 text-[11px] font-normal', TONE_CLASS[stateTone(item.state)], className)}>
+    <Badge variant="outline" className={cn('h-5 max-w-full truncate rounded-full px-2 text-[11px] font-normal', TONE_CLASS[item.attention ? 'danger' : stateTone(item.state)], className)}>
       {item.label}
+    </Badge>
+  )
+}
+
+/** An escalation from the card's worker; a stopped worker says so in the state badge instead. */
+export function NeedsYouBadge({ item }: { item: BoardItem }) {
+  if (item.attention?.kind !== 'escalation') return null
+  return (
+    <Badge variant="outline" className={cn('h-5 shrink-0 rounded-full px-2 text-[11px] font-normal', TONE_CLASS.danger)} title={`${item.attention.agent}: ${item.attention.text}`}>
+      Needs you
     </Badge>
   )
 }
@@ -85,6 +96,7 @@ export function BoardCard({
       <div className={cn('flex min-w-0 items-center gap-1.5', compact ? 'flex-nowrap' : 'flex-wrap')}>
         {!compact && <AgentAvatar persona={item.persona} agents={agents} />}
         <StateBadge item={item} className={compact ? 'min-w-0 shrink' : undefined} />
+        <NeedsYouBadge item={item} />
         {!compact && <FitBadge decision={decision} />}
         {time !== null && <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">{relativeTime(time, now)}</span>}
       </div>

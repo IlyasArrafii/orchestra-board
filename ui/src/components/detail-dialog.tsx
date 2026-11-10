@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from 'react'
-import { Check, ChevronRight, CircleDot, Copy, ExternalLink, Eye, Loader2, Play, Sparkles } from 'lucide-react'
+import { Check, ChevronRight, CircleDot, Copy, ExternalLink, Eye, Loader2, Play, RotateCcw, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, BoardSnapshot, Column, ItemState, Priority } from '@protocol'
 import {
@@ -24,7 +24,7 @@ import { Separator } from '@/components/ui/separator'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { messageOf, request } from '@/lib/orca'
 import { cn } from '@/lib/utils'
-import { FitPill, StateBadge, identOf } from './board-card'
+import { FitPill, NeedsYouBadge, StateBadge, identOf } from './board-card'
 import { CardTabs, ReviewDetail, Time } from './card-history'
 import { AgentAvatar, ColumnDot, PriorityIcon, StatusIcon } from './icons'
 import { Markdown } from './markdown'
@@ -312,6 +312,29 @@ export function DetailDialog({
 
           <aside className="min-h-0 overflow-x-hidden overflow-y-auto border-t bg-muted/20 px-4 py-4 md:border-t-0 md:border-l" aria-label="Properties">
             <div className="space-y-1">
+              {item.attention && (
+                <Row label="Needs you">
+                  <div className="space-y-1">
+                    <p className="text-xs leading-snug text-destructive">
+                      {item.attention.kind === 'escalation' ? `${item.attention.agent}: ${item.attention.text}` : item.attention.text}
+                    </p>
+                    {item.attention.kind !== 'escalation' && (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={busy !== null}
+                        title={
+                          item.attention.kind === 'silent'
+                            ? `Stops ${item.attention.agent}'s dispatch, then starts ${item.attention.agent} again on the same task, spec and branch`
+                            : `Starts ${item.attention.agent} again on the same task, spec and branch`
+                        }
+                        onClick={() => run('retry', () => request('task.retry', { key: item.key }), (result) => result.message ?? 'Started again.')}>
+                        {busy === 'retry' ? <Loader2 className="animate-spin" /> : <RotateCcw />} {item.attention.kind === 'silent' ? 'Stop and retry' : 'Retry'}
+                      </Button>
+                    )}
+                  </div>
+                </Row>
+              )}
               <Row label="Status">
                 <Select value={item.column} onValueChange={(value) => onMove(item, value as Column)}>
                   <SelectTrigger size="sm" className="w-full">
@@ -533,7 +556,10 @@ export function DetailDialog({
             <Separator className="my-3" />
             <More>
               <Row label="State">
-                <StateBadge item={item} />
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <StateBadge item={item} />
+                  <NeedsYouBadge item={item} />
+                </div>
               </Row>
               <Row label="Jev">
                 <div className="flex flex-wrap items-center gap-1.5">
