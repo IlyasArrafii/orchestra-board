@@ -47,11 +47,11 @@ export function filterItems(items: BoardItem[], filters: Filters): BoardItem[] {
   })
 }
 
-/** Task cards by spec file: the cards a review can belong to (a review of a review is not one). */
+/** Task cards by spec file: the cards a review or a consult can belong to (never a review or a consult itself). */
 function tasksBySpec(items: BoardItem[]): Map<string, BoardItem> {
   const map = new Map<string, BoardItem>()
   for (const item of items) {
-    if (item.specFile && !item.reviews && !map.has(item.specFile)) map.set(item.specFile, item)
+    if (item.specFile && !item.reviews && !item.consults && !map.has(item.specFile)) map.set(item.specFile, item)
   }
   return map
 }
@@ -80,15 +80,15 @@ export function linkedSpecFile(file: string, has: (file: string) => boolean, ren
 }
 
 /**
- * The task a review belongs to, when that task is on the board: the card whose spec its `**Reviews:**` line
- * names (or that spec after its agent was renamed, through `renamed`), as board.ps1 and the details link them.
- * Null for a task, and for a review whose task is gone (its spec was removed), which stays a card of its own.
- * A failed review also stays a card until it is resolved, so its red "Failed: needs a look" shows on the board.
- * Consults on a task are to join the same way.
+ * The task a review or a consult belongs to, when that task is on the board: the card whose spec its `**Reviews:**`
+ * (or `**Consults:**`) line names (or that spec after its agent was renamed, through `renamed`), as board.ps1 and
+ * the details link them. Null for a task, and for one whose task is gone (its spec was removed), which stays a card
+ * of its own. A failed one also stays a card until it is resolved, so its red "Failed: needs a look" shows on the board.
  */
 export function ownerOf(item: BoardItem, items: BoardItem[], renamed: RenameMap = {}, bySpec: Map<string, BoardItem> = tasksBySpec(items)): BoardItem | null {
-  if (!item.reviews || item.reviews === item.specFile || item.state === 'failed') return null
-  return bySpec.get(linkedSpecFile(item.reviews, (file) => bySpec.has(file), renamed) ?? '') ?? null
+  const link = item.reviews ?? item.consults
+  if (!link || link === item.specFile || item.state === 'failed') return null
+  return bySpec.get(linkedSpecFile(link, (file) => bySpec.has(file), renamed) ?? '') ?? null
 }
 
 /** The cards the board counts: every item but the reviews that live inside their task. */
@@ -363,7 +363,7 @@ const startable = (agent: Agent) => agent.active && Boolean(agent.agent)
  * the name's ID form ("Dewi Lestari" → dewi-lestari, which still names the agent after a rename that kept the ID),
  * active or not. An ID or name no agent has any more follows `renamed` (an old name by its ID form).
  */
-function namedAgent(ref: string | null | undefined, agents: Agent[], renamed: RenameMap): Agent | null {
+export function namedAgent(ref: string | null | undefined, agents: Agent[], renamed: RenameMap = {}): Agent | null {
   const wanted = wantedRef(ref)
   if (!wanted) return null
   const slug = idForm(wanted)
@@ -472,7 +472,7 @@ export function cardsNaming(id: string, items: BoardItem[], agents: Agent[], ren
  * written for the round that no Orca task runs (a start cut off by a reload) still waits: its start reuses that spec.
  */
 export function needsReviewer(item: BoardItem): boolean {
-  if (item.column !== 'Under Review' || !item.specFile || item.reviews) return false
+  if (item.column !== 'Under Review' || !item.specFile || item.reviews || item.consults) return false
   if (item.state !== 'not-reviewed' || item.status !== 'completed') return false
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
   return !(item.reviewer && item.reviewer.round === round && item.reviewer.status)
@@ -696,7 +696,7 @@ export type StepTone = 'backlog' | 'progress' | 'review' | 'done' | 'danger' | '
  * One History step. `when` is the exact time; a review line written with only a date has `when` null and `date`.
  * `estimated`: the spec was saved again after the task started, so its first save is not known; `when` is the first start.
  */
-export type Step = { title: string; aside: string; when: number | null; date: string | null; by: string | null; detail: string; tone: StepTone; estimated?: boolean }
+export type Step = { title: string; aside: string; when: number | null; date: string | null; by: string | null; detail: string; tone: StepTone; estimated?: boolean; consult?: string }
 
 function lineTone(head: string): StepTone {
   if (/^(Approved|Merged|Closed)/.test(head)) return 'done'
@@ -713,8 +713,67 @@ const dayStart = (date: string) => Date.parse(`${date}T00:00:00Z`)
 function specAuthor(item: BoardItem): string | null {
   const from = briefField(item.brief, 'From')
   if (from) return from.split(/,| through /)[0].replace(/\s*\([^)]*\)\s*$/, '').trim() || from
-  if (item.reviews) return 'Orchestra Board'
+  if (item.reviews || item.consults) return 'Orchestra Board'
   return item.specFile ? 'You' : null
+}
+
+/** One consult a worker recorded in its report's Consults section: who it asked, and its lines on it. */
+export type ReportConsult = { who: string; text: string }
+
+const CONSULTS_HEADING = /^\s*(?:#{1,6}\s*\**\s*Consults?\b[^\n]*|\*\*Consults?:?\*\*:?)\s*$/i
+const ANY_HEADING = /^\s*(?:#{1,6}\s+\S|\*\*[^*\n]+\*\*:?\s*$)/
+const LIST_START = /^\s{0,3}(?:[-*+]|\d+[.)])\s+/
+
+/**
+ * The consults a worker recorded under a **Consults** heading in its report (a `## Consults` heading or a bold
+ * `**Consults**` line), one per list item, or one per paragraph when the section has no list. "None" counts as none.
+ * `who` is the first bold name of an entry, else the text before its first `:`, `—` or ` - `.
+ */
+export function reportConsults(body: string | null | undefined): ReportConsult[] {
+  const lines = (body ?? '').replace(/\r\n/g, '\n').split('\n')
+  const start = lines.findIndex((line) => CONSULTS_HEADING.test(line))
+  if (start < 0) return []
+  const section: string[] = []
+  for (const line of lines.slice(start + 1)) {
+    if (ANY_HEADING.test(line) && !LIST_START.test(line)) break
+    section.push(line)
+  }
+  const listed = section.some((line) => LIST_START.test(line))
+  const entries: string[] = []
+  let open = false
+  for (const line of section) {
+    if (!line.trim()) {
+      // A blank line ends a paragraph; in a list, only the next item ends an entry.
+      if (!listed) open = false
+      continue
+    }
+    const starts = listed ? LIST_START.test(line) : !open
+    if (starts || !entries.length) entries.push(line.replace(LIST_START, '').trim())
+    else entries[entries.length - 1] = `${entries[entries.length - 1]} ${line.trim()}`
+    open = true
+  }
+  return entries.filter((text) => text && !/^(none|no consults?|nobody|-)\.?$/i.test(text)).map((text) => ({ who: consultWho(text), text }))
+}
+
+/** The text under a `## <name>` heading of a brief, up to the next heading of that level; '' without one. */
+export function briefSection(brief: string | undefined, name: string): string {
+  const lines = (brief ?? '').replace(/\r\n/g, '\n').split('\n')
+  const start = lines.findIndex((line) => line.trim().toLowerCase() === `## ${name.toLowerCase()}`)
+  if (start < 0) return ''
+  const rest = lines.slice(start + 1)
+  const end = rest.findIndex((line) => /^#{1,2}\s/.test(line))
+  return (end < 0 ? rest : rest.slice(0, end)).join('\n').trim()
+}
+
+/** The round that was running at `at`: the latest one started at or before it. */
+function roundAt(rounds: TaskRound[], at: number): TaskRound | undefined {
+  return rounds.filter((round) => (parseUtc(round.createdAt) ?? Infinity) <= at).at(-1)
+}
+
+function consultWho(text: string): string {
+  const bold = /\*\*([^*]+?)\*\*/.exec(text)?.[1]
+  const raw = bold ?? text.split(/:|—|\s-\s/)[0]
+  return raw.replace(/^(asked|consulted)\s+/i, '').replace(/[:.,]+$/, '').trim()
 }
 
 type Keyed = Step & { key: number }
@@ -785,6 +844,25 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
       by: name(review.persona),
       detail: review.report?.subject ?? '',
       tone: stopped ? 'danger' : verdict ? VERDICT_TONE[verdict] : 'review'
+    })
+  }
+  // A consult through the board is a card of its own; one inside the worker's session is in the round's report.
+  for (const consult of item.consultTasks ?? []) {
+    const asked = parseUtc(consult.createdAt)
+    if (asked === null) continue
+    const finished = parseUtc(consult.completedAt)
+    const question = briefSection(consult.brief, 'Question')
+    const answer = consult.rounds?.at(-1)?.report ?? consult.report
+    const detail = [question && `**Question:** ${question}`, answer?.subject && `**Answer:** ${answer.subject}`].filter(Boolean).join('\n\n')
+    const state = consult.status === 'failed' ? 'stopped' : finished === null ? 'answering' : ''
+    timed.push({ key: asked, title: `Consulted ${name(consult.persona)} · round ${consult.consultRound ?? 1}`, aside: state, when: asked, date: null, by: name(roundAt(rounds, asked)?.persona), detail, tone: consult.status === 'failed' ? 'danger' : 'note', consult: consult.key })
+  }
+  for (const round of rounds) {
+    const reported = parseUtc(round.completedAt)
+    if (reported === null) continue
+    reportConsults(round.report?.body).forEach((consult, index) => {
+      const who = namedAgent(consult.who, agents)?.name ?? consult.who
+      timed.push({ key: reported - 0.5 + index / 100, title: `Consulted ${who} · round ${round.round}`, aside: 'in the session', when: reported, date: null, by: name(round.persona), detail: consult.text, tone: 'note' })
     })
   }
 

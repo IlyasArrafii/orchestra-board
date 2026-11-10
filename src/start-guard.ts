@@ -4,7 +4,7 @@
 // Orca's task list for the board Run and from state/orchestra-runs.json, not from the card alone.
 import type { BoardItem } from './protocol'
 import { countsAsFailed } from './shared/model'
-import { aboveReview, REVIEWS_LINE, type OrcaTaskRow, type RecordedRun } from './task-actions'
+import { aboveReview, CONSULTS_LINE, REVIEWS_LINE, type OrcaTaskRow, type RecordedRun } from './task-actions'
 
 /** A start recorded this recently counts as "started", whatever the board shows yet. */
 export const RECENT_START_MS = 10 * 60_000
@@ -21,8 +21,8 @@ export function orcaTime(value: string | null | undefined): number | null {
 
 const normalize = (text: string) => text.replace(/\r\n/g, '\n')
 
-/** A review spec: its `**Reviews:**` line, above any `## Review`, names the card it reviews. */
-const isReviewSpec = (text: string) => REVIEWS_LINE.test(aboveReview(text))
+/** A review (or consult) spec: its `**Reviews:**` (`**Consults:**`) line, above any `## Review`, names its card. */
+const isReviewSpec = (text: string) => REVIEWS_LINE.test(aboveReview(text)) || CONSULTS_LINE.test(aboveReview(text))
 
 /**
  * The tasks started on this spec, linked the way board.ps1 links them: Orca's copy is the start of the file

@@ -4,7 +4,7 @@
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { Agent, BoardPolicy, BranchMode, Picker, ReviewMode, Team, TeamConfig, TeamExport, TeamState } from './protocol'
+import type { Agent, BoardPolicy, BranchMode, ConsultMode, Picker, ReviewMode, Team, TeamConfig, TeamExport, TeamState } from './protocol'
 import { idFromName, namesAgent, nextAgentId, renamedFrom, specOwner } from './shared/model'
 import { renameCardHistories } from './card-detail'
 import { readRuns, renameRunRecords } from './task-actions'
@@ -136,14 +136,15 @@ export function followRename(renamed: Record<string, string>, oldId: string, new
  * Jev picks, every task gets its own branch, reviews start by themselves, and the repository has the orchestra-board
  * command, until Settings says otherwise.
  */
-export const DEFAULT_BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto' }
+export const DEFAULT_BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'session' }
 
 export function normalizeBoard(input: unknown): BoardPolicy {
   const value = input && typeof input === 'object' ? (input as Partial<BoardPolicy>) : {}
   const picker: Picker = value.picker === 'lead' || value.picker === 'me' ? value.picker : 'jev'
   const branch: BranchMode = value.branch === 'current' ? 'current' : 'new'
   const reviews: ReviewMode = value.reviews === 'ask' ? 'ask' : 'auto'
-  return { picker, lead: nullable(value.lead, 32)?.toLowerCase() ?? null, branch, commands: value.commands !== false, reviews }
+  const consults: ConsultMode = value.consults === 'separate' ? 'separate' : 'session'
+  return { picker, lead: nullable(value.lead, 32)?.toLowerCase() ?? null, branch, commands: value.commands !== false, reviews, consults }
 }
 
 export function validateBoard(board: BoardPolicy, config: TeamConfig): string[] {

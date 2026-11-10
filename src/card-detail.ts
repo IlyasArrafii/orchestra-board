@@ -39,19 +39,38 @@ const withPersonas = (item: BoardItem, context: DetailContext): TaskRound[] =>
 
 /** Review tasks of a card, every round, oldest first; a `**Reviews:**` line naming the card's spec by its agent's old ID counts. */
 export function reviewTasksOf(item: BoardItem, all: BoardItem[], renamed: RenameMap = {}): BoardItem[] {
-  if (!item.specFile || item.reviews) return []
+  return linkedTasksOf(item, all, renamed, (entry) => entry.reviews, (entry) => entry.reviewRound)
+}
+
+/** Brokered consult tasks of a card, every round, oldest first, linked by their `**Consults:**` line as reviews are. */
+export function consultTasksOf(item: BoardItem, all: BoardItem[], renamed: RenameMap = {}): BoardItem[] {
+  return linkedTasksOf(item, all, renamed, (entry) => entry.consults, (entry) => entry.consultRound)
+}
+
+function linkedTasksOf(
+  item: BoardItem,
+  all: BoardItem[],
+  renamed: RenameMap,
+  link: (entry: BoardItem) => string | null | undefined,
+  round: (entry: BoardItem) => number | null | undefined
+): BoardItem[] {
+  if (!item.specFile || item.reviews || item.consults) return []
   const specs = new Set(all.map((entry) => entry.specFile))
   return all
-    .filter((entry) => entry.reviews && linkedSpecFile(entry.reviews, (file) => specs.has(file), renamed) === item.specFile)
-    .sort((a, b) => (a.reviewRound ?? 0) - (b.reviewRound ?? 0) || (a.createdAt ?? '').localeCompare(b.createdAt ?? '') || a.key.localeCompare(b.key))
+    .filter((entry) => {
+      const file = link(entry)
+      return Boolean(file) && linkedSpecFile(file as string, (name) => specs.has(name), renamed) === item.specFile
+    })
+    // One not started yet (no Orca task) goes after the started ones of its round.
+    .sort((a, b) => (round(a) ?? 0) - (round(b) ?? 0) || (a.createdAt ?? '￿').localeCompare(b.createdAt ?? '￿') || a.key.localeCompare(b.key))
 }
 
 /**
- * Every Orca task of a card, in any Run: each round of its work and of each of its reviews (board.ps1 links them by
- * task ID), and the starts the board recorded for those cards that the board has not linked yet.
+ * Every Orca task of a card, in any Run: each round of its work, of each of its reviews and of each brokered consult
+ * (board.ps1 links them by task ID), and the starts the board recorded for those cards that the board has not linked yet.
  */
 export function cardTaskIds(item: BoardItem, all: BoardItem[], runs: RecordedRun[], renamed: RenameMap = {}): string[] {
-  const cards = [item, ...reviewTasksOf(item, all, renamed)]
+  const cards = [item, ...reviewTasksOf(item, all, renamed), ...consultTasksOf(item, all, renamed)]
   const keys = new Set(cards.map((card) => card.key))
   const ids = [...cards.flatMap((card) => [card.taskId, ...card.olderTaskIds]), ...runs.filter((run) => keys.has(run.key)).map((run) => run.taskId)]
   return [...new Set(ids.filter((id): id is string => Boolean(id)))]
@@ -79,15 +98,21 @@ export function historyFile(teamFolder: string, key: string): string | null {
 }
 
 /**
- * Saves each round's commits on `branch` (what the Report tab reads from it) to state/history/<spec>.json, before
- * the board deletes that branch. Throws when it cannot: git could not read the branch, or the file was not written.
+ * Saves each round's commits on `branch` (what the Report tab reads from it) to state/history/<spec>.json: when a
+ * round reports, and before the board deletes that branch. A round with no commit on the branch now (a later round
+ * amended its commit) keeps the commits saved for it before. Throws when it cannot: git could not read the branch,
+ * or the file was not written.
  */
 export async function saveCardHistory(teamFolder: string, item: BoardItem, input: { repoRoot: string; branch: string; git?: GitRunner }): Promise<string> {
   const file = historyFile(teamFolder, item.key)
   if (!file) throw new Error(`"${item.title}" is not a spec card, so it has no history file.`)
   const commits = await branchCommits(input.repoRoot, input.branch, input.git ?? runGit)
   if (!commits) throw new Error(`git could not read the commits of ${input.branch}`)
-  const rounds = assignCommits(item.rounds ?? [], commits).map((round) => ({ round: round.round, taskId: round.taskId, commits: round.commits ?? [] }))
+  const before = new Map((await readCardHistory(teamFolder, item.key))?.rounds.map((round) => [round.taskId, round.commits]) ?? [])
+  const rounds = assignCommits(item.rounds ?? [], commits).map((round) => {
+    const now = round.commits ?? []
+    return { round: round.round, taskId: round.taskId, commits: now.length ? now : (before.get(round.taskId) ?? []) }
+  })
   const history: CardHistory = { version: 1, branch: input.branch, savedAt: new Date().toISOString(), rounds }
   await mkdir(join(teamFolder, 'state', 'history'), { recursive: true })
   // Written whole, then renamed: a cut-off write never leaves half a file in its place.
@@ -139,18 +164,29 @@ function withSavedCommits(rounds: TaskRound[], history: CardHistory): TaskRound[
   return rounds.map((round) => (saved.has(round.taskId) ? { ...round, commits: saved.get(round.taskId) } : round))
 }
 
+/**
+ * A round with no commit on the branch now gets the commits saved for it that are no longer on the branch: a later
+ * round amended the task's one commit. A commit still on the branch shows in the round it belongs to now.
+ */
+function withAmendedCommits(rounds: TaskRound[], history: CardHistory, onBranch: RoundCommit[]): TaskRound[] {
+  const hashes = new Set(onBranch.map((commit) => commit.hash))
+  const saved = new Map(history.rounds.map((round) => [round.taskId, round.commits.filter((commit) => !hashes.has(commit.hash))]))
+  return rounds.map((round) => (round.commits?.length || !saved.get(round.taskId)?.length ? round : { ...round, commits: saved.get(round.taskId) }))
+}
+
 export async function cardDetail(item: BoardItem, all: BoardItem[], context: DetailContext): Promise<BoardItem> {
-  // Reviews are read-only, so only a task card's own branch holds commits of its rounds.
-  const ownCard = Boolean(context.repoRoot && item.specFile && !item.reviews)
+  // Reviews and consults are read-only, so only a task card's own branch holds commits of its rounds.
+  const ownCard = Boolean(context.repoRoot && item.specFile && !item.reviews && !item.consults)
   const commits = ownCard ? await branchCommits(context.repoRoot as string, item.branch, context.git ?? runGit) : null
   let rounds = assignCommits(withPersonas(item, context), commits)
-  // The branch is gone (the board deleted it after Merged): the commits saved just before the delete.
-  if (ownCard && !commits && safeBranch(item.branch) && context.teamFolder) {
-    const history = await readCardHistory(context.teamFolder, item.key)
-    if (history) rounds = withSavedCommits(rounds, history)
-  }
-  const reviewTasks = reviewTasksOf(item, all, context.renamed).map((review) => withoutDuplicateReport({ ...review, rounds: withPersonas(review, context) }))
-  return withoutDuplicateReport({ ...item, rounds, reviewTasks })
+  const history = ownCard && safeBranch(item.branch) && context.teamFolder ? await readCardHistory(context.teamFolder, item.key) : null
+  // The branch is gone (the board deleted it after Merged): the commits saved just before the delete. Else a round
+  // whose commit a later round amended: the commit saved when it reported.
+  if (history) rounds = commits ? withAmendedCommits(rounds, history, commits) : withSavedCommits(rounds, history)
+  const linked = (task: BoardItem) => withoutDuplicateReport({ ...task, rounds: withPersonas(task, context) })
+  const reviewTasks = reviewTasksOf(item, all, context.renamed).map(linked)
+  const consultTasks = consultTasksOf(item, all, context.renamed).map(linked)
+  return withoutDuplicateReport({ ...item, rounds, reviewTasks, consultTasks })
 }
 
 /** Orca refuses a panel answer over 1 MiB; board.item stops a little below it, leaving room for the envelope. */

@@ -2,7 +2,7 @@
 // for Settings, runs Jev decisions, and drives the status bar item. It stays running while the plugin
 // is enabled, because the plugin has a status bar item.
 import { existsSync, watch, type FSWatcher } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -12,6 +12,7 @@ import { cardDetail, cardTaskIds, checkDetailSize, saveCardHistory } from './car
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, runBoard, statusBarView } from './board-source'
 import { awaitingPick, awaitingWorker, CheckoutWait, PickWait, ReviewWait, reviewWaits, roundOf, unstarted, type PendingReview } from './card-wait'
 import { DecisionEngine } from './decisions'
+import { safeBranch } from './git-history'
 import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt } from './inbox'
 import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
@@ -20,7 +21,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import type { Agent, BoardItem, BoardResult, BoardSnapshot, Decision, DetectedAgent, TeamConfig, TeamState } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { automaticReviewer, cardsNaming, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, planMove, rankedFits, resolveAgentRef, suggestedReviewer, teamProblems } from './shared/model'
+import { automaticReviewer, cardsNaming, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewer, teamProblems } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -29,6 +30,13 @@ import {
   checksOutsideMerge,
   cleanUpTask,
   cleanupLeft,
+  consultAnswer,
+  consultParagraph,
+  consultRefusal,
+  consultSpecsOf,
+  consultTeammates,
+  consultWay,
+  createConsultSpec,
   createReviewSpec,
   createSpec,
   createTaskWorktree,
@@ -36,7 +44,10 @@ import {
   gitCall,
   listRunTasks,
   messagePayload,
+  OrcaError,
   outsideMerge,
+  parseConsult,
+  replyToQuestion,
   readBoardHome,
   readRuns,
   readSpecBranch,
@@ -60,9 +71,12 @@ import {
   startWorker,
   taskBase,
   uncommittedFiles,
+  workRulesSection,
   worktreeLine,
   worktreeRows,
   worktreeSelector,
+  withWorkRules,
+  writeWorkRules,
   type BoardHome,
   type CleanupDeps,
   type InboxMessage,
@@ -688,8 +702,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     return load(true)
   }
 
-  /** The card a task belongs to: the card itself, or for a review task the card it reviews. */
+  /** The card a task belongs to: the card itself, for a review task the card it reviews, for a consult the card that asked. */
   function cardOf(item: BoardItem): BoardItem {
+    if (item.consults) return cardOwner(item, [...fullItems.values()], teamState?.config.renamed) ?? item
     if (!item.reviews) return item
     return [...fullItems.values()].find((entry) => entry.reviewer?.key === item.key) ?? item
   }
@@ -715,6 +730,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       try {
         if (message.type === 'worker_done') {
           reported = true
+          await answerConsult(folder, home, message)
           await onReport(folder, message)
         } else if (message.type === 'question') {
           await onQuestion(folder, home, message)
@@ -741,8 +757,78 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   }
 
-  /** A question: the board answers as it always did (decide from the spec, or stop and say what you need) and says so. */
+  /**
+   * A consultant's report is the answer to the question that asked for it: the board replies to that question with
+   * the report, which wakes the asking worker. Any other report changes nothing here.
+   */
+  async function answerConsult(folder: string, home: BoardHome, message: InboxMessage): Promise<void> {
+    const { taskId, outcome } = messagePayload(message)
+    if (!taskId) return
+    const run = (await readRuns(folder)).filter((entry) => entry.taskId === taskId && entry.kind === 'consult' && entry.question).pop()
+    if (!run?.question) return
+    const consultant = findAgent(run.agent, teamState?.config.agents ?? [], teamState?.config.renamed)?.name ?? run.agent
+    try {
+      await replyToQuestion(childEnv(process.env), home, run.question, consultAnswer(consultant, { subject: message.subject, body: message.body, outcome }))
+    } catch (error) {
+      notice(`${consultant} answered a consult, but the answer did not reach the worker who asked: ${errorMessage(error)}`, 'warning')
+    }
+  }
+
+  /**
+   * A worker's `consult <name>: <question>`: the board starts that teammate read-only in the asking task's worktree
+   * with a consult spec, under the card's lock, and replies with the teammate's report (answerConsult). It refuses at
+   * once, saying why, a consult of the worker itself, of an unknown, inactive or CLI-less agent, a third one in a
+   * round, and one from a task that is not a card's current work.
+   */
+  async function onConsult(folder: string, home: BoardHome, message: InboxMessage, consult: { ref: string; question: string }): Promise<void> {
+    const { taskId } = messagePayload(message)
+    const { item, name } = await taskWorker(folder, taskId)
+    const env = childEnv(process.env)
+    const refuse = async (reason: string) => {
+      orca.log(`${name}'s consult was refused: ${reason}`)
+      await replyToQuestion(env, home, message.id, `The board did not start this consult: ${reason}`)
+    }
+    if (!taskId || !item || item.taskId !== taskId || !item.specFile || item.reviews || item.consults) {
+      return refuse("only the worker of a task on the board consults, in the task's current round. Decide from the spec and your prompt.")
+    }
+    let outcome: { reason: string } | { consultant: string; title: string }
+    try {
+      outcome = await onCard(item.key, 'consult', item, async (card, lock) => {
+        if (card.taskId !== taskId || card.column !== 'In Progress' || !card.specFile) return { reason: 'the task is no longer in progress.' }
+        const config = await readConfig(folder)
+        const round = roundOf(card)
+        const runs = await readRuns(folder)
+        const asker = runs.filter((run) => run.taskId === taskId).pop()?.agent ?? card.persona
+        const asked = (await consultSpecsOf(folder, config, card.specFile, round)).length
+        const choice = consultRefusal({ ref: consult.ref, asker, agents: config.agents, renamed: config.renamed, asked, teamFolder: folder })
+        if ('reason' in choice) return choice
+        const target = { name: specPathOf(folder, lock.key).name, specFile: card.specFile, title: card.title, priority: card.priority, asker, taskId, round }
+        const spec = await createConsultSpec(folder, config, target, choice.agent.id, consult.question, asked + 1)
+        // The asking task's own worktree and branch: a consult never gets one of its own.
+        const worktree = runs.filter((run) => run.taskId === taskId).pop()?.worktree ?? worktreeSelector(await readSpecBranch(folder, lock.key), dirname(folder))
+        try {
+          await launch(folder, choice.agent.id, spec.key, 'consult', spec.title, { home, worktree, consult: { question: message.id, asker: taskId } })
+        } catch (error) {
+          // A launch Orca refused leaves no consult; one it may have started (the board stopped waiting) keeps its spec.
+          if (!(error instanceof OrcaError && error.timedOut)) await rm(specPathOf(folder, spec.key).file, { force: true })
+          throw error
+        }
+        return { consultant: choice.agent.name, title: card.title }
+      })
+    } catch (error) {
+      notice(`${name}'s consult on "${item.title}" did not start: ${errorMessage(error)}`, 'warning')
+      await replyToQuestion(env, home, message.id, `The consult did not start: ${errorMessage(error)} Go on without it.`)
+      return
+    }
+    if ('reason' in outcome) return refuse(outcome.reason)
+    notice(`${name} consults ${outcome.consultant} on "${outcome.title}".`, 'success')
+    void load(true)
+  }
+
+  /** A question: a consult starts a teammate; any other the board answers as it always did (decide from the spec, or stop and say what you need) and says so. */
   async function onQuestion(folder: string, home: BoardHome, message: InboxMessage): Promise<void> {
+    const consult = parseConsult((message.body || message.subject || '').trim())
+    if (consult) return onConsult(folder, home, message, consult)
     const { taskId } = messagePayload(message)
     const { name } = await taskWorker(folder, taskId)
     const question = clip((message.body || message.subject || '').trim() || '(no text)')
@@ -809,7 +895,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (marked === 'silent' && (await attention.delete(folder, seen.taskId, 'silent'))) await republish()
           continue
         }
-        if (health.verdict === 'silent') {
+        // A consultant that does not answer is stopped like one that exited: its asker waits, and Retry cannot start it.
+        if (health.verdict === 'silent' && run.kind !== 'consult') {
           if (marked !== 'silent') await markSilent(folder, seen, run)
           continue
         }
@@ -852,25 +939,51 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function stopDeadWorker(folder: string, seen: BoardItem, run: RecordedRun): Promise<void> {
     const card = cardOf(seen)
     const taskId = seen.taskId as string
+    const consult = run.kind === 'consult'
     const name = await onCard(card.key, 'stop', undefined, async () => {
       // Read again under the lock: a report that came in meanwhile settles the task, and nothing is stopped.
       if (!stillDispatched(taskId) || stopped) return null
       await stopDispatch(run.dispatchId)
       const { name } = await taskWorker(folder, taskId)
-      await attention.set(folder, {
-        kind: 'stopped',
-        taskId,
-        agent: name,
-        text: `${name}'s process exited without a report, so the board stopped the dispatch. Retry starts ${name} again on the same spec and branch.`,
-        at: new Date().toISOString(),
-        dispatchId: run.dispatchId
-      })
+      // A consultant gets no Retry mark: its asker is told to go on without the answer, so starting it again is wrong.
+      if (!consult) {
+        await attention.set(folder, {
+          kind: 'stopped',
+          taskId,
+          agent: name,
+          text: `${name}'s process exited without a report, so the board stopped the dispatch. Retry starts ${name} again on the same spec and branch.`,
+          at: new Date().toISOString(),
+          dispatchId: run.dispatchId
+        })
+      }
       return name
     })
     if (!name) return
     stopTold.delete(taskId)
-    notice(`Worker stopped: ${name} left no report on "${card.title}". Retry in its details starts ${name} again.`, 'warning')
+    if (consult) await consultantStopped(folder, card, name, run)
+    else notice(`Worker stopped: ${name} left no report on "${card.title}". Retry in its details starts ${name} again.`, 'warning')
     void load(true)
+  }
+
+  /** A consultant that died leaves its asker waiting for the answer: the board tells the asker there is none. */
+  async function consultantStopped(folder: string, card: BoardItem, name: string, run: RecordedRun): Promise<void> {
+    const home = await readBoardHome(folder)
+    let told = false
+    if (run.question && home.runId && home.terminal) {
+      told = await replyToQuestion(childEnv(process.env), { runId: home.runId, terminal: home.terminal }, run.question, `${name} stopped without answering your consult. Go on without it.`).then(
+        () => true,
+        (error: unknown) => {
+          orca.log(`The worker who consulted ${name} was not told that ${name} stopped: ${errorMessage(error)}`)
+          return false
+        }
+      )
+    }
+    notice(
+      told
+        ? `Consult stopped: ${name} left no answer on "${card.title}", so the board stopped it and told the worker who asked to go on without it.`
+        : `Consult stopped: ${name} left no answer on "${card.title}", so the board stopped it, but could not tell the worker who asked.`,
+      'warning'
+    )
   }
 
   /** Marks a worker whose terminal is gone while Orca cannot say it exited: the person decides, nothing is stopped. */
@@ -1144,7 +1257,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     await refuseIfStarted(folder, lock, item, kind, tasks)
     refuseIfStopped(item.title)
     await prepare()
-    return launch(folder, agentId, lock.key, 'work', item.title, { home, start: kind })
+    const note = kind === 'rework' ? await reworkRules(folder, lock.key, agentId, tasks) : undefined
+    return launch(folder, agentId, lock.key, 'work', item.title, { home, start: kind, ...(note ? { note } : {}) })
+  }
+
+  /**
+   * At a rework, a spec started before the board wrote the "Consults and commits" section gets it, when writing it
+   * keeps every round linked to the card: Orca links a round by its copy being the start of the file, and the
+   * section goes above `## Review`, so from round 3 on it would cut off round 2's copy. Then the spec stays as it is
+   * and the section goes to the worker as the rework's dispatch note (returned here). A spec that has it gets nothing.
+   */
+  async function reworkRules(folder: string, key: string, agentId: string, tasks: OrcaTaskRow[]): Promise<{ subject: string; body: string } | undefined> {
+    const config = await readConfig(folder)
+    const agent = findAgent(agentId, config.agents, config.renamed)
+    // launch refuses an unknown or inactive agent, and the spec is not touched for it.
+    if (!agent?.active) return undefined
+    const { file } = specPathOf(folder, key)
+    const before = await readFile(file, 'utf8')
+    const section = workRulesFor(folder, agent, config)
+    const after = withWorkRules(before, section, 'missing')
+    if (after === null) return undefined
+    const linked = (text: string) => tasksOfSpec(tasks, text).map((task) => task.id).sort().join(' ')
+    if (linked(before) === linked(after)) {
+      await writeFile(file, after, 'utf8')
+      return undefined
+    }
+    return { subject: 'Consults and commits', body: `Your spec has no "Consults and commits" section, and adding it now would unlink earlier rounds from the card, so here it is. Follow it for this round and every later one.
+
+${section}` }
   }
 
   /**
@@ -1153,6 +1293,13 @@ export default function activate(orca: OrcaWorkerApi): void {
    */
   function refuseIfStopped(title: string): void {
     if (stopped) throw codedError('action_failed', `The board reloaded while starting "${title}", so nothing was started. Start it again.`)
+  }
+
+  /** A work spec's "Consults and commits" section for its worker: the consult paragraph by its CLI, then the commit paragraph. */
+  function workRulesFor(folder: string, agent: Agent, config: TeamConfig): string {
+    const way = consultWay(agent, config.board)
+    const teammates = consultTeammates(folder, config.agents, agent.id, way)
+    return workRulesSection(consultParagraph({ way, teamFolder: folder, teammates }))
   }
 
   /**
@@ -1164,9 +1311,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     folder: string,
     agentId: string,
     key: string,
-    kind: 'work' | 'review',
+    kind: RecordedRun['kind'],
     title: string,
-    options: { worktree?: string; home?: BoardHome; start?: 'start' | 'rework'; note?: { subject: string; body: string } } = {}
+    options: { worktree?: string; home?: BoardHome; start?: 'start' | 'rework'; note?: { subject: string; body: string }; consult?: { question: string; asker: string } } = {}
   ): Promise<{ name: string; taskId: string }> {
     refuseIfStopped(title)
     const config = await readConfig(folder)
@@ -1175,6 +1322,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!agent.active) throw codedError('invalid_params', `${agent.name} is inactive. Activate the agent in Settings first.`)
     const home = options.home ?? (await boardHome(folder))
     const where = options.worktree ?? (await taskWorktree(folder, key, config, options.start ?? 'start'))
+    // A work spec gets how to consult (by the worker's CLI) and how to commit at its first start; a later round finds
+    // it there, and a spec started before the board wrote it gets it at its rework (reworkRules).
+    if (kind === 'work' && (options.start ?? 'start') === 'start') await writeWorkRules(folder, key, workRulesFor(folder, agent, config))
     refuseIfStopped(title)
     const started = await startWorker(childEnv(process.env), { agent, specPath: specPathOf(folder, key).file, title, worktree: where, home })
     if (options.note) {
@@ -1185,7 +1335,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
     }
     const { model, effort } = launchSettings(agent)
-    await recordRun(folder, { ...started, key, agent: agent.id, kind, worktree: where, model, effort })
+    await recordRun(folder, { ...started, key, agent: agent.id, kind, worktree: where, model, effort, ...(options.consult ?? {}) })
     return { name: agent.name, taskId: started.taskId }
   }
 
@@ -1643,6 +1793,7 @@ export default function activate(orca: OrcaWorkerApi): void {
    * written.
    */
   async function startReviews(folder: string): Promise<void> {
+    await saveReportedRounds(folder)
     await reviewWait.settle(folder, fullItems)
     const pending = await reviewWait.entries(folder)
     const failedBefore = JSON.stringify([...reviewErrors.keys()])
@@ -1699,6 +1850,39 @@ export default function activate(orca: OrcaWorkerApi): void {
     } else if (JSON.stringify([...reviewErrors.keys()]) !== failedBefore) {
       // A card whose automatic review failed waits for you in the decisions bar now (or no longer).
       await republish()
+    }
+  }
+
+  /** Card rounds (`<key>#<round>#<status>`) whose commits this worker saved after the round ended (saveReportedRounds). */
+  const savedRounds = new Set<string>()
+  /** The last save error logged for a card round, so a save that keeps failing is logged once, not every pass. */
+  const roundSaveErrors = new Map<string, string>()
+
+  /**
+   * When a worker's round ends (it reported, or failed), the board saves that round's commits on the task branch to
+   * state/history/<spec>.json, keeping the rounds saved before: a later round amends the task's one commit, and the
+   * Report tab then shows the commit saved for a round whose commit is no longer on the branch. A round is marked
+   * saved only once its save succeeds, so a failed git read is tried again on the next pass. Done cards are left to
+   * the cleanup's save (cleanUpCard), which writes the same file before the branch goes.
+   */
+  async function saveReportedRounds(folder: string): Promise<void> {
+    for (const item of fullItems.values()) {
+      if (stopped) return
+      if (item.column === 'Done' || !item.specFile || item.reviews || item.consults || !item.taskId) continue
+      if (item.status !== 'completed' && !countsAsFailed(item)) continue
+      const branch = safeBranch(item.branch)
+      // The status is in the key: a Retry keeps the round, and its final commit is saved again when it reports.
+      const mark = `${item.key}#${roundOf(item)}#${item.status}`
+      if (!branch || savedRounds.has(mark)) continue
+      try {
+        await saveCardHistory(folder, item, { repoRoot: dirname(folder), branch })
+        savedRounds.add(mark)
+        roundSaveErrors.delete(mark)
+      } catch (error) {
+        const text = errorMessage(error)
+        if (roundSaveErrors.get(mark) !== text) orca.log(`The commits of round ${roundOf(item)} of "${item.title}" were not saved: ${text}`)
+        roundSaveErrors.set(mark, text)
+      }
     }
   }
 

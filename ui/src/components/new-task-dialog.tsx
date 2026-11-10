@@ -43,8 +43,8 @@ export function NewTaskDialog({
   const [waitsFor, setWaitsFor] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const workers = agents.filter((agent) => agent.agent && agent.active)
-  // Tasks it can wait for: cards with a spec that are not Done yet (review cards excluded).
-  const open_ = items.filter((item) => item.specFile && !item.reviews && item.column !== 'Done')
+  // Tasks it can wait for: cards with a spec that are not Done yet (review and consult cards excluded).
+  const open_ = items.filter((item) => item.specFile && !item.reviews && !item.consults && item.column !== 'Done')
 
   useEffect(() => {
     if (!open) return
