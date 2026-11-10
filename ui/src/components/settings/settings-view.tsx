@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { Bot, Gauge, Loader2, Plus, Sparkles, Users } from 'lucide-react'
 import { toast } from 'sonner'
-import type { Agent, BoardPolicy, DetectedAgent, JevStatus, Team, TeamState } from '@protocol'
+import type { Agent, BoardPolicy, DetectedAgent, JevStatus, Team, TeamState, WatchStatus } from '@protocol'
 import { nameFromId, relativeTime, renamedFrom } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -505,6 +505,41 @@ function JevPanel({ status, onStatus, picker }: { status: JevStatus | null; onSt
   )
 }
 
+/** The board's watch on its Run's mail: the time of the last message, or the last error. */
+function WatchLine() {
+  const [status, setStatus] = useState<WatchStatus | null>(null)
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    request('watch.status').then(setStatus).catch(() => undefined)
+    const subscription = orca.plugin.on('watch.changed', (next) => setStatus(next))
+    // The relative times move on while Settings stays open.
+    const timer = setInterval(() => setNow(Date.now()), 30_000)
+    return () => {
+      subscription.dispose()
+      clearInterval(timer)
+    }
+  }, [])
+  const at = (ms: number | null) => (ms === null ? '' : relativeTime(ms, Math.max(now, ms)))
+  let text: string
+  let tone = 'text-muted-foreground'
+  if (!status) text = 'Reading the watch…'
+  else if (status.state === 'idle') text = 'No Run to watch yet: the board makes its Run when it starts the first worker.'
+  else if (status.state === 'stopped') text = 'Not watching: the plugin is stopping.'
+  else if (status.state === 'error') {
+    text = `Not watching the board's Run right now (${at(status.lastErrorAt)}): ${status.lastError ?? 'unknown error'}. Trying again.`
+    tone = 'text-destructive'
+  } else text = `Watching the board's Run${status.lastMessageAt ? ` · last message ${at(status.lastMessageAt)}` : ' · no message yet'}`
+  return (
+    <div className="grid gap-1.5">
+      <Label>Worker messages</Label>
+      <p className={cn('text-xs', tone)} role="status">
+        {text}
+      </p>
+      <p className="text-[11px] text-muted-foreground">Reports, questions and escalations reach the board as they arrive: a report moves its card and starts its review, a question is answered and shown as a notice.</p>
+    </div>
+  )
+}
+
 function BoardPanel({ folder, state, onState, onFolderChanged, onResetLayout }: { folder: string | null; state: TeamState | null; onState: (state: TeamState) => void; onFolderChanged: () => void; onResetLayout: () => void }) {
   const [changing, setChanging] = useState(false)
   const [seconds, setSeconds] = useState('60')
@@ -559,6 +594,7 @@ function BoardPanel({ folder, state, onState, onFolderChanged, onResetLayout }: 
           </div>
           <p className="text-[11px] text-muted-foreground">The board also refreshes when tasks/, agents/, teams/ or inbox/ change, and when an agent changes status.</p>
         </div>
+        <WatchLine />
         {state && (
           <div className="grid gap-2">
             <Label id="branch-label">Where tasks run</Label>

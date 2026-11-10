@@ -15,12 +15,14 @@ import { DecisionEngine } from './decisions'
 import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt } from './inbox'
 import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
+import { AttentionStore, settleFailedStop, dispatchHealth, readKilledCheck, RunWatcher, watchTiming, withAttention, type DispatchHealth } from './run-watch'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import type { BoardItem, BoardResult, BoardSnapshot, Decision, DetectedAgent, TeamConfig, TeamState } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, TEAM_DIR, type WorkspaceEntry } from './setup'
 import { automaticReviewer, cardsNaming, currentAgentId, editableBeforeStart, findAgent, JEV_CLEAR_CONFIDENCE, JEV_CLEAR_PROBABILITY, needsReviewer, planMove, rankedFits, resolveAgentRef, teamProblems } from './shared/model'
 import {
+  answerQuestion,
   appendReview,
   assignSpec,
   briefTemplate,
@@ -29,15 +31,16 @@ import {
   createReviewSpec,
   createSpec,
   createTaskWorktree,
-  drainBoardInbox,
   ensureBoardHome,
   gitCall,
   listRunTasks,
+  messagePayload,
   readBoardHome,
   readRuns,
   readSpecBranch,
   repoBranches,
   recordRun,
+  retryWorker,
   runOrca,
   removeSpecLine,
   aboveReview,
@@ -57,7 +60,9 @@ import {
   worktreeSelector,
   type BoardHome,
   type CleanupDeps,
-  type OrcaTaskRow
+  type InboxMessage,
+  type OrcaTaskRow,
+  type RecordedRun
 } from './task-actions'
 import { agentIdAfterSave, DEFAULT_BOARD, deleteAgent, deleteTeam, exportTeam, importTeam, normalizeAgent, readConfig, readTeamState, saveAgent, saveBoard, saveTeam } from './team-store'
 
@@ -148,6 +153,8 @@ export default function activate(orca: OrcaWorkerApi): void {
    * pass says so once, and the card waits for you in the decisions bar (the snapshot's reviewFailed).
    */
   const reviewErrors = new Map<string, string>()
+  /** The board's marks on cards whose worker needs you: an escalation, or a dead worker it stopped (see run-watch.ts). */
+  const attention = new AttentionStore(orca.storage as never, (message) => orca.log(message))
 
   /**
    * The files the team folder keeps for agents: CREATING-TASKS.md, sessions/, session.ps1, ORCHESTRA.md (the
@@ -160,8 +167,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   // Work still in flight when the worker stops (a dev reload, Orca quitting) must not start timers or watchers
   // afterwards: they would keep the process alive and the team folder locked.
   let stopped = false
+  let workerCheck: ReturnType<typeof setInterval> | null = null
   disposers.push(() => {
     stopped = true
+    watcher.stop()
+    if (workerCheck) clearInterval(workerCheck)
     if (pending) clearTimeout(pending)
     if (interval) clearInterval(interval)
     for (const watcher of watchers.splice(0)) watcher.close()
@@ -253,7 +263,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const items = [...fullItems.values()]
     return {
       ...base,
-      items: items.map(lightItem),
+      items: withAttention(items, attention.current(base.teamFolder)).map(lightItem),
       agents: state.config.agents,
       teams: state.config.teams,
       board: state.config.board,
@@ -280,7 +290,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   function post(result: BoardResult): void {
     const next = result.ok
-      ? `${result.snapshot.teamFolder}\n${boardSignature(result.snapshot.items)}\n${JSON.stringify(result.snapshot.decisions)}\n${JSON.stringify(result.snapshot.agents)}\n${JSON.stringify(result.snapshot.board)}\n${JSON.stringify(result.snapshot.renamed)}\n${JSON.stringify(result.snapshot.problems)}\n${JSON.stringify(result.snapshot.reviewFailed)}`
+      ? `${result.snapshot.teamFolder}\n${boardSignature(result.snapshot.items)}\n${JSON.stringify(result.snapshot.decisions)}\n${JSON.stringify(result.snapshot.agents)}\n${JSON.stringify(result.snapshot.board)}\n${JSON.stringify(result.snapshot.renamed)}\n${JSON.stringify(result.snapshot.problems)}\n${JSON.stringify(result.snapshot.reviewFailed)}\n${JSON.stringify(result.snapshot.items.map((item) => item.attention ?? null))}`
       : `error:${result.error}`
     if (next === signature) return
     signature = next
@@ -296,6 +306,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function refresh(): Promise<BoardResult> {
     await ready
+    await attention.ready()
     const folder = await teamFolder()
     let result: BoardResult
     try {
@@ -303,6 +314,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const [script, state] = folder ? await Promise.all([runBoard(folder, join(pluginRoot, 'scripts', 'board.ps1')), readTeamState(folder)]) : [emptySnapshot(null), NO_TEAM]
       fullItems = new Map(script.items.map((item) => [item.key, item]))
       teamState = state
+      // The marks of tasks that reported, settled or left the board go (the board's memory, not a card change).
+      if (folder) await attention.settle(folder, script.items)
       await engine.setContext(script.items, state.config.agents, state.prompts.agents)
       result = { ok: true, snapshot: snapshotFrom(script, state), loadedAt: Date.now() }
       watchFolder(folder)
@@ -331,10 +344,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /**
-   * The board's own work once a refresh is done, one pass at a time: answer the board Run's questions, import
-   * inbox/, ask the picker again about the inbox cards it had no choice for, start the cards whose dependencies are
-   * Done. Card changes go through the card queue like a person's. A refresh during a pass (the pass's own included)
-   * asks for one more pass when it ends.
+   * The board's own work once a refresh is done, one pass at a time: import inbox/, ask the picker again about the
+   * inbox cards it had no choice for, start the cards whose dependencies are Done. Card changes go through the card
+   * queue like a person's. A refresh during a pass (the pass's own included) asks for one more pass when it ends.
+   * The board's Run is not read here: its mail arrives through the watch (RunWatcher), so a refresh only reads.
    */
   let automatic: Promise<void> | null = null
   let again = false
@@ -371,7 +384,6 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         const folder = await teamFolder()
         if (!folder || stopped) return
-        await drainInbox(folder)
         await importInbox(folder)
         await retryPicks(folder)
         await startReady(folder)
@@ -523,7 +535,17 @@ export default function activate(orca: OrcaWorkerApi): void {
         // job may involve this agent: an unassigned card the picker gives them, a review that launches them.
         if (cards.busyWhere(() => true)) throw codedError('invalid_params', `The board is starting or changing a task. Rename ${input.agent?.name ?? before} once it is done, since the rename rewrites their spec files.`)
       }
-      const state = await saveAgent(folder, input.agent, String(input.prompt ?? ''), create, create ? new Set() : notStartedSpecs(), (message) => orca.log(message))
+      const saving = saveAgent(folder, input.agent, String(input.prompt ?? ''), create, create ? new Set() : notStartedSpecs(), (message) => orca.log(message))
+      // Set with no await after the busy check: a card job that starts while the rename moves the files waits for it.
+      // It never rejects: the rename's error is this request's, and a waiting job just goes on.
+      if (renames) {
+        // A later rename may have replaced this one's promise; only this one's is cleared.
+        const done: Promise<unknown> = saving.then(() => undefined, () => undefined).finally(() => {
+          if (renaming === done) renaming = null
+        })
+        renaming = done
+      }
+      const state = await saving
       if (renames) {
         // The cards under their new names, so the team check and the counts Settings shows read them.
         if (inflight) await inflight.catch(() => undefined)
@@ -614,26 +636,296 @@ export default function activate(orca: OrcaWorkerApi): void {
   function boardHome(folder: string): Promise<BoardHome> {
     const next = homeChain.catch(() => undefined).then(() => ensureBoardHome(childEnv(process.env), { teamFolder: folder, repoRoot: dirname(folder), inboxScript: join(pluginRoot, 'inbox.ps1') }))
     homeChain = next
+    // A start that moved the board's Run to another terminal (or made the Run): the watch follows it.
+    void next.then((home) => watcher.homeChanged(home), () => undefined)
     return next
   }
 
-  /** After each refresh: mark the board Run's messages read and answer questions (see drainBoardInbox). */
-  let lastDrainError = ''
-  async function drainInbox(folder: string): Promise<void> {
-    try {
-      const home = await readBoardHome(folder)
-      if (!home.terminal || !home.runId) return
-      for (const message of await drainBoardInbox(childEnv(process.env), { terminal: home.terminal, runId: home.runId })) {
-        if (message.type === 'question') orca.log(`Answered a question from task ${message.payload?.taskId ?? '?'}: ${message.subject ?? ''}`)
+  /**
+   * The board's Run for the watch: the saved terminal and Run; after a failed check, the board finds (or opens) its
+   * terminal again, since Orca gives the tab a new handle when it restarts. Null while the board has no Run.
+   */
+  async function watchHome(recover: boolean): Promise<BoardHome | null> {
+    const folder = await teamFolder()
+    if (!folder) return null
+    const saved = await readBoardHome(folder)
+    if (!saved.runId) return null
+    if (!recover && saved.terminal) return { terminal: saved.terminal, runId: saved.runId }
+    return boardHome(folder)
+  }
+
+  /** Where the watcher keeps a check it killed (run-watch.ts, KilledCheck). */
+  const KILLED_CHECK_KEY = 'watchKilledCheck'
+
+  /**
+   * Reads the board's Run as mail arrives (run-watch.ts), from activate to deactivate: a report moves its card and
+   * runs its next step at once, a question gets its reply and a notice, an escalation a notice and a mark.
+   */
+  const watcher = new RunWatcher({
+    home: watchHome,
+    onMessages: (messages, home) => void handleMail(messages, home),
+    log: (message) => orca.log(message),
+    status: (status) => orca.panels.post('watch.changed', status),
+    env: () => childEnv(process.env),
+    // In the plugin's storage, so a check killed by deactivate is replayed by the next activation.
+    killed: {
+      load: async () => readKilledCheck(await orca.storage.get(KILLED_CHECK_KEY)),
+      save: (check) => void orca.storage.set(KILLED_CHECK_KEY, check as never).catch((error: unknown) => orca.log(`The board's killed check was not kept: ${errorMessage(error)}`))
+    }
+  })
+
+  /** A refresh that reads the board after now: one already running may have read it before the news. */
+  async function freshLoad(): Promise<BoardResult> {
+    if (inflight) await inflight.catch(() => undefined)
+    return load(true)
+  }
+
+  /** The card a task belongs to: the card itself, or for a review task the card it reviews. */
+  function cardOf(item: BoardItem): BoardItem {
+    if (!item.reviews) return item
+    return [...fullItems.values()].find((entry) => entry.reviewer?.key === item.key) ?? item
+  }
+
+  /** The item whose current or earlier task is `taskId`, and who works on it (the board's run records first). */
+  async function taskWorker(folder: string, taskId: string | undefined): Promise<{ item: BoardItem | null; name: string }> {
+    const item = taskId ? ([...fullItems.values()].find((entry) => entry.taskId === taskId || entry.olderTaskIds.includes(taskId)) ?? null) : null
+    const recorded = taskId ? (await readRuns(folder)).filter((run) => run.taskId === taskId).pop()?.agent : undefined
+    const id = recorded ?? (item && item.persona !== '-' ? item.persona : undefined)
+    const agents = teamState?.config.agents ?? []
+    return { item, name: id ? (findAgent(id, agents, teamState?.config.renamed)?.name ?? id) : 'A worker' }
+  }
+
+  const clip = (text: string, max = 400) => (text.length > max ? `${text.slice(0, max - 1)}…` : text)
+
+  async function handleMail(messages: InboxMessage[], home: BoardHome): Promise<void> {
+    const folder = await teamFolder()
+    if (!folder || stopped) return
+    // Mail read at activation can arrive before the first board read, which names the cards and their agents.
+    if (!cache?.ok) await load(false)
+    let reported = false
+    for (const message of messages) {
+      try {
+        if (message.type === 'worker_done') {
+          reported = true
+          await onReport(folder, message)
+        } else if (message.type === 'question') {
+          await onQuestion(folder, home, message)
+        } else if (message.type === 'escalation') {
+          await onEscalation(folder, message)
+        }
+      } catch (error) {
+        orca.log(`A ${message.type} message on the board's Run (${message.id}) was not handled: ${errorMessage(error)}`)
       }
-      lastDrainError = ''
+    }
+    // The report moved the card: read the board now, and the pass after it starts the review or the next card.
+    if (reported && !stopped) await freshLoad()
+  }
+
+  /** A report ends the task's escalation, under the card's lock; the caller then reads the board. */
+  async function onReport(folder: string, message: InboxMessage): Promise<void> {
+    const { taskId } = messagePayload(message)
+    if (!taskId) return
+    const { item } = await taskWorker(folder, taskId)
+    const card = item ? cardOf(item) : null
+    if (!card) return
+    await onCard(card.key, 'report', card, async () => {
+      await attention.delete(folder, taskId, 'escalation')
+    })
+  }
+
+  /** A question: the board answers as it always did (decide from the spec, or stop and say what you need) and says so. */
+  async function onQuestion(folder: string, home: BoardHome, message: InboxMessage): Promise<void> {
+    const { taskId } = messagePayload(message)
+    const { name } = await taskWorker(folder, taskId)
+    const question = clip((message.body || message.subject || '').trim() || '(no text)')
+    try {
+      await answerQuestion(childEnv(process.env), home, message.id)
+      notice(`${name} asked: ${question}`, 'warning')
     } catch (error) {
-      // A closed board terminal fails here until the next start opens a new one; say so once.
-      const message = errorMessage(error)
-      if (message !== lastDrainError) orca.log(`Board inbox not read: ${message}`)
-      lastDrainError = message
+      notice(`${name} asked: ${question} The board's reply did not reach them: ${errorMessage(error)}`, 'warning')
     }
   }
+
+  /** An escalation (from the worker, or Orca's own about it): a notice, and a mark on its card until the task settles. */
+  async function onEscalation(folder: string, message: InboxMessage): Promise<void> {
+    const { taskId, dispatchId } = messagePayload(message)
+    const { item, name } = await taskWorker(folder, taskId)
+    const subject = clip((message.subject || '').trim() || 'needs you', 200)
+    const card = item ? cardOf(item) : null
+    notice(`${name} needs you${card ? ` on "${card.title}"` : ''}: ${subject}`, 'warning')
+    // Only a task the card runs now: an older round's escalation is over.
+    if (!card || !taskId || item?.taskId !== taskId) return
+    await onCard(card.key, 'escalation', card, async () => {
+      await attention.set(folder, { kind: 'escalation', taskId, agent: name, text: subject, detail: clip((message.body || '').trim(), 2000), at: new Date().toISOString(), dispatchId })
+    })
+    await republish()
+  }
+
+  /**
+   * Every few minutes, each In Progress task of the board's Run that sent no report (see dispatchHealth): one whose
+   * worker Orca says exited is stopped, under its card's lock, and its card shows "Worker stopped" with Retry. One
+   * whose terminal handle is stale while Orca cannot verify it is only marked "Worker not answering", with "Stop and
+   * retry" for the person: after an Orca restart a live worker can look like that. A structured session has no
+   * terminal to show, and is never stopped.
+   */
+  let checkingWorkers = false
+  /** Tasks whose stop failed: said once, then only logged. */
+  const stopTold = new Set<string>()
+  async function checkWorkers(): Promise<void> {
+    if (stopped || checkingWorkers || !cache?.ok) return
+    checkingWorkers = true
+    try {
+      const folder = await teamFolder()
+      if (!folder) return
+      const home = await readBoardHome(folder)
+      if (!home.runId) return
+      const runs = await readRuns(folder)
+      const marks = attention.current(folder)
+      const call = cleanupDeps().orca
+      for (const seen of [...fullItems.values()]) {
+        if (stopped) return
+        const marked = seen.taskId ? marks[seen.taskId]?.kind : undefined
+        if (seen.column !== 'In Progress' || seen.status !== 'dispatched' || !seen.taskId || marked === 'stopped') continue
+        const run = runs.filter((entry) => entry.taskId === seen.taskId && entry.dispatchId && entry.runId === home.runId).pop()
+        if (!run) continue
+        let health: DispatchHealth
+        try {
+          health = await dispatchHealth(call, run.dispatchId)
+        } catch (error) {
+          // Orca could not say: nothing proves the worker is gone.
+          orca.log(`The worker of "${cardOf(seen).title}" was not checked: ${errorMessage(error)}`)
+          continue
+        }
+        if (health.verdict === 'alive') {
+          // It answers again (Orca reconnected it): the "not answering" mark goes.
+          if (marked === 'silent' && (await attention.delete(folder, seen.taskId, 'silent'))) await republish()
+          continue
+        }
+        if (health.verdict === 'silent') {
+          if (marked !== 'silent') await markSilent(folder, seen, run)
+          continue
+        }
+        try {
+          await stopDeadWorker(folder, seen, run)
+        } catch (error) {
+          const text = `The worker of "${cardOf(seen).title}" has exited without a report, but the board could not stop it: ${errorMessage(error)}`
+          if (stopTold.has(seen.taskId)) orca.log(text)
+          else notice(text, 'warning')
+          stopTold.add(seen.taskId)
+        }
+      }
+    } catch (error) {
+      orca.log(`The board's workers were not checked: ${errorMessage(error)}`)
+    } finally {
+      checkingWorkers = false
+    }
+  }
+
+  /** True while the task is still a card's In Progress, dispatched task: its worker has not reported. */
+  const stillDispatched = (taskId: string) => {
+    const now = [...fullItems.values()].find((entry) => entry.taskId === taskId)
+    return Boolean(now && now.column === 'In Progress' && now.status === 'dispatched')
+  }
+
+  /**
+   * Stops the dispatch. When worker-stop fails (stop_unknown: Orca could not prove the agent exited), the stop is
+   * done only once Orca says the worker is stopped, failed or abandoned (settleFailedStop), so Retry is accepted.
+   */
+  async function stopDispatch(dispatchId: string): Promise<void> {
+    const call = cleanupDeps().orca
+    try {
+      await call(['orchestration', 'worker-stop', '--dispatch', dispatchId])
+    } catch (error) {
+      if (await settleFailedStop(call, dispatchId).catch(() => false)) return
+      throw error
+    }
+  }
+
+  async function stopDeadWorker(folder: string, seen: BoardItem, run: RecordedRun): Promise<void> {
+    const card = cardOf(seen)
+    const taskId = seen.taskId as string
+    const name = await onCard(card.key, 'stop', undefined, async () => {
+      // Read again under the lock: a report that came in meanwhile settles the task, and nothing is stopped.
+      if (!stillDispatched(taskId) || stopped) return null
+      await stopDispatch(run.dispatchId)
+      const { name } = await taskWorker(folder, taskId)
+      await attention.set(folder, {
+        kind: 'stopped',
+        taskId,
+        agent: name,
+        text: `${name}'s process exited without a report, so the board stopped the dispatch. Retry starts ${name} again on the same spec and branch.`,
+        at: new Date().toISOString(),
+        dispatchId: run.dispatchId
+      })
+      return name
+    })
+    if (!name) return
+    stopTold.delete(taskId)
+    notice(`Worker stopped: ${name} left no report on "${card.title}". Retry in its details starts ${name} again.`, 'warning')
+    void load(true)
+  }
+
+  /** Marks a worker whose terminal is gone while Orca cannot say it exited: the person decides, nothing is stopped. */
+  async function markSilent(folder: string, seen: BoardItem, run: RecordedRun): Promise<void> {
+    const card = cardOf(seen)
+    const taskId = seen.taskId as string
+    const name = await onCard(card.key, 'silent', undefined, async () => {
+      if (!stillDispatched(taskId) || stopped) return null
+      const { name } = await taskWorker(folder, taskId)
+      await attention.set(folder, {
+        kind: 'silent',
+        taskId,
+        agent: name,
+        text: `${name}'s terminal is gone and Orca cannot say whether ${name} is still working. Stop and retry stops the dispatch and starts ${name} again on the same spec and branch.`,
+        at: new Date().toISOString(),
+        dispatchId: run.dispatchId
+      })
+      return name
+    })
+    if (!name) return
+    notice(`Worker not answering: ${name} on "${card.title}". Its details have Stop and retry.`, 'warning')
+    await republish()
+  }
+
+  /**
+   * Starts a stopped worker again: the same agent on the same Orca task (its spec) and worktree, under the card's
+   * lock. A worker that is not answering is stopped first, since the person chose to.
+   */
+  orca.panels.handle('task.retry', async (input) => {
+    const seen = await currentItem(String(input?.key ?? ''))
+    if (cards.busy(seen.key, 'start')) throw startedError(`"${seen.title}" is already starting.`)
+    return cardCall(seen, 'start', async (item, lock, folder) => {
+      const review = item.reviewer ? fullItems.get(item.reviewer.key) : undefined
+      const marks = attention.current(folder)
+      const retryable = (taskId: string | null | undefined) => Boolean(taskId && (marks[taskId]?.kind === 'stopped' || marks[taskId]?.kind === 'silent'))
+      const ran = [item, review].find((entry) => retryable(entry?.taskId))
+      const mark = ran?.taskId ? marks[ran.taskId] : undefined
+      if (!ran?.taskId || !mark?.dispatchId) throw codedError('invalid_params', `"${item.title}" has no stopped worker to start again.`)
+      const taskId = ran.taskId
+      const run = (await readRuns(folder)).filter((entry) => entry.taskId === taskId).pop()
+      const config = await readConfig(folder)
+      const agent = findAgent(run?.agent ?? ran.persona, config.agents, config.renamed)
+      if (!agent) throw codedError('invalid_params', `There is no agent "${run?.agent ?? ran.persona}" to start again.`)
+      if (!agent.active) throw codedError('invalid_params', `${agent.name} is inactive. Activate the agent in Settings first.`)
+      const worktree = run?.worktree ?? worktreeSelector(await readSpecBranch(folder, lock.key), dirname(folder))
+      const home = await boardHome(folder)
+      refuseIfStopped(item.title)
+      if (mark.kind === 'silent') {
+        try {
+          await stopDispatch(mark.dispatchId)
+        } catch (error) {
+          throw codedError('action_failed', `${agent.name}'s dispatch could not be stopped, so nothing was started: ${errorMessage(error)}`)
+        }
+      }
+      const started = await retryWorker(childEnv(process.env), { agent, taskId, retryOf: mark.dispatchId, worktree, home })
+      await attention.delete(folder, taskId)
+      const { model, effort } = launchSettings(agent)
+      await recordRun(folder, { ...started, key: run?.key ?? ran.key, agent: agent.id, kind: run?.kind ?? (ran.reviews ? 'review' : 'work'), worktree, model, effort })
+      return { message: `${agent.name} ${mark.kind === 'silent' ? 'was stopped and ' : ''}started again on "${ran.title}" (Orca task ${started.taskId}).` }
+    })
+  })
+
+  orca.panels.handle('watch.status', () => watcher.status)
 
   /** The orca CLI and git, as the cleanup after a Done verdict calls them. */
   function cleanupDeps(): CleanupDeps {
@@ -680,6 +972,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** Every action that changes a card waits for the card's lock (see card-queue.ts). */
   const cards = new CardQueue()
+  /** An agent rename while it rewrites and moves spec files (team.saveAgent); card jobs wait for it (onCard). */
+  let renaming: Promise<unknown> | null = null
   /** The label of the board's own jobs on a card (inbox import, a card whose dependencies are Done) until they start it. */
   const AUTOMATIC = 'auto'
 
@@ -689,7 +983,10 @@ export default function activate(orca: OrcaWorkerApi): void {
    */
   function onCard<T>(key: string, label: string, seen: BoardItem | undefined, job: (item: BoardItem, lock: CardLock) => Promise<T>): Promise<T> {
     return cards.run(key, label, async (lock) => {
-      if (seen && !lock.waited && seen.key === lock.key) return job(seen, lock)
+      // A rename moves spec files under every card: a job waits for it, then reads its card as the rename left it.
+      const duringRename = renaming
+      if (duringRename) await duringRename
+      if (seen && !lock.waited && !duringRename && seen.key === lock.key) return job(seen, lock)
       // A refresh already running may have read the card before the job ahead of this one changed it.
       if (inflight) await inflight.catch(() => undefined)
       return job(await currentItem(lock.key), lock)
@@ -1661,7 +1958,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const settingsSubscription = orca.settings.onDidChange(({ key }) => {
     if (key === 'refreshSeconds') void startInterval()
-    if (key === 'teamFolder') void load(true)
+    if (key === 'teamFolder') {
+      void load(true)
+      watcher.restart()
+    }
     if (key === 'jevModel' || key === 'jevAuto') {
       void (async () => {
         if (teamState) await engine.setContext([...fullItems.values()], teamState.config.agents, teamState.prompts.agents)
@@ -1675,6 +1975,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   void startInterval()
   void load(true)
+  // Mail that came in while the plugin was down is read by the first check.
+  watcher.start()
+  workerCheck = setInterval(() => void checkWorkers(), watchTiming.deadCheckMs)
 }
 
 export function deactivate(): void {

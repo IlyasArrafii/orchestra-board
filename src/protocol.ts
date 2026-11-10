@@ -120,7 +120,19 @@ export type BoardItem = {
    * Clean up (`task.cleanup`) closes and removes. Left out when nothing is left or Orca could not be read.
    */
   cleanup?: CleanupLeft | null
+  /**
+   * The board's own mark on the card, from its Run's mail and its check for dead workers: a worker that escalated
+   * and waits for you, or one whose terminal is gone with no report, which the board stopped (Retry starts it again).
+   * On a task card it also shows its current review's mark. Left out when there is none.
+   */
+  attention?: ItemAttention | null
 }
+
+/**
+ * A worker that needs the person: `escalation` (it said so), `stopped` (it died without a report; the board stopped
+ * it), or `silent` (its terminal is gone but Orca cannot say it exited, so the person decides to stop and retry).
+ */
+export type ItemAttention = { kind: 'escalation' | 'stopped' | 'silent'; agent: string; text: string; at: string }
 
 /**
  * Open sessions of a card's tasks (work and reviews, every round), the path of its own worktree (Merged only), if any,
@@ -207,6 +219,11 @@ export type BoardSnapshot = {
   reviewFailed: string[]
 }
 
+/**
+ * The board's watch on its Run's mail (Settings → Board): `idle` until the board has a Run, `error` after a failed
+ * check (it tries again after a short back-off). Times are epoch milliseconds.
+ */
+export type WatchStatus = { state: 'watching' | 'idle' | 'error' | 'stopped'; runId: string | null; lastMessageAt: number | null; lastError: string | null; lastErrorAt: number | null }
 export type BoardCounts = Record<Column, number>
 
 export type BoardResult =
@@ -338,6 +355,13 @@ declare module 'orca' {
      * landed (the same steps as the Merged verdict). The message says what was done and what was kept.
      */
     'task.cleanup': { input: { key: string }; output: { message: string } }
+    /**
+     * Starts the same agent again on the same Orca task and worktree, after the board stopped a worker that left no
+     * report; for a worker that is not answering, it stops the dispatch first.
+     */
+    'task.retry': { input: { key: string }; output: { message: string } }
+    /** How the board's watch on its Run's mail is doing. */
+    'watch.status': { output: WatchStatus }
     /** Start a review of the card's current round now; `reviewer` overrides Jev's pick. */
     'task.review': { input: { key: string; reviewer?: string }; output: { message: string } }
     /** Opens a working session with an agent: its CLI in a new terminal, told to write tasks to inbox/. */
@@ -347,6 +371,8 @@ declare module 'orca' {
     /** Posted after a refresh or a new Jev decision changed the board; editors ask `board.load` again. */
     'board.changed': { loadedAt: number; counts: BoardCounts | null }
     'jev.changed': JevStatus
+    /** The watch on the board's Run started, read a message, failed or stopped. */
+    'watch.changed': WatchStatus
     /** Something the board did on its own (tasks from inbox/, a task whose dependencies are Done): shown as a toast. */
     'board.notice': { message: string; tone: 'success' | 'warning' }
   }

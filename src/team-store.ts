@@ -183,11 +183,26 @@ export async function readConfig(teamFolder: string): Promise<TeamConfig> {
   })
 }
 
+/** Rename errors Windows gives for a moment while another process (board.ps1, a virus scan) has the target open. */
+const BUSY_RENAME = new Set(['EPERM', 'EACCES', 'EBUSY'])
+const RENAME_TRIES = 10
+
 async function writeAtomic(file: string, content: string): Promise<void> {
   await mkdir(dirname(file), { recursive: true })
   const temporary = `${file}.tmp-${process.pid}-${Date.now()}`
   await writeFile(temporary, content, 'utf8')
-  await rename(temporary, file)
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await rename(temporary, file)
+      return
+    } catch (error) {
+      if (attempt >= RENAME_TRIES || !BUSY_RENAME.has(String((error as { code?: unknown }).code))) {
+        await rm(temporary, { force: true }).catch(() => undefined)
+        throw error
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50 * attempt))
+    }
+  }
 }
 
 export async function writeConfig(teamFolder: string, config: TeamConfig): Promise<void> {

@@ -447,7 +447,8 @@ async function ensureSessions(teamFolder: string, team: Omit<GuideTeam, 'templat
     wanted.set(`${agent.id}.md`, `${sessionBrief({ agent, teamFolder, hasTeamPrompt, picksAgents })}\n`)
   }
   for (const name of await readdir(dir)) {
-    if (name.endsWith('.md') && !wanted.has(name)) await rm(join(dir, name))
+    // force: a team edit and a board pass may both keep these files, and the other one may have removed it already.
+    if (name.endsWith('.md') && !wanted.has(name)) await rm(join(dir, name), { force: true })
   }
   for (const [name, text] of wanted) await writeIfChanged(join(dir, name), text)
   await writeIfChanged(join(teamFolder, SESSION_SCRIPT), SESSION_SCRIPT_TEXT)

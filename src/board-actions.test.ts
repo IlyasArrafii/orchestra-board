@@ -1,15 +1,16 @@
 // Card actions end to end on the mock host: two at once on one card, and a start repeated after it was cut off.
 // board.ps1 runs for real against a stand-in `orca` that shows no tasks, as the board does right after a start,
 // before it sees the new Orca task. The worker's own orca calls go to an in-memory Orca (setOrcaRunner).
-import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
-import { readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
-import type { Agent, BoardItem, BoardResult, TeamState } from './protocol'
+import { NO_COORDINATOR_REPLY, readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
+import { setWaitSpawner, setWatchTiming, type WatchTiming } from './run-watch'
+import type { Agent, BoardItem, BoardResult, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
@@ -37,6 +38,25 @@ type FakeOrca = {
   sent: string[][]
   /** Every `orca agent launch` (Start session), as it arrived. */
   launches: string[][]
+  /** Every `orchestration reply` (the board's answer to a question), as its arguments. */
+  replies: string[][]
+  /** What `worker-show` says about each dispatch. */
+  shows: Record<string, { runId?: string; taskId?: string; terminal?: string | null; liveness?: string; state?: string }>
+  /** The error code `terminal show` answers for a handle (terminal_handle_stale, ...); other handles answer. */
+  terminalErrors: Record<string, string>
+  /** Every dispatch `worker-stop` stopped: as in Orca, its worker is stopped and its task blocked. */
+  stops: string[]
+  /**
+   * Dispatches whose `worker-stop` answers stop_unknown, as Orca does for a gone terminal: the worker is left in
+   * stop_unknown and its task blocked, and Orca does not retry from it.
+   */
+  stopFailures: Record<string, 'stop_unknown'>
+  /** Every dispatch `worker-abandon` abandoned: its worker is abandoned and its task blocked. */
+  abandons: string[]
+  /** Dispatches whose `worker-abandon` fails. */
+  abandonFailures: string[]
+  /** The worker-start arguments of every start that made an Orca task (also one cut off after that). */
+  made: string[][]
 }
 
 /** The board's Run and terminal, and worker-start making a task from the spec file (then failing when cut off). */
@@ -67,6 +87,43 @@ function fakeOrca(fake: FakeOrca): OrcaRunner {
     if (command === 'orchestration send') {
       fake.sent.push(args)
       return { message: { id: `msg_${fake.sent.length}` } }
+    }
+    if (command === 'orchestration reply') {
+      fake.replies.push(args)
+      return { message: { id: `reply_${fake.replies.length}` } }
+    }
+    if (command === 'orchestration worker-show') {
+      const shown = fake.shows[flag('--dispatch')]
+      if (!shown) throw Object.assign(new Error('dispatch_not_found'), { code: 'dispatch_not_found' })
+      return { dispatchId: flag('--dispatch'), ...shown }
+    }
+    if (command === 'terminal show') {
+      const code = fake.terminalErrors[flag('--terminal')]
+      if (code) throw Object.assign(new Error(code), { code })
+      return { terminal: { handle: flag('--terminal') } }
+    }
+    /** As Orca's stop and abandon do: the worker settles in `state`, and its task is blocked. */
+    const settle = (dispatchId: string, state: string) => {
+      const shown = fake.shows[dispatchId]
+      if (shown) shown.state = state
+      for (const task of fake.tasks) if (task.id === shown?.taskId) task.status = 'blocked'
+    }
+    if (command === 'orchestration worker-stop') {
+      const dispatchId = flag('--dispatch')
+      if (fake.stopFailures[dispatchId]) {
+        settle(dispatchId, 'stop_unknown')
+        throw Object.assign(new Error('The recorded worker process is missing; no terminal was closed.'), { code: 'stop_unknown' })
+      }
+      fake.stops.push(dispatchId)
+      settle(dispatchId, 'stopped')
+      return { processAction: 'closed_agent_terminal' }
+    }
+    if (command === 'orchestration worker-abandon') {
+      const dispatchId = flag('--dispatch')
+      if (fake.abandonFailures.includes(dispatchId)) throw Object.assign(new Error(`Dispatch ${dispatchId} could not be abandoned.`), { code: 'runtime_unavailable' })
+      fake.abandons.push(dispatchId)
+      settle(dispatchId, 'abandoned')
+      return { state: 'abandoned' }
     }
     if (command === 'worktree list') return { worktrees: fake.worktrees.map((row) => ({ ...row })) }
     if (command === 'worktree create') {
@@ -103,9 +160,22 @@ function fakeOrca(fake: FakeOrca): OrcaRunner {
       // Long enough for a second request to arrive while this one runs.
       await new Promise((resolve) => setTimeout(resolve, 300))
       if (fake.failStart) throw new Error(fake.failStart)
+      if (args.includes('--task')) {
+        // A retry on the same task: Orca keeps its spec and dispatches it again.
+        const task = fake.tasks.find((entry) => entry.id === flag('--task'))
+        if (!task) throw new Error(`No task ${flag('--task')}`)
+        // As Orca: only a settled worker of a failed or blocked task is retried.
+        const was = fake.shows[flag('--retry-of')]?.state ?? ''
+        if (!['failed', 'stopped', 'abandoned'].includes(was) || !['failed', 'blocked'].includes(String(task.status))) {
+          throw Object.assign(new Error(`Task ${task.id} cannot retry from Dispatch ${flag('--retry-of')}.`), { code: 'task_not_startable' })
+        }
+        task.status = 'dispatched'
+        return { runId: 'run_board', taskId: task.id, dispatchId: `ctx_retry_${fake.starts.length}` }
+      }
       const id = `task_${fake.tasks.length + 1}`
       const spec = readFileSync(args[args.indexOf('--spec-file') + 1], 'utf8')
       fake.tasks.push({ id, spec, status: 'dispatched', task_title: args[args.indexOf('--task-title') + 1], created_at: new Date().toISOString().slice(0, 19).replace('T', ' ') })
+      fake.made.push(args)
       if (fake.cutOff) throw new Error('The request was cut off: the plugin reloaded.')
       return { runId: 'run_board', taskId: id, dispatchId: `ctx_${id}` }
     }
@@ -122,7 +192,7 @@ type BoardOptions = {
   holds?: Record<string, Promise<void>>
   /** Orca tasks on the board's Run from the start, which board.ps1 does not see. */
   tasks?: OrcaTaskRow[]
-  /** More agents next to Bagas. */
+  /** More agents next to Bagas; one with Bagas's id takes his place. */
   agents?: Array<{ id: string; name: string; role: string; agent: string; active: boolean; model?: string; effort?: string }>
   /** Orca's terminals, when not just the board's saved one (`term_board`); the team's checkout is `<repo>`. */
   terminals?: (repo: string) => TerminalRow[]
@@ -138,6 +208,105 @@ type BoardOptions = {
   workers?: WorkerRow[]
   /** Reviews the plugin's storage holds as waiting to start, by card key (a start cut off before the worker started). */
   reviewWait?: Record<string, { round: number; reviewer: string; since?: string }>
+  /** The watcher's timing for the test (see setWatchTiming). */
+  timing?: Partial<WatchTiming>
+  /** state/orchestra-runs.json from the start: the starts the board recorded. */
+  runs?: RecordedRun[]
+}
+
+/**
+ * The stand-in for `orca orchestration check --wait`, a real process like Orca's CLI. It answers with the files in
+ * <bin>/mail (taking them), or with no message once --timeout-ms is over, and writes a keepalive to stderr every
+ * 200 ms. <bin>/wait-mode.txt changes that for the processes started after it is written: `fail` answers an error,
+ * `crash` exits with no answer, `silent` neither answers nor keeps alive, and `hang-once` (for the next process only)
+ * takes the mail, keeps it under its --retry-request as Orca does, then hangs without a keepalive. A check whose
+ * --retry-request has a kept batch answers it at once, as Orca replays a request. Each process adds its pid to
+ * wait-pids.txt and its arguments to wait-calls.txt.
+ */
+const WAIT_SCRIPT = `
+const { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs')
+const { join } = require('node:path')
+const dir = process.env.FAKE_ORCA_DIR
+const args = process.argv.slice(2)
+appendFileSync(join(dir, 'wait-pids.txt'), process.pid + '\\n')
+appendFileSync(join(dir, 'wait-calls.txt'), JSON.stringify(args) + '\\n')
+const mode = existsSync(join(dir, 'wait-mode.txt')) ? readFileSync(join(dir, 'wait-mode.txt'), 'utf8').trim() : ''
+if (mode === 'hang-once') rmSync(join(dir, 'wait-mode.txt'))
+const kept = join(dir, 'requests', args[args.indexOf('--retry-request') + 1] + '.json')
+if (existsSync(kept)) {
+  process.stdout.write(readFileSync(kept, 'utf8') + '\\n')
+  process.exit(0)
+}
+if (mode === 'fail') {
+  process.stdout.write(JSON.stringify({ ok: false, error: { code: 'runtime_unavailable', message: 'Orca is not answering (test)' } }) + '\\n')
+  process.exit(1)
+}
+if (mode === 'crash') process.exit(3)
+const answer = (result) => {
+  process.stdout.write(JSON.stringify({ ok: true, result }) + '\\n')
+  process.exit(0)
+}
+let hung = false
+if (mode !== 'silent') setInterval(() => hung || process.stderr.write(JSON.stringify({ _keepalive: true }) + '\\n'), 200)
+const end = Date.now() + Number(args[args.indexOf('--timeout-ms') + 1])
+setInterval(() => {
+  if (mode === 'silent' || hung) return
+  const mail = join(dir, 'mail')
+  const files = existsSync(mail) ? readdirSync(mail).filter((name) => name.endsWith('.json')).sort() : []
+  if (files.length) {
+    const messages = files.map((name) => {
+      const taken = join(mail, name + '.taken')
+      renameSync(join(mail, name), taken)
+      return JSON.parse(readFileSync(taken, 'utf8'))
+    })
+    if (mode === 'hang-once') {
+      mkdirSync(join(dir, 'requests'), { recursive: true })
+      writeFileSync(kept, JSON.stringify({ ok: true, result: { messages } }))
+      hung = true
+      return
+    }
+    return answer({ messages })
+  }
+  if (Date.now() >= end) answer({ messages: [], timedOut: true })
+}, 50)
+`
+
+/** A message for the board's Run, taken by the next `check --wait` of the stand-in. */
+let mailCount = 0
+function sendMail(bin: string, message: { type: string; subject?: string; body?: string; payload?: unknown }): string {
+  mkdirSync(join(bin, 'mail'), { recursive: true })
+  mailCount += 1
+  const name = `${String(mailCount).padStart(4, '0')}.json`
+  writeFileSync(join(bin, 'mail', `${name}.tmp`), JSON.stringify({ id: `msg_${mailCount}`, from: 'term_worker', to: 'run:run_board', handled: false, ...message }))
+  renameSync(join(bin, 'mail', `${name}.tmp`), join(bin, 'mail', name))
+  return `msg_${mailCount}`
+}
+
+/** The pids of every stand-in `check --wait` process started so far, oldest first. */
+const waitPids = (bin: string) =>
+  existsSync(join(bin, 'wait-pids.txt'))
+    ? readFileSync(join(bin, 'wait-pids.txt'), 'utf8')
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map(Number)
+    : []
+
+/** The arguments of every stand-in `check --wait` process started so far. */
+const waitCalls = (bin: string): string[][] =>
+  existsSync(join(bin, 'wait-calls.txt'))
+    ? readFileSync(join(bin, 'wait-calls.txt'), 'utf8')
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+    : []
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
 }
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { stdio: 'pipe' })
@@ -200,6 +369,12 @@ async function withBoard(
     chmodSync(join(bin, 'orca'), 0o755)
   }
   process.env.PATH = `${bin}${delimiter}${savedPath ?? ''}`
+  // The watcher's `check --wait` runs the stand-in script as a process of its own, never the real CLI.
+  writeFileSync(join(bin, 'orca-wait.cjs'), WAIT_SCRIPT)
+  setWatchTiming(options.timing ?? null)
+  setWaitSpawner((args, env) =>
+    spawn(process.execPath, [join(bin, 'orca-wait.cjs'), ...args], { env: { ...env, ELECTRON_RUN_AS_NODE: '1', FAKE_ORCA_DIR: bin }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+  )
   for (const sub of ['agents', 'tasks', 'state']) mkdirSync(join(dir, sub), { recursive: true })
   writeFileSync(
     join(dir, 'team.json'),
@@ -207,13 +382,14 @@ async function withBoard(
       version: 1,
       roles: [],
       teams: [],
-      agents: [{ id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', agent: 'claude', active: true }, ...(options.agents ?? [])],
+      agents: [{ id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', agent: 'claude', active: true }].filter((agent) => !options.agents?.some((other) => other.id === agent.id)).concat(options.agents ?? []),
       board: { picker: 'me', lead: null, branch: 'current', ...options.board }
     })
   )
   writeFileSync(join(dir, 'agents', 'bagas.md'), '# Bagas\nYou build.\n')
   for (const agent of options.agents ?? []) writeFileSync(join(dir, 'agents', `${agent.id}.md`), `# ${agent.name}\n`)
   writeFileSync(join(dir, 'state', 'orchestra-board.json'), JSON.stringify({ terminal: 'term_board', runId: 'run_board' }))
+  if (options.runs) writeFileSync(join(dir, 'state', 'orchestra-runs.json'), JSON.stringify({ runs: options.runs }))
   for (const [name, text] of Object.entries(specs)) writeFileSync(join(dir, 'tasks', name), text)
   if (options.inbox) {
     mkdirSync(join(dir, 'inbox'))
@@ -247,7 +423,15 @@ async function withBoard(
     failStart: options.failStart,
     workers: [...(options.workers ?? [])],
     sent: [],
-    launches: []
+    launches: [],
+    replies: [],
+    shows: {},
+    terminalErrors: {},
+    stops: [],
+    stopFailures: {},
+    abandons: [],
+    abandonFailures: [],
+    made: []
   }
   setOrcaRunner(fakeOrca(fake))
   const host = boardHost(dir, options)
@@ -261,6 +445,11 @@ async function withBoard(
     // A test may have stopped the worker itself (a reload).
     await worker.deactivate().catch(() => undefined)
     setOrcaRunner(null)
+    setWaitSpawner(null)
+    setWatchTiming(null)
+    // The watcher's last check process ends with the worker; wait for it before removing its folder.
+    const end = Date.now() + 10_000
+    while (waitPids(bin).some(alive) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 100))
     process.env.PATH = savedPath
     await removeDir(repo)
     await removeDir(bin)
@@ -1726,14 +1915,14 @@ test("after a rename, a review spec the board wrote but never started is started
       assert.ok(moved.includes(oldPath), 'but not the absolute path')
 
       fake.failStart = undefined
-      const failed = fake.starts.length
       await worker.request('board.load', { force: true })
       await waitFor(() => fake.tasks.find((task) => task.id === 'task_2'))
       for (let pass = 0; pass < 2; pass += 1) {
         await new Promise((resolve) => setTimeout(resolve, 1500))
         await worker.request('board.load', { force: true })
       }
-      assert.deepEqual(fake.starts.slice(failed).map(specArg), ['tris-review-ship-it.md'], 'one start, of the spec already there')
+      // Counted by the tasks Orca made: a retry already on its way when the start stopped failing succeeds too.
+      assert.deepEqual(fake.made.map(specArg), ['tris-review-ship-it.md'], 'one start, of the spec already there')
       assert.deepEqual(fake.tasks.map((task) => task.id), ['task_1', 'task_2'])
       assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagus-ship-it.md', 'tris-review-ship-it.md'], 'no new spec')
       assert.equal(fake.sent.length, 1)
@@ -1854,3 +2043,366 @@ test('after an effort change in Settings → Agents, the next task start, review
     { agents: [{ id: 'tris', name: 'Tris', role: 'Principal Software Engineer', agent: 'claude', model: 'claude-opus-5-5', effort: 'max', active: true }] }
   )
 })
+// The board's Run, watched in the background (run-watch.ts): the stand-in `check --wait` is a process of its own.
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+const argOf = (args: string[], name: string) => args[args.indexOf(name) + 1]
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+async function watchState(worker: Awaited<ReturnType<typeof mountWorker>>, state: WatchStatus['state'], ms = 10_000): Promise<WatchStatus> {
+  const end = Date.now() + ms
+  for (;;) {
+    const status = (await worker.request('watch.status')) as WatchStatus
+    if (status.state === state) return status
+    if (Date.now() > end) throw new Error(`The watch stayed ${status.state}, not ${state}`)
+    await sleep(100)
+  }
+}
+
+test("a worker's report moves its card and starts its review within seconds, with no refresh", () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED },
+    async ({ bin, fake, worker }) => {
+      const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      assert.equal((await shipItCard(worker))?.state, 'working')
+      // The watch waits on the board's Run as its terminal, at most 10 minutes a call.
+      const first = await waitFor(() => waitCalls(bin)[0], 10_000)
+      assert.deepEqual(first.slice(0, 9), ['orchestration', 'check', '--wait', '--run', 'run_board', '--terminal', 'term_board', '--timeout-ms', '600000'])
+      assert.match(argOf(first, '--retry-request'), UUID, 'each check has its own request ID')
+      assert.equal((await watchState(worker, 'watching')).runId, 'run_board')
+
+      // The worker reports: Orca completes its task and mails the board. Nobody refreshes.
+      round1.status = 'completed'
+      boardSees(bin, [round1])
+      const reported = Date.now()
+      sendMail(bin, { type: 'worker_done', subject: 'Shipped it', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
+      assert.deepEqual(await waitFor(() => (reviewStarted(worker).length ? reviewStarted(worker) : undefined), 20_000), ['Review started: Tris reviews "Ship it".'])
+      assert.ok(Date.now() - reported < 15_000, `the review started ${Date.now() - reported} ms after the report`)
+      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
+      const status = (await worker.request('watch.status')) as WatchStatus
+      assert.ok(status.lastMessageAt && status.lastMessageAt >= reported)
+      // The next check started right after the answer, and the board's own refresh read no mail.
+      await waitFor(() => (waitCalls(bin).length >= 2 ? true : undefined), 10_000)
+      assert.ok(!fake.calls.includes('orchestration check'))
+
+      boardSees(bin, fake.tasks)
+      const card = await shipItCard(worker)
+      assert.equal(card?.state, 'reviewing')
+      assert.equal(card?.label, 'In review: Tris')
+    },
+    { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
+  ))
+
+test('the watch starts a new check after a timeout, a failure, an exit and a check gone silent; after deactivate no check is left', () =>
+  withBoard(
+    {},
+    async ({ bin, worker }) => {
+      // A check that ends with no message starts the next one at once, and logs nothing.
+      await waitFor(() => (waitPids(bin).length >= 4 ? true : undefined), 15_000)
+      assert.equal((await watchState(worker, 'watching')).lastError, null)
+      assert.ok(waitCalls(bin).every((args) => argOf(args, '--timeout-ms') === '300'))
+      assert.deepEqual(
+        worker.logs.filter((line) => line.includes('not watched')),
+        []
+      )
+
+      // A failed check: a short back-off, then a new one. The error is logged once and shown in Settings.
+      writeFileSync(join(bin, 'wait-mode.txt'), 'fail')
+      let count = waitPids(bin).length
+      await waitFor(() => (waitPids(bin).length >= count + 3 ? true : undefined), 15_000)
+      const failing = await watchState(worker, 'error')
+      assert.match(failing.lastError ?? '', /Orca is not answering/)
+      assert.equal(worker.logs.filter((line) => line.includes('Orca is not answering')).length, 1)
+
+      // A check that exits without an answer.
+      writeFileSync(join(bin, 'wait-mode.txt'), 'crash')
+      count = waitPids(bin).length
+      await waitFor(() => (waitPids(bin).length >= count + 2 ? true : undefined), 15_000)
+      assert.ok(worker.logs.some((line) => /not watched.*exited 3/.test(line)))
+
+      // A check that sends no keepalive for keepaliveMs is killed, and a new one starts.
+      writeFileSync(join(bin, 'wait-mode.txt'), 'silent')
+      await sleep(400)
+      count = waitPids(bin).length
+      await waitFor(() => (waitPids(bin).length >= count + 2 ? true : undefined), 15_000)
+      const silent = waitPids(bin)[count]
+      await waitFor(() => (!alive(silent) ? true : undefined), 10_000)
+      assert.ok(worker.logs.some((line) => line.includes('no keepalive for 1 s')))
+
+      // Back to normal: watching again.
+      rmSync(join(bin, 'wait-mode.txt'))
+      await watchState(worker, 'watching', 15_000)
+
+      // Deactivate: the check that waits is ended, and none starts after it.
+      await worker.deactivate()
+      await waitFor(() => (waitPids(bin).every((pid) => !alive(pid)) ? true : undefined), 10_000)
+      const after = waitPids(bin).length
+      await sleep(1500)
+      assert.equal(waitPids(bin).length, after)
+    },
+    { timing: { waitMs: 300, keepaliveMs: 1000, backoffMs: 100, maxBackoffMs: 200 } }
+  ))
+
+test('a question gets its reply and a notice; an escalation a notice and a mark until the report; mail sent while the plugin was down is read at its start', () =>
+  withBoard({ 'bagas-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker }) => {
+    const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+    fake.tasks.push(round1)
+    boardSees(bin, [round1])
+    await shipItCard(worker)
+
+    const asked = sendMail(bin, { type: 'question', subject: 'Port', body: 'Which port should the API listen on?', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
+    assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Bagas asked:')), 15_000), 'Bagas asked: Which port should the API listen on?')
+    assert.equal(fake.replies.length, 1)
+    const reply = fake.replies[0]
+    assert.equal(argOf(reply, '--id'), asked)
+    assert.equal(argOf(reply, '--body'), NO_COORDINATOR_REPLY)
+    assert.equal(argOf(reply, '--run'), 'run_board')
+    assert.equal(argOf(reply, '--from'), 'term_board')
+
+    sendMail(bin, { type: 'escalation', subject: 'Blocked: the schema is missing', body: 'I need the schema file.', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
+    await waitFor(() => notices(worker).find((message) => message === 'Bagas needs you on "Ship it": Blocked: the schema is missing'), 15_000)
+    const marked = await shipItCard(worker)
+    assert.equal(marked?.attention?.kind, 'escalation')
+    assert.equal(marked?.attention?.agent, 'Bagas')
+    assert.equal(marked?.attention?.text, 'Blocked: the schema is missing')
+    assert.equal(marked?.label, 'Working')
+
+    // The report ends the escalation.
+    round1.status = 'completed'
+    boardSees(bin, [round1])
+    sendMail(bin, { type: 'worker_done', subject: 'Shipped it', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
+    const end = Date.now() + 15_000
+    let card = await shipItCard(worker)
+    while (card?.attention && Date.now() < end) {
+      await sleep(250)
+      card = await shipItCard(worker)
+    }
+    assert.equal(card?.state, 'not-reviewed')
+    assert.equal(card?.attention ?? null, null)
+
+    // While the plugin is down, a question waits on the Run; the reloaded worker's first check reads it.
+    await worker.deactivate()
+    await waitFor(() => (waitPids(bin).every((pid) => !alive(pid)) ? true : undefined), 10_000)
+    sendMail(bin, { type: 'question', body: 'Is main the base branch?', payload: { taskId: 'task_1' } })
+    const reloaded = await mountWorker(workerModule, { host: boardHost(dir) })
+    try {
+      assert.equal(await waitFor(() => notices(reloaded).find((message) => message.startsWith('Bagas asked:')), 15_000), 'Bagas asked: Is main the base branch?')
+      assert.equal(fake.replies.length, 2)
+    } finally {
+      await reloaded.request('board.load', { force: true }).catch(() => undefined)
+      await reloaded.deactivate()
+    }
+  }))
+
+const BUILD = `${HEAD}# Task: Build it\n\n**Priority:** P1\n\nBuild it.\n`
+const DEPLOY = `${HEAD}# Task: Deploy it\n\n**Priority:** P2\n\nDeploy it.\n`
+const DOCS = `${HEAD}# Task: Write docs\n\n**Priority:** P3\n\nDocs.\n`
+const boardRun = (taskId: string, key: string): RecordedRun => ({
+  runId: 'run_board',
+  taskId,
+  dispatchId: `ctx_${taskId}`,
+  key,
+  agent: 'bagas',
+  kind: 'work',
+  worktree: `branch:orchestra/${key.replace(/^spec:/, '')}`,
+  startedAt: '2026-11-09T08:00:00.000Z'
+})
+
+const FIX = `${HEAD}# Task: Fix it\n\n**Priority:** P2\n\nFix it.\n`
+
+/** The board's card for `key`, read again. */
+async function cardIn(worker: Awaited<ReturnType<typeof mountWorker>>, key: string): Promise<BoardItem | undefined> {
+  const result = (await worker.request('board.load', { force: true })) as BoardResult
+  assert.ok(result.ok)
+  return result.snapshot.items.find((item) => item.key === key)
+}
+
+test('a dispatch Orca says exited, with no report, is stopped and shown as Worker stopped with Retry; a stale handle Orca cannot verify is only marked, a live agent session and a reported task are never stopped', () =>
+  withBoard(
+    { 'bagas-build-it.md': BUILD, 'bagas-deploy-it.md': DEPLOY, 'bagas-write-docs.md': DOCS, 'bagas-fix-it.md': FIX },
+    async ({ dir, bin, fake, worker }) => {
+      // Build it: its worker exited. Deploy it: a structured session, alive, which `terminal show` cannot address.
+      // Write docs: reported, and its terminal is gone since. Fix it: its handle is stale, but Orca cannot say it
+      // exited (as after an Orca restart).
+      fake.tasks.push(
+        { id: 'task_1', spec: BUILD, status: 'dispatched', task_title: 'Bagas: Build it', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_2', spec: DEPLOY, status: 'dispatched', task_title: 'Bagas: Deploy it', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_3', spec: DOCS, status: 'completed', task_title: 'Bagas: Write docs', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_4', spec: FIX, status: 'dispatched', task_title: 'Bagas: Fix it', created_at: '2026-11-09 08:00:00' }
+      )
+      fake.shows = {
+        ctx_task_1: { runId: 'run_board', taskId: 'task_1', terminal: 'term_gone', liveness: 'exited', state: 'ready' },
+        ctx_task_2: { runId: 'run_board', taskId: 'task_2', terminal: 'structworker_live', liveness: 'unverifiable', state: 'ready' },
+        ctx_task_3: { runId: 'run_board', taskId: 'task_3', terminal: 'term_gone_too', liveness: 'exited', state: 'succeeded' },
+        ctx_task_4: { runId: 'run_board', taskId: 'task_4', terminal: 'term_stale', liveness: 'unverifiable', state: 'ready' }
+      }
+      fake.terminalErrors = { term_gone: 'terminal_handle_stale', term_gone_too: 'terminal_handle_stale', term_stale: 'terminal_handle_stale', structworker_live: 'terminal_unsupported_for_agent_session' }
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+
+      const stoppedNotice = await waitFor(() => notices(worker).find((message) => message.startsWith('Worker stopped:')), 20_000)
+      assert.equal(stoppedNotice, 'Worker stopped: Bagas left no report on "Build it". Retry in its details starts Bagas again.')
+      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker not answering:')), 20_000), 'Worker not answering: Bagas on "Fix it". Its details have Stop and retry.')
+      assert.deepEqual(fake.stops, ['ctx_task_1'])
+      boardSees(bin, fake.tasks)
+      const stopped = await cardIn(worker, 'spec:bagas-build-it')
+      assert.equal(stopped?.label, 'Worker stopped: Bagas left no report')
+      assert.equal(stopped?.attention?.kind, 'stopped')
+      assert.equal((await cardIn(worker, 'spec:bagas-deploy-it'))?.label, 'Working')
+      const silent = await cardIn(worker, 'spec:bagas-fix-it')
+      assert.equal(silent?.label, 'Worker not answering: Bagas')
+      assert.equal(silent?.attention?.kind, 'silent')
+      assert.equal(silent?.state, 'working')
+
+      // More checks run: the live session, the reported task and the silent one stay, and the stopped one is not
+      // stopped again.
+      await sleep(2500)
+      assert.deepEqual(fake.stops, ['ctx_task_1'])
+      assert.equal(notices(worker).filter((message) => message.startsWith('Worker not answering:')).length, 1, 'said once')
+
+      // Retry starts Bagas again on the same Orca task (its spec) and branch.
+      const reply = (await worker.request('task.retry', { key: 'spec:bagas-build-it' })) as { message: string }
+      assert.equal(reply.message, 'Bagas started again on "Build it" (Orca task task_1).')
+      const retry = fake.starts[fake.starts.length - 1]
+      assert.equal(argOf(retry, '--task'), 'task_1')
+      assert.equal(argOf(retry, '--retry-of'), 'ctx_task_1')
+      assert.equal(argOf(retry, '--worktree'), 'branch:orchestra/bagas-build-it')
+      assert.equal(argOf(retry, '--agent'), 'claude')
+      assert.equal(argOf(retry, '--run'), 'run_board')
+      assert.ok(retry.includes('--keep-open'))
+      assert.ok(!retry.includes('--spec-file'))
+      const last = (await readRuns(dir)).pop()
+      assert.equal(last?.taskId, 'task_1')
+      assert.match(last?.dispatchId ?? '', /^ctx_retry_/)
+      boardSees(bin, fake.tasks)
+      const again = await cardIn(worker, 'spec:bagas-build-it')
+      assert.equal(again?.state, 'working')
+      assert.equal(again?.attention ?? null, null)
+      await assert.rejects(() => worker.request('task.retry', { key: 'spec:bagas-build-it' }), /has no stopped worker to start again/)
+      await assert.rejects(() => worker.request('task.retry', { key: 'spec:bagas-deploy-it' }), /has no stopped worker to start again/)
+
+      // The person chooses Stop and retry for the silent one: only now is it stopped, then started again.
+      const stopRetry = (await worker.request('task.retry', { key: 'spec:bagas-fix-it' })) as { message: string }
+      assert.equal(stopRetry.message, 'Bagas was stopped and started again on "Fix it" (Orca task task_4).')
+      assert.deepEqual(fake.stops, ['ctx_task_1', 'ctx_task_4'])
+      const fixRetry = fake.starts[fake.starts.length - 1]
+      assert.equal(argOf(fixRetry, '--task'), 'task_4')
+      assert.equal(argOf(fixRetry, '--retry-of'), 'ctx_task_4')
+      boardSees(bin, fake.tasks)
+      assert.equal((await cardIn(worker, 'spec:bagas-fix-it'))?.attention ?? null, null)
+    },
+    {
+      timing: { deadCheckMs: 1000 },
+      runs: [boardRun('task_1', 'spec:bagas-build-it'), boardRun('task_2', 'spec:bagas-deploy-it'), boardRun('task_3', 'spec:bagas-write-docs'), boardRun('task_4', 'spec:bagas-fix-it')]
+    }
+  ))
+
+test('a stop Orca cannot confirm (stop_unknown, a gone terminal) is settled with worker-abandon, so Worker stopped and Stop and retry start the worker again; when the abandon fails too, the board says so once and offers nothing', () =>
+  withBoard(
+    { 'bagas-build-it.md': BUILD, 'bagas-deploy-it.md': DEPLOY, 'bagas-fix-it.md': FIX },
+    async ({ dir, bin, fake, worker }) => {
+      // Build it: exited, its terminal gone. Fix it: not answering (a stale handle Orca cannot verify). Deploy it:
+      // exited, and Orca cannot abandon it either. Every worker-stop answers stop_unknown, as Orca does then.
+      fake.tasks.push(
+        { id: 'task_1', spec: BUILD, status: 'dispatched', task_title: 'Bagas: Build it', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_2', spec: DEPLOY, status: 'dispatched', task_title: 'Bagas: Deploy it', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_4', spec: FIX, status: 'dispatched', task_title: 'Bagas: Fix it', created_at: '2026-11-09 08:00:00' }
+      )
+      fake.shows = {
+        ctx_task_1: { runId: 'run_board', taskId: 'task_1', terminal: 'term_gone', liveness: 'exited', state: 'ready' },
+        ctx_task_2: { runId: 'run_board', taskId: 'task_2', terminal: 'term_gone_2', liveness: 'exited', state: 'ready' },
+        ctx_task_4: { runId: 'run_board', taskId: 'task_4', terminal: 'term_stale', liveness: 'unverifiable', state: 'ready' }
+      }
+      fake.terminalErrors = { term_gone: 'terminal_handle_stale', term_gone_2: 'terminal_handle_stale', term_stale: 'terminal_handle_stale' }
+      fake.stopFailures = { ctx_task_1: 'stop_unknown', ctx_task_2: 'stop_unknown', ctx_task_4: 'stop_unknown' }
+      fake.abandonFailures = ['ctx_task_2']
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+
+      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker stopped:')), 20_000), 'Worker stopped: Bagas left no report on "Build it". Retry in its details starts Bagas again.')
+      assert.equal(await waitFor(() => notices(worker).find((message) => message.includes('"Deploy it"')), 20_000), 'The worker of "Deploy it" has exited without a report, but the board could not stop it: The recorded worker process is missing; no terminal was closed.')
+      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker not answering:')), 20_000), 'Worker not answering: Bagas on "Fix it". Its details have Stop and retry.')
+      assert.deepEqual(fake.stops, [], 'every worker-stop answered stop_unknown')
+      assert.deepEqual(fake.abandons, ['ctx_task_1'], 'only a proven exit is abandoned by itself')
+      assert.equal(fake.shows.ctx_task_4.state, 'ready', 'the silent worker is not stopped')
+
+      boardSees(bin, fake.tasks)
+      assert.equal((await cardIn(worker, 'spec:bagas-build-it'))?.attention?.kind, 'stopped')
+      assert.equal((await cardIn(worker, 'spec:bagas-deploy-it'))?.attention ?? null, null, 'not stopped, so no Retry')
+      await sleep(2500)
+      assert.equal(notices(worker).filter((message) => message.includes('"Deploy it"')).length, 1)
+      await assert.rejects(() => worker.request('task.retry', { key: 'spec:bagas-deploy-it' }), /has no stopped worker to start again/)
+
+      // Retry: Orca accepts it, since the worker is abandoned and its task blocked.
+      const reply = (await worker.request('task.retry', { key: 'spec:bagas-build-it' })) as { message: string }
+      assert.equal(reply.message, 'Bagas started again on "Build it" (Orca task task_1).')
+      assert.equal(argOf(fake.starts[fake.starts.length - 1], '--retry-of'), 'ctx_task_1')
+      const retried = (await readRuns(dir)).pop()
+      assert.deepEqual([retried?.taskId, retried?.model, retried?.effort], ['task_1', 'claude-opus-5-5', 'high'], 'a retry records what it ran with')
+
+      // Stop and retry on the silent one: its stop answers stop_unknown too, the board abandons it, and it starts.
+      const stopRetry = (await worker.request('task.retry', { key: 'spec:bagas-fix-it' })) as { message: string }
+      assert.equal(stopRetry.message, 'Bagas was stopped and started again on "Fix it" (Orca task task_4).')
+      assert.deepEqual(fake.abandons, ['ctx_task_1', 'ctx_task_4'])
+      assert.equal(argOf(fake.starts[fake.starts.length - 1], '--retry-of'), 'ctx_task_4')
+      boardSees(bin, fake.tasks)
+      assert.equal((await cardIn(worker, 'spec:bagas-fix-it'))?.attention ?? null, null)
+    },
+    {
+      timing: { deadCheckMs: 1000 },
+      agents: [{ id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', agent: 'claude', model: 'claude-opus-5-5', effort: 'high', active: true }],
+      runs: [boardRun('task_1', 'spec:bagas-build-it'), boardRun('task_2', 'spec:bagas-deploy-it'), boardRun('task_4', 'spec:bagas-fix-it')]
+    }
+  ))
+
+test('a batch Orca handed a check the board killed is not lost: the next check asks for that request again, also after a deactivate', () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED },
+    async ({ bin, fake, worker, host }) => {
+      const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await shipItCard(worker)
+      const modeFile = join(bin, 'wait-mode.txt')
+      /** The next check takes the mail and hangs; resolves with its arguments once it runs. */
+      const hangNext = async () => {
+        writeFileSync(modeFile, 'hang-once')
+        await waitFor(() => (existsSync(modeFile) ? undefined : true), 10_000)
+        return waitCalls(bin).at(-1) as string[]
+      }
+
+      // No keepalive after it took the mail: the board kills it, and the next check replays its request.
+      const hung = await hangNext()
+      sendMail(bin, { type: 'question', body: 'Which port?', payload: { taskId: 'task_1' } })
+      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Bagas asked:')), 15_000), 'Bagas asked: Which port?')
+      assert.ok(worker.logs.some((line) => line.includes('no keepalive for 1 s')), 'the hung check was killed')
+      const calls = waitCalls(bin)
+      const replay = calls[calls.findIndex((args) => args === hung || JSON.stringify(args) === JSON.stringify(hung)) + 1]
+      assert.equal(argOf(replay, '--retry-request'), argOf(hung, '--retry-request'))
+      assert.equal(fake.replies.length, 1)
+      // Then a new request.
+      await waitFor(() => (waitCalls(bin).length > calls.indexOf(replay) + 1 ? true : undefined), 10_000)
+      assert.notEqual(argOf(waitCalls(bin).at(-1) as string[], '--retry-request'), argOf(hung, '--retry-request'))
+
+      // Deactivate kills a check that just took the mail; the next activation replays it.
+      const taken = await hangNext()
+      sendMail(bin, { type: 'question', body: 'Is main the base branch?', payload: { taskId: 'task_1' } })
+      await waitFor(() => (existsSync(join(bin, 'requests', `${argOf(taken, '--retry-request')}.json`)) ? true : undefined), 10_000)
+      await worker.deactivate()
+      assert.deepEqual(host.data().storage.watchKilledCheck, { requestId: argOf(taken, '--retry-request'), home: { runId: 'run_board', terminal: 'term_board' } })
+      assert.ok(!notices(worker).some((message) => message.includes('base branch')))
+      const reloaded = await mountWorker(workerModule, { host })
+      try {
+        assert.equal(await waitFor(() => notices(reloaded).find((message) => message.includes('base branch')), 15_000), 'Bagas asked: Is main the base branch?')
+        const after = waitCalls(bin)
+        assert.equal(argOf(after[after.findIndex((args) => JSON.stringify(args) === JSON.stringify(taken)) + 1], '--retry-request'), argOf(taken, '--retry-request'))
+        assert.equal(fake.replies.length, 2)
+        assert.equal(host.data().storage.watchKilledCheck ?? null, null)
+      } finally {
+        await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
+    },
+    { timing: { waitMs: 300, keepaliveMs: 1000, backoffMs: 100, maxBackoffMs: 200 } }
+  ))

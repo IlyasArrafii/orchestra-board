@@ -162,10 +162,13 @@ export function setOrcaRunner(runner: OrcaRunner | null): void {
 export class OrcaError extends Error {
   data: unknown
   timedOut: boolean
-  constructor(message: string, details: { data?: unknown; timedOut?: boolean } = {}) {
+  /** Orca's error code (terminal_handle_stale, stop_unknown, ...), when it gave one. */
+  code: string | undefined
+  constructor(message: string, details: { data?: unknown; timedOut?: boolean; code?: string } = {}) {
     super(message)
     this.data = details.data
     this.timedOut = details.timedOut ?? false
+    this.code = details.code
   }
 }
 
@@ -179,7 +182,7 @@ export function runOrca(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 30_0
       if (!bin) return reject(new Error('The orca CLI was not found.'))
       execFile(bin, [...args, '--json'], { env: childEnv, cwd: tmpdir(), timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
         if (error && (error as NodeJS.ErrnoException).code === 'ENOENT') return tryNext(rest)
-        let parsed: { ok?: boolean; result?: unknown; error?: { message?: string; data?: unknown } } | null = null
+        let parsed: { ok?: boolean; result?: unknown; error?: { code?: unknown; message?: string; data?: unknown } } | null = null
         try {
           parsed = JSON.parse(String(stdout))
         } catch {
@@ -187,7 +190,9 @@ export function runOrca(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 30_0
         }
         if (parsed?.ok) return resolve(parsed.result)
         const message = parsed?.error?.message || String(stderr).trim() || (error as Error | null)?.message || 'orca failed'
-        reject(new OrcaError(message, { data: parsed?.error?.data, timedOut: Boolean((error as { killed?: boolean } | null)?.killed) }))
+        // Orca's error code (terminal_handle_stale, ...) goes with the message, for callers that tell errors apart.
+        const code = typeof parsed?.error?.code === 'string' ? parsed.error.code : undefined
+        reject(new OrcaError(message, { data: parsed?.error?.data, timedOut: Boolean((error as { killed?: boolean } | null)?.killed), code }))
       })
     }
     tryNext(orcaCandidates())
@@ -598,6 +603,37 @@ export async function launchSession(env: NodeJS.ProcessEnv, key: string, args: s
   }
 }
 
+/**
+ * The worker-start arguments that start the agent again on the same Orca task, after `retryOf` (its Dispatch) was
+ * stopped: Orca keeps the task's spec, and placement is not inherited, so the worktree is named again.
+ */
+export function retryWorkerArgs(input: { agent: Agent; taskId: string; retryOf: string; worktree: string; home: BoardHome }): string[] {
+  return [
+    'orchestration',
+    'worker-start',
+    '--task',
+    input.taskId,
+    '--retry-of',
+    input.retryOf,
+    ...launchFlags(input.agent),
+    '--worktree',
+    input.worktree,
+    '--keep-open',
+    '--run',
+    input.home.runId,
+    '--from',
+    input.home.terminal,
+    '--timeout-ms',
+    String(START_TIMEOUT_MS)
+  ]
+}
+
+/** Starts the agent again on a task whose worker the board stopped (see retryWorkerArgs). */
+export async function retryWorker(env: NodeJS.ProcessEnv, input: { agent: Agent; taskId: string; retryOf: string; worktree: string; home: BoardHome }): Promise<StartedWorker> {
+  const result = (await runOrca(retryWorkerArgs(input), env, START_TIMEOUT_MS + 10_000)) as Partial<StartedWorker>
+  return { runId: String(result?.runId ?? input.home.runId), taskId: String(result?.taskId ?? input.taskId), dispatchId: String(result?.dispatchId ?? '') }
+}
+
 /** Starts the agent on a spec in the repo's main workspace; its report sets the task status, which moves the card. */
 export async function startWorker(env: NodeJS.ProcessEnv, input: { agent: Agent; specPath: string; title: string; worktree: string; home: BoardHome }): Promise<StartedWorker> {
   const result = (await runOrca(workerStartArgs(input), env, START_TIMEOUT_MS + 10_000)) as Partial<StartedWorker>
@@ -605,11 +641,38 @@ export async function startWorker(env: NodeJS.ProcessEnv, input: { agent: Agent;
   return { runId: String(result.runId ?? input.home.runId), taskId: String(result.taskId), dispatchId: String(result.dispatchId ?? '') }
 }
 
-export type InboxMessage = { id: string; type: string; subject?: string; body?: string; payload?: { taskId?: string; outcome?: string } }
+/**
+ * A message on the board's Run, as `orca orchestration check` returns it. `payload` is an object in the concise view
+ * and a JSON string in the full one; messagePayload reads both.
+ */
+export type InboxMessage = { id: string; type: string; from?: string; subject?: string; body?: string; payload?: unknown }
 
-/** The reply a worker gets when it asks the board a question: nobody watches this inbox. */
+/** The task and dispatch a message is about, from its payload. */
+export function messagePayload(message: InboxMessage): { taskId?: string; dispatchId?: string; outcome?: string } {
+  let payload = message.payload
+  if (typeof payload === 'string') {
+    try {
+      payload = JSON.parse(payload)
+    } catch {
+      return {}
+    }
+  }
+  if (!payload || typeof payload !== 'object') return {}
+  const read = (name: string) => {
+    const value = (payload as Record<string, unknown>)[name]
+    return typeof value === 'string' && value ? value : undefined
+  }
+  return { taskId: read('taskId'), dispatchId: read('dispatchId'), outcome: read('outcome') }
+}
+
+/** The reply a worker gets when it asks the board a question: the board shows it to the person, and answers nothing itself. */
 export const NO_COORDINATOR_REPLY =
-  'No one is watching this inbox: Orchestra Board started you and only reads task status. Decide from the spec and your prompt. If you cannot go on without a person, stop and finish with worker_done, outcome failed, saying exactly what you need; the user sees it on the board.'
+  'Orchestra Board started you and has shown your question to the person as a notice on the board, but no one answers here. Decide from the spec and your prompt. If you cannot go on without a person, stop and finish with worker_done, outcome failed, saying exactly what you need; the user sees it on the board.'
+
+/** Answers a worker's question on the board's Run with NO_COORDINATOR_REPLY, so it never waits for a coordinator. */
+export async function answerQuestion(env: NodeJS.ProcessEnv, home: BoardHome, messageId: string): Promise<void> {
+  await runOrca(['orchestration', 'reply', '--id', messageId, '--body', NO_COORDINATOR_REPLY, '--run', home.runId, '--from', home.terminal], env)
+}
 
 /** Sends a started worker a message on its dispatch, from the board's terminal: something its spec copy cannot say. */
 export async function sendDispatchNote(env: NodeJS.ProcessEnv, home: BoardHome, dispatchId: string, note: { subject: string; body: string }): Promise<void> {
@@ -625,19 +688,6 @@ export async function listRunTasks(env: NodeJS.ProcessEnv, runId: string): Promi
   const result = (await runOrca(['orchestration', 'task-list', '--run', runId, '--full'], env)) as { tasks?: unknown }
   const rows = Array.isArray(result?.tasks) ? (result.tasks as Array<Partial<OrcaTaskRow> | null>) : []
   return rows.filter((row): row is OrcaTaskRow => typeof row?.id === 'string')
-}
-
-/**
- * Reads the board Run's unread messages (marking them read) and answers questions, so a worker that
- * asks never waits for a coordinator that does not exist. Reports need nothing: the task status moves the card.
- */
-export async function drainBoardInbox(env: NodeJS.ProcessEnv, home: BoardHome): Promise<InboxMessage[]> {
-  const result = (await runOrca(['orchestration', 'check', '--run', home.runId, '--terminal', home.terminal], env)) as { messages?: InboxMessage[] }
-  const messages = Array.isArray(result?.messages) ? result.messages : []
-  for (const message of messages) {
-    if (message.type === 'question') await runOrca(['orchestration', 'reply', '--id', message.id, '--body', NO_COORDINATOR_REPLY, '--run', home.runId, '--from', home.terminal], env)
-  }
-  return messages
 }
 
 /**

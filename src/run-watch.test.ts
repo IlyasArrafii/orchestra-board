@@ -1,0 +1,143 @@
+// The watch's parts that need no Orca: reading a check's answer, whether a worker is gone, and the marks on cards.
+import { assert, test } from 'orca/testing'
+import { AttentionStore, checkWaitArgs, settleFailedStop, dispatchHealth, parseCheckOutput, readKilledCheck, withAttention, type AttentionEntry } from './run-watch'
+import { messagePayload, retryWorkerArgs, type OrcaCall } from './task-actions'
+import type { Agent, BoardItem } from './protocol'
+
+const HOME = { terminal: 'term_board', runId: 'run_board' }
+
+test('a check waits on the board Run as its terminal, and its answer gives the messages, none on a timeout, or the error', () => {
+  const id = '0b9f3c1e-6a3d-4f7e-9a51-2c8e5d7f1a20'
+  assert.deepEqual(checkWaitArgs(HOME, 600_000, id), ['orchestration', 'check', '--wait', '--run', 'run_board', '--terminal', 'term_board', '--timeout-ms', '600000', '--retry-request', id])
+  // A killed check kept in storage comes back only whole.
+  assert.deepEqual(readKilledCheck({ requestId: id, home: HOME, extra: 1 }), { requestId: id, home: HOME })
+  assert.equal(readKilledCheck({ requestId: id, home: { runId: 'run_board' } }), null)
+  assert.equal(readKilledCheck(undefined), null)
+  const message = { id: 'msg_1', type: 'worker_done', subject: 'Done', payload: { taskId: 'task_1' } }
+  assert.deepEqual(parseCheckOutput(`${JSON.stringify({ ok: true, result: { messages: [message, { id: 7 }] } })}\n`, '', 0), [message])
+  assert.deepEqual(parseCheckOutput(JSON.stringify({ ok: true, result: { messages: [], timedOut: true } }), '{"_keepalive":true}\n', 0), [])
+  assert.throws(
+    () => parseCheckOutput(JSON.stringify({ ok: false, error: { code: 'terminal_handle_stale', message: 'terminal_handle_stale' } }), '', 1),
+    (error: unknown) => (error as { code?: unknown }).code === 'terminal_handle_stale'
+  )
+  // No answer: the last line on stderr that is not a keepalive says why.
+  assert.throws(() => parseCheckOutput('', '{"_keepalive":true}\nerror: Orca is not running\n', 1), /Orca is not running/)
+  assert.throws(() => parseCheckOutput('', '', 3), /exited 3 without an answer/)
+})
+
+test("a message's task comes from its payload, an object or a JSON string", () => {
+  assert.deepEqual(messagePayload({ id: 'm', type: 'question', payload: { taskId: 'task_1', dispatchId: 'ctx_1' } }), { taskId: 'task_1', dispatchId: 'ctx_1', outcome: undefined })
+  assert.deepEqual(messagePayload({ id: 'm', type: 'worker_done', payload: '{"taskId":"task_2","outcome":"failed"}' }), { taskId: 'task_2', dispatchId: undefined, outcome: 'failed' })
+  assert.deepEqual(messagePayload({ id: 'm', type: 'status', payload: 'not json' }), {})
+  assert.deepEqual(messagePayload({ id: 'm', type: 'status' }), {})
+})
+
+/** An orca stand-in for worker-show and terminal show. */
+function shows(show: Record<string, unknown>, terminal: string | null): OrcaCall {
+  return async (args) => {
+    if (args[1] === 'worker-show') return show
+    if (args[0] === 'terminal' && args[1] === 'show') {
+      if (terminal) throw Object.assign(new Error(terminal), { code: terminal })
+      return { terminal: {} }
+    }
+    throw new Error(`unexpected ${args.join(' ')}`)
+  }
+}
+
+test('a worker is dead only when Orca says it exited; a stale handle Orca cannot verify is silent, never dead', async () => {
+  const health = async (show: Record<string, unknown>, terminal: string | null) => (await dispatchHealth(shows(show, terminal), 'ctx_1')).verdict
+  assert.deepEqual(await dispatchHealth(shows({ runId: 'run_board', terminal: 'term_x', liveness: 'exited' }, 'terminal_handle_stale'), 'ctx_1'), { verdict: 'dead', runId: 'run_board' })
+  assert.equal(await health({ terminal: null, liveness: 'exited' }, null), 'dead')
+  // After an Orca restart a live worker can keep its old handle with liveness unverifiable: the person decides.
+  assert.deepEqual(await dispatchHealth(shows({ terminal: 'term_x', liveness: 'unverifiable' }, 'terminal_handle_stale'), 'ctx_1'), { verdict: 'silent', terminal: 'term_x' })
+  // A structured session is not a terminal; terminal show cannot address it, and it works.
+  assert.equal(await health({ terminal: 'structworker_1', liveness: 'unverifiable' }, 'terminal_unsupported_for_agent_session'), 'alive')
+  assert.equal(await health({ terminal: 'term_x', liveness: 'live' }, 'terminal_handle_stale'), 'alive')
+  assert.equal(await health({ terminal: 'term_x' }, null), 'alive')
+  assert.equal(await health({ terminal: 'term_x' }, 'runtime_unavailable'), 'alive')
+  assert.equal(await health({ terminal: null }, 'terminal_handle_stale'), 'alive')
+})
+
+test('after a failed worker-stop, the stop counts only once the worker is stopped, failed or abandoned; a worker left in stop_unknown is abandoned', async () => {
+  const settle = async (state: string | undefined, after?: string) => {
+    const calls: string[] = []
+    let now = state
+    const orca: OrcaCall = async (args) => {
+      calls.push(args[1])
+      if (args[1] === 'worker-abandon') {
+        now = after
+        return { state: after }
+      }
+      return now === undefined ? {} : { dispatchId: 'ctx_1', state: now }
+    }
+    return { done: await settleFailedStop(orca, 'ctx_1'), calls }
+  }
+  for (const state of ['stopped', 'failed', 'abandoned']) assert.deepEqual(await settle(state), { done: true, calls: ['worker-show'] }, state)
+  // A gone terminal leaves the worker in stop_unknown, which Orca does not retry from.
+  assert.deepEqual(await settle('stop_unknown', 'abandoned'), { done: true, calls: ['worker-show', 'worker-abandon', 'worker-show'] })
+  assert.deepEqual(await settle('stop_unknown', 'stop_unknown'), { done: false, calls: ['worker-show', 'worker-abandon', 'worker-show'] })
+  // A stop in flight must finish first; a worker that reported or still runs is not stopped.
+  for (const state of ['stopping', 'succeeded', 'ready', 'start_unknown', undefined]) assert.equal((await settle(state)).done, false, String(state))
+})
+
+test('a retry starts the agent again on the same task after the stopped dispatch, in the worktree named again', () => {
+  const agent: Agent = { id: 'bagas', name: 'Bagas', role: 'Engineer', team: null, agent: 'claude', model: 'claude-opus-5-5', effort: 'high', active: true, color: '#000', note: '' }
+  const args = retryWorkerArgs({ agent, taskId: 'task_1', retryOf: 'ctx_1', worktree: 'branch:orchestra/bagas-x', home: HOME })
+  assert.deepEqual(args.slice(0, 6), ['orchestration', 'worker-start', '--task', 'task_1', '--retry-of', 'ctx_1'])
+  for (const [flag, value] of [['--agent', 'claude'], ['--model', 'claude-opus-5-5'], ['--effort', 'high'], ['--worktree', 'branch:orchestra/bagas-x'], ['--run', 'run_board'], ['--from', 'term_board']]) {
+    assert.equal(args[args.indexOf(flag) + 1], value, flag)
+  }
+  assert.ok(args.includes('--keep-open'))
+  assert.ok(!args.includes('--spec-file'))
+})
+
+const card = (key: string, extra: Partial<BoardItem>): BoardItem =>
+  ({ key, column: 'In Progress', state: 'working', label: 'Working', status: 'dispatched', taskId: null, olderTaskIds: [], reviewer: null, ...extra }) as BoardItem
+
+const mark = (taskId: string, kind: AttentionEntry['kind']): AttentionEntry => ({ kind, taskId, agent: 'Bagas', text: `${kind} text`, at: '2026-11-10T08:00:00.000Z' })
+
+test("a card shows its task's mark or its current review's; a stopped or silent worker's mark replaces the label", () => {
+  const items = [
+    card('spec:a', { taskId: 'task_1' }),
+    card('spec:b', { taskId: 'task_2', column: 'Under Review', state: 'reviewing', label: 'In review: Tris', reviewer: { key: 'spec:tris-review-b', persona: 'tris', round: 1, status: 'dispatched' } }),
+    card('spec:tris-review-b', { taskId: 'task_3' }),
+    card('spec:c', { taskId: 'task_4' })
+  ]
+  const shown = withAttention(items, { task_1: mark('task_1', 'escalation'), task_3: mark('task_3', 'stopped'), task_4: mark('task_4', 'silent') })
+  assert.equal(shown[0].label, 'Working')
+  assert.equal(shown[0].attention?.kind, 'escalation')
+  assert.equal(shown[1].label, 'Worker stopped: Bagas left no report')
+  assert.equal(shown[1].attention?.kind, 'stopped')
+  assert.equal(shown[3].label, 'Worker not answering: Bagas')
+  assert.equal(shown[3].attention?.kind, 'silent')
+  assert.equal(withAttention(items, { task_1: mark('task_1', 'escalation') })[3].attention, undefined)
+  assert.equal(withAttention(items, {}), items)
+})
+
+function memoryStorage() {
+  const data: Record<string, unknown> = {}
+  return { data, storage: { get: async (key: string) => data[key], set: async (key: string, value: never) => void (data[key] = value) } }
+}
+
+test("marks stay in the plugin's storage until their task settles: an escalation ends with the task, a stopped worker's at Retry or Done", async () => {
+  const { data, storage } = memoryStorage()
+  const store = new AttentionStore(storage, () => undefined)
+  await store.set('/team', mark('task_1', 'escalation'))
+  await store.set('/team', mark('task_2', 'stopped'))
+  await store.set('/team', mark('task_3', 'escalation'))
+  const again = new AttentionStore(storage, () => undefined)
+  await again.ready()
+  assert.deepEqual(Object.keys(again.current('/team')).sort(), ['task_1', 'task_2', 'task_3'], 'a reload keeps them')
+
+  // task_1 still runs; task_2 failed after its stop; task_3 reported.
+  const items = [card('spec:a', { taskId: 'task_1' }), card('spec:b', { taskId: 'task_2', status: 'failed', column: 'Under Review' }), card('spec:c', { taskId: 'task_3', status: 'completed', column: 'Under Review' })]
+  assert.equal(await store.settle('/team', items), true)
+  assert.deepEqual(Object.keys(store.current('/team')).sort(), ['task_1', 'task_2'])
+  assert.equal(await store.settle('/team', items), false)
+
+  // A new round of the card (another task) and a Done card drop the rest.
+  assert.equal(await store.delete('/team', 'task_2', 'escalation'), false, 'only a mark of that kind')
+  await store.settle('/team', [card('spec:a', { taskId: 'task_9', olderTaskIds: ['task_1'] }), card('spec:b', { taskId: 'task_2', column: 'Done', status: 'failed' })])
+  assert.deepEqual(store.current('/team'), {})
+  assert.deepEqual(data.attention, {})
+})
