@@ -12,6 +12,7 @@ import {
   branchLanding,
   briefTemplate,
   cleanUpTask,
+  checksOutsideMerge,
   cleanupLeft,
   createReviewSpec,
   createSpec,
@@ -22,11 +23,13 @@ import {
   listAllWorkers,
   openSessions,
   orcaCandidates,
+  outsideMerge,
   otherSessionsIn,
   porcelainPaths,
   readBoardHome,
   readRuns,
   readSpecBranch,
+  recordOutsideMerge,
   recordRun,
   refuseUncommitted,
   removeSpecLine,
@@ -37,6 +40,7 @@ import {
   setSpecBranch,
   setSpecLine,
   splitSpec,
+  taskBase,
   taskBranchName,
   type CleanupDeps,
   type OrcaCall,
@@ -1295,4 +1299,74 @@ test("a review names its card's round; after the implementer's rename its old fi
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+const mergeIn = (repo: string, ...args: string[]) => git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args)
+
+test('a branch merged with --no-ff outside the board is recorded as Merged, naming the merge commit, and cleaned up', () =>
+  withTaskBranch(async ({ repo, team, wt, base, deps }) => {
+    const rows = (await deps.orca(['worktree', 'list'])) as { worktrees: WorktreeRow[] }
+    assert.equal(taskBase(rows.worktrees, repo, 'orchestra/ship'), base, "the worktree's baseRef")
+    const gitCalls: string[][] = []
+    const counted: typeof gitCall = (args, cwd) => (gitCalls.push(args), gitCall(args, cwd))
+    let asked = 0
+    const notYet = await outsideMerge(counted, { repoRoot: repo, branch: 'orchestra/ship', base: () => (asked++, base) })
+    assert.equal(notYet, null, 'not merged yet')
+    assert.deepEqual([gitCalls.length, asked], [1, 0], 'one git call, and Orca is not asked for the base')
+    mergeIn(repo, 'merge', '-q', '--no-ff', '-m', 'Merge orchestra/ship', 'orchestra/ship')
+    const merge = String(git(repo, 'rev-parse', '--short', 'HEAD')).trim()
+    const found = await outsideMerge(gitCall, { repoRoot: repo, branch: 'orchestra/ship', base: () => base })
+    assert.deepEqual(found, { branch: 'orchestra/ship', base, merge })
+
+    const line = await recordOutsideMerge(team, 'spec:bagas-ship', found as NonNullable<typeof found>, new Date('2026-11-10T09:15:00Z'))
+    assert.equal(line, `Merged — 2026-11-10 09:15 UTC (detected by Orchestra Board: orchestra/ship is in ${base} at ${merge}).`)
+    assert.ok(readFileSync(join(team, 'tasks', 'bagas-ship.md'), 'utf8').endsWith(`\n\n## Review\n${line}\n`))
+
+    // The Merged cleanup, as the verdict runs it: the card's session closes, the worktree and the branch go.
+    const releasedCalls: string[] = []
+    const withSession: CleanupDeps = {
+      ...deps,
+      orca: async (args, timeoutMs) => {
+        if (args[1] === 'worker-list') return { workers: [workerRow('task_ship', 'retained')], scope: { source: 'all' } }
+        if (args[1] === 'worker-release') {
+          releasedCalls.push(args[3])
+          return { dispatchId: args[3], state: 'released' }
+        }
+        return deps.orca(args, timeoutMs)
+      }
+    }
+    const tip = tipOf(repo)
+    const message = await cleanUpTask(withSession, { ...teamOf(team), repoRoot: repo, taskIds: ['task_ship'], branch: 'orchestra/ship', merged: true })
+    assert.equal(message, `Closed 1 session of the task. Removed the worktree and deleted the branch orchestra/ship, was ${tip} (merged into ${base}).`)
+    assert.deepEqual(releasedCalls, ['ctx_task_ship'])
+    assert.ok(!hasBranch(repo) && !existsSync(wt))
+    assert.equal(await outsideMerge(gitCall, { repoRoot: repo, branch: 'orchestra/ship', base: () => base }), null, 'a branch that is gone is not merged again')
+  }))
+
+test('a branch with no commit of its own, a cherry-picked landing and a squashed landing are never recorded as Merged', () =>
+  withTaskBranch(async ({ repo, base }) => {
+    git(repo, 'branch', 'orchestra/idle')
+    assert.equal(await outsideMerge(gitCall, { repoRoot: repo, branch: 'orchestra/idle', base: () => base }), null, 'still at its fork point')
+    mergeIn(repo, 'cherry-pick', 'orchestra/ship')
+    assert.equal(await outsideMerge(gitCall, { repoRoot: repo, branch: 'orchestra/ship', base: () => base }), null, 'cherry-picked')
+    git(repo, 'reset', '-q', '--hard', 'HEAD~1')
+    mergeIn(repo, 'merge', '-q', '--squash', 'orchestra/ship')
+    mergeIn(repo, 'commit', '-q', '-m', 'Squashed')
+    assert.equal(await outsideMerge(gitCall, { repoRoot: repo, branch: 'orchestra/ship', base: () => base }), null, 'squashed')
+    // A base moved past the idle branch still holds no merge of it.
+    assert.equal(await outsideMerge(gitCall, { repoRoot: repo, branch: 'orchestra/idle', base: () => base }), null)
+    assert.equal(await outsideMerge(gitCall, { repoRoot: repo, branch: 'feature/x', base: () => base }), null, 'a branch the board did not make')
+    assert.equal(await outsideMerge(gitCall, { repoRoot: repo, branch: 'orchestra/ship', base: () => 'no-such-base' }), null)
+  }))
+
+test('only an Under Review card with a branch the board made is checked for a merge outside the board', () => {
+  const card = { column: 'Under Review', specFile: 'tasks/bagas-ship.md', reviews: null, branch: 'orchestra/bagas-ship' } as const
+  assert.ok(checksOutsideMerge(card))
+  for (const column of ['Backlog', 'In Progress', 'Done'] as const) assert.ok(!checksOutsideMerge({ ...card, column }), column)
+  assert.ok(!checksOutsideMerge({ ...card, branch: 'current' }), 'ran in the checkout')
+  assert.ok(!checksOutsideMerge({ ...card, branch: 'feature/x' }), 'a branch the spec named')
+  assert.ok(!checksOutsideMerge({ ...card, reviews: 'tasks/bagas-ship.md' }), 'a review card')
+  assert.ok(!checksOutsideMerge({ ...card, specFile: null }), 'not a spec')
+  const rows: WorktreeRow[] = [{ id: 'r::C:/repo', repoId: 'r', path: 'C:/repo', branch: 'refs/heads/fix/0.5.0' }]
+  assert.equal(taskBase(rows, 'C:/repo', 'orchestra/bagas-ship'), 'fix/0.5.0', "no worktree: the team checkout's branch")
 })

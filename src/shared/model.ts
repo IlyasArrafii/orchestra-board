@@ -658,6 +658,17 @@ function specAuthor(item: BoardItem): string | null {
 
 type Keyed = Step & { key: number }
 
+/** The Merged line the board writes for a merge made with git outside it (recordOutsideMerge in task-actions.ts). */
+const OUTSIDE_MERGE = /^detected by Orchestra Board: (\S+) is in (\S+) at ([0-9a-f]+)$/
+
+/** "Merged outside the board · <merge commit>", by the board, for that line; nothing for any other line. */
+function outsideMergeStep(entry: ReviewEntry): Partial<Step> {
+  const found = entry.head === 'Merged' ? OUTSIDE_MERGE.exec(entry.by ?? '') : null
+  if (!found) return {}
+  const [, branch, base, merge] = found
+  return { title: 'Merged outside the board', aside: merge, by: 'Orchestra Board', detail: entry.note || `${branch} is in ${base} at ${merge}.` }
+}
+
 /**
  * Everything done on a card, oldest first: the spec written, each round started and reported, each review
  * started and delivered, and the `## Review` lines (Changes requested, Rework, Approved, …) with their notes.
@@ -744,7 +755,8 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     } else key = previous === -Infinity ? lastKey + 1 : previous
     key = Math.max(key, previous)
     previous = key
-    lines.push({ key, title: entry.head, aside: '', when: entry.when, date: entry.when === null ? entry.date : null, by: entry.by, detail: entry.note, tone: lineTone(entry.head) })
+    const step: Keyed = { key, title: entry.head, aside: '', when: entry.when, date: entry.when === null ? entry.date : null, by: entry.by, detail: entry.note, tone: lineTone(entry.head) }
+    lines.push({ ...step, ...outsideMergeStep(entry) })
   }
   // The sort is stable: a line keeps its place after a step of the same moment, and the lines their written order.
   return [...timed, ...lines].sort((a, b) => a.key - b.key).map(({ key: _key, ...step }) => step)

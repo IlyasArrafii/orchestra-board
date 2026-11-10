@@ -6,9 +6,9 @@ import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
-import { safeBranch } from './git-history'
+import { landingMerge, safeBranch } from './git-history'
 import { launchFlags, type LaunchSettings } from './launch'
-import type { Agent, CleanupLeft, Priority, TeamConfig } from './protocol'
+import type { Agent, BoardItem, CleanupLeft, Priority, TeamConfig } from './protocol'
 import type { WorkspaceEntry } from './setup'
 import { currentAgentId, findAgent, linkedSpecFile, slugify, specOwner, type RenameMap } from './shared/model'
 
@@ -122,10 +122,11 @@ export async function setPriority(teamFolder: string, key: string, priority: Exc
 
 /**
  * Appends a verdict under `## Review` (adding the heading when missing), in the README's format:
- * `<Verdict> — YYYY-MM-DD HH:MM UTC (user via Orchestra Board). note`. A note over several lines keeps its line
- * breaks: the lines after the first are indented two spaces, which marks them as the note's continuation.
+ * `<Verdict> — YYYY-MM-DD HH:MM UTC (user via Orchestra Board). note`; `by` replaces "user via Orchestra Board". A
+ * note over several lines keeps its line breaks: the lines after the first are indented two spaces, which marks
+ * them as the note's continuation.
  */
-export async function appendReview(teamFolder: string, key: string, verdict: string, note: string, now = new Date()): Promise<string> {
+export async function appendReview(teamFolder: string, key: string, verdict: string, note: string, now = new Date(), by = 'user via Orchestra Board'): Promise<string> {
   const { file } = specPathOf(teamFolder, key)
   const text = (await readFile(file, 'utf8')).replace(/\r\n/g, '\n').trimEnd()
   const [first = '', ...more] = note
@@ -134,7 +135,7 @@ export async function appendReview(teamFolder: string, key: string, verdict: str
     .map((part) => part.replace(/\s+$/, ''))
     .filter((part) => part.trim())
   const stamp = `${now.toISOString().slice(0, 16).replace('T', ' ')} UTC`
-  const line = `${verdict} — ${stamp} (user via Orchestra Board).${first ? ` ${first.trim().replace(/\s+/g, ' ')}` : ''}${more.map((part) => `\n  ${part}`).join('')}`
+  const line = `${verdict} — ${stamp} (${by}).${first ? ` ${first.trim().replace(/\s+/g, ' ')}` : ''}${more.map((part) => `\n  ${part}`).join('')}`
   const next = /^## Review\s*$/m.test(text) ? `${text}\n${line}\n` : `${text}\n\n## Review\n${line}\n`
   await writeFile(file, next, 'utf8')
   return line
@@ -1043,7 +1044,7 @@ function namedFiles(files: string[]): string {
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
-async function worktreeRows(orca: OrcaCall): Promise<WorktreeRow[]> {
+export async function worktreeRows(orca: OrcaCall): Promise<WorktreeRow[]> {
   const list = (await orca(['worktree', 'list'])) as { worktrees?: WorktreeRow[] } | null
   return Array.isArray(list?.worktrees) ? list.worktrees : []
 }
@@ -1243,6 +1244,59 @@ async function deleteBranch(git: GitCall, repoRoot: string, branch: string, tip:
   } catch (error) {
     return `Removed the worktree of ${branch} (${how}), but the branch was not deleted: ${errorText(error)}. It is at ${tip}; \`git branch -D ${branch}\` deletes it.`
   }
+}
+
+/** The branch a task branch was made from: its worktree's `baseRef`, else the branch the team's checkout is on. */
+export function taskBase(rows: WorktreeRow[], repoRoot: string, branch: string | null): string | null {
+  const home = rows.find((row) => row.path && samePath(row.path, repoRoot))
+  return safeBranch(bareBranch(findTaskWorktree(rows, repoRoot, branch)?.baseRef)) ?? safeBranch(bareBranch(home?.branch))
+}
+
+/** A card the merge check reads: in Under Review, so no work round is running, with a branch the board made for it. */
+export function checksOutsideMerge(item: Pick<BoardItem, 'column' | 'specFile' | 'reviews' | 'branch'>): boolean {
+  return item.column === 'Under Review' && Boolean(item.specFile) && !item.reviews && Boolean(safeBranch(item.branch)?.startsWith(TASK_BRANCH_PREFIX))
+}
+
+/** A task branch merged into its base with git, outside the board: `merge` is the merge commit's short hash. */
+export type OutsideMerge = { branch: string; base: string; merge: string }
+
+/**
+ * Whether git shows `branch` (one the board made, orchestra/...) merged into `base`: its tip is an ancestor of the
+ * base, and a merge there took the tip in as its second parent with at least one commit of the branch's own
+ * (landingMerge). A branch still at its fork point, a cherry-pick and a squash are not. A branch or base git does
+ * not know is not merged. `base` is asked only once another branch holds the tip: for a branch no other branch
+ * holds (one not merged anywhere), one git call is all. Reads only.
+ */
+export async function outsideMerge(
+  git: GitCall,
+  input: { repoRoot: string; branch: string | null; base: () => Promise<string | null> | string | null }
+): Promise<OutsideMerge | null> {
+  const branch = safeBranch(input.branch)
+  if (!branch?.startsWith(TASK_BRANCH_PREFIX)) return null
+  // git ran and refused (exit 128/129: no such branch or base); a git that did not run at all is an error.
+  const refused = (error: unknown) => {
+    if (typeof (error as { code?: unknown }).code === 'number') return null
+    throw error
+  }
+  const holders = await git(['for-each-ref', `--contains=refs/heads/${branch}`, '--format=%(refname)', 'refs/heads/'], input.repoRoot).catch(refused)
+  if (!holders?.split('\n').some((ref) => ref.trim() && ref.trim() !== `refs/heads/${branch}`)) return null
+  const base = safeBranch(await input.base())
+  if (!base || base === branch) return null
+  const inBase = await gitAsks(git, ['merge-base', '--is-ancestor', `refs/heads/${branch}`, base], input.repoRoot).catch(refused)
+  if (!inBase) return null
+  const tip = (await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], input.repoRoot)).trim()
+  const landed = tip ? await landingMerge(git, input.repoRoot, tip, base) : null
+  if (!landed || landed.fork === tip) return null
+  const merge = (await git(['rev-parse', '--short', landed.merge], input.repoRoot)).trim()
+  return { branch, base, merge }
+}
+
+/**
+ * Records a merge git shows under `## Review` as the Merged verdict, in the same format:
+ * `Merged — <date> UTC (detected by Orchestra Board: <branch> is in <base> at <merge>).`
+ */
+export function recordOutsideMerge(teamFolder: string, key: string, found: OutsideMerge, now = new Date()): Promise<string> {
+  return appendReview(teamFolder, key, 'Merged', '', now, `detected by Orchestra Board: ${found.branch} is in ${found.base} at ${found.merge}`)
 }
 
 /**

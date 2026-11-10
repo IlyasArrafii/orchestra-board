@@ -26,6 +26,7 @@ import {
   appendReview,
   assignSpec,
   briefTemplate,
+  checksOutsideMerge,
   cleanUpTask,
   cleanupLeft,
   createReviewSpec,
@@ -35,10 +36,12 @@ import {
   gitCall,
   listRunTasks,
   messagePayload,
+  outsideMerge,
   readBoardHome,
   readRuns,
   readSpecBranch,
   repoBranches,
+  recordOutsideMerge,
   recordRun,
   retryWorker,
   runOrca,
@@ -55,8 +58,10 @@ import {
   setSpecLine,
   specPathOf,
   startWorker,
+  taskBase,
   uncommittedFiles,
   worktreeLine,
+  worktreeRows,
   worktreeSelector,
   type BoardHome,
   type CleanupDeps,
@@ -344,10 +349,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /**
-   * The board's own work once a refresh is done, one pass at a time: import inbox/, ask the picker again about the
-   * inbox cards it had no choice for, start the cards whose dependencies are Done. Card changes go through the card
-   * queue like a person's. A refresh during a pass (the pass's own included) asks for one more pass when it ends.
-   * The board's Run is not read here: its mail arrives through the watch (RunWatcher), so a refresh only reads.
+   * The board's own work once a refresh is done, one pass at a time: finish the cards merged outside the board,
+   * import inbox/, ask the picker again about the inbox cards it had no choice for, start the cards whose
+   * dependencies are Done. Card changes go through the card queue like a person's. A refresh during a pass (the
+   * pass's own included) asks for one more pass when it ends. The board's Run is not read here: its mail arrives
+   * through the watch (RunWatcher), so a refresh only reads.
    */
   let automatic: Promise<void> | null = null
   let again = false
@@ -384,6 +390,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         const folder = await teamFolder()
         if (!folder || stopped) return
+        await finishOutsideMerges(folder)
         await importInbox(folder)
         await retryPicks(folder)
         await startReady(folder)
@@ -948,6 +955,41 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch (error) {
       return `The board could not clean up after the task: ${errorMessage(error)}`
     }
+  }
+
+  /**
+   * After each refresh: an Under Review card whose own branch (orchestra/...) git shows merged into the branch it was
+   * made from (outsideMerge) gets the Merged verdict, naming the merge commit, and the Merged cleanup, under its lock.
+   * It only records a merge someone made with git: it never merges or pushes. Other columns are not checked.
+   */
+  async function finishOutsideMerges(folder: string): Promise<void> {
+    const candidates = [...fullItems.values()].filter(checksOutsideMerge)
+    if (!candidates.length) return
+    const repoRoot = dirname(folder)
+    // Orca's worktrees (for a branch's baseRef) are read once a pass, and only for a branch git shows in another one.
+    let rows: ReturnType<typeof worktreeRows> | null = null
+    const baseOf = async (branch: string | null) => taskBase(await (rows ??= worktreeRows(cleanupDeps().orca)), repoRoot, branch)
+    let finished = false
+    for (const seen of candidates) {
+      if (stopped) return
+      try {
+        const found = await outsideMerge(gitCall, { repoRoot, branch: seen.branch, base: () => baseOf(seen.branch) })
+        if (!found) continue
+        const message = await onCard(seen.key, 'merged', seen, async (item, lock) => {
+          // A person's move while this waited for the lock (a new round, a verdict) wins.
+          if (item.column !== 'Under Review' || item.branch !== seen.branch) return null
+          await recordOutsideMerge(folder, lock.key, found)
+          const after = await cleanUpCard(folder, item, lock.key, true)
+          return `"${item.title}" is Done · Merged: ${found.branch} was merged into ${found.base} outside the board (${found.merge}).${after ? ` ${after}` : ''}`
+        })
+        if (!message) continue
+        finished = true
+        notice(message, 'success')
+      } catch (error) {
+        orca.log(`The merge check of "${seen.title}" failed: ${errorMessage(error)}`)
+      }
+    }
+    if (finished) void load(true)
   }
 
   /** The card as the board last saw it; actions refuse cards that are gone or changed state. */

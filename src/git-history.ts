@@ -1,5 +1,5 @@
 // The commits of a task's branch, for the Report tab of a card's details. Read-only git (rev-parse, merge-base,
-// reflog, log): nothing here writes to the repository. Node only.
+// rev-list, reflog, log): nothing here writes to the repository. Node only.
 import { execFile } from 'node:child_process'
 import type { ChangedFile, RoundCommit, TaskRound } from './protocol'
 
@@ -49,12 +49,32 @@ export function parseNumstatLog(text: string): RoundCommit[] {
 }
 
 /**
- * Where the branch left its base: the merge base with the team checkout's HEAD while the branch is not merged;
- * once it is merged (the merge base is the branch itself), the commit the branch was created at, from its reflog.
+ * The merge that landed `tip` in `base`: the oldest merge commit there whose second parent is the tip (git merge
+ * --no-ff of the branch), and the branch's fork, the merge base of the tip and that merge's first parent. Null when
+ * no merge took the tip in as its second parent (not merged, fast-forwarded, cherry-picked or squashed). Reads only.
  */
-async function forkPoint(git: GitRunner, repoRoot: string, branch: string, tip: string): Promise<string | null> {
-  const base = await git(['merge-base', 'HEAD', tip], repoRoot).then((out) => out.trim(), () => '')
-  if (base && base !== tip) return base
+export async function landingMerge(git: GitRunner, repoRoot: string, tip: string, base: string): Promise<{ merge: string; fork: string } | null> {
+  const out = await git(['rev-list', '--merges', '--ancestry-path', '--parents', '--reverse', `${tip}..${base}`, '--'], repoRoot)
+  for (const line of out.split('\n')) {
+    const [merge, first, second] = line.trim().split(' ')
+    if (!merge || !first || second !== tip) continue
+    const fork = (await git(['merge-base', tip, first], repoRoot)).trim()
+    return fork ? { merge, fork } : null
+  }
+  return null
+}
+
+/**
+ * Where the branch left its base: the merge base with `base` (the team checkout's HEAD) while the branch is not
+ * merged; once it is merged (the merge base is the branch itself), the fork of the merge that landed it
+ * (landingMerge). Without such a merge, the commit the branch was created at, from its reflog, which is stale after
+ * a rebase onto a moved base.
+ */
+async function forkPoint(git: GitRunner, repoRoot: string, branch: string, tip: string, base: string): Promise<string | null> {
+  const mergeBase = await git(['merge-base', base, tip], repoRoot).then((out) => out.trim(), () => '')
+  if (mergeBase && mergeBase !== tip) return mergeBase
+  const landed = mergeBase ? await landingMerge(git, repoRoot, tip, base).catch(() => null) : null
+  if (landed) return landed.fork !== tip ? landed.fork : null
   const reflog = await git(['reflog', 'show', '--format=%H', `refs/heads/${branch}`, '--'], repoRoot).then((out) => out.trim().split('\n').filter(Boolean), () => [] as string[])
   const created = reflog[reflog.length - 1]
   return created && created !== tip ? created : null
@@ -67,9 +87,9 @@ export async function branchCommits(repoRoot: string, branchName: string | null,
   try {
     const tip = (await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], repoRoot)).trim()
     if (!tip) return null
-    const base = await forkPoint(git, repoRoot, branch, tip)
-    if (!base) return []
-    const out = await git(['log', '--numstat', `--max-count=${MAX_COMMITS}`, `--format=${RECORD}%H${FIELD}%cI${FIELD}%s`, `${base}..${tip}`, '--'], repoRoot)
+    const fork = await forkPoint(git, repoRoot, branch, tip, 'HEAD')
+    if (!fork) return []
+    const out = await git(['log', '--numstat', `--max-count=${MAX_COMMITS}`, `--format=${RECORD}%H${FIELD}%cI${FIELD}%s`, `${fork}..${tip}`, '--'], repoRoot)
     return parseNumstatLog(out)
   } catch {
     return null
