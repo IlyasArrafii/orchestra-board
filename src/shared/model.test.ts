@@ -744,6 +744,23 @@ test('linked work tasks: only a card that waits to start marks what it waits for
   assert.equal(marks({ ...waiting, waitingFor: [] }).waiting, false, 'nothing waits once waitingFor is empty')
 })
 
+test('linked work tasks: a start Orca queues behind unfinished Orca dependencies marks those, and Depends on titles keep their rule', () => {
+  const schema = item({ key: 'spec:schema', column: 'In Progress', state: 'working', title: 'Schema', taskId: 'task_s' })
+  const seed = item({ key: 'spec:seed', column: 'Done', state: 'merged', title: 'Seed', taskId: 'task_e' })
+  const api = item({ key: 'spec:api', column: 'In Progress', state: 'working', title: 'API' })
+  const docs = item({ key: 'spec:docs', column: 'Under Review', state: 'not-reviewed', status: 'completed', title: 'Docs', taskId: 'task_d' })
+  const card = item({ key: 'spec:ui', column: 'Backlog', state: 'queued-deps', status: 'pending', title: 'UI', dependsOn: ['API', 'Gone'], deps: ['task_e', 'task_d', 'task_s'] })
+  const linked = linkedCards(card, [schema, seed, docs, api, card])
+  assert.deepEqual(
+    linked.blockedBy.map((entry) => [entry.item.key, entry.waited]),
+    [['spec:schema', true], ['spec:api', false], ['spec:seed', false], ['spec:docs', false]],
+    'the unfinished Orca dependency is waited for, first; the Depends on title, the Done one and the completed one awaiting review are not'
+  )
+  assert.deepEqual([linked.missing, linked.waiting], [['Gone'], false], 'a title not on the board keeps the rule of a card that does not wait')
+  const started = linkedCards({ ...card, state: 'working', status: 'dispatched', column: 'In Progress' }, [schema, seed, docs, api, card])
+  assert.ok(started.blockedBy.every((entry) => !entry.waited), 'a started card marks none of its Orca dependencies')
+})
+
 test('a linked card shows its column, or a Done card its verdict', () => {
   assert.equal(linkStatus(item({ key: 'a', column: 'Under Review', state: 'reviewed' })), 'Under Review')
   assert.equal(linkStatus(item({ key: 'b', column: 'Done', state: 'merged' })), 'Merged')

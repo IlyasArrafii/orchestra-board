@@ -414,19 +414,24 @@ export function dependencyCard(ref: string, item: BoardItem, items: BoardItem[],
 
 /**
  * One card in a "Linked work tasks" group. `waited` in `blockedBy`: the card keeps this one from starting (this one
- * waits and the card is not Done); in `blocks`: the card is not Done.
+ * waits, or Orca queues its start behind this Orca dependency, and the card is not Done); in `blocks`: the card is not Done.
  */
 export type LinkedCard = { item: BoardItem; waited: boolean }
 /**
- * `blockedBy`: the cards this card depends on, while it waits those still waited for first; `blocks`: the cards that
- * depend on it; `missing`: its `**Depends on:**` entries that name no card on the board; `waiting`: the card waits to
- * start, so its waited-for cards and missing entries are what keep it waiting.
+ * `blockedBy`: the cards this card depends on, those still waited for first (while it waits, or the Orca dependencies
+ * its queued start waits for); `blocks`: the cards that depend on it; `missing`: its `**Depends on:**` entries that name
+ * no card on the board; `waiting`: the card waits to start, so its waited-for cards and missing entries keep it waiting.
  */
 export type LinkedCards = { blockedBy: LinkedCard[]; blocks: LinkedCard[]; missing: string[]; waiting: boolean }
 
 /** A card waits to start as board.ps1 decides: not started and something it depends on is not Done or not on the board. */
 function waitsToStart(item: BoardItem): boolean {
   return item.state === 'waiting' && item.waitingFor.length > 0
+}
+
+/** Orca queues the card's start behind its Orca task dependencies that are not completed yet (Orca status pending). */
+function queuedBehindDeps(item: BoardItem): boolean {
+  return item.status === 'pending' && item.deps.length > 0
 }
 
 /**
@@ -443,18 +448,24 @@ export function linkedCards(item: BoardItem, items: BoardItem[], renamed: Rename
     else if (!missing.some((title) => title.toLowerCase() === ref.trim().toLowerCase())) missing.push(ref.trim())
   }
   const byTask = indexByTask(items)
+  // The Orca dependencies that still hold a queued start: Orca releases one once its task is completed, whatever its column.
+  const unfinishedDeps = new Set<string>()
   for (const id of item.deps) {
     const card = byTask.get(id)
-    if (card) before.push(card)
+    if (card) {
+      before.push(card)
+      if (card.status !== 'completed') unfinishedDeps.add(card.key)
+    }
   }
   const after = items.filter((other) => other.key !== item.key && other.dependsOn.some((ref) => dependencyCard(ref, other, items, renamed)?.key === item.key))
   const waiting = waitsToStart(item)
-  const linked = (cards: BoardItem[], marks: boolean): LinkedCard[] =>
-    [...new Map(cards.filter((card) => card.key !== item.key).map((card) => [card.key, card])).values()].map((card) => ({ item: card, waited: marks && card.column !== 'Done' }))
+  const queued = queuedBehindDeps(item)
+  const linked = (cards: BoardItem[], marks: (card: BoardItem) => boolean): LinkedCard[] =>
+    [...new Map(cards.filter((card) => card.key !== item.key).map((card) => [card.key, card])).values()].map((card) => ({ item: card, waited: marks(card) && card.column !== 'Done' }))
   // A stable sort: the cards still waited for first, each part in the order the spec and Orca name them. A card that
-  // no longer waits marks none, so they keep that order.
-  const blockedBy = linked(before, waiting).sort((a, b) => Number(b.waited) - Number(a.waited))
-  return { blockedBy, blocks: linked([...after, ...dependentsOf(item, items)], true), missing, waiting }
+  // no longer waits marks none, so they keep that order. A start Orca queues marks only the Orca dependencies holding it.
+  const blockedBy = linked(before, (card) => waiting || (queued && unfinishedDeps.has(card.key))).sort((a, b) => Number(b.waited) - Number(a.waited))
+  return { blockedBy, blocks: linked([...after, ...dependentsOf(item, items)], () => true), missing, waiting }
 }
 
 const DONE_VERDICTS: Verdict[] = ['Merged', 'Approved', 'Closed']

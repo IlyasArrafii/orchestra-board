@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { CircleDashed, GitBranch, Loader2, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
 import type { Agent, BoardItem, BoardPolicy } from '@protocol'
+import { DEFAULT_BRIEF, templateBody } from '@shared/brief'
 import { slugify } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -56,7 +57,7 @@ export function NewTaskDialog({
     setBusy(false)
     request('task.template')
       .then((result) => setBrief(result.brief))
-      .catch(() => setBrief('## Goal\n\n## Context\n\n## Acceptance criteria\n- [ ] '))
+      .catch(() => setBrief(templateBody(DEFAULT_BRIEF)))
     request('task.branches')
       .then(setBranches)
       .catch(() => setBranches({ current: null, branches: [] }))
