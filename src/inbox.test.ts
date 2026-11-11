@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { archiveInboxFile, COMMANDS_FILE, START_RULE, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath } from './inbox'
+import { archiveInboxFile, ASKING_RULES, COMMANDS_FILE, DEFAULT_BRIEF, START_RULE, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath } from './inbox'
 import type { Agent } from './protocol'
 
 const ana: Agent = { id: 'ana', name: 'Ana', role: 'Project Manager', team: 'core', agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' }
@@ -71,6 +71,37 @@ test("the guide uses the team's brief template, and says who picks the worker", 
     assert.match(guideText(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'session' }, agents: [ana], template: null }), /a person picks who does it/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the guide and the task command ask in rounds, look facts up, and give a brief that records the decisions', async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'orchestra-repo-'))
+  try {
+    const team = join(repo, '.orca-team')
+    mkdirSync(team)
+    await ensureGuide(team, jevTeam)
+    const guide = readFileSync(join(team, GUIDE_FILE), 'utf8')
+    const manual = readFileSync(join(team, COMMANDS_FILE), 'utf8')
+    for (const text of [guide, manual]) {
+      assert.match(text, /in rounds\. Each round holds only the questions whose prerequisites are settled, numbered, each with your recommended answer/)
+      assert.match(text, /Look up whatever the repository or the board can answer .* yourself; never ask the person that/)
+      assert.match(text, /until nothing in the brief is assumed/)
+      for (const name of ['Ana', 'Bagas', 'ana', 'bagas']) assert.ok(!new RegExp(`\\b${name}\\b`).test(text), `no team's agent is named: ${name}`)
+    }
+    assert.ok(manual.includes(`## task <title>\n\nWrite one task for the board as ${join(team, GUIDE_FILE)} describes:\n\n1. ${ASKING_RULES[0]}`))
+    assert.ok(manual.includes(`${ASKING_RULES.length + 1}. Write the file to ${join(team, INBOX_DIR)}, and say which file you wrote.`))
+    const headings = [...guide.matchAll(/^ {4}## (.+)$/gm)].map((match) => match[1])
+    assert.deepEqual(headings, ['Goal', 'Context', 'Scope', 'Out of scope', 'Acceptance criteria'])
+    assert.ok(guide.includes('    Decisions taken:\n    - <A decision>: <its reason>'))
+    assert.ok(guide.includes('## Before you write\n\n1. Look up'))
+    assert.match(guide, /Describe behaviour and interfaces/)
+    assert.match(guide, /Files you name are hints for the worker; never point at line numbers/)
+    assert.match(guide, /Write each acceptance criterion so it can be checked on its own/)
+    for (const line of ['**From:** <your agent id>', '**Reviewer:** <agent id>', '**Depends on:** <exact title of another task>', 'Write each brief so one worker can finish it alone', 'Do not write to tasks/ yourself'])
+      assert.ok(guide.includes(line), `the existing line stays: ${line}`)
+    assert.ok(DEFAULT_BRIEF.startsWith('# Task: <short title>\n\n**Priority:** P1 | P2 | P3\n\n## Goal'))
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
   }
 })
 
