@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import { AlertTriangle, Bot, Gauge, Loader2, Plus, Sparkles, Users } from 'lucide-react'
+import { AlertTriangle, Bot, Gauge, Loader2, Minus, Plus, Sparkles, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { NOTIFY_SETTINGS, type Agent, type BoardPolicy, type DetectedAgent, type JevStatus, type NotifyKind, type Team, type TeamState, type WatchStatus } from '@protocol'
 import { nameFromId, relativeTime, renamedFrom } from '@shared/model'
@@ -117,6 +117,32 @@ function CommandsSection({ state, folder, policy }: { state: TeamState; folder: 
   )
 }
 
+/** The most review rounds the board runs by itself (team-store.ts MAX_REVIEW_ROUNDS). */
+const MAX_REVIEW_ROUNDS = 5
+
+/** Settings → Decisions → Automatic review rounds: a − / + stepper from 0 to MAX_REVIEW_ROUNDS. */
+function ReviewRoundsRow({ rounds, busy, onChange }: { rounds: number; busy: boolean; onChange: (rounds: number) => void }) {
+  return (
+    <div className="mt-2 flex items-center justify-between gap-4 rounded-md border px-3 py-2.5">
+      <div>
+        <Label id="review-rounds-label">Automatic review rounds</Label>
+        <p className="text-[11px] text-muted-foreground">How many times a reviewer's requested changes go back to the worker by themselves. 0: the board asks you each time. Default: 1.</p>
+      </div>
+      <div className="flex shrink-0 items-center gap-1" role="group" aria-labelledby="review-rounds-label">
+        <Button variant="outline" size="icon-xs" aria-label="Fewer rounds" disabled={busy || rounds <= 0} onClick={() => onChange(rounds - 1)}>
+          <Minus />
+        </Button>
+        <output className="w-6 text-center text-sm tabular-nums" aria-live="polite">
+          {rounds}
+        </output>
+        <Button variant="outline" size="icon-xs" aria-label="More rounds" disabled={busy || rounds >= MAX_REVIEW_ROUNDS} onClick={() => onChange(rounds + 1)}>
+          <Plus />
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 /** Who picks the worker of a new task and its reviewer, and whether the board starts reviews by itself. */
 function PickerSection({ state, onState, jevReady }: { state: TeamState; onState: (state: TeamState) => void; jevReady: boolean }) {
   const { busy, save } = useBoardPolicy(state, onState)
@@ -209,6 +235,7 @@ function PickerSection({ state, onState, jevReady }: { state: TeamState; onState
         />
       </div>
       <p className="text-[11px] text-muted-foreground">The implementer never reviews their own work. The verdict stays yours: Approve, Send back or Merged, with the reviewer's verdict as the suggestion.</p>
+      <ReviewRoundsRow rounds={board.reviewRounds} busy={busy} onChange={(reviewRounds) => void save({ reviewRounds })} />
       <Label id="consults-label" className="mt-4">
         Consults run
       </Label>

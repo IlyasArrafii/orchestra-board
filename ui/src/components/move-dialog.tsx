@@ -70,7 +70,7 @@ export function MoveDialog({
       : plan.action === 'changes'
         ? {
             title: 'Send back with changes',
-            body: `Your note goes under "## Review" in the spec and ${assignee ?? 'the agent'} starts again on it with the note. When it reports, a new review round starts.`,
+            body: `Your note goes under "## Review" in the spec, and ${assignee ?? 'the agent'} takes it on in its open session, or starts again when that session is closed, and amends the task's commit. When it reports, a new review round starts.`,
             notePlaceholder: 'What should change?',
             action: assignee ? `Send back to ${assignee}` : 'Send back'
           }

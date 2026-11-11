@@ -3,6 +3,7 @@ import { cardDetail, cardTaskIds, checkDetailSize, roundLaunch, roundPersona } f
 import type { GitRunner } from './git-history'
 import type { Agent, BoardItem, TaskRound } from './protocol'
 import type { RecordedRun } from './task-actions'
+import { reviewHandbackNote, roundsOf } from './shared/model'
 
 const agent = (id: string, name: string): Agent => ({ id, name, role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000', note: '' })
 const agents = [agent('bagas', 'Bagas'), agent('dewi-lestari', 'Dewi Lestari'), agent('rizki', 'Rizki')]
@@ -88,6 +89,19 @@ test("after its agent's rename, a card still lists every review round that names
   // A spec still at the old name keeps its own reviews.
   const kept = item({ key: 'spec:bagas-y', specFile: 'tasks/bagas-y.md' })
   assert.deepEqual((await cardDetail(kept, [...all, kept], { repoRoot: null, runs: [], agents, renamed: { bagas: 'bagus' } })).reviewTasks?.map((entry) => entry.key), ['spec:rizki-review-y'])
+})
+
+test("Send back with the review's note, read from board.item's review through its latest round, is the board's automatic note", async () => {
+  const findings = { outcome: 'succeeded', subject: 'Request changes: the header wraps', body: '1. Wrap it.\n2. Test it.', filesModified: [] }
+  const card = item({ key: 'spec:bagas-x', specFile: 'tasks/bagas-x.md', taskId: 't1', rounds: [round(1, 'Bagas: X', '')] })
+  const review = item({ key: 'spec:rizki-review-x', persona: 'rizki', reviews: 'tasks/bagas-x.md', reviewRound: 1, taskId: 't1', report: findings, rounds: [{ ...round(1, 'Rizki: review X', ''), report: findings }] })
+  const shown = (await cardDetail(card, [card, review], { repoRoot: null, runs: [], agents })).reviewTasks?.[0]
+  assert.ok(shown)
+  assert.equal(shown.report?.body, '', "the review's own copy has no body")
+  const report = roundsOf(shown).at(-1)?.report ?? shown.report
+  const automatic = reviewHandbackNote({ reviewer: 'Rizki', round: 1, subject: review.report?.subject, body: review.report?.body })
+  assert.equal(reviewHandbackNote({ reviewer: 'Rizki', round: 1, subject: report?.subject, body: report?.body }), automatic)
+  assert.match(automatic, /1\. Wrap it\.\n2\. Test it\./)
 })
 
 test('board.item sends each report body once and refuses an answer too large for Orca with a clear message', async () => {

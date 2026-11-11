@@ -239,8 +239,10 @@ export type ConsultMode = 'board' | 'in-session'
 /**
  * The team's rules, in team.json `board`. When the picker cannot decide, the board asks you. `commands`: the
  * board keeps the `orchestra-board` command (a Claude Code skill and .orca-team/ORCHESTRA.md) in the repository.
+ * `reviewRounds`: how many times a review that asks for changes goes back to the worker by itself (0 to 5, default 1;
+ * 0: the board asks you each time).
  */
-export type BoardPolicy = { picker: Picker; lead: string | null; branch: BranchMode; commands: boolean; reviews: ReviewMode; consults: ConsultMode }
+export type BoardPolicy = { picker: Picker; lead: string | null; branch: BranchMode; commands: boolean; reviews: ReviewMode; consults: ConsultMode; reviewRounds: number }
 
 /**
  * `renamed`: old agent ID → the ID the agent has now, written when an agent is renamed (chained on repeated renames,

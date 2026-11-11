@@ -8,12 +8,12 @@ import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
-import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
+import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, OrcaError, readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
 import { setWaitSpawner, setWatchTiming, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
 import type { Agent, BoardItem, BoardResult, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
-import { historySteps } from './shared/model'
+import { historySteps, reviewHandbackNote, roundsOf } from './shared/model'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
 const HEAD = '# Bagas\nYou build.\n\n---\n\n'
@@ -45,7 +45,7 @@ type FakeOrca = {
   /** A reply whose body is longer than this fails, as a command line too long for orca.exe does; null: none fails. */
   replyLimit?: number | null
   /** What `worker-show` says about each dispatch. */
-  shows: Record<string, { runId?: string; taskId?: string; terminal?: string | null; liveness?: string; state?: string; activity?: string }>
+  shows: Record<string, { runId?: string; taskId?: string; terminal?: string | null; liveness?: string; state?: string; terminalState?: string; activity?: string }>
   /** The error code `terminal show` answers for a handle (terminal_handle_stale, ...); other handles answer. */
   terminalErrors: Record<string, string>
   /** Every dispatch `worker-stop` stopped: as in Orca, its worker is stopped and its task blocked. */
@@ -839,7 +839,7 @@ test('a rework leaves the spec Orca copied at the start of the file, so the card
       await worker.request('board.load', { force: true })
       const before = fake.calls.length
       const reply = (await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'In Progress', note: 'Fix it.' })) as { message: string }
-      assert.match(reply.message, /^Bagas is reworking it with your note \(Orca task task_2\)/)
+      assert.equal(reply.message, 'Bagas starts again (Orca task task_2).')
       const text = readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8')
       // A spec started before the board wrote the commit paragraph gets it after the brief; what Orca copied stays the
       // start of the file.
@@ -857,6 +857,261 @@ test('a rework leaves the spec Orca copied at the start of the file, so the card
     { board: { branch: 'new' } }
   )
 })
+
+/** A team of Agent A (does the task) and Agent B (reviews it), as the README's example team. */
+const AGENT_A = { id: 'agent-a', name: 'Agent A', role: 'Engineer', agent: 'claude', active: true }
+const AGENT_B = { id: 'agent-b', name: 'Agent B', role: 'Reviewer', agent: 'claude', active: true }
+const TASK_A = '# Agent A\nYou build.\n\n---\n\n# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** agent-b\n**Branch:** orchestra/agent-a-ship-it\n\nShip it.\n'
+const TASK_A_KEY = 'spec:agent-a-ship-it'
+/** The board started Agent A on round 1 an hour ago (state/orchestra-runs.json), as dispatch ctx_task_1. */
+const ROUND_1_RUN: RecordedRun = { runId: 'run_board', taskId: 'task_1', dispatchId: 'ctx_task_1', key: TASK_A_KEY, agent: 'agent-a', kind: 'work', startedAt: new Date(Date.now() - 3_600_000).toISOString() }
+const taskA = (id: string): OrcaTaskRow => ({ id, spec: TASK_A, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' })
+const openShow = (taskId: string, terminal: string) => ({ taskId, terminal, terminalState: 'retained', liveness: 'live', state: 'succeeded' })
+/** A worker finishes its Orca task with a report (what board.ps1 reads as the task's result). */
+const finish = (task: OrcaTaskRow, subject = 'Done', body = 'All done.') => Object.assign(task, { status: 'completed', result: JSON.stringify({ outcome: 'succeeded', subject, body, filesModified: [] }) })
+const flagOf = (args: string[], name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
+const taskACard = async (worker: Awaited<ReturnType<typeof mountWorker>>) => {
+  const result = (await worker.request('board.load', { force: true })) as BoardResult
+  assert.ok(result.ok)
+  return result.snapshot.items.find((item) => item.key === TASK_A_KEY)
+}
+const sendBackNotices = (worker: { posts: readonly { event: string; payload?: unknown }[] }) => notices(worker).filter((message) => message.startsWith('Review sent back by itself'))
+
+test("with the worker's terminal open, Changes requested starts the rework in that terminal, and the card shows the next round", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      fake.shows.ctx_task_1 = openShow('task_1', 'term_agent_a')
+      await worker.request('board.load', { force: true })
+      const reply = (await worker.request('task.move', { key: TASK_A_KEY, to: 'In Progress', note: 'Wrap the header.' })) as { message: string }
+      assert.equal(reply.message, 'Agent A continues in the same session (Orca task task_2).')
+      assert.equal(fake.starts.length, 1)
+      const start = fake.starts[0]
+      assert.equal(flagOf(start, '--terminal'), 'term_agent_a')
+      assert.equal(flagOf(start, '--worktree'), 'branch:orchestra/agent-a-ship-it', "the terminal's worktree")
+      for (const name of ['--agent', '--model', '--effort']) assert.ok(!start.includes(name), `no ${name} with an open terminal`)
+      const text = readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+      assert.match(text, /\nChanges requested — \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \(user via Orchestra Board\)\. Wrap the header\.\n/)
+      assert.match(text, /\nRework — .+ \(user via Orchestra Board\)\. Agent A continues with the changes above: amend the task's commit, add no commit\.\n/)
+      assert.equal((await readRuns(dir)).at(-1)?.dispatchId, 'ctx_task_2', 'the new round is recorded with its dispatch')
+
+      boardSees(bin, fake.tasks)
+      const card = await taskACard(worker)
+      assert.equal(card?.taskId, 'task_2')
+      assert.deepEqual(card?.olderTaskIds, ['task_1'], 'round 2 on the card')
+      assert.equal(card?.column, 'In Progress')
+    },
+    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask' }, runs: [ROUND_1_RUN] }
+  ))
+
+test("with the worker's terminal closed, Changes requested starts a new worker as before", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ bin, fake, worker }) => {
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      fake.shows.ctx_task_1 = { ...openShow('task_1', 'term_agent_a'), terminalState: 'released' }
+      await worker.request('board.load', { force: true })
+      const reply = (await worker.request('task.move', { key: TASK_A_KEY, to: 'In Progress', note: 'Wrap the header.' })) as { message: string }
+      assert.equal(reply.message, 'Agent A starts again (Orca task task_2).')
+      const start = fake.starts[0]
+      assert.equal(flagOf(start, '--agent'), 'claude')
+      assert.ok(!start.includes('--terminal'))
+    },
+    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask' }, runs: [ROUND_1_RUN] }
+  ))
+
+test('when Orca refuses the open terminal and makes no task, a new worker starts instead', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ bin, fake, worker }) => {
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      fake.shows.ctx_task_1 = openShow('task_1', 'term_agent_a')
+      const base = fakeOrca(fake)
+      const refused: string[][] = []
+      setOrcaRunner(async (args, env, ms) => {
+        if (args[1] === 'worker-start' && args.includes('--terminal')) {
+          refused.push(args)
+          throw new OrcaError('The terminal is being released.', { code: 'terminal_releasing' })
+        }
+        return base(args, env, ms)
+      })
+      await worker.request('board.load', { force: true })
+      const reply = (await worker.request('task.move', { key: TASK_A_KEY, to: 'In Progress', note: 'Wrap the header.' })) as { message: string }
+      assert.equal(refused.length, 1)
+      assert.equal(reply.message, 'Agent A starts again (Orca task task_2).')
+      assert.equal(fake.starts.length, 1)
+      assert.equal(flagOf(fake.starts[0], '--agent'), 'claude')
+    },
+    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask' }, runs: [ROUND_1_RUN] }
+  ))
+
+test('with automatic review rounds at 0, a review that requests changes waits for the person', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      // Waits for the task Orca made, not the start: the stand-in counts a start before it makes its task.
+      await refreshUntil(worker, () => fake.tasks.length === 2 || undefined)
+      finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.')
+      boardSees(bin, fake.tasks)
+      for (let pass = 0; pass < 3; pass += 1) {
+        await worker.request('board.load', { force: true })
+        await new Promise((resolve) => setTimeout(resolve, 700))
+      }
+      assert.equal(fake.starts.length, 1, 'only the review')
+      assert.deepEqual(sendBackNotices(worker), [])
+      assert.ok(!readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8').includes('## Review'))
+      assert.equal((await taskACard(worker))?.column, 'Under Review')
+    },
+    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviewRounds: 0 }, runs: [ROUND_1_RUN] }
+  ))
+
+test('with automatic review rounds at 2, requested changes go back to the worker with the review and a new review follows, twice; then the card waits for the person', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      fake.shows.ctx_task_1 = openShow('task_1', 'term_agent_a')
+      await worker.request('board.load', { force: true })
+      // Reviews start only when asked (reviews: ask): the person starts the first one.
+      await worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
+      assert.equal(specArg(fake.starts[0]), 'agent-b-review-ship-it.md')
+      fake.shows.ctx_task_2 = openShow('task_2', 'term_agent_b')
+
+      // Round 1's review asks for changes: Agent A gets them in its open session.
+      finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.\n2. Add a test.')
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => fake.tasks.length === 3 || undefined)
+      assert.equal(specArg(fake.starts[1]), 'agent-a-ship-it.md')
+      assert.equal(flagOf(fake.starts[1], '--terminal'), 'term_agent_a')
+      assert.match(
+        spec(),
+        /\nChanges requested — .+ \(Agent B via Orchestra Board\)\. Agent B's review of round 1:\n {2}Request changes: the header wraps\n {2}1\. Wrap the header\.\n {2}2\. Add a test\.\nRework — .+ \(Agent B via Orchestra Board\)\. Agent A continues with the changes above: amend the task's commit, add no commit\.\n/
+      )
+      await waitFor(() => sendBackNotices(worker)[0])
+      assert.equal(sendBackNotices(worker)[0], 'Review sent back by itself: "Ship it": Agent A continues in the same session (Orca task task_3).')
+
+      // Round 2 reports: its review starts by itself, by Agent B in its open session, and reviews round 2.
+      finish(fake.tasks[2])
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => fake.tasks.length === 4 || undefined)
+      assert.equal(flagOf(fake.starts[2], '--terminal'), 'term_agent_b')
+      assert.match(fake.tasks[3].spec ?? '', /\*\*Reviews:\*\* tasks\/agent-a-ship-it\.md \(round 2\)/)
+      boardSees(bin, fake.tasks)
+      const reviewed = await taskACard(worker)
+      assert.equal(reviewed?.reviewer?.round, 2, 'the next review links to the new round')
+
+      // Approve with changes goes back too: the second automatic round.
+      finish(fake.tasks[3], 'Approve with changes: one nit', 'Rename the helper.')
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => fake.tasks.length === 5 || undefined)
+      assert.equal(specArg(fake.starts[3]), 'agent-a-ship-it.md')
+      finish(fake.tasks[4])
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => fake.tasks.length === 6 || undefined)
+      assert.match(fake.tasks[5].spec ?? '', /\(round 3\)/)
+
+      // Round 3's review asks for changes again, and the two rounds are used up: the card waits for the person.
+      finish(fake.tasks[5], 'Request changes: still wraps', 'The header still wraps.')
+      boardSees(bin, fake.tasks)
+      for (let pass = 0; pass < 3; pass += 1) {
+        await worker.request('board.load', { force: true })
+        await new Promise((resolve) => setTimeout(resolve, 700))
+      }
+      assert.equal(fake.starts.length, 5)
+      assert.equal((spec().match(/^Changes requested — .+ \(Agent B via Orchestra Board\)/gm) ?? []).length, 2)
+      assert.equal((spec().match(/^Rework — /gm) ?? []).length, 2)
+      assert.ok(!/^(Merged|Approved) — /m.test(spec()), 'no round writes a verdict')
+      const card = await taskACard(worker)
+      assert.equal(card?.column, 'Under Review')
+      assert.equal(card?.reviewer?.round, 3)
+    },
+    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask', reviewRounds: 2 }, runs: [ROUND_1_RUN] }
+  ))
+
+test('an automatic round whose start Orca could not make is tried again with no second pair of lines and no round used', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      const base = fakeOrca(fake)
+      let down = true
+      setOrcaRunner(async (args, env, ms) => {
+        if (down && args[1] === 'worker-start' && args.some((arg) => arg.endsWith('agent-a-ship-it.md'))) {
+          down = false
+          throw new Error('Orca is not reachable.')
+        }
+        return base(args, env, ms)
+      })
+      await worker.request('board.load', { force: true })
+      await worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
+      finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.')
+      boardSees(bin, fake.tasks)
+      await waitFor(() => notices(worker).find((message) => message.includes('did not go back to its worker')))
+      assert.equal(fake.starts.length, 1, 'only the review: the start failed')
+      assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 1)
+
+      // A later refresh starts Agent A only: the lines are there already, and they do not use up the one round.
+      await refreshUntil(worker, () => fake.tasks.length === 3 || undefined)
+      assert.equal(specArg(fake.starts[1]), 'agent-a-ship-it.md')
+      assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 1)
+      assert.equal((spec().match(/^Rework — /gm) ?? []).length, 1)
+      await waitFor(() => sendBackNotices(worker)[0])
+    },
+    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+  ))
+
+test("the person's Send back with the review whose start Orca could not make is started on a later pass, with no second pair of lines and no round used", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      const base = fakeOrca(fake)
+      let down = true
+      setOrcaRunner(async (args, env, ms) => {
+        if (down && args[1] === 'worker-start' && args.some((arg) => arg.endsWith('agent-a-ship-it.md'))) {
+          down = false
+          throw new Error('Orca is not reachable.')
+        }
+        return base(args, env, ms)
+      })
+      await worker.request('board.load', { force: true })
+      await worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
+      // An approve: the board never sends it back by itself, so only the person's Send back starts Agent A.
+      finish(fake.tasks[1], 'Approve: one nit', '1. Rename the flag.')
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      // The note as Send back with the review builds it: from board.item's review, read through its latest round.
+      const detail = ((await worker.request('board.item', { key: TASK_A_KEY })) as { item: BoardItem }).item
+      const review = detail.reviewTasks?.[0]
+      assert.ok(review, 'the details carry the review')
+      const report = roundsOf(review).at(-1)?.report ?? review.report
+      const note = reviewHandbackNote({ reviewer: 'Agent B', round: 1, subject: report?.subject, body: report?.body })
+      assert.match(note, /1\. Rename the flag\./, 'the findings go with the note')
+      await assert.rejects(() => worker.request('task.move', { key: TASK_A_KEY, to: 'In Progress', note }), /not reachable/)
+      assert.equal(fake.starts.length, 1, 'only the review: the start failed')
+      assert.equal((spec().match(/^Changes requested — .*\(user via Orchestra Board\)/gm) ?? []).length, 1)
+
+      await refreshUntil(worker, () => fake.tasks.length === 3 || undefined)
+      assert.equal(specArg(fake.starts[1]), 'agent-a-ship-it.md')
+      assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 1)
+      assert.equal((spec().match(/^Rework — /gm) ?? []).length, 1)
+      assert.match(await waitFor(() => notices(worker).find((message) => message.startsWith('Your send back started now'))), /"Ship it": Agent A/)
+      assert.deepEqual(sendBackNotices(worker), [])
+    },
+    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+  ))
 
 test('an inbox card refused for uncommitted work is reported as not started, and starts by itself once the checkout is clean', () =>
   withBoard(
@@ -1715,7 +1970,7 @@ test('with reviews ask, a report waits for you; switching to automatically start
       assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-ship-it.md'])
       assert.equal((await shipItCard(worker))?.state, 'not-reviewed')
 
-      const state = (await worker.request('team.saveBoard', { board: { picker: 'lead', lead: 'bagas', branch: 'current', commands: true, reviews: 'auto', consults: 'board' } })) as TeamState
+      const state = (await worker.request('team.saveBoard', { board: { picker: 'lead', lead: 'bagas', branch: 'current', commands: true, reviews: 'auto', consults: 'board', reviewRounds: 0 } })) as TeamState
       assert.equal(state.config.board.reviews, 'auto')
       await refreshUntil(worker, () => (reviewStarted(worker).length ? true : undefined))
       assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])

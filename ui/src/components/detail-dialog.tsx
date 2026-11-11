@@ -18,6 +18,8 @@ import {
   personaName,
   planMove,
   rankedFits,
+  reviewHandbackNote,
+  roundsOf,
   suggestedReviewer
 } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
@@ -222,7 +224,6 @@ export function DetailDialog({
   // A review started before its task's agent was renamed names the spec by the old ID; `renamed` still reaches it.
   const reviewedSpec = item.reviews ? linkedSpecFile(item.reviews, (file) => snapshot.items.some((entry) => entry.specFile === file), snapshot.renamed) : null
   const reviewed = reviewedSpec ? snapshot.items.find((entry) => entry.specFile === reviewedSpec) : undefined
-  const reviewCard = item.reviewer ? snapshot.items.find((entry) => entry.key === item.reviewer?.key) : undefined
   const reviewers = workers.filter((entry) => entry.id !== item.persona)
   const jevReviewer = decision?.reviewer && decision.reviewer.agent !== item.persona && !jevNobodyFits(decision.reviewer) ? decision.reviewer.agent : null
   // The suggestion (the lead's **Reviewer:** line, else Jev) only prefills; the review starts with whoever you pick.
@@ -241,7 +242,22 @@ export function DetailDialog({
     : null
   // A finished review can go back to the implementer as the note of a Changes requested round.
   const reviewDone = !isReview && item.column === 'Under Review' && item.persona !== '-' && item.reviewer?.status === 'completed'
-  const reviewNote = `Address the review in ${reviewCard?.specFile ?? 'the review spec'}${reviewCard?.report?.subject ? `: ${reviewCard.report.subject}` : ''}.`
+  // The same note the board writes when it sends a review back by itself, from the review in full (the details' copy):
+  // until the details load, the button waits.
+  const fullReview = item.reviewer ? detail?.reviewTasks?.find((entry) => entry.key === item.reviewer?.key) : undefined
+  // board.item sends a started review's report body once, in its latest round: the review's own copy has no body.
+  const fullReport = fullReview ? roundsOf(fullReview).at(-1)?.report ?? fullReview.report : undefined
+  const reviewNote = fullReview && item.reviewer
+    ? reviewHandbackNote({ reviewer: personaName(item.reviewer.persona, agents), round: item.reviewer.round, subject: fullReport?.subject, body: fullReport?.body })
+    : null
+  // Why the button waits, when it does: the details are loading, could not load, or hold no copy of this review.
+  const reviewNoteMissing = reviewNote
+    ? null
+    : !detail
+      ? detailError
+        ? `The details could not load, so the review cannot go with it: ${detailError.replace(/\.$/, '')}. Close and reopen the card to try again.`
+        : 'Loading the review…'
+      : 'The details have no copy of this review yet. Refresh the board to load it.'
   const reviewerState = (reviewer: { status: string | null; workerEnded?: boolean }) =>
     reviewer.status === 'completed' ? 'reported' : countsAsFailed(reviewer) ? 'stopped' : reviewer.status ? 'reviewing' : 'not started'
   // The review of the current round opens inside these details (a review is never a card of its own), as soon as the details have it.
@@ -509,10 +525,11 @@ export function DetailDialog({
                     )}
                     {canReview && reviewers.length > 0 && reviewWaitNote && <p className="text-xs text-muted-foreground">{reviewWaitNote}</p>}
                     {reviewDone && (
-                      <Button variant="outline" size="xs" className="h-auto min-h-7 w-full justify-start py-1 text-left leading-snug whitespace-normal" disabled={busy !== null} onClick={() => onMove(item, 'In Progress', reviewNote)}>
+                      <Button variant="outline" size="xs" className="h-auto min-h-7 w-full justify-start py-1 text-left leading-snug whitespace-normal" title={reviewNoteMissing ?? undefined} disabled={busy !== null || !reviewNote} onClick={() => reviewNote && onMove(item, 'In Progress', reviewNote)}>
                         Send back to {personaName(item.persona, agents)} with the review
                       </Button>
                     )}
+                    {reviewDone && reviewNoteMissing && <p className="text-xs text-muted-foreground">{reviewNoteMissing}</p>}
                   </div>
                 </Row>
               )}
