@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CatalogModel, CardProblem, Column, Decision, FitScore, ItemState, TaskRound, Verdict } from '../protocol'
+import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CatalogModel, CardProblem, Column, Decision, FitScore, ItemState, JevPick, TaskRound, Verdict } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -480,15 +480,73 @@ export function needsReviewer(item: BoardItem): boolean {
 
 /** The Good and Strong fits: a fallback reviewer the board starts without asking must fit at least that well. */
 const CLEAR_FIT_SCORE = 1.5
-/** Jev's pick is applied without asking you (an assignee, or a reviewer the board starts) only when it is this clear. */
-export const JEV_CLEAR_PROBABILITY = 0.6
-export const JEV_CLEAR_CONFIDENCE = 0.5
+/**
+ * When the board acts on Jev's pick by itself, as TypeSafe's docs advise:
+ * - a Choice's confidence only restates its top probability, so the bar is on the probability of the pick
+ *   (https://docs.typesafe.ai/patterns/probability-routing);
+ * - a Choice always picks one option, even when none fits, so a companion Noul asks whether any candidate fits
+ *   and the board acts only on a clear yes (https://docs.typesafe.ai/patterns/companion-noul,
+ *   https://docs.typesafe.ai/primitives/noul): at or over 0.7 is yes, at or under 0.3 is no, the middle goes to you;
+ * - the bar follows the risk (https://docs.typesafe.ai/confidence): a review only reads and can be redone with
+ *   another reviewer, so the reviewer's bar is lower than the assignee's, whose worker changes things.
+ */
+export const JEV_FITS_YES = 0.7
+export const JEV_FITS_NO = 0.3
+export const JEV_ASSIGNEE_BAR = 0.6
+export const JEV_REVIEWER_BAR = 0.5
+
+export type JevRole = 'assignee' | 'reviewer'
+
+/** Whether the board acts on a pick, and why not: nobody fits, Jev is unsure whether anyone fits, or the pick is under the bar. */
+export type JevVerdict = { act: true } | { act: false; reason: 'nobody-fits' | 'unsure-fits' | 'under-bar' }
+
+export function jevVerdict(pick: JevPick, role: JevRole): JevVerdict {
+  if (pick.anyFits <= JEV_FITS_NO) return { act: false, reason: 'nobody-fits' }
+  if (pick.anyFits < JEV_FITS_YES) return { act: false, reason: 'unsure-fits' }
+  if (pick.probability < (role === 'assignee' ? JEV_ASSIGNEE_BAR : JEV_REVIEWER_BAR)) return { act: false, reason: 'under-bar' }
+  return { act: true }
+}
+
+/** Jev's Noul says no candidate fits the role: no pick and no fallback is suggested. */
+export function jevNobodyFits(pick: JevPick | null | undefined): boolean {
+  return Boolean(pick && pick.anyFits <= JEV_FITS_NO)
+}
+
+const percent = (value: number) => `${Math.round(value * 100)}%`
+const barOf = (role: JevRole) => (role === 'assignee' ? JEV_ASSIGNEE_BAR : JEV_REVIEWER_BAR)
+
+/** Why the board does not act on a pick by itself, for the person who is asked; null when it acts. */
+export function jevWhyNot(pick: JevPick, role: JevRole): string | null {
+  const verdict = jevVerdict(pick, role)
+  if (verdict.act) return null
+  if (verdict.reason === 'nobody-fits') return `No agent fits (Jev: ${percent(pick.anyFits)} that one does)`
+  if (verdict.reason === 'unsure-fits') return `Jev is unsure whether any agent fits (${percent(pick.anyFits)})`
+  return `Jev's pick is at ${percent(pick.probability)}, under the ${percent(barOf(role))} bar`
+}
+
+/** Whether the board acts on Jev's pick for the role by itself; otherwise no bar applies and you always pick. */
+export function jevActsAlone(board: Pick<BoardPolicy, 'picker' | 'reviews'>, role: JevRole): boolean {
+  return board.picker === 'jev' && (role === 'assignee' || board.reviews === 'auto')
+}
+
+/**
+ * Jev's pick with its probability, and why the board does not act on it when it does not. `bar` false (the board
+ * never acts alone, see jevActsAlone) leaves out the bar, which then decides nothing.
+ */
+export function jevNote(pick: JevPick, role: JevRole, bar = true): string {
+  const verdict = jevVerdict(pick, role)
+  if (!verdict.act && verdict.reason === 'nobody-fits') return jevWhyNot(pick, role) as string
+  const base = `Jev's pick, ${percent(pick.probability)}`
+  if (verdict.act) return base
+  if (verdict.reason === 'unsure-fits') return `${base}; ${jevWhyNot(pick, role)}`
+  return bar ? `${base}, under the ${percent(barOf(role))} bar` : base
+}
 
 /**
  * The reviewer the board starts by itself when the worker reports (reviews `auto`), never the implementer: the
- * spec's `**Reviewer:**` line, else, when Jev picks, Jev's reviewer when it is clear (as an assignee must be), else
- * the best Good or Strong fit. Null when there
- * is no clear one: reviews `ask`, you pick (picker `me`), the lead named nobody, or nobody fits. The board then asks you.
+ * spec's `**Reviewer:**` line, else, when Jev picks, Jev's reviewer when jevVerdict acts on it, else, unless Jev
+ * says nobody fits, the best Good or Strong fit. Null when there is no clear one: reviews `ask`, you pick (picker
+ * `me`), the lead named nobody, or nobody fits. The board then asks you.
  */
 export function automaticReviewer(item: BoardItem, board: Pick<BoardPolicy, 'picker' | 'reviews'>, agents: Agent[], decision: Decision | undefined, renamed: RenameMap = {}): string | null {
   if (board.reviews !== 'auto' || board.picker === 'me') return null
@@ -497,7 +555,8 @@ export function automaticReviewer(item: BoardItem, board: Pick<BoardPolicy, 'pic
   if (board.picker !== 'jev') return null
   const startableOther = (id: string | null | undefined) => Boolean(id && id !== item.persona && agents.some((agent) => agent.id === id && startable(agent)))
   const jev = decision?.reviewer
-  if (jev && startableOther(jev.agent) && jev.probability >= JEV_CLEAR_PROBABILITY && jev.confidence >= JEV_CLEAR_CONFIDENCE) return jev.agent as string
+  if (jev && startableOther(jev.agent) && jevVerdict(jev, 'reviewer').act) return jev.agent
+  if (jevNobodyFits(jev)) return null
   return rankedFits(decision).find((fit) => fit.score >= CLEAR_FIT_SCORE && startableOther(fit.agent))?.agent ?? null
 }
 
@@ -505,6 +564,7 @@ export function automaticReviewer(item: BoardItem, board: Pick<BoardPolicy, 'pic
 export function suggestedReviewer(item: BoardItem, agents: Agent[], decision: Decision | undefined, renamed: RenameMap = {}): string | null {
   const named = resolveAgentRef(item.proposedReviewer, agents, renamed)
   if (named && named.id !== item.persona) return named.id
+  if (jevNobodyFits(decision?.reviewer)) return null
   const jev = decision?.reviewer?.agent
   if (jev && jev !== item.persona && agents.some((agent) => agent.id === jev && agent.active && agent.agent)) return jev
   return rankedFits(decision).find((fit) => fit.agent !== item.persona)?.agent ?? null
@@ -514,6 +574,7 @@ export function suggestedReviewer(item: BoardItem, agents: Agent[], decision: De
 export function suggestedAssignee(item: BoardItem, agents: Agent[], decision: Decision | undefined, renamed: RenameMap = {}): string | null {
   const named = resolveAgentRef(item.proposedAssignee, agents, renamed)
   if (named) return named.id
+  if (jevNobodyFits(decision?.suggested)) return null
   const jev = decision?.suggested.agent
   if (jev && agents.some((agent) => agent.id === jev && agent.active && agent.agent)) return jev
   return rankedFits(decision)[0]?.agent ?? null

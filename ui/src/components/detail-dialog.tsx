@@ -12,6 +12,10 @@ import {
   indexByTask,
   linkedSpecFile,
   parseUtc,
+  jevActsAlone,
+  jevNobodyFits,
+  jevNote,
+  jevWhyNot,
   personaName,
   planMove,
   rankedFits,
@@ -221,11 +225,21 @@ export function DetailDialog({
   const reviewed = reviewedSpec ? snapshot.items.find((entry) => entry.specFile === reviewedSpec) : undefined
   const reviewCard = item.reviewer ? snapshot.items.find((entry) => entry.key === item.reviewer?.key) : undefined
   const reviewers = workers.filter((entry) => entry.id !== item.persona)
-  const jevReviewer = decision?.reviewer?.agent && decision.reviewer.agent !== item.persona ? decision.reviewer.agent : null
+  const jevReviewer = decision?.reviewer && decision.reviewer.agent !== item.persona && !jevNobodyFits(decision.reviewer) ? decision.reviewer.agent : null
   // The suggestion (the lead's **Reviewer:** line, else Jev) only prefills; the review starts with whoever you pick.
   const suggestedBy = suggestedReviewer(item, agents, decision, snapshot.renamed)
   const canReview = !isReview && Boolean(item.specFile) && item.column === 'Under Review'
-  const chosenReviewer = reviewerChoice ?? suggestedBy ?? reviewers[0]?.id
+  // Jev's Noul saying nobody can review leaves the choice to you: nothing is prefilled.
+  const nobodyReviews = jevNobodyFits(decision?.reviewer)
+  const chosenReviewer = reviewerChoice ?? suggestedBy ?? (nobodyReviews ? undefined : reviewers[0]?.id)
+  // Why the review waits for your click, under the picker: Jev's pick with its probability and the reason it did not start.
+  const reviewWaitNote = decision?.reviewer && !isReview && suggestedBy === jevReviewer
+    ? nobodyReviews
+      ? `${jevWhyNot(decision.reviewer, 'reviewer')}: pick who should review it`
+      : jevReviewer
+        ? jevNote(decision.reviewer, 'reviewer', jevActsAlone(snapshot.board, 'reviewer'))
+        : null
+    : null
   // A finished review can go back to the implementer as the note of a Changes requested round.
   const reviewDone = !isReview && item.column === 'Under Review' && item.persona !== '-' && item.reviewer?.status === 'completed'
   const reviewNote = `Address the review in ${reviewCard?.specFile ?? 'the review spec'}${reviewCard?.report?.subject ? `: ${reviewCard.report.subject}` : ''}.`
@@ -428,8 +442,10 @@ export function DetailDialog({
                       <span className="flex min-w-0 items-center gap-1.5 text-xs">
                         <AgentAvatar persona={jevReviewer} agents={agents} className="size-4 text-[9px]" />
                         <span className="truncate">{personaName(jevReviewer, agents)}</span>
-                        <span className="shrink-0 text-muted-foreground">· Jev's pick</span>
+                        <span className="min-w-0 truncate text-muted-foreground">· {decision?.reviewer ? jevNote(decision.reviewer, 'reviewer', jevActsAlone(snapshot.board, 'reviewer')) : "Jev's pick"}</span>
                       </span>
+                    ) : decision?.reviewer && jevNobodyFits(decision.reviewer) ? (
+                      <span className="text-xs text-muted-foreground">{jevWhyNot(decision.reviewer, 'reviewer')}: the board asks you when the work is reported</span>
                     ) : (
                       <span className="text-xs text-muted-foreground">{snapshot.board.reviews === 'auto' ? 'Starts when the work is reported, or the board asks you' : 'The board asks you when the work is reported'}</span>
                     )}
@@ -467,6 +483,7 @@ export function DetailDialog({
                         </Button>
                       </div>
                     )}
+                    {canReview && reviewers.length > 0 && reviewWaitNote && <p className="text-xs text-muted-foreground">{reviewWaitNote}</p>}
                     {reviewDone && (
                       <Button variant="outline" size="xs" className="h-auto min-h-7 w-full justify-start py-1 text-left leading-snug whitespace-normal" disabled={busy !== null} onClick={() => onMove(item, 'In Progress', reviewNote)}>
                         Send back to {personaName(item.persona, agents)} with the review
@@ -598,24 +615,24 @@ export function DetailDialog({
               {decision && (
                 <Row label="Best pick">
                   <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                    {decision.suggested.agent ? (
+                    {!jevNobodyFits(decision.suggested) ? (
                       <>
                         <AgentAvatar persona={decision.suggested.agent} agents={agents} className="size-4 text-[9px]" />
                         {personaName(decision.suggested.agent, agents)}
-                        <span className="text-muted-foreground">{Math.round(decision.suggested.probability * 100)}%</span>
+                        <span className="text-muted-foreground">{jevNote(decision.suggested, 'assignee', jevActsAlone(snapshot.board, 'assignee'))}</span>
                         {editable.ok && decision.suggested.agent !== item.persona && (
                           <Button
                             variant="outline"
                             size="xs"
                             disabled={busy !== null}
-                            onClick={() => run('assign', () => request('task.assign', { key: item.key, agent: decision.suggested.agent }), `Assigned to ${personaName(decision.suggested.agent as string, agents)}.`)}
+                            onClick={() => run('assign', () => request('task.assign', { key: item.key, agent: decision.suggested.agent }), `Assigned to ${personaName(decision.suggested.agent, agents)}.`)}
                           >
                             Assign
                           </Button>
                         )}
                       </>
                     ) : (
-                      <span className="text-muted-foreground">No agent fits</span>
+                      <span className="text-muted-foreground">{jevWhyNot(decision.suggested, 'assignee')}</span>
                     )}
                     {item.priority === '-' && <span className="text-muted-foreground">· suggests {decision.priority.suggested}</span>}
                   </div>

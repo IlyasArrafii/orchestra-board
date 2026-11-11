@@ -1065,7 +1065,7 @@ function clearJev(pick: string): { asked: () => number; restore: () => void } {
   let asked = 0
   const answer = {
     model: 'jev-test',
-    answers: { assignee: { type: 'choice', choice: pick, confidence: 0.9, probabilities: { [pick]: 0.95 } }, priority: { type: 'score', score: 1, confidence: 0.8 } }
+    answers: { assignee: { type: 'choice', choice: pick, confidence: 0.9, probabilities: { [pick]: 0.95 } }, assignee_fits: { type: 'noul', noul: 0.95 }, priority: { type: 'score', score: 1, confidence: 0.8 } }
   }
   globalThis.fetch = (async () => {
     asked += 1
@@ -1252,7 +1252,7 @@ test('a reload during the retry assigns nothing more; the reloaded worker starts
 test('a Jev answer that leaves the waiting inbox card without a clear choice runs no board pass', async () => {
   const saved = globalThis.fetch
   let asked = 0
-  const unsure = { model: 'jev-test', answers: { assignee: { type: 'choice', choice: 'bagas', confidence: 0.3, probabilities: { bagas: 0.4 } }, priority: { type: 'score', score: 1, confidence: 0.8 } } }
+  const unsure = { model: 'jev-test', answers: { assignee: { type: 'choice', choice: 'bagas', confidence: 0.3, probabilities: { bagas: 0.4 } }, assignee_fits: { type: 'noul', noul: 0.5 }, priority: { type: 'score', score: 1, confidence: 0.8 } } }
   globalThis.fetch = (async () => {
     asked += 1
     return new Response(JSON.stringify(unsure), { status: 200 })
@@ -1796,6 +1796,47 @@ test('Start review on a round whose review spec exists starts that spec; the sam
     },
     { agents: [TRIS] }
   ))
+
+test("a review asked for without a reviewer starts nobody when Jev's Noul says no agent can review, and Jev's pick when it says yes", async () => {
+  const unnamed = SHIPPED.replace('**Reviewer:** tris\n', '')
+  const saved = globalThis.fetch
+  let canReview = 0.2
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        model: 'jev-test',
+        answers: {
+          assignee: { type: 'choice', choice: 'bagas', probabilities: { bagas: 0.9, tris: 0.1 } },
+          assignee_fits: { type: 'noul', noul: 0.9 },
+          reviewer_fits: { type: 'noul', noul: canReview },
+          'fit:bagas': { type: 'score', score: 2.7, confidence: 0.7 },
+          'fit:tris': { type: 'score', score: 2.8, confidence: 0.7 },
+          priority: { type: 'score', score: 1, confidence: 0.8 }
+        }
+      }),
+      { status: 200 }
+    )) as typeof fetch
+  try {
+    await withBoard(
+      { 'bagas-ship-it.md': unnamed },
+      async ({ bin, fake, worker }) => {
+        const round1: OrcaTaskRow = { id: 'task_1', spec: unnamed, status: 'completed', task_title: 'Ship it', created_at: '2026-11-09 08:00:00' }
+        fake.tasks.push(round1)
+        boardSees(bin, [round1])
+        await shipItCard(worker)
+        await assert.rejects(() => worker.request('task.review', { key: 'spec:bagas-ship-it' }), /No agent fits \(Jev: 20% that one does\)\. Pick a reviewer\./)
+        assert.equal(fake.starts.length, 0, 'not even the Strong fit starts')
+        canReview = 0.9
+        await worker.request('jev.assess', { key: 'spec:bagas-ship-it' })
+        const reply = (await worker.request('task.review', { key: 'spec:bagas-ship-it' })) as { message: string }
+        assert.match(reply.message, /^Tris is reviewing it/)
+      },
+      { board: { picker: 'jev', reviews: 'ask' }, settings: { jevAuto: false }, secrets: { jevToken: 'test-token' }, agents: [TRIS] }
+    )
+  } finally {
+    globalThis.fetch = saved
+  }
+})
 
 test("a round-2 review spec that never started is started, though round 1's review has the same title", () => {
   const reworked = `${SHIPPED}\n## Review\nChanges requested — 2026-11-09 (user via Orchestra Board).\nRework — 2026-11-09 (user via Orchestra Board).\n`
