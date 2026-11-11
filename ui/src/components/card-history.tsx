@@ -1,8 +1,8 @@
 // The tabs under a card's description: Report (every round of work), Reviewer (every review round) and
 // History (every step). Agent-written text renders through Markdown, as text only.
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowLeft, ChevronRight, ExternalLink, FileDiff } from 'lucide-react'
-import type { Agent, BoardItem, RoundCommit, TaskRound } from '@protocol'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { ArrowLeft, ChevronRight, ExternalLink, FileDiff, FileText } from 'lucide-react'
+import type { Agent, BoardItem, RoundCommit, SavedReportInfo, TaskRound } from '@protocol'
 import {
   VERDICT_LABEL,
   briefBody,
@@ -21,7 +21,9 @@ import {
 } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { messageOf, request } from '@/lib/orca'
 import { cn } from '@/lib/utils'
 import { DiffDialog } from './diff-view'
 import { AgentAvatar } from './icons'
@@ -236,7 +238,86 @@ function RoundChanges({ round, finished }: { round: TaskRound; finished: boolean
   )
 }
 
+type LoadedReport = { text: string | null; info: SavedReportInfo } | { error: string }
+
+/** The full report the card's history keeps for one task, read when it opens (task.fullReport). */
+function FullReportDialog({ cardKey, round, now, onClose }: { cardKey: string; round: TaskRound; now: number; onClose: () => void }) {
+  const [loaded, setLoaded] = useState<LoadedReport | null>(null)
+  useEffect(() => {
+    let live = true
+    request('task.fullReport', { key: cardKey, taskId: round.taskId })
+      .then((result) => live && setLoaded(result))
+      .catch((error) => live && setLoaded({ error: messageOf(error) }))
+    return () => {
+      live = false
+    }
+  }, [cardKey, round.taskId])
+  const info = loaded && 'info' in loaded ? loaded.info : round.fullReport
+  const saved = info ? parseUtc(info.savedAt) : null
+  let content: ReactNode
+  if (!loaded) content = <Empty>Reading the saved report…</Empty>
+  else if ('error' in loaded) content = <Failed message={loaded.error} />
+  else if (loaded.text === null) content = <Empty>{missingNote(loaded.info)}</Empty>
+  else content = <Markdown source={loaded.text} />
+  return (
+    <Dialog open onOpenChange={(value) => !value && onClose()}>
+      <DialogContent className="flex max-h-[90vh] w-[min(900px,96vw)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none">
+        <header className="border-b px-4 py-3 pr-12">
+          <DialogTitle className="text-[15px] leading-snug">Full report · round {round.round}</DialogTitle>
+          <DialogDescription asChild>
+            <div className="mt-1 space-y-0.5 text-xs text-muted-foreground">
+              <p>
+                The copy the board kept in the card's history
+                {saved !== null && (
+                  <>
+                    {' '}
+                    <Time ms={saved} now={now} />
+                  </>
+                )}
+                {info?.cut ? ', cut at the size the board keeps.' : '.'}
+              </p>
+              {info && (
+                <p className="truncate font-mono text-[11px]" title={info.path}>
+                  {info.path}
+                </p>
+              )}
+            </div>
+          </DialogDescription>
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3 text-[13px]">{content}</div>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+/** Why the board kept no text of a report file: its path was relative with no worktree to read it in, or it was gone. */
+const missingNote = (info: SavedReportInfo) =>
+  info.relative ? 'The report path was not absolute, and the task had no worktree to read it in.' : 'The report file was gone when the agent reported.'
+
+/** Full report for a task whose agent named a report file; a note when the board could not read the file. */
+function FullReport({ cardKey, round, now }: { cardKey: string; round: TaskRound; now: number }) {
+  const [open, setOpen] = useState(false)
+  const info = round.fullReport
+  if (!info) return null
+  if (info.missing) {
+    return (
+      <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]" title={info.path}>
+        {missingNote(info)}
+      </p>
+    )
+  }
+  return (
+    <>
+      <Button variant="outline" size="xs" onClick={() => setOpen(true)}>
+        <FileText /> Full report
+      </Button>
+      {open && <FullReportDialog cardKey={cardKey} round={round} now={now} onClose={() => setOpen(false)} />}
+    </>
+  )
+}
+
 function RoundBlock({
+  cardKey,
   round,
   persona,
   agents,
@@ -245,6 +326,8 @@ function RoundBlock({
   changes,
   onViewChanges
 }: {
+  /** The card (or review) the round belongs to, for Full report. */
+  cardKey: string
   round: TaskRound
   persona: string
   agents: Agent[]
@@ -313,11 +396,14 @@ function RoundBlock({
           !report && <Empty>{finished !== null ? 'No report.' : 'No report yet.'}</Empty>
         )}
         {loaded && changes && <RoundChanges round={round} finished={finished !== null} />}
-        {loaded && onViewChanges && (
-          <div className="flex justify-end">
-            <Button variant="outline" size="xs" onClick={onViewChanges}>
-              <FileDiff /> View changes
-            </Button>
+        {loaded && (round.fullReport || onViewChanges) && (
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <FullReport cardKey={cardKey} round={round} now={now} />
+            {onViewChanges && (
+              <Button variant="outline" size="xs" onClick={onViewChanges}>
+                <FileDiff /> View changes
+              </Button>
+            )}
           </div>
         )}
       </div>
@@ -339,6 +425,7 @@ export function ReportTab({ card, loaded, error, agents, now }: { card: BoardIte
       {rounds.map((round, index) => (
         <RoundBlock
           key={round.taskId}
+          cardKey={card.key}
           round={round}
           persona={card.persona}
           agents={agents}
@@ -400,9 +487,12 @@ function ReviewRow({ review, agents, now, onOpenReview }: { review: BoardItem; a
           ) : (
             <Empty>{finished !== null ? `${name} left no report.` : `${name} has not reported yet.`}</Empty>
           )}
-          <Button variant="outline" size="xs" onClick={() => onOpenReview(review)}>
-            <ExternalLink /> Open review
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="xs" onClick={() => onOpenReview(review)}>
+              <ExternalLink /> Open review
+            </Button>
+            {latest && <FullReport cardKey={review.key} round={latest} now={now} />}
+          </div>
         </div>
       )}
     </li>

@@ -36,7 +36,35 @@ export type BoardReport = {
   /** Empty in `board.load`; `board.item` sends it. */
   body: string
   filesModified: string[]
+  /**
+   * The full report file the agent named (`--report-path`), in the agent's own folder: the board copies its text into
+   * the card's history when the agent reports (see SavedReportInfo). Null or left out when it named none.
+   */
+  reportPath?: string | null
 }
+
+/**
+ * How the board picked who did a round, reviewed it or answered a consult, as the card's history keeps it: Jev's pick
+ * with the Choice's probability and the companion Noul's probability that anyone fits, the spec's `**Assignee:**` or
+ * `**Reviewer:**` line, the person on the board (a button, a dialog or `orchestra-board`), the card's assignee (a later
+ * start of the agent first picked for the card: a rework or a Retry), or a fallback (`why`).
+ */
+export type PickHow =
+  | { by: 'jev'; probability: number; anyFits: number }
+  | { by: 'line'; line: 'Assignee' | 'Reviewer' }
+  | { by: 'person' }
+  | { by: 'assignee' }
+  | { by: 'fallback'; why: string }
+
+/** Who was picked, how, and when (ISO). */
+export type RoundPick = { agent: string; how: PickHow; at: string }
+
+/**
+ * A full report the board saved from the agent's `reportPath` (state/history/<spec>.json): `missing` when the file was
+ * gone when the agent reported, `cut` when it was longer than the board keeps, `relative` (with `missing`) when the path
+ * was not absolute and the task had no worktree to read it in. Its text comes from `task.fullReport`.
+ */
+export type SavedReportInfo = { path: string; savedAt: string; missing: boolean; cut: boolean; relative?: boolean }
 
 /**
  * The `## Review` lines of a spec, blank lines left out. A line indented with spaces continues the line above
@@ -109,6 +137,10 @@ export type TaskRound = {
    * started before the commit). Left out when there is no branch or git could not read it.
    */
   commits?: RoundCommit[]
+  /** Only `board.item`: who was picked for this round's task and how (the card's history), when the board recorded it. */
+  picked?: RoundPick
+  /** Only `board.item`: the full report saved for this round's task, when its agent named a report file. */
+  fullReport?: SavedReportInfo
 }
 
 /** One card: a spec file, a task started with an inline spec, or a spec joined to its task. */
@@ -469,6 +501,11 @@ declare module 'orca' {
     'task.diffLines': { input: { key: string; base: string; head: string; path: string; start: number; end: number }; output: { lines: string[]; total: number } }
     /** Opens a changed file in Orca's editor, from the task's worktree. */
     'task.openChanged': { input: { key: string; path: string }; output: { opened: boolean } }
+    /**
+     * The full report saved in the card's history for one of its tasks (a work round, a review or a consult): `key` is
+     * the card's or the review's or consult's own key. `text` is null when the file was gone when the agent reported.
+     */
+    'task.fullReport': { input: { key: string; taskId: string }; output: { text: string | null; info: SavedReportInfo } }
     /** Start a review of the card's current round now; `reviewer` overrides Jev's pick. */
     'task.review': { input: { key: string; reviewer?: string }; output: { message: string } }
     /** Opens a working session with an agent: its CLI in a new terminal, told to write tasks to inbox/. */

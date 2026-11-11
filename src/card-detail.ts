@@ -1,9 +1,10 @@
 // What `board.item` sends for one card on top of board.ps1's item: who did each round, the commits of each
-// round on the task's branch, and the card's review tasks in full. Node only.
-import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import type { Agent, BoardItem, RoundCommit, TaskRound } from './protocol'
-import { briefField, briefSection, linkedSpecFile, personaName, type RenameMap } from './shared/model'
+// round on the task's branch, the card's review tasks in full, and what the card's history file keeps (picks and
+// full reports). Node only.
+import { access, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { isAbsolute, join, resolve } from 'node:path'
+import type { Agent, BoardItem, RoundCommit, RoundPick, SavedReportInfo, TaskRound } from './protocol'
+import { briefField, briefSection, linkedSpecFile, ownerOf, personaName, type RenameMap } from './shared/model'
 import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
 import type { CardConsult, CardReport, RecordedRun } from './task-actions'
 
@@ -132,9 +133,31 @@ function withoutDuplicateReport(item: BoardItem): BoardItem {
   return { ...item, report: { ...item.report, body: '' } }
 }
 
-/** What state/history/<spec>.json keeps of a card: each round's commits, saved before the board deletes its branch. */
-/** `merge`: the merge commit that landed the branch in the team checkout's HEAD, when there was one (View changes). */
-export type CardHistory = { version: 1; branch: string; savedAt: string; merge?: string; rounds: Array<{ round: number; taskId: string; commits: RoundCommit[] }> }
+/** A full report the board copied from the agent's report file: `text` is null when the file was gone. */
+export type SavedReport = SavedReportInfo & { text: string | null }
+
+/** One round of the work in a card's history: its commits, who was picked for it and how, and its full report. */
+export type HistoryRound = { round: number; taskId: string; commits: RoundCommit[]; picked?: RoundPick; report?: SavedReport }
+
+/** A review or consult task of the card, under the card's round it reviewed or asked in. `key`: its own spec. */
+export type HistoryLinked = { kind: 'review' | 'consult'; key: string; round: number; taskId: string; picked?: RoundPick; report?: SavedReport }
+
+/**
+ * What state/history/<spec>.json keeps of a card, so its whole story reads from the board after the agents' folders
+ * and the branch are gone: each round's commits (saved before the board deletes the branch), each start's pick, and
+ * each full report, of the work, its reviews and its consults. `branch`: the branch the commits were read from;
+ * `merge`: the merge commit that landed it in the team checkout's HEAD, when there was one (View changes);
+ * `assigned`: how the card's agent was picked, kept from the assign to the start.
+ */
+export type CardHistory = {
+  version: 1
+  branch?: string
+  savedAt: string
+  merge?: string
+  assigned?: RoundPick
+  rounds: HistoryRound[]
+  linked?: HistoryLinked[]
+}
 
 const SPEC_NAME = /^spec:([a-z0-9][a-z0-9-]*)$/
 
@@ -151,23 +174,152 @@ export function historyFile(teamFolder: string, key: string): string | null {
  * or the file was not written.
  */
 export async function saveCardHistory(teamFolder: string, item: BoardItem, input: { repoRoot: string; branch: string; git?: GitRunner }): Promise<string> {
-  const file = historyFile(teamFolder, item.key)
-  if (!file) throw new Error(`"${item.title}" is not a spec card, so it has no history file.`)
+  if (!historyFile(teamFolder, item.key)) throw new Error(`"${item.title}" is not a spec card, so it has no history file.`)
   const commits = await branchCommits(input.repoRoot, input.branch, input.git ?? runGit)
   if (!commits) throw new Error(`git could not read the commits of ${input.branch}`)
-  const before = new Map((await readCardHistory(teamFolder, item.key))?.rounds.map((round) => [round.taskId, round.commits]) ?? [])
-  const rounds = assignCommits(item.rounds ?? [], commits).map((round) => {
-    const now = round.commits ?? []
-    return { round: round.round, taskId: round.taskId, commits: now.length ? now : (before.get(round.taskId) ?? []) }
-  })
   const merge = await landedIn(input.repoRoot, input.branch, input.git ?? runGit)
-  const history: CardHistory = { version: 1, branch: input.branch, savedAt: new Date().toISOString(), ...(merge ? { merge } : {}), rounds }
-  await mkdir(join(teamFolder, 'state', 'history'), { recursive: true })
-  // Written whole, then renamed: a cut-off write never leaves half a file in its place.
-  const temp = `${file}.${process.pid}.tmp`
-  await writeFile(temp, `${JSON.stringify(history, null, 2)}\n`, 'utf8')
-  await rename(temp, file)
-  return file
+  return updateCardHistory(teamFolder, item.key, (history) => {
+    const before = new Map(history.rounds.map((round) => [round.taskId, round]))
+    const rounds: HistoryRound[] = assignCommits(item.rounds ?? [], commits).map((round) => {
+      const saved = before.get(round.taskId)
+      const now = round.commits ?? []
+      return { ...saved, round: round.round, taskId: round.taskId, commits: now.length ? now : (saved?.commits ?? []) }
+    })
+    // A round the board started since it last read the card keeps what was recorded for it (its pick).
+    const known = new Set(rounds.map((round) => round.taskId))
+    rounds.push(...history.rounds.filter((round) => !known.has(round.taskId)))
+    const { merge: _merge, ...rest } = history
+    return { ...rest, branch: input.branch, ...(merge ? { merge } : {}), rounds }
+  })
+}
+
+/** Writes to one history file wait for the one before: a pick, a report and a commit save never overwrite each other. */
+const historyWrites = new Map<string, Promise<unknown>>()
+
+/**
+ * Reads a card's history (an empty one when there is none), applies `change`, and writes it whole, one write at a
+ * time per file. Returns the file. Throws when the card is not a spec or the file was not written.
+ */
+export async function updateCardHistory(teamFolder: string, key: string, change: (history: CardHistory) => CardHistory): Promise<string> {
+  const file = historyFile(teamFolder, key)
+  if (!file) throw new Error(`${key} is not a spec card, so it has no history file.`)
+  const before = historyWrites.get(file) ?? Promise.resolve()
+  const write = before
+    .catch(() => undefined)
+    .then(async () => {
+      const history = (await readCardHistory(teamFolder, key)) ?? { version: 1 as const, savedAt: '', rounds: [] }
+      const next: CardHistory = { ...change(history), version: 1, savedAt: new Date().toISOString() }
+      await mkdir(join(teamFolder, 'state', 'history'), { recursive: true })
+      // Written whole, then renamed: a cut-off write never leaves half a file in its place.
+      const temp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
+      await writeFile(temp, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+      await rename(temp, file)
+      return file
+    })
+  historyWrites.set(file, write)
+  try {
+    return await write
+  } finally {
+    if (historyWrites.get(file) === write) historyWrites.delete(file)
+  }
+}
+
+/** Which task of a card a pick or a report belongs to: a round of the work, or a review or consult of a round. */
+export type HistoryTask = { kind: 'work'; round: number; taskId: string } | { kind: 'review' | 'consult'; key: string; round: number; taskId: string }
+
+/** Puts `patch` on the task's entry in the history, making the entry when there is none. */
+function withTask(history: CardHistory, task: HistoryTask, patch: Pick<HistoryRound, 'picked' | 'report'>): CardHistory {
+  if (task.kind === 'work') {
+    const rounds = history.rounds.some((round) => round.taskId === task.taskId)
+      ? history.rounds.map((round) => (round.taskId === task.taskId ? { ...round, ...patch } : round))
+      : [...history.rounds, { round: task.round, taskId: task.taskId, commits: [], ...patch }].sort((a, b) => a.round - b.round)
+    return { ...history, rounds }
+  }
+  const linked = history.linked ?? []
+  const next = linked.some((entry) => entry.taskId === task.taskId)
+    ? linked.map((entry) => (entry.taskId === task.taskId ? { ...entry, ...patch } : entry))
+    : [...linked, { kind: task.kind, key: task.key, round: task.round, taskId: task.taskId, ...patch }]
+  return { ...history, linked: next }
+}
+
+/** Records who was picked for a task of the card (a round of the work, a review, a consult) and how. */
+export function recordPick(teamFolder: string, cardKey: string, task: HistoryTask, picked: RoundPick): Promise<string> {
+  return updateCardHistory(teamFolder, cardKey, (history) => withTask(history, task, { picked }))
+}
+
+/** Records how the card's agent was picked when the board assigned it, until its start; null forgets it (unassigned). */
+export function recordAssignment(teamFolder: string, cardKey: string, picked: RoundPick | null): Promise<string> {
+  return updateCardHistory(teamFolder, cardKey, ({ assigned: _assigned, ...history }) => (picked ? { ...history, assigned: picked } : history))
+}
+
+/** The most of a report file the board keeps, in bytes; the rest is cut, with a note. */
+export const REPORT_FILE_LIMIT = 200 * 1024
+
+/**
+ * Reads an agent's report file as UTF-8, up to REPORT_FILE_LIMIT, and never writes there. A longer file is cut, with a
+ * note at the cut; a file that is not there reads as missing.
+ */
+export async function readReportFile(path: string, limit = REPORT_FILE_LIMIT): Promise<{ text: string | null; missing: boolean; cut: boolean }> {
+  let handle: Awaited<ReturnType<typeof open>>
+  try {
+    handle = await open(path, 'r')
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { text: null, missing: true, cut: false }
+    throw error
+  }
+  try {
+    const { size } = await handle.stat()
+    const buffer = Buffer.alloc(Math.min(size, limit))
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+    const text = buffer.subarray(0, bytesRead).toString('utf8').replace(/^﻿/, '')
+    if (size <= limit) return { text, missing: false, cut: false }
+    const kb = (bytes: number) => `${Math.round(bytes / 1024)} KB`
+    // A cut can split a character: its broken tail is dropped.
+    return { text: `${text.replace(/�+$/, '')}\n\n---\n\n*The board kept the first ${kb(limit)} of this report; the file had ${kb(size)}.*\n`, missing: false, cut: true }
+  } finally {
+    await handle.close()
+  }
+}
+
+/**
+ * Where a task's report file is: the path as the agent named it, or, since Orca passes `--report-path` as it was typed,
+ * a relative one in the task's worktree (`worktree`). Null for a relative path with no worktree to read it in.
+ */
+export function reportFilePath(path: string, worktree: string | null): string | null {
+  if (isAbsolute(path)) return path
+  return worktree ? resolve(worktree, path) : null
+}
+
+/**
+ * Saves the full text of a task's report file in the card's history, or that the file was gone, or that its path was
+ * relative with no worktree to read it in (see reportFilePath).
+ */
+export async function saveFullReport(teamFolder: string, cardKey: string, task: HistoryTask, path: string, worktree: string | null): Promise<SavedReport> {
+  const file = reportFilePath(path, worktree)
+  const read = file ? await readReportFile(file) : { text: null, missing: true, cut: false }
+  const report: SavedReport = { path: file ?? path, savedAt: new Date().toISOString(), missing: read.missing, cut: read.cut, text: read.text, ...(file ? {} : { relative: true }) }
+  await updateCardHistory(teamFolder, cardKey, (history) => withTask(history, task, { report }))
+  return report
+}
+
+/** What the card's history keeps of one of its tasks (a round, a review, a consult), by its Orca task id. */
+export function historyEntry(history: CardHistory | null, taskId: string): HistoryRound | HistoryLinked | null {
+  return history?.rounds.find((round) => round.taskId === taskId) ?? history?.linked?.find((linked) => linked.taskId === taskId) ?? null
+}
+
+/** The full report saved for one of the card's tasks; null when none is saved. */
+export function savedReport(history: CardHistory | null, taskId: string): SavedReport | null {
+  return historyEntry(history, taskId)?.report ?? null
+}
+
+/** The card's history file follows its spec when an assign renames the spec before its start (only its pick is there). */
+export async function moveCardHistory(teamFolder: string, from: string, to: string): Promise<void> {
+  const source = historyFile(teamFolder, from)
+  const target = historyFile(teamFolder, to)
+  if (!source || !target || source === target || !(await exists(source))) return
+  if (await exists(target)) await rm(source, { force: true })
+  else await rename(source, target)
 }
 
 /** The merge commit that landed `branch` in HEAD, so its diff still shows once the branch is deleted; null when none. */
@@ -182,7 +334,7 @@ export async function readCardHistory(teamFolder: string, key: string): Promise<
   const file = historyFile(teamFolder, key)
   if (!file) return null
   try {
-    const history = JSON.parse(await readFile(file, 'utf8')) as Partial<CardHistory> | null
+    const history = JSON.parse((await readFile(file, 'utf8')).replace(/^﻿/, '')) as Partial<CardHistory> | null
     return history?.version === 1 && Array.isArray(history.rounds) ? (history as CardHistory) : null
   } catch {
     return null
@@ -229,16 +381,29 @@ function withAmendedCommits(rounds: TaskRound[], history: CardHistory, onBranch:
   return rounds.map((round) => (round.commits?.length || !saved.get(round.taskId)?.length ? round : { ...round, commits: saved.get(round.taskId) }))
 }
 
+/** A round with what the card's history keeps of its task: its pick, and its full report without the text. */
+function withSaved(round: TaskRound, history: CardHistory | null): TaskRound {
+  const entry = historyEntry(history, round.taskId)
+  if (!entry) return round
+  const saved = entry.report
+  const report: SavedReportInfo | null = saved ? { path: saved.path, savedAt: saved.savedAt, missing: saved.missing, cut: saved.cut, ...(saved.relative ? { relative: true } : {}) } : null
+  return { ...round, ...(entry.picked ? { picked: entry.picked } : {}), ...(report ? { fullReport: report } : {}) }
+}
+
 export async function cardDetail(item: BoardItem, all: BoardItem[], context: DetailContext): Promise<BoardItem> {
   // Reviews and consults are read-only, so only a task card's own branch holds commits of its rounds.
-  const ownCard = Boolean(context.repoRoot && item.specFile && !item.reviews && !item.consults)
+  const taskCard = Boolean(item.specFile && !item.reviews && !item.consults)
+  const ownCard = Boolean(context.repoRoot) && taskCard
   const commits = ownCard ? await branchCommits(context.repoRoot as string, item.branch, context.git ?? runGit) : null
   let rounds = assignCommits(withPersonas(item, context), commits)
-  const history = ownCard && safeBranch(item.branch) && context.teamFolder ? await readCardHistory(context.teamFolder, item.key) : null
+  // A review or consult opened alone reads the history of the card it belongs to.
+  const owner = taskCard ? item : ownerOf(item, all, context.renamed, { evenFailed: true })
+  const history = owner && context.teamFolder ? await readCardHistory(context.teamFolder, owner.key) : null
   // The branch is gone (the board deleted it after Merged): the commits saved just before the delete. Else a round
   // whose commit a later round amended: the commit saved when it reported.
-  if (history) rounds = commits ? withAmendedCommits(rounds, history, commits) : withSavedCommits(rounds, history)
-  const linked = (task: BoardItem) => withoutDuplicateReport({ ...task, rounds: withPersonas(task, context) })
+  if (history && ownCard && safeBranch(item.branch)) rounds = commits ? withAmendedCommits(rounds, history, commits) : withSavedCommits(rounds, history)
+  rounds = rounds.map((round) => withSaved(round, history))
+  const linked = (task: BoardItem) => withoutDuplicateReport({ ...task, rounds: withPersonas(task, context).map((round) => withSaved(round, history)) })
   const reviewTasks = reviewTasksOf(item, all, context.renamed).map(linked)
   const consultTasks = consultTasksOf(item, all, context.renamed).map(linked)
   return withoutDuplicateReport({ ...item, rounds, reviewTasks, consultTasks })

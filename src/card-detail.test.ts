@@ -1,5 +1,26 @@
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { cardDetail, cardTaskIds, checkDetailSize, roundLaunch, roundPersona } from './card-detail'
+import {
+  cardDetail,
+  cardTaskIds,
+  checkDetailSize,
+  moveCardHistory,
+  readCardHistory,
+  readReportFile,
+  recordAssignment,
+  recordPick,
+  REPORT_FILE_LIMIT,
+  roundLaunch,
+  roundPersona,
+  saveCardHistory,
+  reportFilePath,
+  savedReport,
+  saveFullReport
+} from './card-detail'
+import { historySteps } from './shared/model'
 import type { GitRunner } from './git-history'
 import type { Agent, BoardItem, TaskRound } from './protocol'
 import type { RecordedRun } from './task-actions'
@@ -117,4 +138,130 @@ test("a card's task IDs: every round of its work and of its reviews, a review li
   const all = [card, review, other]
   assert.deepEqual(cardTaskIds(card, all, runs, { rizki: 'tris' }), ['t_w2', 't_w1', 't_r1', 't_w3'])
   assert.deepEqual(cardTaskIds(card, all, runs), ['t_w2', 't_w1', 't_w3'], 'without the map the old link reaches nothing')
+})
+
+function git(cwd: string, args: string[], at?: string): string {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  if (at) Object.assign(env, { GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at })
+  return execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd, env, encoding: 'utf8' }).trim()
+}
+
+test('a report file is read as UTF-8, cut above the limit with a note, and missing when it is gone; the board never writes there', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-report-'))
+  try {
+    const small = join(dir, 'small.md')
+    writeFileSync(small, '﻿# Review\n\nVerdict: approve. Ünïcödé.\n', 'utf8')
+    assert.deepEqual(await readReportFile(small), { text: '# Review\n\nVerdict: approve. Ünïcödé.\n', missing: false, cut: false })
+
+    // A cut inside a two-byte character drops its broken half; the note says how much was kept.
+    const big = join(dir, 'big.md')
+    writeFileSync(big, `${'a'.repeat(9)}é${'b'.repeat(4000)}`, 'utf8')
+    const cut = await readReportFile(big, 10)
+    assert.deepEqual([cut.missing, cut.cut], [false, true])
+    assert.ok(cut.text?.startsWith(`${'a'.repeat(9)}\n\n---\n\n*The board kept the first 0 KB of this report; the file had 4 KB.*`), cut.text ?? '')
+    assert.equal(readFileSync(big, 'utf8').length, 4010, 'the file is only read')
+    assert.equal(REPORT_FILE_LIMIT, 200 * 1024)
+
+    assert.deepEqual(await readReportFile(join(dir, 'gone.md')), { text: null, missing: true, cut: false })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("in a temporary repository, the card's history keeps each round's full report and pick, and each review's, through a later commit save and after the branch is deleted", async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'orchestra-history-'))
+  const scratch = mkdtempSync(join(tmpdir(), 'orchestra-scratch-'))
+  const team = join(repo, '.orca-team')
+  mkdirSync(team)
+  try {
+    git(repo, ['init', '-q', '-b', 'main'])
+    writeFileSync(join(repo, '.gitignore'), '.orca-team/\n')
+    git(repo, ['add', '.'])
+    git(repo, ['commit', '-q', '-m', 'Base'], '2026-11-09T07:00:00Z')
+    git(repo, ['checkout', '-q', '-b', 'orchestra/bagas-x'])
+    writeFileSync(join(repo, 'a.txt'), 'a\n')
+    git(repo, ['add', 'a.txt'])
+    git(repo, ['commit', '-q', '-m', 'feat: x'], '2026-11-09T08:30:00Z')
+    git(repo, ['checkout', '-q', 'main'])
+
+    const rounds: TaskRound[] = [{ ...round(1, 'Bagas: X', '2026-11-09T08:00:00Z'), completedAt: '2026-11-09T09:00:00Z' }]
+    const card = item({ key: 'spec:bagas-x', specFile: 'tasks/bagas-x.md', branch: 'orchestra/bagas-x', taskId: 't1', rounds })
+    const review = item({ key: 'spec:rizki-review-x', persona: 'rizki', specFile: 'tasks/rizki-review-x.md', reviews: 'tasks/bagas-x.md', reviewRound: 1, taskId: 'r1', createdAt: '2026-11-09T09:01:00Z', rounds: [{ ...round(1, 'Rizki: Review — X', '2026-11-09T09:01:00Z'), taskId: 'r1' }] })
+    const all = [card, review]
+    const work = join(scratch, 'report.md')
+    const findings = join(scratch, 'review.md')
+    writeFileSync(work, '# Done\n\nEverything.\n')
+    writeFileSync(findings, '# Review\n\n| Severity | Finding |\n|---|---|\n| low | a name |\n')
+
+    // The start's pick, the report and the review land at once: none overwrites another.
+    const jev = { agent: 'bagas', how: { by: 'jev' as const, probability: 0.91, anyFits: 0.95 }, at: '2026-11-09T08:00:00Z' }
+    const line = { agent: 'rizki', how: { by: 'line' as const, line: 'Reviewer' as const }, at: '2026-11-09T09:01:00Z' }
+    await Promise.all([
+      recordPick(team, card.key, { kind: 'work', round: 1, taskId: 't1' }, jev),
+      saveFullReport(team, card.key, { kind: 'work', round: 1, taskId: 't1' }, work, null),
+      recordPick(team, card.key, { kind: 'review', key: review.key, round: 1, taskId: 'r1' }, line),
+      saveFullReport(team, card.key, { kind: 'review', key: review.key, round: 1, taskId: 'r1' }, findings, null)
+    ])
+    // Saving the round's commits keeps them, as a cleanup does just before it deletes the branch.
+    await saveCardHistory(team, card, { repoRoot: repo, branch: 'orchestra/bagas-x' })
+    const saved = await readCardHistory(team, card.key)
+    assert.deepEqual(saved?.rounds.map((entry) => [entry.taskId, entry.commits.map((commit) => commit.subject), entry.picked?.how.by, entry.report?.text]), [['t1', ['feat: x'], 'jev', '# Done\n\nEverything.\n']])
+    assert.deepEqual(saved?.linked?.map((entry) => [entry.kind, entry.key, entry.round, entry.taskId, entry.picked?.agent, entry.report?.missing]), [['review', review.key, 1, 'r1', 'rizki', false]])
+
+    // The agents' folders are cleaned and the branch is deleted (Merged, then the cleanup).
+    rmSync(scratch, { recursive: true, force: true })
+    git(repo, ['branch', '-q', '-D', 'orchestra/bagas-x'])
+    const history = await readCardHistory(team, card.key)
+    assert.equal(savedReport(history, 't1')?.text, '# Done\n\nEverything.\n')
+    assert.match(savedReport(history, 'r1')?.text ?? '', /\| low \| a name \|/)
+    const detail = await cardDetail(card, all, { repoRoot: repo, teamFolder: team, runs: [], agents })
+    assert.deepEqual(detail.rounds?.map((entry) => [entry.commits?.map((commit) => commit.subject), entry.picked?.how, entry.fullReport?.missing]), [[['feat: x'], jev.how, false]])
+    assert.equal((detail.rounds?.[0].fullReport as Record<string, unknown>).text, undefined, 'the details send no report text')
+    assert.deepEqual([detail.reviewTasks?.[0].rounds?.[0].picked?.how, detail.reviewTasks?.[0].rounds?.[0].fullReport?.missing], [line.how, false])
+    // A review opened alone reads the history of the card it belongs to.
+    const alone = await cardDetail(review, all, { repoRoot: repo, teamFolder: team, runs: [], agents })
+    assert.equal(alone.rounds?.[0].fullReport?.path, findings)
+    // History says how each was picked.
+    const steps = historySteps(detail, agents)
+    assert.equal(steps.find((step) => step.title === 'Started')?.by, 'Bagas · Jev 0.91, anyone fits 0.95')
+    assert.equal(steps.find((step) => step.title.startsWith('Review started'))?.by, 'Rizki · Reviewer line')
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(scratch, { recursive: true, force: true })
+  }
+})
+
+test("a relative report path is read in the task's worktree; with none, the history says the path was not absolute", async () => {
+  const team = mkdtempSync(join(tmpdir(), 'orchestra-relative-'))
+  try {
+    const worktree = join(team, 'wt')
+    mkdirSync(join(worktree, 'notes'), { recursive: true })
+    writeFileSync(join(worktree, 'notes', 'r.md'), '# R\n')
+    assert.equal(reportFilePath('notes/r.md', worktree), join(worktree, 'notes', 'r.md'))
+    assert.equal(reportFilePath('notes/r.md', null), null)
+    assert.equal(reportFilePath(join(team, 'x.md'), worktree), join(team, 'x.md'), 'an absolute path stays')
+    const read = await saveFullReport(team, 'spec:bagas-x', { kind: 'work', round: 1, taskId: 't1' }, 'notes/r.md', worktree)
+    assert.deepEqual([read.text, read.missing, read.relative, read.path], ['# R\n', false, undefined, join(worktree, 'notes', 'r.md')])
+    const unread = await saveFullReport(team, 'spec:bagas-x', { kind: 'work', round: 2, taskId: 't2' }, 'notes/r.md', null)
+    assert.deepEqual([unread.text, unread.missing, unread.relative, unread.path], [null, true, true, 'notes/r.md'])
+    assert.equal(savedReport(await readCardHistory(team, 'spec:bagas-x'), 't2')?.relative, true)
+  } finally {
+    rmSync(team, { recursive: true, force: true })
+  }
+})
+
+test("an assign's pick waits in the history until the start, follows the spec's rename, and is forgotten when the card is unassigned", async () => {
+  const team = mkdtempSync(join(tmpdir(), 'orchestra-assign-'))
+  try {
+    const picked = { agent: 'bagas', how: { by: 'person' as const }, at: '2026-11-09T08:00:00Z' }
+    await recordAssignment(team, 'spec:unassigned-x', picked)
+    await moveCardHistory(team, 'spec:unassigned-x', 'spec:bagas-x')
+    assert.equal(existsSync(join(team, 'state', 'history', 'unassigned-x.json')), false)
+    assert.deepEqual((await readCardHistory(team, 'spec:bagas-x'))?.assigned, picked)
+    await recordAssignment(team, 'spec:bagas-x', null)
+    assert.equal((await readCardHistory(team, 'spec:bagas-x'))?.assigned, undefined)
+    await assert.rejects(() => recordAssignment(team, 'inline:x', picked), /not a spec card/)
+  } finally {
+    rmSync(team, { recursive: true, force: true })
+  }
 })
