@@ -2791,3 +2791,99 @@ test("Closed closes a brokered consultant's session with the card's others", () 
     },
     { agents: [TRIS], workers: [retained('task_1'), retained('task_2'), retained('task_9')] }
   ))
+
+/** A request as request.ps1 writes it (`orchestra-board assign|start|review`). */
+function writeRequest(dir: string, name: string, request: { action: string; task: string; agent?: string | null }): void {
+  mkdirSync(join(dir, 'requests'), { recursive: true })
+  writeFileSync(join(dir, 'requests', `${name}.tmp`), JSON.stringify(request))
+  renameSync(join(dir, 'requests', `${name}.tmp`), join(dir, 'requests', name))
+}
+
+/** The outcome the worker writes to requests/done/<name>, refreshing the board until it is there. */
+async function requestOutcome(worker: Awaited<ReturnType<typeof mountWorker>>, dir: string, name: string): Promise<{ ok: boolean; message: string }> {
+  const file = join(dir, 'requests', 'done', name)
+  return refreshUntil(worker, () => (existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as { ok: boolean; message: string }) : undefined))
+}
+
+test('assign and start through request files do what the buttons do and say what happened; an unknown task or agent is refused with the reason', () =>
+  withBoard(
+    {
+      'unassigned-write-docs.md': '---\n\n# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n',
+      'unassigned-test-docs.md': '---\n\n# Task: Test docs\n\n**Priority:** P2\n**Depends on:** Write docs\n\nTest them.\n'
+    },
+    async ({ dir, fake, worker }) => {
+      writeRequest(dir, 'assign.json', { action: 'assign', task: 'write docs', agent: 'Bagas' })
+      assert.deepEqual(await requestOutcome(worker, dir, 'assign.json'), { ok: true, message: '"Write docs" is assigned to Bagas. It has not started: `orchestra-board start` starts it.' })
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'unassigned-test-docs.md'], 'the spec is renamed for its assignee, as Assign does')
+      writeRequest(dir, 'assign-waiting.json', { action: 'assign', task: 'Test docs', agent: 'tris' })
+      assert.deepEqual(await requestOutcome(worker, dir, 'assign-waiting.json'), { ok: true, message: '"Test docs" is assigned to Tris. It waits for Write docs and starts by itself once that is Done.' }, 'no start offered for a card that cannot start')
+      assert.equal(fake.starts.length, 0)
+      writeRequest(dir, 'start.json', { action: 'start', task: 'tasks/bagas-write-docs.md', agent: null })
+      assert.deepEqual(await requestOutcome(worker, dir, 'start.json'), { ok: true, message: '"Write docs": Bagas started on it (Orca task task_1).' })
+      assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
+      assert.deepEqual((await readRuns(dir)).map((run) => [run.key, run.agent, run.kind]), [['spec:bagas-write-docs', 'bagas', 'work']], 'recorded like a Start on the board')
+      writeRequest(dir, 'again.json', { action: 'start', task: 'Write docs' })
+      const again = await requestOutcome(worker, dir, 'again.json')
+      assert.equal(again.ok, false)
+      assert.match(again.message, /^"Write docs" is already started: Orca task task_1/)
+      writeRequest(dir, 'unknown-task.json', { action: 'assign', task: 'Ship the moon', agent: 'bagas' })
+      assert.deepEqual(await requestOutcome(worker, dir, 'unknown-task.json'), { ok: false, message: 'No card on the board is titled "Ship the moon" or has that spec file. `orchestra-board tasks` lists the cards.' })
+      writeRequest(dir, 'unknown-agent.json', { action: 'start', task: 'Write docs', agent: 'nobody' })
+      assert.deepEqual(await requestOutcome(worker, dir, 'unknown-agent.json'), { ok: false, message: '"nobody" is not an active agent with a CLI. The agents are: Bagas (bagas), Tris (tris).' })
+      writeRequest(dir, 'bad.json', { action: 'review', task: 'Write docs' })
+      assert.deepEqual(await requestOutcome(worker, dir, 'bad.json'), { ok: false, message: 'review needs an agent: orchestra-board review <task> <agent>.' })
+      assert.equal(fake.starts.length, 1, 'nothing else started')
+      assert.deepEqual(readdirSync(join(dir, 'requests', 'processing')), [])
+      assert.ok(notices(worker).includes('orchestra-board start "tasks/bagas-write-docs.md": "Write docs": Bagas started on it (Orca task task_1).'), 'the board says what a request did')
+    },
+    { agents: [TRIS] }
+  ))
+
+test('review through a request file starts the review as Review on the card does, and refuses the implementer', () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': reviewSpec(1) },
+    async ({ dir, bin, fake, worker }) => {
+      const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      assert.equal((await shipItCard(worker))?.state, 'not-reviewed')
+      writeRequest(dir, 'self.json', { action: 'review', task: 'Ship it', agent: 'bagas' })
+      const self = await requestOutcome(worker, dir, 'self.json')
+      assert.equal(self.ok, false)
+      assert.match(self.message, /cannot review their own work/)
+      writeRequest(dir, 'review.json', { action: 'review', task: 'Ship it', agent: 'Tris' })
+      assert.deepEqual(await requestOutcome(worker, dir, 'review.json'), { ok: true, message: '"Ship it": Tris is reviewing it (Orca task task_2), from the review spec this round already had.' })
+      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
+    },
+    { agents: [TRIS] }
+  ))
+
+test('a request cut off by a restart is marked interrupted by the next worker and never run twice', () => {
+  const held = deferred()
+  return withBoard(
+    { 'bagas-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` },
+    async ({ dir, fake, worker }) => {
+      fake.holds['orchestration worker-start'] = held.promise
+      try {
+        writeRequest(dir, 'start.json', { action: 'start', task: 'Build the API' })
+        await refreshUntil(worker, () => fake.starts.length === 1 || undefined)
+        assert.ok(existsSync(join(dir, 'requests', 'processing', 'start.json')), 'claimed and running')
+        await worker.deactivate()
+        const reloaded = await mountWorker(workerModule, { host: boardHost(dir) })
+        try {
+          const outcome = await requestOutcome(reloaded, dir, 'start.json')
+          assert.deepEqual(outcome, { ok: false, message: 'The board restarted while it ran this request, so it was not run again. Check the card with `orchestra-board tasks`, and send the request again if it did not happen.' })
+          assert.deepEqual(readdirSync(join(dir, 'requests', 'processing')), [])
+          await reloaded.request('board.load', { force: true })
+          assert.equal(fake.starts.length, 1, 'the reloaded worker did not run it again')
+        } finally {
+          await reloaded.request('board.load', { force: true }).catch(() => undefined)
+          await reloaded.deactivate()
+        }
+      } finally {
+        held.resolve()
+      }
+      assert.equal(fake.starts.length, 1)
+    }
+  )
+})

@@ -16,12 +16,13 @@ import { awaitingPick, awaitingWorker, CheckoutWait, PickWait, ReviewWait, revie
 import { DecisionEngine } from './decisions'
 import { safeBranch } from './git-history'
 import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt } from './inbox'
+import { claimRequest, finishRequest, findRequestCard, readyRequests, recoverRequests, REQUESTS_DIR, type BoardRequest, type RequestOutcome } from './requests'
 import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
 import { AttentionStore, settleFailedStop, dispatchHealth, readKilledCheck, RunWatcher, watchTiming, withAttention, type DispatchHealth } from './run-watch'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
-import type { Agent, BoardItem, BoardResult, BoardSnapshot, Decision, DetectedAgent, TeamConfig, TeamState } from './protocol'
+import type { Agent, BoardItem, BoardResult, BoardSnapshot, Column, Decision, DetectedAgent, TeamConfig, TeamState, Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
 import { automaticReviewer, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewer, teamProblems } from './shared/model'
 import {
@@ -99,7 +100,7 @@ const BOARD_FILE_TEXT = '{ "note": "Opened by the Orchestra Board plugin. The co
 const STATUS_ITEM = 'summary'
 const TOKEN_SECRET = 'jevToken'
 const SPEC_FILE = /^tasks\/[^/\\]+\.md$/
-const WATCHED = ['tasks', 'agents', 'teams', INBOX_DIR]
+const WATCHED = ['tasks', 'agents', 'teams', INBOX_DIR, REQUESTS_DIR]
 const DETECT_CACHE_MS = 10 * 60_000
 /** How long the picker waits for Jev: a person's Start may be queued behind the pick. */
 const JEV_PICK_TIMEOUT_MS = 30_000
@@ -389,6 +390,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   function afterRefresh(result: BoardResult): void {
     if (!result.ok || !result.snapshot.teamFolder) return
     boardPass()
+    serveRequests()
   }
 
   function boardPass(): void {
@@ -2110,7 +2112,8 @@ ${section}` }
     })
   )
 
-  orca.panels.handle('task.assign', async (input) => {
+  /** Assign in a card's details, and `orchestra-board assign`. */
+  async function assignAction(input: { key: string; agent: string | null }): Promise<{ key: string }> {
     const seen = await currentItem(String(input.key))
     const editable = editableBeforeStart(seen)
     if (!editable.ok) throw codedError('invalid_params', editable.reason)
@@ -2121,7 +2124,8 @@ ${section}` }
       await renameCard(folder, lock, (await assignSpec(folder, config, lock.key, agent)).key)
       return { key: lock.key }
     })
-  })
+  }
+  orca.panels.handle('task.assign', (input) => assignAction(input))
 
   // The team check's fixes (the decisions bar): set or drop an Assignee, Reviewer or Depends on line before the start.
   orca.panels.handle('task.fixLine', async (input) => {
@@ -2210,7 +2214,8 @@ ${section}` }
     })
   })
 
-  orca.panels.handle('task.review', async (input) => {
+  /** Review in a card's details, and `orchestra-board review`. */
+  async function reviewAction(input: { key: string; reviewer?: string }): Promise<{ message: string }> {
     const seen = await currentItem(String(input.key))
     const chosen = input.reviewer ? String(input.reviewer) : undefined
     return {
@@ -2220,11 +2225,16 @@ ${section}` }
         return `${done.name} is reviewing it (Orca task ${done.taskId})${done.reused ? ', from the review spec this round already had' : ''}.`
       })
     }
-  })
+  }
+  orca.panels.handle('task.review', (input) => reviewAction(input))
 
-  orca.panels.handle('task.move', async (input) => {
+  /**
+   * A card moved on the board: Start (to In Progress), a verdict, or changes requested. `orchestra-board start` is
+   * the same move with `onlyStart`: it starts a card that has not started, and refuses any other move.
+   */
+  async function moveAction(input: { key: string; to: Column; verdict?: Verdict; note?: string; agent?: string }, onlyStart = false): Promise<{ message: string; started: boolean }> {
     const seen = await currentItem(String(input.key))
-    const first = planMove(seen, input.to)
+    const first = onlyStart ? startOnly(seen) : planMove(seen, input.to)
     const note = String(input.note ?? '').trim()
     if (first.action === 'refuse') throw codedError('invalid_params', first.reason)
     // A second Start while the first is queued or running answers at once instead of waiting up to a minute for it.
@@ -2234,7 +2244,7 @@ ${section}` }
     if (starts && cards.busy(seen.key, 'start')) throw startedError(`"${seen.title}" is already starting.`)
     return cardCall(seen, starts ? 'start' : 'move', async (item, lock, folder) => {
       // An earlier job on the card may have moved it; the move is planned again on the card as it is now.
-      const plan = planMove(item, input.to)
+      const plan = onlyStart ? startOnly(item) : planMove(item, input.to)
       if (plan.action === 'refuse') throw codedError('invalid_params', plan.reason)
       if (plan.action === 'start') {
         const config = await readConfig(folder)
@@ -2262,7 +2272,104 @@ ${section}` }
       })
       return { message: `${started.name} is reworking it with your note (Orca task ${started.taskId}).`, started: true }
     })
-  })
+  }
+  orca.panels.handle('task.move', (input) => moveAction(input))
+
+  /** `orchestra-board start`: Start, on a card that has not started; any other move of the card is refused. */
+  function startOnly(item: BoardItem): ReturnType<typeof planMove> {
+    const plan = planMove(item, 'In Progress')
+    if (plan.action === 'start') return plan
+    const reason = plan.action === 'refuse' ? plan.reason : 'start only starts a card that has not started; send it back with a note on the board.'
+    return { action: 'refuse', reason: `"${item.title}" is ${item.column} (${item.label}): ${reason}` }
+  }
+
+  /**
+   * `orchestra-board assign|start|review` from any CLI (requests.ts). Each request in requests/ is claimed, then runs
+   * as the board's own button does (assignAction, moveAction, reviewAction: the card's lock, the same refusals), and
+   * its outcome goes to requests/done/. Requests on different cards run side by side, as two people's clicks would.
+   * A request a stopped worker had claimed is never run again: at its first pass on a team folder, the worker marks
+   * it interrupted (recoverRequests).
+   */
+  let serving: Promise<void> | null = null
+  let serveAgain = false
+  const recovered = new Set<string>()
+  function serveRequests(): void {
+    if (stopped) return
+    if (serving) {
+      serveAgain = true
+      return
+    }
+    serving = (async () => {
+      do {
+        serveAgain = false
+        const folder = await teamFolder()
+        if (!folder || stopped) return
+        if (!recovered.has(folder)) {
+          recovered.add(folder)
+          const marked = await recoverRequests(folder)
+          if (marked.length) orca.log(`Requests cut off by a restart, marked interrupted and not run again: ${marked.join(', ')}`)
+        }
+        const { ready, waiting } = await readyRequests(folder)
+        if (waiting) schedule(INBOX_QUIET_MS)
+        for (const name of ready) {
+          if (stopped) return
+          const request = await claimRequest(folder, name)
+          if (request) void answerRequest(folder, name, request)
+        }
+      } while (serveAgain && !stopped)
+    })()
+      .catch((error) => orca.log(`The orchestra-board requests were not read: ${errorMessage(error)}`))
+      .finally(() => {
+        serving = null
+      })
+  }
+
+  /** Runs one claimed request and writes its outcome; the board shows it as a notice too. */
+  async function answerRequest(folder: string, name: string, request: BoardRequest | { error: string }): Promise<void> {
+    const outcome = 'error' in request ? { ok: false, message: request.error } : await runRequest(folder, request)
+    try {
+      await finishRequest(folder, name, outcome)
+    } catch (error) {
+      orca.log(`The outcome of request ${name} was not written: ${errorMessage(error)}`)
+    }
+    const what = 'error' in request ? `request ${name}` : `${request.action} "${request.task}"${request.agent ? ` ${request.agent}` : ''}`
+    notice(`orchestra-board ${what}: ${outcome.message}`, outcome.ok ? 'success' : 'warning')
+  }
+
+  async function runRequest(folder: string, request: BoardRequest): Promise<RequestOutcome> {
+    try {
+      const board = await freshLoad()
+      if (!board.ok) return { ok: false, message: 'The board could not be read, so nothing changed. The plugin log has the error.' }
+      const card = findRequestCard(request.task, [...fullItems.values()])
+      if ('error' in card) return { ok: false, message: card.error }
+      const config = await readConfig(folder)
+      let agent: Agent | null = null
+      if (request.agent) {
+        agent = resolveAgentRef(request.agent, config.agents, config.renamed)
+        if (!agent) {
+          const startable = config.agents.filter((entry) => entry.active && entry.agent).map((entry) => `${entry.name} (${entry.id})`)
+          return { ok: false, message: `"${request.agent}" is not an active agent with a CLI. The agents are: ${startable.join(', ') || 'none'}.` }
+        }
+      }
+      if (request.action === 'assign') {
+        if (!agent) return { ok: false, message: 'assign needs an agent: orchestra-board assign <task> <agent>.' }
+        await assignAction({ key: card.key, agent: agent.id })
+        // A card that waits for its Depends on cannot be started: the board starts it once those tasks are Done.
+        const next = card.state === 'waiting' && card.waitingFor.length
+          ? `It waits for ${card.waitingFor.join('; ')} and starts by itself once that is Done.`
+          : 'It has not started: `orchestra-board start` starts it.'
+        return { ok: true, message: `"${card.title}" is assigned to ${agent.name}. ${next}` }
+      }
+      if (request.action === 'start') {
+        const { message } = await moveAction({ key: card.key, to: 'In Progress', ...(agent ? { agent: agent.id } : {}) }, true)
+        return { ok: true, message: `"${card.title}": ${message}` }
+      }
+      const { message } = await reviewAction({ key: card.key, ...(agent ? { reviewer: agent.id } : {}) })
+      return { ok: true, message: `"${card.title}": ${message}` }
+    } catch (error) {
+      return { ok: false, message: errorMessage(error) }
+    }
+  }
 
   // The board opens with or without a team. Without a team folder it takes <focused workspace>/.orca-team,
   // and the empty board points to Settings to add the agents.
