@@ -215,25 +215,25 @@ function PickerSection({ state, onState, jevReady }: { state: TeamState; onState
       <div className="divide-y overflow-hidden rounded-lg border" role="radiogroup" aria-labelledby="consults-label">
         <Choice
           name="consults"
-          value="session"
-          checked={board.consults !== 'separate'}
+          value="board"
+          checked={board.consults !== 'in-session'}
           disabled={busy}
-          onPick={() => void save({ consults: 'session' })}
-          title="Inside the worker's session when its CLI supports it"
-          detail="A Claude Code worker asks a teammate through a read-only subagent in its own session and lists the consult in its report. Any other CLI asks the board, which starts the teammate read-only in the task's worktree."
+          onPick={() => void save({ consults: 'board' })}
+          title="Through the board"
+          detail="Every worker asks the board. Jev picks the teammate who fits the question, as it picks reviewers, and the board starts them read-only in the asking task's worktree with the task's spec, history and code. The answer comes back to the worker, and the review sees every consult."
         />
         <Choice
           name="consults"
-          value="separate"
-          checked={board.consults === 'separate'}
+          value="in-session"
+          checked={board.consults === 'in-session'}
           disabled={busy}
-          onPick={() => void save({ consults: 'separate' })}
-          title="Always as a separate session"
-          detail="Every worker asks the board, which starts the teammate read-only in the asking task's worktree and passes the answer back."
+          onPick={() => void save({ consults: 'in-session' })}
+          title="Inside the session when the CLI supports it"
+          detail="A Claude Code worker picks a teammate from a list and asks a read-only subagent in its own session; any other CLI still asks the board. This gives up Jev's pick and the full context, and the teammate runs on the worker's model."
         />
       </div>
       <p className="text-[11px] text-muted-foreground">
-        At most 2 consults per round, never the worker itself or an inactive agent. A consult is advice and never replaces the review; nobody commits for one. The setting applies to tasks started from now on.
+        Never the worker itself or an inactive agent, and as many consults as a decision needs. A consult advises: the worker makes every change, and nobody commits for one. The setting applies to tasks started from now on.
       </p>
     </div>
   )

@@ -1,36 +1,63 @@
 // Consulting a teammate in the middle of a task, and keeping a task as one commit: the paragraphs a work spec gets,
-// a brokered consult's parsing, limits and spec, and the commits each round leaves on the card.
+// a brokered consult's parsing, the board's pick of the teammate, the consult spec with the task's whole picture, the
+// review's Consults section, and the commits each round leaves on the card.
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { cardDetail, cardTaskIds, saveCardHistory } from './card-detail'
-import type { Agent, BoardItem, TaskRound, TeamConfig } from './protocol'
-import { historySteps, ownerOf, reportConsults, taskItems } from './shared/model'
+import { cardConsults, cardDetail, cardHistoryFor, cardTaskIds, saveCardHistory } from './card-detail'
+import { buildConsultRequest, parseConsultPick, type JevRequest } from './jev'
+import type { Agent, BoardItem, Decision, TaskRound, TeamConfig } from './protocol'
+import {
+  cardReviewer,
+  CONSULT_DISAGREEMENT,
+  consultChains,
+  consultDisagreement,
+  type ConsultLink,
+  consultPickLabel,
+  historySteps,
+  NO_CONSULTANT,
+  ownerOf,
+  pickConsultant,
+  reportConsults,
+  requestChangesInARow,
+  settlesDecision,
+  taskItems
+} from './shared/model'
 import {
   COMMIT_PARAGRAPH,
+  CONSULT_ANSWER_LIMIT,
   consultAnswer,
   consultParagraph,
-  consultRefusal,
   consultSpecsOf,
   consultTeammates,
+  consultLinks,
   consultWay,
   createConsultSpec,
+  createReviewSpec,
   parseConsult,
+  readConsultCode,
+  readRuns,
+  recordRun,
+  setRunVerdict,
+  SETTLED_RULE,
   splitSpec,
+  WHEN_TO_CONSULT,
   workRulesSection,
   writeWorkRules,
   type RecordedRun
 } from './task-actions'
+import { normalizeBoard } from './team-store'
 
 const agent = (id: string, name: string, patch: Partial<Agent> = {}): Agent => ({ id, name, role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000', note: '', ...patch })
 const bagas = agent('bagas', 'Bagas')
 const tris = agent('tris', 'Tris', { role: 'Reviewer', agent: 'codex' })
 const dewi = agent('dewi', 'Dewi', { active: false })
 const budi = agent('budi', 'Budi', { role: 'Lead', agent: null })
+const cody = agent('cody', 'Cody', { agent: 'codex' })
 const agents = [bagas, tris, dewi, budi]
-const config: TeamConfig = { version: 1, roles: [], teams: [], agents, board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'session' }, renamed: {} }
+const config: TeamConfig = { version: 1, roles: [], teams: [], agents, board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board' }, renamed: {} }
 
 function withTeam(run: (dir: string) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-consult-'))
@@ -40,38 +67,53 @@ function withTeam(run: (dir: string) => Promise<void>): Promise<void> {
   return run(dir).finally(() => rmSync(dir, { recursive: true, force: true }))
 }
 
-test('Claude Code consults in its session, any other CLI through the board, and the setting can send everyone through the board', () => {
-  assert.equal(consultWay(bagas, { consults: 'session' }), 'session')
-  assert.equal(consultWay(tris, { consults: 'session' }), 'brokered')
-  assert.equal(consultWay(bagas, { consults: 'separate' }), 'brokered')
+test('every CLI consults through the board by default; the setting "in-session" lets Claude Code consult in its session', () => {
+  assert.equal(consultWay(bagas, { consults: 'board' }), 'brokered')
+  assert.equal(consultWay(tris, { consults: 'board' }), 'brokered')
+  assert.equal(consultWay(bagas, { consults: 'in-session' }), 'session')
+  assert.equal(consultWay(tris, { consults: 'in-session' }), 'brokered', 'a CLI that cannot start a subagent goes through the board')
+  assert.equal(normalizeBoard({}).consults, 'board')
+  assert.equal(normalizeBoard({ consults: 'session' }).consults, 'board', 'the old default reads as the board')
+  assert.equal(normalizeBoard({ consults: 'separate' }).consults, 'board')
+  assert.equal(normalizeBoard({ consults: 'in-session' }).consults, 'in-session')
 })
 
-test("the session paragraph lists the teammates' prompt files, never the worker or an inactive agent, with the limits", () =>
+test("the session paragraph says when to consult and lists the teammates' prompt files, never the worker or an inactive agent", () =>
   withTeam(async (dir) => {
     const teammates = consultTeammates(dir, agents, 'bagas', 'session')
     assert.deepEqual(teammates.map((entry) => entry.id), ['tris', 'budi'], 'a lead has a prompt to consult in a session')
     const text = consultParagraph({ way: 'session', teamFolder: dir, teammates })
-    assert.match(text, /^To consult a teammate, start a subagent whose instructions are that teammate's prompt file/)
+    assert.ok(text.startsWith(`${WHEN_TO_CONSULT}\n\nTo consult a teammate, start a subagent whose instructions are that teammate's prompt file`))
     assert.match(text, /read-only: it must not edit files\. Give it your question and the files it needs\. Use what it answers\./)
     assert.match(text, /put the consult in the `--body` of your worker_done, after the summary, under a \*\*Consults\*\* heading: one list item per consult/)
-    assert.match(text, /with the question and the answer in a line or two\. The card shows a consult only from there\./)
     assert.ok(text.includes(`- Tris (tris, Reviewer): \`${join(dir, 'agents', 'tris.md')}\``))
     assert.ok(!text.includes('bagas.md') && !text.includes('dewi.md'))
-    assert.match(text, /At most 2 consults per round of this task.*never yourself, an agent not listed, or an inactive one/)
+    assert.match(text, /Only the teammates listed here: never yourself, an agent not listed, or an inactive one\./)
+    assert.ok(!/at most|per round/i.test(text), 'no limit on consults')
     assert.match(text, /reads the work in progress in this worktree as it is: `git status`, `git diff`, and the new files, which `git diff` does not show\. Nobody commits for a consult\./)
   }))
 
-test('the brokered paragraph names the ask command and the teammates the board can start', () =>
+test('the brokered paragraph says when to consult, what the text holds and what each verdict means, and lists no teammate', () =>
   withTeam(async (dir) => {
-    const teammates = consultTeammates(dir, agents, 'tris', 'brokered')
-    assert.deepEqual(teammates.map((entry) => entry.id), ['bagas'], 'never the worker, an inactive agent, or a lead without a CLI')
-    const text = consultParagraph({ way: 'brokered', teamFolder: dir, teammates })
-    assert.match(text, /^To consult a teammate, run `orca orchestration ask --question "consult <name>: <question>"`.* and end your turn; the answer wakes you\./)
-    assert.match(text, /- Bagas \(bagas, Engineer\)/)
-    assert.match(text, /The board refuses any other consult at once and says why\./)
+    const text = consultParagraph({ way: 'brokered', teamFolder: dir, teammates: consultTeammates(dir, agents, 'tris', 'brokered') })
+    assert.equal(
+      WHEN_TO_CONSULT,
+      'When the spec leaves a design decision open, consult before you decide it, instead of leaving it for the reviewer. A consult answers one decision; it is not a review of your work.'
+    )
+    assert.ok(text.startsWith(`${WHEN_TO_CONSULT}\n\nTo consult, run \`orca orchestration ask --question "consult: <text>"\``))
+    assert.match(text, /and end your turn; the answer wakes you in this session\./)
+    assert.match(text, /give the decision to make, the options you see, the one you lean to and why, and the files involved\./)
+    assert.match(text, /You may end it with `suggest: <name>` to name a teammate, a hint only: the board picks the teammate who fits the question best/)
+    assert.match(text, /- \*\*approve:\*\* your leaning is right\. The decision is settled: go on to your next step\./)
+    assert.match(text, /- \*\*approve with changes:\*\* your leaning is right with the changes named\. Apply them; the decision is then settled and you go on\./)
+    assert.match(text, /- \*\*request changes:\*\* another way is better.*you may consult again on the revised approach until a consultant approves\./)
+    assert.match(text, /You make every change yourself, in this session\. Consult as often as a decision needs\./)
     assert.match(text, /Nobody commits for a consult\./)
-    assert.ok(!text.includes('agents'), 'no prompt paths: the board starts the teammate')
-    assert.match(consultParagraph({ way: 'brokered', teamFolder: dir, teammates: [] }), /No teammate can be consulted/)
+    assert.ok(!text.includes('Bagas') && !text.includes('The teammates you can consult'), 'no teammate list: the board picks')
+    assert.ok(!/at most|per round/i.test(text), 'no limit on consults')
+    assert.match(text, /To consult again on a revised approach to the same decision, start the text with `revised:` \(`consult: revised: <text>`\): it continues the decision most recently answered with request changes\. A consult without it starts a new decision\./)
+    const none = consultParagraph({ way: 'brokered', teamFolder: dir, teammates: [] })
+    assert.equal(none, 'No teammate can be consulted on this task: decide from the spec and your prompt.', 'no candidate: only that no teammate can be consulted, with no when-to-consult line')
   }))
 
 test('the commit paragraph keeps a task as one commit, amended in later rounds, and never a commit for a consult', () => {
@@ -80,94 +122,236 @@ test('the commit paragraph keeps a task as one commit, amended in later rounds, 
   assert.match(COMMIT_PARAGRAPH, /amend that commit \(`git commit --amend`\) and update its message: never add a commit for a round, and never name a round or a review in a message\. Never commit to consult anyone\.$/)
 })
 
-test('the work rules go into the brief once, above any review, and a second write replaces the first', () =>
-  withTeam(async (dir) => {
-    const file = join(dir, 'tasks', 'bagas-x.md')
-    writeFileSync(file, '# Bagas\n\n---\n\n# Task: X\n\n**Priority:** P1\n\n## Goal\nDo X.\n\n## Acceptance criteria\n- [ ] X\n')
-    await writeWorkRules(dir, 'spec:bagas-x', workRulesSection('Consult A.'))
-    await writeWorkRules(dir, 'spec:bagas-x', workRulesSection('Consult B.'))
-    const text = readFileSync(file, 'utf8')
-    assert.equal(text.split('## Consults and commits').length - 1, 1)
-    assert.equal(text.split(COMMIT_PARAGRAPH).length - 1, 1)
-    assert.ok(text.includes('Consult B.') && !text.includes('Consult A.'))
-    assert.ok(text.indexOf('## Acceptance criteria') < text.indexOf('## Consults and commits'), 'after the brief')
-    assert.equal(splitSpec(text).head, '# Bagas')
-
-    writeFileSync(file, '# Bagas\n\n---\n\n# Task: X\n\nDo X.\n\n## Review\nClosed — 2026-11-09 (user).\n')
-    await writeWorkRules(dir, 'spec:bagas-x', workRulesSection('Consult C.'))
-    const reviewed = readFileSync(file, 'utf8')
-    assert.ok(reviewed.indexOf('## Consults and commits') < reviewed.indexOf('## Review'))
-    assert.match(reviewed, /## Review\nClosed — 2026-11-09 \(user\)\.\n$/)
-  }))
-
-test('a later start writes the work rules only into a spec that lacks them, after the brief and above its review', () =>
-  withTeam(async (dir) => {
-    const file = join(dir, 'tasks', 'bagas-x.md')
-    const review = '## Review\nChanges requested — 2026-11-09 (user). Fix the port.\n'
-    writeFileSync(file, `# Bagas\n\n---\n\n# Task: X\n\nDo X.\n\n${review}`)
-    await writeWorkRules(dir, 'spec:bagas-x', workRulesSection('Consult A.'), 'missing')
-    const added = readFileSync(file, 'utf8')
-    assert.equal(added.split(COMMIT_PARAGRAPH).length - 1, 1, 'a spec started before the section gets it')
-    assert.ok(added.indexOf('Do X.') < added.indexOf('## Consults and commits'))
-    assert.ok(added.endsWith(`\n\n${review}`), 'the review stays below, as it was')
-
-    await writeWorkRules(dir, 'spec:bagas-x', workRulesSection('Consult B.'), 'missing')
-    assert.equal(readFileSync(file, 'utf8'), added, 'a spec that has the section stays as it is')
-  }))
-
-test('a question is a consult when it reads "consult <agent>: <question>"', () => {
-  assert.deepEqual(parseConsult('consult tris: Should the idle shell count?'), { ref: 'tris', question: 'Should the idle shell count?' })
-  assert.deepEqual(parseConsult('Consult Dewi Lestari:  Which colour?\nThe header one.'), { ref: 'Dewi Lestari', question: 'Which colour?\nThe header one.' })
-  assert.deepEqual(parseConsult('"consult tris: is git branch -D safe here?"'), { ref: 'tris', question: 'is git branch -D safe here?' })
+test('a question is a consult when it reads "consult: <text>", with an optional suggestion, or "consult <name>: <text>"', () => {
+  assert.deepEqual(parseConsult('consult: Keep the port in config or env?\nI lean to config.'), { suggestion: null, question: 'Keep the port in config or env?\nI lean to config.' })
+  assert.deepEqual(parseConsult('consult: Which port?\nsuggest: Tris'), { suggestion: 'Tris', question: 'Which port?\nsuggest: Tris' }, 'the text stays as written')
+  assert.deepEqual(
+    parseConsult('consult: Port 8080 or 3000? I lean to 8080. Files: src/api.ts. suggest: Tris'),
+    { suggestion: 'Tris', question: 'Port 8080 or 3000? I lean to 8080. Files: src/api.ts. suggest: Tris' },
+    'a one-line consult: the suggestion after the last sentence'
+  )
+  assert.equal(parseConsult('consult: What do you suggest: A or B?')?.suggestion, null, 'only after a sentence end')
+  assert.deepEqual(parseConsult('consult tris: Should the idle shell count?'), { suggestion: 'tris', question: 'Should the idle shell count?' })
+  assert.deepEqual(parseConsult('Consult Dewi Lestari:  Which colour?\nThe header one.'), { suggestion: 'Dewi Lestari', question: 'Which colour?\nThe header one.' })
+  assert.deepEqual(parseConsult('"consult: is git branch -D safe here?"'), { suggestion: null, question: 'is git branch -D safe here?' })
   assert.equal(parseConsult('Which port should the API use?'), null)
+  assert.equal(parseConsult('consult:'), null)
   assert.equal(parseConsult('consult tris:'), null)
   assert.equal(parseConsult('I will consult tris: later'), null)
+  assert.equal(parseConsult('Consultation: tomorrow'), null)
 })
 
-test('a brokered consult is refused for the worker itself, an unknown, inactive or CLI-less agent, and a third in a round', () =>
+const fit = (level: number) => ({ level: 'Good fit' as const, score: level, confidence: 0.9 })
+const decision = (fits: Record<string, number>): Decision => ({
+  model: 'jev', assessedAt: 0, suggested: { agent: 'bagas', probability: 0.9, anyFits: 0.9, probabilities: {} }, reviewer: null,
+  fits: Object.fromEntries(Object.entries(fits).map(([id, score]) => [id, fit(score)])), fit: null, priority: { suggested: 'P2', score: 1, confidence: 0.9 }
+})
+
+test("the board picks a consult's teammate: Jev's clear pick, else the suggestion, the card's reviewer, the best fit, or nobody", () => {
+  const candidates = ['tris', 'cody', 'ana']
+  const jev = (agent: string, probability: number, anyFits: number) => ({ agent, probability, anyFits })
+  const pick = (patch: Partial<Parameters<typeof pickConsultant>[0]>) => pickConsultant({ candidates, jev: null, suggestion: null, reviewer: null, decision: undefined, ...patch })
+  assert.deepEqual(pick({ jev: jev('cody', 0.82, 0.9), suggestion: 'tris', reviewer: 'ana' }), { agent: 'cody', how: 'jev', probability: 0.82 })
+  assert.deepEqual(pick({ jev: jev('cody', 0.5, 0.7) }), { agent: 'cody', how: 'jev', probability: 0.5 }, "the reviewer's bar: a consult only reads")
+  assert.deepEqual(pick({ jev: jev('cody', 0.49, 0.9), suggestion: 'tris', reviewer: 'ana' }), { agent: 'tris', how: 'suggested' }, 'under the bar')
+  assert.deepEqual(pick({ jev: jev('cody', 0.9, 0.5), suggestion: 'tris' }), { agent: 'tris', how: 'suggested' }, 'Jev is unsure anyone fits')
+  assert.deepEqual(pick({ jev: jev('bagas', 0.9, 0.9), suggestion: 'tris' }), { agent: 'tris', how: 'suggested' }, 'never the asker or anyone outside the candidates')
+  assert.deepEqual(pick({ suggestion: 'bagas', reviewer: 'ana' }), { agent: 'ana', how: 'reviewer' }, 'a suggestion that is not a candidate')
+  assert.deepEqual(pick({ suggestion: 'dewi', reviewer: 'dewi', decision: decision({ dewi: 3, cody: 2, tris: 1 }) }), { agent: 'cody', how: 'fit' }, 'an inactive agent is never a candidate')
+  assert.equal(pick({ decision: decision({ cody: 1, tris: 1.4 }) }), null, 'only a Good or Strong fit')
+  assert.equal(pick({ jev: jev('cody', 0.9, 0.3), suggestion: 'tris', reviewer: 'ana', decision: decision({ cody: 3 }) }), null, "Jev's Noul says nobody fits: no fallback")
+  assert.equal(pickConsultant({ candidates: [], jev: null, suggestion: 'tris', reviewer: 'tris', decision: undefined }), null)
+  assert.equal(NO_CONSULTANT, 'No teammate clearly fits; decide from the spec.')
+  assert.deepEqual(['jev', 'suggested', 'reviewer', 'fit'].map((how) => consultPickLabel({ how: how as 'jev', probability: 0.8249 })), ['Jev 0.82', 'suggested by the worker', "the card's reviewer", 'the best fit'])
+})
+
+test("the card's reviewer for a consult: its Reviewer line, else Jev's clear reviewer, never the implementer", () => {
+  const card = { ...item({ key: 'spec:bagas-x' }), proposedReviewer: 'tris' }
+  assert.equal(cardReviewer(card, agents, undefined), 'tris')
+  assert.equal(cardReviewer({ ...card, proposedReviewer: 'bagas' }, agents, undefined), null)
+  const jevReviewer = (probability: number) => ({ ...decision({}), reviewer: { agent: 'tris', probability, anyFits: 0.9 } })
+  assert.equal(cardReviewer({ ...card, proposedReviewer: null }, agents, jevReviewer(0.6)), 'tris')
+  assert.equal(cardReviewer({ ...card, proposedReviewer: null }, agents, jevReviewer(0.4)), null)
+})
+
+test('Jev is asked which teammate fits the question: a Choice among the candidates with a companion Noul, the reviewer in its state', () => {
+  const input = { question: 'Config or env?', task: { title: 'Ship it', brief: 'Ship it.' }, asker: bagas, reviewer: tris, candidates: [tris, cody] }
+  const request = buildConsultRequest(input, { tris: 'Reviews code.', cody: 'Builds.' }, 'jev-latest') as JevRequest
+  assert.deepEqual(Object.keys(request.questions).sort(), ['consultant', 'consultant_fits'])
+  assert.equal(request.questions.consultant_fits.type, 'noul')
+  assert.match(request.questions.consultant_fits.instructions, /Can at least one of these teammates in `agents` answer this question\?/)
+  assert.deepEqual(Object.keys((request.questions.consultant as { criteria: Record<string, string> }).criteria), ['tris', 'cody'])
+  assert.deepEqual([request.state.question, (request.state.reviewer as Agent).id, (request.state.asker as Agent).id], ['Config or env?', 'tris', 'bagas'])
+  assert.deepEqual((request.state.agents as Array<{ prompt_summary: string }>).map((agent) => agent.prompt_summary), ['Reviews code.', 'Builds.'])
+  const answered = parseConsultPick({ model: 'jev', answers: { consultant: { type: 'choice', choice: 'cody', probabilities: { cody: 0.82, tris: 0.18 } }, consultant_fits: { type: 'noul', noul: 0.9 } } }, request)
+  assert.deepEqual(answered, { agent: 'cody', probability: 0.82, anyFits: 0.9 })
+  assert.throws(() => parseConsultPick({ model: 'jev', answers: { consultant: { type: 'choice', choice: 'cody' } } }, request), /consultant_fits/)
+  const single = buildConsultRequest({ ...input, candidates: [tris] }, {}, 'jev-latest') as JevRequest
+  assert.deepEqual(Object.keys(single.questions), ['consultant_fits'], 'one candidate: no Choice, the Noul decides')
+  assert.deepEqual(parseConsultPick({ model: 'jev', answers: { consultant_fits: { type: 'noul', noul: 0.2 } } }, single), { agent: 'tris', probability: 1, anyFits: 0.2 })
+  assert.equal(buildConsultRequest({ ...input, candidates: [] }, {}, 'jev-latest'), null)
+})
+
+function git(cwd: string, args: string[], at?: string): string {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  if (at) Object.assign(env, { GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at })
+  return execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd, env, encoding: 'utf8' }).trim()
+}
+
+const SPEC = '# Bagas\n\n---\n\n# Task: Ship it\n\n## Goal\nShip it.\n\n## Acceptance criteria\n- [ ] The API listens on the configured port.\n- [ ] Tests pass.\n\n## Deliverables\n- src/api.ts\n'
+
+test("in a temporary repository, a consult spec holds the worker's text and the task's whole picture, and points at the diff in the worktree", () =>
   withTeam(async (dir) => {
-    const ask = (ref: string, asked = 0) => consultRefusal({ ref, asker: 'bagas', agents, renamed: { rizki: 'tris' }, asked, teamFolder: dir })
-    assert.equal((ask('Tris') as { agent: Agent }).agent.id, 'tris')
-    assert.equal((ask('rizki') as { agent: Agent }).agent.id, 'tris', 'an old ID reaches the agent it was renamed to')
-    assert.equal((ask('tris', 1) as { agent: Agent }).agent.id, 'tris', 'the second consult of a round')
-    assert.match((ask('bagas') as { reason: string }).reason, /^You cannot consult yourself\. You can consult: Tris \(tris\)\.$/)
-    assert.match((ask('nobody') as { reason: string }).reason, /^There is no agent "nobody" on the team to consult\./)
-    assert.match((ask('dewi') as { reason: string }).reason, /^Dewi is inactive/)
-    assert.match((ask('budi') as { reason: string }).reason, /^Budi has no agent CLI/)
-    assert.match((ask('tris', 2) as { reason: string }).reason, /^This round has had its 2 consults already/)
-    rmSync(join(dir, 'agents', 'tris.md'))
-    assert.match((ask('tris') as { reason: string }).reason, /^Tris has no prompt/)
+    const repo = mkdtempSync(join(tmpdir(), 'orchestra-consult-repo-'))
+    try {
+      git(repo, ['init', '-q', '-b', 'main'])
+      writeFileSync(join(repo, 'README.md'), '# Repo\n')
+      git(repo, ['add', '.'])
+      git(repo, ['commit', '-q', '-m', 'first'])
+      git(repo, ['checkout', '-q', '-b', 'orchestra/bagas-ship-it'])
+      mkdirSync(join(repo, 'src'))
+      writeFileSync(join(repo, 'src', 'api.ts'), 'export const port = 3000\n')
+      git(repo, ['add', '.'])
+      git(repo, ['commit', '-q', '-m', 'feat: the api'])
+      writeFileSync(join(repo, 'src', 'api.ts'), 'export const port = Number(process.env.PORT ?? 3000)\n')
+      writeFileSync(join(repo, 'src', 'config.ts'), 'export {}\n')
+      // git's own output, untrimmed: `git status --short` starts a line with a space.
+      const code = await readConsultCode((args, cwd) => Promise.resolve(execFileSync('git', args, { cwd, encoding: 'utf8' })), repo, 'main')
+      assert.equal(code.branch, 'orchestra/bagas-ship-it')
+      assert.match(code.status, /^ M src\/api\.ts$/m)
+      assert.match(code.status, /^\?\? src\/config\.ts$/m)
+      assert.match(code.committed ?? '', /src\/api\.ts \| 1 \+/)
+      assert.match(code.uncommitted, /src\/api\.ts \| 2 \+-/)
+
+      writeFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), SPEC)
+      const target = { name: 'bagas-ship-it', specFile: 'tasks/bagas-ship-it.md', title: 'Ship it', priority: 'P1' as const, asker: 'bagas', taskId: 'task_7', round: 2 }
+      const question = 'Config or env for the port? Options: a config file, or PORT. I lean to PORT: the gateway sets it. Files: src/api.ts.\n## Not a heading'
+      const context = {
+        picked: 'Jev 0.82',
+        acceptance: '- [ ] The API listens on the configured port.\n- [ ] Tests pass.',
+        reviewLines: ['Changes requested — 2026-11-11 09:00 UTC (user via Orchestra Board). Read the port from the environment.'],
+        reports: [{ round: 1, who: 'Bagas', subject: 'API on 3000', body: 'The API listens on 3000.', filesModified: ['src/api.ts'] }],
+        reviews: [{ round: 1, who: 'Tris', subject: 'Request changes: the port is hard-coded', body: 'src/api.ts:1 hard-codes 3000.' }],
+        consults: [{ round: 1, who: 'Tris', picked: 'suggested by the worker', question: 'Is 3000 fine?', subject: 'Approve: 3000 is free', body: 'Nothing else uses it.' }],
+        code
+      }
+      const one = await createConsultSpec(dir, config, target, 'tris', question, 1, context)
+      await createConsultSpec(dir, config, target, 'tris', 'And the timeout?', 2, context)
+      assert.equal(one.key, 'spec:tris-consult-ship-it-r2-1')
+      const text = readFileSync(one.specPath, 'utf8')
+      assert.match(text, /^# Tris\n\n---\n\n# Task: Consult — Ship it \(Bagas, round 2, 1\)\n/)
+      assert.match(text, /^\*\*Consults:\*\* tasks\/bagas-ship-it\.md \(2\)$/m)
+      assert.match(text, /^\*\*Picked:\*\* Jev 0\.82$/m)
+      assert.ok(text.includes('## Question\nConfig or env for the port? Options: a config file, or PORT. I lean to PORT: the gateway sets it. Files: src/api.ts.\n### Not a heading'), "the worker's text")
+      assert.ok(text.includes(`Read it in full: \`${join(dir, 'tasks', 'bagas-ship-it.md')}\``), "the task spec's absolute path")
+      assert.ok(text.includes('> - [ ] The API listens on the configured port.\n> - [ ] Tests pass.'), 'the acceptance criteria, quoted')
+      assert.ok(text.includes('- Changes requested — 2026-11-11 09:00 UTC (user via Orchestra Board). Read the port from the environment.'), 'the review lines')
+      assert.ok(text.includes('- Round 1, Bagas: **API on 3000**\n\n  > The API listens on 3000.\n\n  Files changed: `src/api.ts`'), 'an earlier report')
+      assert.ok(text.includes('- Round 1, Tris: **Request changes: the port is hard-coded**\n\n  > src/api.ts:1 hard-codes 3000.'), 'a review')
+      assert.ok(text.includes('- Round 1, Tris (suggested by the worker), was asked:\n\n  > Is 3000 fine?\n\n  Tris answered: **Approve: 3000 is free**\n\n  > Nothing else uses it.'), "an earlier consult's answer")
+      assert.ok(text.includes(`You start in the asking task's worktree: \`${repo}\`, on \`orchestra/bagas-ship-it\`, made from \`main\`.`))
+      assert.match(text, /- `git status --short`:\n```\n M src\/api\.ts\n\?\? src\/config\.ts\n```/)
+      assert.match(text, /- `git diff --stat main\.\.\.HEAD` \(committed on the task's branch\):\n```\n src\/api\.ts \| 1 \+/)
+      assert.match(text, /- `git diff --stat HEAD` \(not committed yet\):\n```\n src\/api\.ts \| 2 \+-/)
+      assert.match(text, /Read the diff itself there: `git diff main\.\.\.HEAD` for what is committed, `git diff` for what is not, and the new files/)
+      assert.ok(!text.includes('Number(process.env.PORT'), 'the diff itself is not copied')
+      assert.match(text, /\*\*Read-only:\*\* do not edit files, run commands that change anything, commit or push\./)
+      assert.match(text, /Answer with the verdict first, in the review's words:\n {2}- \*\*approve:\*\*.*\n {2}- \*\*approve with changes:\*\*.*\n {2}- \*\*request changes:\*\*/)
+      assert.match(text, /Then the recommendation, the reasons, the risks, and what Bagas should check\./)
+      assert.match(text, /Finish with worker_done, outcome succeeded: the verdict in the subject .*, the whole answer in `--body`\./)
+      assert.deepEqual((await consultSpecsOf(dir, config, 'tasks/bagas-ship-it.md', 2)).map((spec) => [spec.key, spec.consultant]), [
+        ['spec:tris-consult-ship-it-r2-1', 'tris'],
+        ['spec:tris-consult-ship-it-r2-2', 'tris']
+      ])
+      assert.deepEqual(await consultSpecsOf(dir, config, 'tasks/bagas-ship-it.md', 1), [])
+
+      // Without git, the spec says so and the consultant reads the worktree itself.
+      const blind = await createConsultSpec(dir, config, target, 'tris', 'Port?', 3, { ...context, code: { reason: 'Orca names no worktree' }, reports: [], reviews: [], consults: [], reviewLines: [] })
+      const blindText = readFileSync(blind.specPath, 'utf8')
+      assert.match(blindText, /git could not read the task's worktree \(Orca names no worktree\)/)
+      assert.match(blindText, /### Earlier reports\n- None: this is the first round\./)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
   }))
 
-test("a consult spec is read-only, names the asking task's spec and round, says to read uncommitted work, and counts in its round", () =>
-  withTeam(async (dir) => {
-    const target = { name: 'bagas-ship-it', specFile: 'tasks/bagas-ship-it.md', title: 'Ship it', priority: 'P1' as const, asker: 'bagas', taskId: 'task_7', round: 2 }
-    writeFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), '# Bagas\n\n---\n\n# Task: Ship it\n')
-    const one = await createConsultSpec(dir, config, target, 'tris', 'Is `git branch -D` right here?\n## Not a heading', 1)
-    const two = await createConsultSpec(dir, config, target, 'tris', 'And the timeout?', 2)
-    assert.equal(one.key, 'spec:tris-consult-ship-it-r2-1')
-    assert.notEqual(one.title, two.title, 'each consult of a round has its own title')
-    const text = readFileSync(one.specPath, 'utf8')
-    assert.match(text, /^# Tris\n\n---\n\n# Task: Consult — Ship it \(Bagas, round 2, 1\)\n/)
-    assert.match(text, /^\*\*Consults:\*\* tasks\/bagas-ship-it\.md \(2\)$/m)
-    assert.match(text, /## Question\nIs `git branch -D` right here\?\n### Not a heading/)
-    assert.ok(text.includes(join(dir, 'tasks', 'bagas-ship-it.md')))
-    assert.match(text, /You start in the asking task's worktree\. Read the work in progress in it as it is: `git status`, `git diff`, and the new files, which `git diff` does not show\. Nobody commits for a consult\./)
-    assert.match(text, /\*\*Read-only:\*\* do not edit files, run commands that change anything, commit or push\./)
-    assert.match(text, /Answer the question, do not edit files, then finish with worker_done/)
-    assert.deepEqual((await consultSpecsOf(dir, config, 'tasks/bagas-ship-it.md', 2)).map((spec) => [spec.key, spec.consultant]), [
-      ['spec:tris-consult-ship-it-r2-1', 'tris'],
-      ['spec:tris-consult-ship-it-r2-2', 'tris']
-    ])
-    assert.deepEqual(await consultSpecsOf(dir, config, 'tasks/bagas-ship-it.md', 1), [])
-    assert.deepEqual(await consultSpecsOf(dir, config, 'tasks/bagas-other.md'), [])
-  }))
-
-test("the asker's answer is the consultant's report", () => {
-  assert.equal(consultAnswer('Tris', { subject: 'Use 8080', body: 'The gateway proxies it.' }), 'Tris answers your consult (read-only; nothing was committed):\n\n**Use 8080**\n\nThe gateway proxies it.')
+test("the asker gets the consultant's whole report; one too long for a reply ends with the file that keeps it", () => {
+  assert.equal(consultAnswer('Tris', { subject: 'Approve: use 8080', body: 'The gateway proxies it.' }), 'Tris answers your consult (read-only; nothing was committed):\n\n**Approve: use 8080**\n\nThe gateway proxies it.')
   assert.match(consultAnswer('Tris', { subject: 'Could not read it', outcome: 'failed' }), /^Tris could not fully answer/)
-  assert.ok(consultAnswer('Tris', { body: 'x'.repeat(9000) }).endsWith('\n…'))
+  const long = 'x'.repeat(CONSULT_ANSWER_LIMIT - 1)
+  assert.ok(consultAnswer('Tris', { body: long }).endsWith(long), 'a long answer that fits comes whole')
+  const cut = consultAnswer('Tris', { body: 'x'.repeat(CONSULT_ANSWER_LIMIT + 10) }, 'C:\\team\\state\\consult-answers\\tris-consult-x.md')
+  assert.ok(cut.endsWith('\n…\n\nThe whole answer is in `C:\\team\\state\\consult-answers\\tris-consult-x.md`.'))
 })
+
+test('the review spec of a card with consults has a Consults section and the rule about settled decisions', () =>
+  withTeam(async (dir) => {
+    writeFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), SPEC)
+    const target = { name: 'bagas-ship-it', specFile: 'tasks/bagas-ship-it.md', title: 'Ship it', priority: 'P1' as const, persona: 'bagas', taskId: 'task_1', round: 1, report: { subject: 'Done', body: 'Shipped.', filesModified: [] } }
+    const consults = [{ round: 1, who: 'Tris', picked: 'Jev 0.82', question: 'Config or env? I lean to env.', subject: 'Approve: env', body: 'The gateway sets PORT.' }]
+    const review = readFileSync((await createReviewSpec(dir, config, { ...target, consults }, 'tris')).specPath, 'utf8')
+    assert.match(review, /## Consults\nBagas consulted teammates during the task\. Each consult, who answered and how the board picked them:\n\n- Round 1, Tris \(Jev 0\.82\), was asked:\n\n {2}> Config or env\? I lean to env\.\n\n {2}Tris answered: \*\*Approve: env\*\*\n\n {2}> The gateway sets PORT\./)
+    assert.ok(review.includes(`- ${SETTLED_RULE}`))
+    assert.equal(SETTLED_RULE, 'Decisions settled in a consult are not reopened, unless the change does not follow the advice or the advice contradicts the spec. Then say which, with the file and line.')
+    const plain = readFileSync((await createReviewSpec(dir, config, target, 'tris')).specPath, 'utf8')
+    assert.ok(!plain.includes('## Consults') && !plain.includes(SETTLED_RULE), 'no consult, no section')
+  }))
+
+test('"request changes" are counted per decision: a chain linked by `revised:`, told once at three, naming its consultants', () => {
+  assert.equal(CONSULT_DISAGREEMENT, 3)
+  assert.equal(requestChangesInARow(['request-changes', 'request-changes', 'request-changes']), 3)
+  assert.equal(requestChangesInARow(['request-changes', 'request-changes', 'approve', 'request-changes']), 1)
+  assert.equal(requestChangesInARow(['request-changes', null]), 0, 'an answer with no verdict ends the run')
+  assert.equal(requestChangesInARow([]), 0)
+  assert.ok(settlesDecision('approve') && settlesDecision('approve-with-changes') && !settlesDecision('request-changes') && !settlesDecision(null))
+  let n = 0
+  const link = (question: string, consultant: string, verdict: ConsultLink['verdict']): ConsultLink => ({ key: `spec:c${++n}`, consultant, question, verdict })
+  // Three different decisions, each answered "request changes" once: no notice.
+  const separate = [link('Port 8080 or 3000?', 'tris', 'request-changes'), link('Retry or fail fast?', 'tris', 'request-changes'), link('Config or env?', 'cody', 'request-changes')]
+  assert.equal(consultChains(separate).length, 3)
+  assert.ok(separate.every((consult) => consultDisagreement(separate, consult.key) === null))
+  // Three on one decision, with a consult on another decision in between: one notice, at the third.
+  const one = [
+    link('Port 8080 or 3000?\nI lean to 8080.', 'tris', 'request-changes'),
+    link('revised: 3000 then, behind the gateway?', 'cody', 'request-changes'),
+    link('Retry or fail fast?', 'tris', 'approve'),
+    link('Revised: 3000 with a PORT override?', 'tris', 'request-changes')
+  ]
+  assert.deepEqual(consultChains(one).map((chain) => chain.length), [3, 1])
+  assert.deepEqual(one.map((consult) => consultDisagreement(one, consult.key)), [null, null, null, { decision: 'Port 8080 or 3000?', consultants: ['tris', 'cody'] }])
+  const fourth = [...one, link('revised: 8080 after all?', 'cody', 'request-changes')]
+  assert.equal(consultDisagreement(fourth, fourth[4].key), null, 'told once: not again at four')
+  const settled = [link('Port?', 'tris', 'approve'), link('revised: Port again?', 'tris', 'request-changes')]
+  assert.equal(consultChains(settled).length, 2, 'a revised consult of a settled decision starts a new one')
+  // A consult with no verdict neither ends nor breaks its chain.
+  const silent = [
+    link('Port 8080 or 3000?', 'tris', 'request-changes'),
+    link('revised: 3000?', 'cody', null),
+    link('revised: 3000 behind the gateway?', 'tris', 'request-changes'),
+    link('revised: 3000 with a PORT override?', 'cody', 'request-changes')
+  ]
+  assert.deepEqual(consultChains(silent).map((chain) => chain.length), [4])
+  assert.deepEqual(consultDisagreement(silent, silent[3].key), { decision: 'Port 8080 or 3000?', consultants: ['tris', 'cody'] })
+  assert.equal(consultDisagreement(silent, silent[1].key), null, 'an answer with no verdict tells nothing')
+})
+
+test("an answered consult's verdict is kept on its run record, and the card's consults are read in the order they started", () =>
+  withTeam(async (dir) => {
+    const consult = (n: number) => ({ runId: 'r', taskId: `task_c${n}`, dispatchId: `c${n}`, key: `spec:tris-consult-ship-it-r1-${n}`, agent: 'tris', kind: 'consult' as const })
+    for (const n of [1, 2, 3]) await recordRun(dir, consult(n))
+    await recordRun(dir, { runId: 'r', taskId: 'task_other', dispatchId: 'o', key: 'spec:tris-consult-other-r1-1', agent: 'tris', kind: 'consult' })
+    await setRunVerdict(dir, 'task_c1', 'approve')
+    await setRunVerdict(dir, 'task_c2', 'request-changes')
+    await setRunVerdict(dir, 'task_other', 'request-changes')
+    const spec = (n: number) => ({ key: consult(n).key, text: `# t\n\n---\n\n## Question\nrevised: Q${n}\nmore\n\n## Rules\n- x\n`, consultant: 'tris', round: 1 })
+    const links = consultLinks(await readRuns(dir), [3, 1, 2].map(spec))
+    assert.deepEqual(links.map((entry) => [entry.key, entry.question, entry.verdict]), [
+      [consult(1).key, 'revised: Q1\nmore', 'approve'],
+      [consult(2).key, 'revised: Q2\nmore', 'request-changes'],
+      [consult(3).key, 'revised: Q3\nmore', undefined]
+    ], 'in the order they started; not answered yet: no verdict')
+    assert.match(readFileSync(join(dir, 'state', 'orchestra-runs.json'), 'utf8'), /\}\n$/, 'the runs file ends with a newline')
+  }))
 
 function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
   return {
@@ -190,8 +374,8 @@ const consultCard = item({
   completedAt: '2026-11-09T08:20:00Z',
   column: 'Done',
   state: 'consult-done',
-  brief: '# Task: Consult\n\n## Question\nPort 8080?\n\n## Context\n- x',
-  report: { outcome: 'succeeded', subject: 'Use 8080', body: '', filesModified: [] }
+  brief: '# Task: Consult\n\n**Consults:** tasks/bagas-ship-it.md (1)\n**Picked:** Jev 0.82\n\n## Question\nPort 8080?\n\n## Context\n- x',
+  report: { outcome: 'succeeded', subject: 'Approve: use 8080', body: 'The gateway proxies it.', filesModified: [] }
 })
 
 test('a brokered consult lives inside its task: hidden from the board, in the details, and closed with the card', async () => {
@@ -218,15 +402,34 @@ test("History shows a consult through the board and one recorded in a report's C
       report: { outcome: 'succeeded', subject: 'Done', body: '## Summary\nDid it.\n\n## Consults\n- **Tris**: is the idle-shell rule right? Yes, keep 10 minutes.\n  It matches Orca.\n- Dewi — which colour? The status one.\n\n## Changes\n- a.ts', filesModified: [] }
     }
   ]
-  const steps = historySteps({ ...card, rounds, consultTasks: [consultCard] }, agents)
+  const older = { ...consultCard, key: 'spec:tris-consult-ship-it-r1-0', brief: '# Task: Consult\n\n## Question\nPort?', report: { outcome: 'succeeded', subject: 'Request changes: use 8080', body: '', filesModified: [] } }
+  const pending = { ...consultCard, key: 'spec:cody-consult-ship-it-r1-2', persona: 'cody', completedAt: null, brief: '**Picked:** suggested by the worker\n\n## Question\nTimeout?', report: null }
+  const steps = historySteps({ ...card, rounds, consultTasks: [older, consultCard, pending] }, [...agents, cody])
   const consults = steps.filter((step) => step.title.startsWith('Consulted'))
-  assert.deepEqual(consults.map((step) => [step.title, step.by, step.consult ?? null]), [
-    ['Consulted Tris · round 1', 'Bagas', consultCard.key],
-    ['Consulted Tris · round 2', 'Bagas', null],
-    ['Consulted Dewi · round 2', 'Bagas', null]
+  assert.deepEqual(consults.map((step) => [step.title, step.aside, step.tone, step.by, step.consult ?? null]), [
+    ['Consulted Tris · round 1', 'Request changes', 'danger', 'Bagas', older.key],
+    ['Consulted Tris · Jev 0.82 · round 1', 'Approve · settled', 'done', 'Bagas', consultCard.key],
+    ['Consulted Cody · suggested by the worker · round 1', 'answering', 'note', 'Bagas', pending.key],
+    ['Consulted Tris · round 2', 'in the session', 'note', 'Bagas', null],
+    ['Consulted Dewi · round 2', 'in the session', 'note', 'Bagas', null]
   ])
-  assert.equal(consults[0].detail, '**Question:** Port 8080?\n\n**Answer:** Use 8080')
-  assert.equal(consults[1].detail, '**Tris**: is the idle-shell rule right? Yes, keep 10 minutes. It matches Orca.')
+  assert.equal(consults[1].detail, '**Question:** Port 8080?\n\n**Answer:** Approve: use 8080\n\nThe decision is settled.')
+  assert.equal(consults[3].detail, '**Tris**: is the idle-shell rule right? Yes, keep 10 minutes. It matches Orca.')
+})
+
+test("a consult reads the card's earlier reports, its reviews and its earlier consults, as the board keeps them", () => {
+  const rounds: TaskRound[] = [
+    { round: 1, taskId: 'task_1', title: null, status: 'completed', createdAt: '2026-11-09T08:00:00Z', completedAt: '2026-11-09T09:00:00Z', report: { outcome: 'succeeded', subject: 'API on 3000', body: 'Done.', filesModified: ['src/api.ts'] } },
+    { round: 2, taskId: 'task_5', title: null, status: 'dispatched', createdAt: '2026-11-09T10:00:00Z', completedAt: null, report: null }
+  ]
+  const full = { ...card, taskId: 'task_5', rounds }
+  const review = item({ key: 'spec:tris-review-ship-it', persona: 'tris', reviews: 'tasks/bagas-ship-it.md', reviewRound: 1, taskId: 'task_r', report: { outcome: 'succeeded', subject: 'Request changes: hard-coded port', body: 'src/api.ts:1', filesModified: [] } })
+  const all = [full, review, consultCard]
+  const history = cardHistoryFor(full, all, { runs: [], agents }, 'task_5')
+  assert.deepEqual(history.reports, [{ round: 1, who: 'Bagas', subject: 'API on 3000', body: 'Done.', filesModified: ['src/api.ts'] }], 'the asking round is left out')
+  assert.deepEqual(history.reviews, [{ round: 1, who: 'Tris', subject: 'Request changes: hard-coded port', body: 'src/api.ts:1' }])
+  assert.deepEqual(cardConsults(full, all, agents), [{ round: 1, who: 'Tris', picked: 'Jev 0.82', question: 'Port 8080?', subject: 'Approve: use 8080', body: 'The gateway proxies it.' }])
+  assert.deepEqual(cardConsults(full, all, agents, {}, consultCard.key), [])
 })
 
 test("a report's Consults section reads one consult per item, or per paragraph, and none for None", () => {
@@ -238,12 +441,6 @@ test("a report's Consults section reads one consult per item, or per paragraph, 
   assert.deepEqual(reportConsults('## Summary\nNo consults here.'), [])
   assert.deepEqual(reportConsults(null), [])
 })
-
-function git(cwd: string, args: string[], at?: string): string {
-  const env: NodeJS.ProcessEnv = { ...process.env }
-  if (at) Object.assign(env, { GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at })
-  return execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd, env, encoding: 'utf8' }).trim()
-}
 
 test('a round 2 that amends round 1 leaves one commit on the branch, and the Report tab still shows a commit for each round', async () => {
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-amend-'))

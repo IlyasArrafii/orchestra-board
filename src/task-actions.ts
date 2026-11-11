@@ -6,12 +6,12 @@ import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
-import { landingMerge, safeBranch } from './git-history'
+import { landingMerge, safeBranch, type GitRunner } from './git-history'
 import { DEFAULT_BRIEF } from './inbox'
 import { launchFlags, type LaunchSettings } from './launch'
 import type { Agent, BoardItem, CleanupLeft, Priority, TeamConfig } from './protocol'
 import type { WorkspaceEntry } from './setup'
-import { currentAgentId, findAgent, linkedSpecFile, namedAgent, slugify, specOwner, type RenameMap } from './shared/model'
+import { briefSection, currentAgentId, findAgent, linkedSpecFile, slugify, specOwner, type ConsultLink, type RenameMap, type ReviewVerdict } from './shared/model'
 
 export const UNASSIGNED = 'unassigned'
 const SPEC_KEY = /^spec:([a-z0-9][a-z0-9-]*)$/
@@ -709,6 +709,8 @@ export type RecordedRun = StartedWorker & {
   /** A consult: the question message it answers (replied to with the consultant's report) and the asking task. */
   question?: string
   asker?: string
+  /** A consult that was answered: the verdict its answer's subject starts with (null: none). */
+  verdict?: ReviewVerdict | null
   model?: LaunchSettings['model']
   effort?: LaunchSettings['effort']
   startedAt: string
@@ -733,6 +735,33 @@ export async function recordRun(teamFolder: string, entry: Omit<RecordedRun, 'st
   runs.push({ ...entry, startedAt: now.toISOString() })
   await mkdir(dirname(file), { recursive: true })
   await writeFile(file, `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, 'utf8')
+}
+
+/** Records the verdict of an answered consult on its run record, for the board to count disagreements by. */
+export async function setRunVerdict(teamFolder: string, taskId: string, verdict: ReviewVerdict | null): Promise<void> {
+  const runs = await readRuns(teamFolder)
+  const run = runs.filter((entry) => entry.taskId === taskId && entry.kind === 'consult').pop()
+  if (!run) return
+  run.verdict = verdict
+  await writeFile(runsFile(teamFolder), `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, 'utf8')
+}
+
+/**
+ * A card's consults as consultChains reads them, in the order the board started them: each consult spec the board
+ * ran, with its question (the spec's `## Question`) and the verdict on its run record; one not answered yet has none.
+ */
+export function consultLinks(runs: RecordedRun[], specs: ConsultSpec[]): ConsultLink[] {
+  const byKey = new Map(specs.map((spec) => [spec.key, spec]))
+  const links = new Map<string, ConsultLink>()
+  for (const run of runs) {
+    const spec = run.kind === 'consult' ? byKey.get(run.key) : undefined
+    if (!spec) continue
+    // A spec started again keeps its place; the verdict is the latest run's.
+    const known = links.get(run.key)
+    if (known) known.verdict = run.verdict
+    else links.set(run.key, { key: run.key, consultant: spec.consultant ?? run.agent, question: briefSection(splitSpec(spec.text).body, 'Question'), verdict: run.verdict })
+  }
+  return [...links.values()]
 }
 
 /** After an agent's new ID renamed its specs: the run records follow (spec names old → new, and the agent). */
@@ -807,9 +836,15 @@ export type ReviewTarget = {
   taskId: string | null
   round: number
   report: { subject: string | null; body: string; filesModified: string[] } | null
+  /** The card's consults through the board, every round, oldest first: the review sees what was settled in them. */
+  consults?: CardConsult[]
 }
 
 const REPORT_EXCERPT = 4000
+
+/** The rule a review spec gets for a card with consults: one review is enough, and a design decision is not settled twice. */
+export const SETTLED_RULE =
+  'Decisions settled in a consult are not reopened, unless the change does not follow the advice or the advice contradicts the spec. Then say which, with the file and line.'
 
 /**
  * A read-only review spec for one round of a card: the reviewer's prompts, then a brief that points
@@ -824,6 +859,7 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
   const name = uniqueName(teamFolder, (reviewer as Agent).id, `review-${base}${target.round > 1 ? `-r${target.round}` : ''}`)
   const title = `Review — ${target.title}`
   const report = target.report
+  const consults = target.consults ?? []
   const body = report?.body ? report.body.slice(0, REPORT_EXCERPT) + (report.body.length > REPORT_EXCERPT ? '\n…' : '') : ''
   // The reviewer starts in the task's worktree, which has no team folder (it is gitignored): the path is absolute.
   const taskSpec = join(teamFolder, target.specFile)
@@ -842,9 +878,13 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
     report?.subject ? `- The worker's report: **${report.subject}**` : '- The worker left no report subject.',
     ...(body ? ['', ...body.replace(/^---\s*$/gm, '***').split('\n').map((line) => `> ${line}`), ''] : []),
     ...(report?.filesModified.length ? [`- Files changed: ${report.filesModified.map((file) => `\`${file}\``).join(', ')}`] : []),
+    ...(consults.length
+      ? ['', '## Consults', `${implementer?.name ?? 'The implementer'} consulted teammates during the task. Each consult, who answered and how the board picked them:`, '', ...consults.flatMap(consultItem)]
+      : []),
     '',
     '## Scope',
     '- **Read-only:** do not edit files, run commands that change anything, commit or push. Reading, diffs and read-only commands are fine.',
+    ...(consults.length ? [`- ${SETTLED_RULE}`] : []),
     '',
     '## Deliverables',
     '- A verdict first (approve, approve with changes, or request changes), then findings sorted by severity, each with a file, a line and a concrete failure scenario.',
@@ -860,9 +900,6 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
   await writeFile(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')), 'utf8')
   return { key: `spec:${name}`, specPath: join(teamFolder, 'tasks', `${name}.md`), title }
 }
-
-/** At most this many consults per round of a task. */
-export const CONSULTS_PER_ROUND = 2
 
 /** The heading of the brief section the board writes at a task's first start: how to consult and how to commit. */
 export const WORK_RULES_HEADING = '## Consults and commits'
@@ -881,17 +918,29 @@ export const COMMIT_PARAGRAPH =
 const READS_UNCOMMITTED =
   'The consultant reads the work in progress in this worktree as it is: `git status`, `git diff`, and the new files, which `git diff` does not show. Nobody commits for a consult.'
 
-/** How a worker consults: a subagent in its own session (Claude Code), or through the board (any CLI). */
+/** When a worker consults, in both paragraphs: a design decision the spec leaves open, before the worker decides it. */
+export const WHEN_TO_CONSULT =
+  'When the spec leaves a design decision open, consult before you decide it, instead of leaving it for the reviewer. A consult answers one decision; it is not a review of your work.'
+
+/** What each verdict of a consult means for the worker, in the review's words. */
+const CONSULT_VERDICTS = [
+  '- **approve:** your leaning is right. The decision is settled: go on to your next step.',
+  '- **approve with changes:** your leaning is right with the changes named. Apply them; the decision is then settled and you go on.',
+  '- **request changes:** another way is better, and the answer says which and why. Revise, and you may consult again on the revised approach until a consultant approves.'
+]
+
+/** How a worker consults: through the board (any CLI, the default), or a subagent in its own session (Claude Code). */
 export type ConsultWay = 'session' | 'brokered'
 
-/** Claude Code starts subagents in its session; any other CLI consults through the board, as does the setting `separate`. */
+/** Every CLI consults through the board, unless the setting `in-session` lets Claude Code start a subagent in its session. */
 export function consultWay(worker: Pick<Agent, 'agent'>, board: Pick<TeamConfig['board'], 'consults'>): ConsultWay {
-  return board.consults !== 'separate' && worker.agent === 'claude' ? 'session' : 'brokered'
+  return board.consults === 'in-session' && worker.agent === 'claude' ? 'session' : 'brokered'
 }
 
 /**
  * The teammates a worker may consult, in team order: active agents other than the worker that have a prompt file;
- * through the board, also only those with a CLI, since the board starts them.
+ * through the board, also only those with a CLI, since the board starts them. Through the board these are the
+ * candidates Jev picks from.
  */
 export function consultTeammates(teamFolder: string, agents: Agent[], workerId: string, way: ConsultWay): Agent[] {
   return agents.filter(
@@ -901,15 +950,18 @@ export function consultTeammates(teamFolder: string, agents: Agent[], workerId: 
 
 const teammateLine = (agent: Agent) => `${agent.name} (${agent.id}${agent.role ? `, ${agent.role}` : ''})`
 
-/** The consult paragraph of a work spec, for the way the worker consults and the teammates it may ask. */
+/**
+ * The consult paragraph of a work spec. Through the board it lists no teammate: the board picks one with Jev.
+ * In the session it lists the teammates' prompt files, for the worker to pick from.
+ */
 export function consultParagraph(input: { way: ConsultWay; teamFolder: string; teammates: Agent[] }): string {
   const { way, teamFolder, teammates } = input
-  const limits =
-    `At most ${CONSULTS_PER_ROUND} consults per round of this task, and only the teammates listed here: never yourself, an agent not listed, or an inactive one.`
   if (!teammates.length) return 'No teammate can be consulted on this task: decide from the spec and your prompt.'
   if (way === 'session') {
     const list = teammates.map((agent) => `- ${teammateLine(agent)}: \`${join(teamFolder, 'agents', `${agent.id}.md`)}\``)
     return [
+      WHEN_TO_CONSULT,
+      '',
       "To consult a teammate, start a subagent whose instructions are that teammate's prompt file (its absolute path below), read-only: it must not edit files. " +
         'Give it your question and the files it needs. Use what it answers. Then put the consult in the `--body` of your worker_done, after ' +
         "the summary, under a **Consults** heading: one list item per consult, starting with the teammate's name in bold, with the question " +
@@ -918,18 +970,25 @@ export function consultParagraph(input: { way: ConsultWay; teamFolder: string; t
       'The teammates you can consult:',
       ...list,
       '',
-      `${limits} ${READS_UNCOMMITTED} A consult is advice: it never replaces the review.`
+      `Only the teammates listed here: never yourself, an agent not listed, or an inactive one. ${READS_UNCOMMITTED} A consult is advice: it never replaces the review.`
     ].join('\n')
   }
   return [
-    'To consult a teammate, run `orca orchestration ask --question "consult <name>: <question>"` (with the `--from` your instructions ' +
-      'give) and end your turn; the answer wakes you. The board starts that teammate read-only in this ' +
-      "worktree and replies with the teammate's answer.",
+    WHEN_TO_CONSULT,
     '',
-    'The teammates you can consult:',
-    ...teammates.map((agent) => `- ${teammateLine(agent)}`),
+    'To consult, run `orca orchestration ask --question "consult: <text>"` (with the `--from` your instructions give) and end your turn; ' +
+      'the answer wakes you in this session. In the text, give the decision to make, the options you see, the one you lean to and why, ' +
+      'and the files involved. You may end it with `suggest: <name>` to name a teammate, a hint only: the board picks the teammate who fits ' +
+      "the question best and gives them the task's spec, history and code.",
     '',
-    `${limits} The board refuses any other consult at once and says why. ${READS_UNCOMMITTED} A consult is advice: it never replaces the review.`
+    'To consult again on a revised approach to the same decision, start the text with `revised:` (`consult: revised: <text>`): ' +
+      'it continues the decision most recently answered with request changes. A consult without it starts a new decision.',
+    '',
+    'The teammate answers read-only, with a verdict first:',
+    ...CONSULT_VERDICTS,
+    '',
+    `You make every change yourself, in this session. Consult as often as a decision needs. ${READS_UNCOMMITTED} ` +
+      'The reviewer sees every consult: a decision settled in one is not reopened in the review, unless your change does not follow the advice.'
   ].join('\n')
 }
 
@@ -971,35 +1030,18 @@ export async function writeWorkRules(teamFolder: string, key: string, section: s
 /** A consult spec's `**Consults:**` line: the asking card's spec file, and the round it asked in. */
 export const CONSULTS_LINE = /^\*\*Consults:\*\*\s*(tasks\/\S+\.md)(?:\s*\((?:round\s*)?(\d+)\))?/m
 
-/** A worker's question that asks for a consult: `consult <name>: <question>`; null for any other question. */
-export function parseConsult(text: string): { ref: string; question: string } | null {
-  const match = /^\s*["'`]?\s*consult\s+([^:\n]+?)\s*:\s*([\s\S]*?)\s*["'`]?\s*$/i.exec(text)
-  if (!match || !match[2]) return null
-  return { ref: match[1].trim(), question: match[2].trim() }
-}
-
 /**
- * Who a brokered consult starts, or why the board refuses it: not the asker, an agent on the team that is active, has
- * a CLI and a prompt, and at most CONSULTS_PER_ROUND a round (`asked`: the consults of the round so far).
+ * A worker's question that asks for a consult: `consult: <text>`, which may end with `suggest: <name>`, or
+ * `consult <name>: <text>`, the name then being the suggestion. A suggestion is a hint only: the board picks. Null
+ * for any other question. `question` is the text as written.
  */
-export function consultRefusal(input: {
-  ref: string
-  asker: string | null
-  agents: Agent[]
-  renamed: RenameMap
-  asked: number
-  teamFolder: string
-}): { agent: Agent } | { reason: string } {
-  const agent = namedAgent(input.ref, input.agents, input.renamed)
-  const askable = consultTeammates(input.teamFolder, input.agents, input.asker ?? '', 'brokered')
-  const listed = askable.length ? ` You can consult: ${askable.map((entry) => `${entry.name} (${entry.id})`).join(', ')}.` : ' No teammate can be consulted.'
-  if (!agent) return { reason: `There is no agent "${input.ref}" on the team to consult.${listed}` }
-  if (agent.id === input.asker) return { reason: `You cannot consult yourself.${listed}` }
-  if (!agent.active) return { reason: `${agent.name} is inactive, so the board cannot start them.${listed}` }
-  if (!agent.agent) return { reason: `${agent.name} has no agent CLI (a lead), so the board cannot start them.${listed}` }
-  if (!existsSync(join(input.teamFolder, 'agents', `${agent.id}.md`))) return { reason: `${agent.name} has no prompt (agents/${agent.id}.md).${listed}` }
-  if (input.asked >= CONSULTS_PER_ROUND) return { reason: `This round has had its ${CONSULTS_PER_ROUND} consults already; decide from what you have.` }
-  return { agent }
+export function parseConsult(text: string): { suggestion: string | null; question: string } | null {
+  const match = /^\s*["'`]?\s*consult(?:\s+([^:\n]+?))?\s*:\s*([\s\S]*?)\s*["'`]?\s*$/i.exec(text)
+  if (!match || !match[2]) return null
+  const question = match[2].trim()
+  // On its own last line, or after a sentence on the last line: a CLI argument is usually one line.
+  const hint = /(?:^|\n|[.!?;]\s)\s*suggest(?:ed)?\s*:\s*([^\n]+?)\s*$/i.exec(question)?.[1]?.replace(/[.,;"'`]+$/, '').trim()
+  return { suggestion: match[1]?.trim() || hint || null, question }
 }
 
 /** A consult spec on disk: its key, its text, the agent it belongs to, and the round it was asked in. */
@@ -1027,10 +1069,94 @@ export async function consultSpecsOf(teamFolder: string, config: TeamConfig, spe
 
 export type ConsultTarget = { name: string; specFile: string; title: string; priority: Priority; asker: string; taskId: string; round: number }
 
+/** The code of the asking task as the consultant finds it: the worktree, its branch and base, and git's summaries. */
+export type ConsultCode = { worktree: string; branch: string | null; base: string | null; status: string; committed: string | null; uncommitted: string }
+
+/** One earlier report, review or consult of the card, as the consult and review specs quote it. */
+export type CardReport = { round: number; who: string; subject: string | null; body: string; filesModified?: string[] }
+export type CardConsult = { round: number; who: string; picked: string | null; question: string; subject: string | null; body: string }
+
 /**
- * A read-only consult spec: the consultant's prompts, then the question, the asking task's spec (absolute: the
- * consultant starts in the task's worktree, which has no team folder) and how to answer. `**Consults:**` links it to
- * the card, like a review's `**Reviews:**` line; `n` (the round's consult number) keeps its title unique.
+ * What a consultant reads besides the question, built as a review spec is, from what the board keeps: how it was
+ * picked, the task's acceptance criteria, its `## Review` lines, each earlier round's latest report, every review,
+ * the earlier consults with their answers, and the code (or why git could not read it).
+ */
+export type ConsultContext = {
+  picked: string
+  acceptance: string
+  reviewLines: string[]
+  reports: CardReport[]
+  reviews: CardReport[]
+  consults: CardConsult[]
+  code: ConsultCode | { reason: string }
+}
+
+const GIT_SUMMARY_LIMIT = 6000
+
+/**
+ * The asking task's code for a consult spec, read in its worktree: its branch, `git status --short`, `git diff --stat
+ * <base>...HEAD` (null without a base) and the uncommitted changes (`git diff --stat HEAD`). Never the diff itself: the
+ * consultant reads it in the worktree. Throws when git cannot read the worktree.
+ */
+export async function readConsultCode(git: GitRunner, worktree: string, base: string | null): Promise<ConsultCode> {
+  const run = async (args: string[]) => {
+    const out = (await git(args, worktree)).trimEnd()
+    return out.length > GIT_SUMMARY_LIMIT ? `${out.slice(0, GIT_SUMMARY_LIMIT)}\n…` : out
+  }
+  const status = await run(['status', '--short'])
+  const head = (await run(['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => '')).trim()
+  const committed = base ? await run(['diff', '--stat', '--no-color', `${base}...HEAD`]) : null
+  // A repository with no commit yet has no HEAD to diff against.
+  const uncommitted = await run(['diff', '--stat', '--no-color', 'HEAD']).catch(() => '')
+  return { worktree, branch: head && head !== 'HEAD' ? head : null, base, status, committed, uncommitted }
+}
+
+const quoted = (text: string) => text.replace(/^---\s*$/gm, '***').split('\n').map((line) => `> ${line}`)
+const excerpt = (text: string, limit = REPORT_EXCERPT) => (text.length > limit ? `${text.slice(0, limit)}\n…` : text)
+const fenced = (text: string) => ['```', text || '(nothing)', '```']
+
+/** A report, review or consult answer as a list item: who, the subject in bold, then the body quoted below. */
+function reportItem(head: string, report: { subject: string | null; body: string; filesModified?: string[] }): string[] {
+  const body = report.body.trim()
+  return [
+    `- ${head}: ${report.subject ? `**${report.subject.trim()}**` : 'no subject'}`,
+    ...(body ? ['', ...quoted(excerpt(body)).map((line) => `  ${line}`), ''] : []),
+    ...(report.filesModified?.length ? [`  Files changed: ${report.filesModified.map((file) => `\`${file}\``).join(', ')}`] : [])
+  ]
+}
+
+/** A consult as a list item: who answered and how they were picked, the question, then the answer (clipped like a report). */
+export function consultItem(consult: CardConsult): string[] {
+  const body = consult.body.trim()
+  return [
+    `- Round ${consult.round}, ${consult.who}${consult.picked ? ` (${consult.picked})` : ''}, was asked:`,
+    '',
+    ...quoted(excerpt(consult.question.trim(), 1500)).map((line) => `  ${line}`),
+    '',
+    `  ${consult.who} answered: ${consult.subject ? `**${consult.subject.trim()}**` : 'no answer yet'}`,
+    ...(body ? ['', ...quoted(excerpt(body)).map((line) => `  ${line}`), ''] : [])
+  ]
+}
+
+function codeLines(code: ConsultContext['code']): string[] {
+  if ('reason' in code) return [`- git could not read the task's worktree (${code.reason}). Read it yourself: \`git status\`, \`git diff\`, and the new files.`]
+  const range = code.base ? `${code.base}...HEAD` : null
+  return [
+    `- You start in the asking task's worktree: \`${code.worktree}\`, on ${code.branch ? `\`${code.branch}\`` : 'a detached HEAD'}${code.base ? `, made from \`${code.base}\`` : ''}.`,
+    '- `git status --short`:',
+    ...fenced(code.status),
+    ...(range ? [`- \`git diff --stat ${range}\` (committed on the task's branch):`, ...fenced(code.committed ?? '')] : ['- The task has no base branch the board knows, so there is no committed range to show.']),
+    '- `git diff --stat HEAD` (not committed yet):',
+    ...fenced(code.uncommitted),
+    `- Read the diff itself there: ${range ? `\`git diff ${range}\` for what is committed, ` : ''}\`git diff\` for what is not, and the new files, which \`git diff\` does not show. Nobody commits for a consult.`
+  ]
+}
+
+/**
+ * A read-only consult spec: the consultant's prompts, then the worker's text, and the task's whole picture built as a
+ * review spec is (its spec's path with the acceptance criteria, the review lines, earlier reports, reviews and
+ * consults, and the code), then how to answer: a verdict first. `**Consults:**` links it to the card, like a review's
+ * `**Reviews:**` line; `**Picked:**` says how the board picked the teammate; `n` keeps its title unique.
  */
 export async function createConsultSpec(
   teamFolder: string,
@@ -1038,7 +1164,8 @@ export async function createConsultSpec(
   target: ConsultTarget,
   consultantId: string,
   question: string,
-  n: number
+  n: number,
+  context: ConsultContext
 ): Promise<{ key: string; specPath: string; title: string }> {
   const consultant = findAgent(consultantId, config.agents, config.renamed)
   if (!consultant) fail(`There is no agent "${consultantId}".`)
@@ -1048,40 +1175,85 @@ export async function createConsultSpec(
   const base = target.name.startsWith(`${target.asker}-`) ? target.name.slice(target.asker.length + 1) : target.name
   const name = uniqueName(teamFolder, (consultant as Agent).id, `consult-${base}-r${target.round}-${n}`)
   const title = `Consult — ${target.title} (${askerName}, round ${target.round}, ${n})`
+  // The consultant starts in the task's worktree, which has no team folder (it is gitignored): the path is absolute.
   const taskSpec = join(teamFolder, target.specFile)
+  const none = (text: string) => [`- ${text}`]
   const lines = [
     `# Task: ${title}`,
     '',
     `**Priority:** ${target.priority === '-' ? 'P2' : target.priority}`,
     `**Consults:** ${target.specFile} (${target.round})`,
+    `**Picked:** ${context.picked}`,
     '',
     '## Goal',
-    `${askerName}${asker?.role ? ` (${asker.role})` : ''} asks you a question in the middle of their task, before they report. Answer it, so the question is settled while the work is in progress.`,
+    `${askerName}${asker?.role ? ` (${asker.role})` : ''} asks you to settle one decision in the middle of their task, before they report. ` +
+      `Give a verdict on the way they lean, so the decision is settled while the work is in progress. You advise; ${askerName} makes every change.`,
     '',
     '## Question',
     question.replace(/^---\s*$/gm, '***').replace(/^## /gm, '### '),
     '',
     '## Context',
-    `- The asking task's spec: \`${taskSpec}\` (read-only: it is in the team folder, outside your worktree; read it there, do not edit it); Orca task ${target.taskId}.`,
-    `- You start in the asking task's worktree. ${READS_UNCOMMITTED.replace('this worktree', 'it').replace('The consultant reads', 'Read')}`,
+    '### The task spec',
+    `- Read it in full: \`${taskSpec}\` (read-only: it is in the team folder, outside your worktree; read it there, do not edit it). Orca task ${target.taskId}, round ${target.round}.`,
+    ...(context.acceptance.trim() ? ['- Its acceptance criteria:', '', ...quoted(context.acceptance.trim()), ''] : none('It has no acceptance criteria section.')),
+    '',
+    '### Review lines',
+    ...(context.reviewLines.length ? context.reviewLines.map((line) => `- ${line}`) : none('None: no change was requested yet.')),
+    '',
+    '### Earlier reports',
+    ...(context.reports.length ? context.reports.flatMap((report) => reportItem(`Round ${report.round}, ${report.who}`, report)) : none('None: this is the first round.')),
+    '',
+    '### Reviews',
+    ...(context.reviews.length ? context.reviews.flatMap((review) => reportItem(`Round ${review.round}, ${review.who}`, review)) : none('None yet.')),
+    '',
+    '### Earlier consults',
+    ...(context.consults.length ? context.consults.flatMap(consultItem) : none('None.')),
+    '',
+    '### The code',
+    ...codeLines(context.code),
     '',
     '## Scope',
     '- **Read-only:** do not edit files, run commands that change anything, commit or push. Reading, diffs and read-only commands are fine.',
-    '- Answer only this question. A consult is advice: it never replaces the review.',
+    `- Answer only this decision. A consult is advice, not a review of the work: ${askerName} makes every change in their own session.`,
     '',
     '## Evidence & reporting',
-    `- Answer the question, do not edit files, then finish with worker_done: the answer in a short subject, the reasons in the body. The board passes your report to ${askerName} as the answer.`,
+    '- Answer with the verdict first, in the review\'s words:',
+    `  - **approve:** ${askerName}'s leaning is right; the decision is settled.`,
+    '  - **approve with changes:** the leaning is right with the changes you name; once they are applied, the decision is settled.',
+    '  - **request changes:** another way is better: say which and why.',
+    `- Then the recommendation, the reasons, the risks, and what ${askerName} should check.`,
+    `- Do not edit files. Finish with worker_done, outcome succeeded: the verdict in the subject (for example "Approve: keep the port in config"), the whole answer in \`--body\`. The board passes it to ${askerName}, and the task's reviewer sees it.`,
     ''
   ]
   await writeFile(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')), 'utf8')
   return { key: `spec:${name}`, specPath: join(teamFolder, 'tasks', `${name}.md`), title }
 }
 
-/** The answer a consulting worker gets: the consultant's report, cut to fit a message. */
-export function consultAnswer(consultant: string, report: { subject?: string; body?: string; outcome?: string }): string {
-  const limit = 8000
+/** The most of a consultant's answer one reply carries: Orca takes it as a command-line argument. */
+export const CONSULT_ANSWER_LIMIT = 20_000
+
+/** Where a consult's whole answer is kept when a reply cannot carry it: state/consult-answers/<consult spec>.md. */
+export const consultAnswerFile = (teamFolder: string, key: string) => join(teamFolder, 'state', 'consult-answers', `${specPathOf(teamFolder, key).name}.md`)
+
+/** A Done card's cleanup: the whole answers kept for its consults go. Returns how many files were removed. */
+export async function removeConsultAnswers(teamFolder: string, config: TeamConfig, specFile: string): Promise<number> {
+  let removed = 0
+  for (const spec of await consultSpecsOf(teamFolder, config, specFile)) {
+    const file = consultAnswerFile(teamFolder, spec.key)
+    if (!existsSync(file)) continue
+    await rm(file, { force: true })
+    removed += 1
+  }
+  return removed
+}
+
+/**
+ * The answer a consulting worker gets: the consultant's whole report. One too long for a reply is cut, and ends with
+ * `fullPath`, the file that keeps it whole.
+ */
+export function consultAnswer(consultant: string, report: { subject?: string; body?: string; outcome?: string }, fullPath?: string | null): string {
   const body = (report.body ?? '').trim()
-  const cut = body.length > limit ? `${body.slice(0, limit)}\n…` : body
+  const cut = body.length > CONSULT_ANSWER_LIMIT ? `${body.slice(0, CONSULT_ANSWER_LIMIT)}\n…${fullPath ? `\n\nThe whole answer is in \`${fullPath}\`.` : ''}` : body
   const lead = report.outcome === 'failed' ? `${consultant} could not fully answer your consult (read-only; nothing was committed):` : `${consultant} answers your consult (read-only; nothing was committed):`
   return [lead, report.subject ? `**${report.subject.trim()}**` : '', cut].filter(Boolean).join('\n\n')
 }

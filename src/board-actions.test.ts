@@ -12,6 +12,7 @@ import { NO_COORDINATOR_REPLY, readBoardHome, readRuns, setOrcaRunner, type Orca
 import { setWaitSpawner, setWatchTiming, type WatchTiming } from './run-watch'
 import type { Agent, BoardItem, BoardResult, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
+import { historySteps } from './shared/model'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
 const HEAD = '# Bagas\nYou build.\n\n---\n\n'
@@ -40,6 +41,8 @@ type FakeOrca = {
   launches: string[][]
   /** Every `orchestration reply` (the board's answer to a question), as its arguments. */
   replies: string[][]
+  /** A reply whose body is longer than this fails, as a command line too long for orca.exe does; null: none fails. */
+  replyLimit?: number | null
   /** What `worker-show` says about each dispatch. */
   shows: Record<string, { runId?: string; taskId?: string; terminal?: string | null; liveness?: string; state?: string }>
   /** The error code `terminal show` answers for a handle (terminal_handle_stale, ...); other handles answer. */
@@ -89,6 +92,7 @@ function fakeOrca(fake: FakeOrca): OrcaRunner {
       return { message: { id: `msg_${fake.sent.length}` } }
     }
     if (command === 'orchestration reply') {
+      if (fake.replyLimit != null && flag('--body').length > fake.replyLimit) throw new Error('The command line is too long.')
       fake.replies.push(args)
       return { message: { id: `reply_${fake.replies.length}` } }
     }
@@ -1710,7 +1714,7 @@ test('with reviews ask, a report waits for you; switching to automatically start
       assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-ship-it.md'])
       assert.equal((await shipItCard(worker))?.state, 'not-reviewed')
 
-      const state = (await worker.request('team.saveBoard', { board: { picker: 'lead', lead: 'bagas', branch: 'current', commands: true, reviews: 'auto', consults: 'session' } })) as TeamState
+      const state = (await worker.request('team.saveBoard', { board: { picker: 'lead', lead: 'bagas', branch: 'current', commands: true, reviews: 'auto', consults: 'board' } })) as TeamState
       assert.equal(state.config.board.reviews, 'auto')
       await refreshUntil(worker, () => (reviewStarted(worker).length ? true : undefined))
       assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
@@ -2550,7 +2554,7 @@ const CODEX = { id: 'cody', name: 'Cody', role: 'Engineer', agent: 'codex', acti
 const DEWI = { id: 'dewi', name: 'Dewi', role: 'Designer', agent: 'claude', active: false }
 const rulesOf = (text: string) => text.split('## Consults and commits').length - 1
 
-test("a work spec's first start gets the consult paragraph by its worker's CLI and the commit paragraph once, also after a second round", () =>
+test("with consults inside the session, a work spec's first start gets the consult paragraph by its worker's CLI and the commit paragraph once, also after a second round", () =>
   withBoard(
     { 'bagas-plain.md': PLAIN, 'cody-plain.md': PLAIN.replace('# Task: Plain', '# Task: Plain two') },
     async ({ dir, bin, fake, worker }) => {
@@ -2565,9 +2569,10 @@ test("a work spec's first start gets the consult paragraph by its worker's CLI a
       assert.ok(!bagas.includes(join(dir, 'agents', 'bagas.md')) && !bagas.includes(join(dir, 'agents', 'dewi.md')))
       assert.match(bagas, /\*\*Consults\*\* heading/)
       // Any other CLI: through the board.
-      assert.match(cody, /orca orchestration ask --question "consult <name>: <question>"/)
+      assert.match(cody, /orca orchestration ask --question "consult: <text>"/)
       assert.ok(!cody.includes('subagent'))
       for (const text of [bagas, cody]) {
+        assert.match(text, /When the spec leaves a design decision open, consult before you decide it/)
         assert.equal(rulesOf(text), 1)
         assert.match(text, /Keep this task as one commit on your branch\./)
         assert.match(text, /`git commit --amend`/)
@@ -2586,7 +2591,7 @@ test("a work spec's first start gets the consult paragraph by its worker's CLI a
       assert.equal(rulesOf(reworked), 1, 'the commit paragraph is there once after round 2')
       assert.equal(reworked.slice(0, reworked.indexOf('\n\n## Review')), bagas.trimEnd())
     },
-    { agents: [TRIS, CODEX, DEWI] }
+    { agents: [TRIS, CODEX, DEWI], board: { consults: 'in-session' } }
   ))
 
 test('a spec started before the board wrote the commit paragraph gets it at its next round, after the brief and above its review', () =>
@@ -2635,7 +2640,7 @@ test('a third round of a spec started before the board wrote the commit paragrap
       assert.ok(note, 'round 3 gets a dispatch note')
       assert.equal(note[note.indexOf('--subject') + 1], 'Consults and commits')
       assert.match(note[note.indexOf('--body') + 1], /Keep this task as one commit on your branch\./)
-      assert.match(note[note.indexOf('--body') + 1], /start a subagent whose instructions are that teammate's prompt file/)
+      assert.match(note[note.indexOf('--body') + 1], /orca orchestration ask --question "consult: <text>"/)
 
       boardSees(bin, fake.tasks)
       const card = await cardIn(worker, 'spec:bagas-ship-it')
@@ -2687,21 +2692,27 @@ for (const [how, liveness] of [['exits', 'exited'], ['stops answering', 'unknown
     }
   ))
 
-test('with consults always as a separate session, a Claude Code worker gets the brokered paragraph', () =>
+test("by default a Claude Code worker's spec has the brokered paragraph with the when-to-consult line and no teammate list", () =>
   withBoard(
     { 'bagas-plain.md': PLAIN },
     async ({ dir, worker }) => {
       await worker.request('board.load', { force: true })
       await worker.request('task.move', { key: 'spec:bagas-plain', to: 'In Progress' })
       const text = readFileSync(join(dir, 'tasks', 'bagas-plain.md'), 'utf8')
-      assert.match(text, /orca orchestration ask --question "consult <name>: <question>"/)
+      assert.match(text, /When the spec leaves a design decision open, consult before you decide it, instead of leaving it for the reviewer\./)
+      assert.match(text, /orca orchestration ask --question "consult: <text>"/)
       assert.ok(!text.includes('subagent'))
+      assert.ok(!text.includes('Tris') && !text.includes('The teammates you can consult'), 'the board picks the teammate')
       assert.equal(rulesOf(text), 1)
     },
-    { agents: [TRIS], board: { consults: 'separate' } }
+    { agents: [TRIS] }
   ))
 
-test("a brokered consult starts the teammate read-only in the asking task's worktree and answers with its report; the board refuses self, unknown, inactive and a third consult at once", () =>
+/** A consultant's report as Orca keeps it: the task is done, and board.ps1 reads the report from its result. */
+const answered = (task: OrcaTaskRow, subject: string, body = '') =>
+  Object.assign(task, { status: 'completed', completed_at: '2026-11-09 09:00:00', result: JSON.stringify({ outcome: 'succeeded', subject, body, filesModified: [] }) })
+
+test("a brokered consult starts the teammate the board picks, read-only in the asking task's worktree with the task's context, and answers with its report; never the asker or an inactive agent, and no limit", () =>
   withBoard(
     { 'bagas-ship-it.md': SHIPPED },
     async ({ dir, bin, fake, worker }) => {
@@ -2718,57 +2729,143 @@ test("a brokered consult starts the teammate read-only in the asking task's work
       assert.equal(before[0], '?? src/api.ts\n')
       const replyTo = (id: string) => fake.replies.find((args) => argOf(args, '--id') === id)
       const question = (body: string) => sendMail(bin, { type: 'question', body, payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
-      const ask = async (body: string) => {
-        const id = question(body)
-        return argOf(await waitFor(() => replyTo(id), 20_000), '--body')
+      const consultSpec = (n: number) => readFileSync(join(dir, 'tasks', `tris-consult-ship-it-r1-${n}.md`), 'utf8')
+      const started = (n: number) => waitFor(() => fake.made.find((args) => specArg(args) === `tris-consult-ship-it-r1-${n}.md`), 20_000)
+      const taskOf = (n: number) => fake.tasks.find((task) => task.spec === consultSpec(n)) as OrcaTaskRow
+      const answer = async (n: number, subject: string, body = '') => {
+        const task = answered(taskOf(n), subject, body)
+        boardSees(bin, fake.tasks)
+        sendMail(bin, { type: 'worker_done', subject, body, payload: { taskId: task.id, dispatchId: `ctx_${task.id}`, outcome: 'succeeded' } })
       }
 
-      const first = question('consult tris: Should the API listen on 8080 or 3000?')
-      const start = await waitFor(() => fake.made.find((args) => specArg(args) === 'tris-consult-ship-it-r1-1.md'), 20_000)
+      const first = question('consult: Should the API listen on 8080 or 3000? I lean to 8080: the gateway proxies it. Files: src/api.ts.\nsuggest: Tris')
+      const start = await started(1)
       assert.equal(argOf(start, '--worktree'), 'branch:orchestra/bagas-ship-it', "the asking task's worktree")
       assert.ok(!fake.calls.includes('worktree create'), 'no worktree or branch of its own')
-      const spec = readFileSync(join(dir, 'tasks', 'tris-consult-ship-it-r1-1.md'), 'utf8')
+      const spec = consultSpec(1)
       assert.match(spec, /^\*\*Consults:\*\* tasks\/bagas-ship-it\.md \(1\)$/m)
-      assert.match(spec, /## Question\nShould the API listen on 8080 or 3000\?/)
-      assert.ok(spec.includes(join(dir, 'tasks', 'bagas-ship-it.md')), "the asking task's spec path")
+      assert.match(spec, /^\*\*Picked:\*\* suggested by the worker$/m, 'no Jev key: the suggestion')
+      assert.match(spec, /## Question\nShould the API listen on 8080 or 3000\? I lean to 8080: the gateway proxies it\. Files: src\/api\.ts\.\nsuggest: Tris\n/)
+      assert.ok(spec.includes(`Read it in full: \`${join(dir, 'tasks', 'bagas-ship-it.md')}\``), "the asking task's spec path")
+      assert.match(spec, /### Earlier reports\n- None: this is the first round\./)
+      assert.match(spec, /### The code\n/)
       assert.match(spec, /\*\*Read-only:\*\* do not edit files/)
-      assert.match(spec, /`git status`, `git diff`, and the new files, which `git diff` does not show\. Nobody commits for a consult\./)
-      assert.match(spec, /Answer the question, do not edit files, then finish with worker_done/)
+      assert.match(spec, /Answer with the verdict first, in the review's words:/)
       assert.equal(replyTo(first), undefined, 'the asker waits for the answer')
       let run: RecordedRun | undefined
       for (const end = Date.now() + 10_000; !run && Date.now() < end; await sleep(100)) run = (await readRuns(dir)).find((entry) => entry.kind === 'consult')
       assert.deepEqual([run?.agent, run?.question, run?.asker], ['tris', first, 'task_1'])
       assert.deepEqual([status(), tip(), branches()], before, 'the consult leaves the branch and the worktree as they were')
 
-      // The consultant reports: the asker gets the report as the answer.
-      const consultTask = fake.tasks.find((task) => task.spec?.includes('**Consults:**')) as OrcaTaskRow
-      consultTask.status = 'completed'
-      boardSees(bin, [round1, consultTask])
-      sendMail(bin, { type: 'worker_done', subject: 'Use 8080', body: 'The gateway already proxies 8080.', payload: { taskId: consultTask.id, dispatchId: `ctx_${consultTask.id}`, outcome: 'succeeded' } })
-      const answer = argOf(await waitFor(() => replyTo(first), 20_000), '--body')
-      assert.match(answer, /^Tris answers your consult/)
-      assert.match(answer, /\*\*Use 8080\*\*/)
-      assert.match(answer, /The gateway already proxies 8080\./)
+      // The consultant reports: the asker gets the whole report as the answer, and History shows the pick and the verdict.
+      const long = `The gateway already proxies 8080. ${'Because. '.repeat(1200)}`
+      await answer(1, 'Approve: use 8080', long)
+      const reply = argOf(await waitFor(() => replyTo(first), 20_000), '--body')
+      assert.match(reply, /^Tris answers your consult/)
+      assert.match(reply, /\*\*Approve: use 8080\*\*/)
+      assert.ok(reply.endsWith(long.trim()), 'the whole answer')
       const board = (await worker.request('board.load', { force: true })) as BoardResult
       assert.ok(board.ok)
       assert.equal(board.snapshot.items.find((item) => item.key === 'spec:tris-consult-ship-it-r1-1')?.state, 'consult-done')
       assert.ok(!reviewStarted(worker).length, 'a consult is never reviewed')
+      const detail = ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item
+      const step = historySteps(detail, [{ id: 'bagas', name: 'Bagas' }, TRIS, DEWI] as Agent[]).find((entry) => entry.consult === 'spec:tris-consult-ship-it-r1-1')
+      assert.deepEqual([step?.title, step?.aside], ['Consulted Tris · suggested by the worker · round 1', 'Approve · settled'])
 
-      assert.match(await ask('consult bagas: Am I right?'), /You cannot consult yourself\./)
-      assert.match(await ask('consult nobody: Hello?'), /There is no agent "nobody"/)
-      assert.match(await ask('consult Dewi: Which colour?'), /Dewi is inactive/)
-      const second = question('consult tris: And the timeout?')
-      await waitFor(() => fake.made.find((args) => specArg(args) === 'tris-consult-ship-it-r1-2.md'), 20_000)
-      assert.equal(replyTo(second), undefined)
-      assert.match(await ask('consult tris: And a third?'), /This round has had its 2 consults already/)
-      assert.equal(fake.made.filter((args) => specArg(args).includes('-consult-')).length, 2)
-      await worker.request('board.load', { force: true })
-      const card = ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item
-      assert.deepEqual(card.consultTasks?.map((entry) => entry.key), ['spec:tris-consult-ship-it-r1-1', 'spec:tris-consult-ship-it-r1-2'])
+      // The asker and an inactive agent are never picked: the card's reviewer answers instead. No limit on consults.
+      question('consult bagas: Is the timeout right?')
+      await started(2)
+      assert.match(consultSpec(2), /^\*\*Picked:\*\* the card's reviewer$/m)
+      assert.match(consultSpec(2), /- Round 1, Tris \(suggested by the worker\), was asked:/, 'the earlier consult and its answer')
+      assert.match(consultSpec(2), /Tris answered: \*\*Approve: use 8080\*\*/)
+      await answer(2, 'Request changes: use 30 seconds')
+      question('consult: revised: The timeout: 10 or 30 seconds? I lean to 10.\nsuggest: Dewi')
+      await started(3)
+      assert.match(consultSpec(3), /^\*\*Picked:\*\* the card's reviewer$/m)
+      await answer(3, 'Request changes: 30 seconds, as the gateway')
+      await waitFor(() => fake.replies.length >= 3 || undefined, 20_000)
+      assert.ok(!notices(worker).some((message) => message.includes('disagree')), 'two in a row is no disagreement yet')
+      // Another decision in between does not break the timeout's chain. Its reply is too long for the command line,
+      // so the board keeps the answer and wakes the worker with a short reply that names the file.
+      fake.replyLimit = 2000
+      const other = question('consult: Which log level? I lean to info.')
+      await started(4)
+      const logAnswer = `Info is right. ${'Because. '.repeat(400)}`
+      await answer(4, 'Approve: info', logAnswer)
+      const short = argOf(await waitFor(() => replyTo(other), 20_000), '--body')
+      const kept = join(dir, 'state', 'consult-answers', 'tris-consult-ship-it-r1-4.md')
+      assert.equal(short, `Tris answers your consult (read-only; nothing was committed):\n\n**Approve: info**\n\nThe whole answer is in \`${kept}\`: read it.`)
+      assert.ok(readFileSync(kept, 'utf8').includes(logAnswer.trim()), 'the whole answer is kept')
+      fake.replyLimit = null
+      assert.ok(!notices(worker).some((message) => message.includes('disagree')))
+      question('consult: revised: The timeout: 10 seconds still? The gateway retries.')
+      await started(5)
+      await answer(5, 'Request changes: 30 seconds')
+      const told = await waitFor(() => notices(worker).find((message) => message.includes('disagree')), 20_000)
+      assert.equal(told, 'Bagas and Tris disagree on: Is the timeout right?')
+      assert.equal(notices(worker).filter((message) => message.includes('disagree')).length, 1, 'told once')
+      assert.equal(fake.made.filter((args) => specArg(args).includes('-consult-')).length, 5, 'five consults in one round')
+      assert.deepEqual(fake.stops, [], 'the notice stops nothing')
+      assert.equal((await shipItCard(worker))?.column, 'In Progress')
     },
     // Work in progress, not committed: the consult reads it as it is and leaves it so.
     { agents: [TRIS, DEWI], git: true, uncommitted: { 'src/api.ts': 'export const port = 8080\n' } }
   ))
+
+test('a consult no teammate fits is refused at once with the reason', () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED.replace('**Reviewer:** tris\n', '') },
+    async ({ bin, fake, worker }) => {
+      const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await shipItCard(worker)
+      const id = sendMail(bin, { type: 'question', body: 'consult: Which colour?\nsuggest: Dewi', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
+      const reply = await waitFor(() => fake.replies.find((args) => argOf(args, '--id') === id), 20_000)
+      assert.equal(argOf(reply, '--body'), 'The board did not start this consult: No teammate clearly fits; decide from the spec.')
+      assert.equal(fake.made.length, 0)
+    },
+    { agents: [DEWI] }
+  ))
+
+test("Jev picks a consult's teammate among the active agents other than the asker; when its Noul says nobody fits, the board refuses", async () => {
+  const saved = globalThis.fetch
+  let anyFits = 0.9
+  const asked: Array<{ agents: string[]; reviewer?: string; question: string }> = []
+  globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+    const request = JSON.parse(String(init?.body)) as { state: { agents: Array<{ id: string }>; reviewer?: { id: string }; question: string } }
+    asked.push({ agents: request.state.agents.map((agent) => agent.id), reviewer: request.state.reviewer?.id, question: request.state.question })
+    const answers = { consultant: { type: 'choice', choice: 'cody', probabilities: { cody: 0.82, tris: 0.18 } }, consultant_fits: { type: 'noul', noul: anyFits } }
+    return new Response(JSON.stringify({ model: 'jev-test', answers }), { status: 200 })
+  }) as typeof fetch
+  try {
+    await withBoard(
+      { 'bagas-ship-it.md': SHIPPED },
+      async ({ dir, bin, fake, worker }) => {
+        const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+        fake.tasks.push(round1)
+        boardSees(bin, [round1])
+        await shipItCard(worker)
+        sendMail(bin, { type: 'question', body: 'consult: Retry the upload or fail fast? I lean to retry.\nsuggest: tris', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
+        const start = await waitFor(() => fake.made.find((args) => specArg(args) === 'cody-consult-ship-it-r1-1.md'), 20_000)
+        assert.equal(argOf(start, '--worktree'), 'branch:orchestra/bagas-ship-it')
+        assert.match(readFileSync(join(dir, 'tasks', 'cody-consult-ship-it-r1-1.md'), 'utf8'), /^\*\*Picked:\*\* Jev 0\.82$/m, "Jev's clear pick over the suggestion")
+        const request = asked.find((entry) => entry.question.startsWith('Retry the upload'))
+        assert.deepEqual([request?.agents, request?.reviewer], [['tris', 'cody'], 'tris'], 'never the asker or an inactive agent; the card reviewer is in the state')
+        await waitFor(() => notices(worker).includes('Bagas consults Cody (Jev 0.82) on "Ship it".') || undefined, 20_000)
+
+        anyFits = 0.2
+        const id = sendMail(bin, { type: 'question', body: 'consult: Which font?', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
+        const reply = await waitFor(() => fake.replies.find((args) => argOf(args, '--id') === id), 20_000)
+        assert.equal(argOf(reply, '--body'), 'The board did not start this consult: No teammate clearly fits; decide from the spec.', "Jev's no skips the suggestion and the reviewer")
+        assert.equal(fake.made.filter((args) => specArg(args).includes('-consult-')).length, 1)
+      },
+      { settings: { jevAuto: false }, secrets: { jevToken: 'test-token' }, agents: [TRIS, CODEX, DEWI] }
+    )
+  } finally {
+    globalThis.fetch = saved
+  }
+})
 
 test("Closed closes a brokered consultant's session with the card's others", () =>
   withBoard(
@@ -2785,8 +2882,15 @@ test("Closed closes a brokered consultant's session with the card's others", () 
       assert.ok(board.ok)
       assert.equal(board.snapshot.items.find((item) => item.key === 'spec:tris-consult-ship-it-r1-1')?.consults, 'tasks/bagas-ship-it.md')
       assert.equal((await shipItCard(worker))?.column, 'Under Review')
+      const kept = join(dir, 'state', 'consult-answers', 'tris-consult-ship-it-r1-1.md')
+      const other = join(dir, 'state', 'consult-answers', 'tris-consult-other-r1-1.md')
+      mkdirSync(dirname(kept), { recursive: true })
+      writeFileSync(kept, '# Approve\n\nLong.\n')
+      writeFileSync(other, '# Approve\n\nAnother card.\n')
       const closed = (await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'Done', verdict: 'Closed' })) as { message: string }
       assert.match(closed.message, /Closed 2 sessions of the task\./)
+      assert.ok(!existsSync(kept), "the card's kept consult answers go with the cleanup")
+      assert.ok(existsSync(other), "another card's stay")
       assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released', task_9: 'retained' })
     },
     { agents: [TRIS], workers: [retained('task_1'), retained('task_2'), retained('task_9')] }

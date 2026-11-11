@@ -1,8 +1,8 @@
 // Jev decisions per card: a cache keyed by the exact request, and a one-at-a-time queue.
 // A decision counts only while its request is unchanged: editing the brief, an agent, a prompt or the
 // model makes it stale, and the card is asked again. Dependencies are injected so tests can fake them.
-import type { Agent, BoardItem, Decision, JevStatus } from './protocol'
-import { askJev, buildRequest, JevError, listModels, parseDecision, requestHash, type JevRequest } from './jev'
+import type { Agent, BoardItem, Decision, JevPick, JevStatus } from './protocol'
+import { askJev, buildConsultRequest, buildRequest, JevError, listModels, parseConsultPick, parseDecision, requestHash, type ConsultInput, type JevRequest } from './jev'
 
 type Storage = { get(key: string): Promise<unknown>; set(key: string, value: never): Promise<void> }
 type FetchLike = Parameters<typeof askJev>[0]
@@ -193,6 +193,24 @@ export class DecisionEngine {
       this.deps.log(`Jev failed for ${key}: ${message}`)
       void this.publishStatus()
       return { decision: null, error: message, fatal: error instanceof JevError && (error.status === 401 || error.status === 403) }
+    }
+  }
+
+  /**
+   * Jev's pick of the teammate who answers a worker's consult, asked now and never cached: each consult is its own
+   * question. Null with the reason when there is no token, no candidate, or Jev failed; the board then falls back.
+   */
+  async pickConsultant(input: ConsultInput, signal?: AbortSignal): Promise<{ pick: JevPick | null; error: string | null }> {
+    const token = await this.deps.token()
+    if (!token) return { pick: null, error: 'No TypeSafe API token.' }
+    const request = buildConsultRequest(input, this.prompts, this.modelName)
+    if (!request) return { pick: null, error: 'No teammate to choose from.' }
+    try {
+      return { pick: parseConsultPick(await askJev(this.deps.fetch, token, request, signal), request), error: null }
+    } catch (error) {
+      const message = signal?.aborted ? 'TypeSafe did not answer in time.' : error instanceof Error ? error.message : String(error)
+      this.deps.log(`Jev did not pick a consultant: ${message}`)
+      return { pick: null, error: message }
     }
   }
 

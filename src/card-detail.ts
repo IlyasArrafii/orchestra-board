@@ -3,9 +3,9 @@
 import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Agent, BoardItem, RoundCommit, TaskRound } from './protocol'
-import { linkedSpecFile, type RenameMap } from './shared/model'
+import { briefField, briefSection, linkedSpecFile, personaName, type RenameMap } from './shared/model'
 import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
-import type { RecordedRun } from './task-actions'
+import type { CardConsult, CardReport, RecordedRun } from './task-actions'
 
 export type DetailContext = {
   /** The repository the team folder sits in; null leaves the commits out. */
@@ -63,6 +63,52 @@ function linkedTasksOf(
     })
     // One not started yet (no Orca task) goes after the started ones of its round.
     .sort((a, b) => (round(a) ?? 0) - (round(b) ?? 0) || (a.createdAt ?? '￿').localeCompare(b.createdAt ?? '￿') || a.key.localeCompare(b.key))
+}
+
+/** A task's latest report: its last round's, else the card's own. */
+const latestReport = (task: BoardItem) => task.rounds?.at(-1)?.report ?? task.report
+
+/**
+ * The card's consults through the board, oldest first, as the consult and review specs quote them: who answered, how
+ * the board picked them (`**Picked:**`), the question and the answer. `except` leaves out a consult being written.
+ */
+export function cardConsults(item: BoardItem, all: BoardItem[], agents: Agent[], renamed: RenameMap = {}, except?: string): CardConsult[] {
+  return consultTasksOf(item, all, renamed)
+    .filter((task) => task.key !== except)
+    .map((task) => {
+      const report = latestReport(task)
+      return {
+        round: task.consultRound ?? 1,
+        who: personaName(task.persona, agents),
+        picked: briefField(task.brief, 'Picked'),
+        question: briefSection(task.brief, 'Question'),
+        subject: report?.subject ?? null,
+        body: report?.body ?? ''
+      }
+    })
+}
+
+/**
+ * What a consultant reads of a card's history: the latest report of each round before `currentTaskId` (the asking
+ * round), and every review of the card with its verdict, oldest first.
+ */
+export function cardHistoryFor(item: BoardItem, all: BoardItem[], context: { runs: RecordedRun[]; agents: Agent[]; renamed?: RenameMap }, currentTaskId: string | null): { reports: CardReport[]; reviews: CardReport[] } {
+  const reports = (item.rounds ?? [])
+    .filter((round) => round.taskId !== currentTaskId && round.report)
+    .map((round) => ({
+      round: round.round,
+      who: personaName(roundPersona(round, context.runs, context.agents, item.persona), context.agents),
+      subject: round.report?.subject ?? null,
+      body: round.report?.body ?? '',
+      filesModified: round.report?.filesModified ?? []
+    }))
+  const reviews = reviewTasksOf(item, all, context.renamed)
+    .filter((task) => latestReport(task))
+    .map((task) => {
+      const report = latestReport(task)
+      return { round: task.reviewRound ?? 1, who: personaName(task.persona, context.agents), subject: report?.subject ?? null, body: report?.body ?? '' }
+    })
+  return { reports, reviews }
 }
 
 /**
