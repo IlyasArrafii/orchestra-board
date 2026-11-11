@@ -6,10 +6,9 @@ import {
   COLUMNS,
   briefBody,
   countsAsFailed,
-  dependentsOf,
   editableBeforeStart,
   formatDuration,
-  indexByTask,
+  linkedCards,
   linkedSpecFile,
   parseUtc,
   jevActsAlone,
@@ -32,6 +31,7 @@ import { cn } from '@/lib/utils'
 import { FitPill, NeedsYouBadge, StateBadge, identOf } from './board-card'
 import { CardTabs, ReviewDetail, Time } from './card-history'
 import { AgentAvatar, ColumnDot, PriorityIcon, StatusIcon } from './icons'
+import { LinkedWorkTasks } from './linked-work-tasks'
 import { Markdown } from './markdown'
 
 const UNASSIGNED = '__unassigned'
@@ -204,9 +204,7 @@ export function DetailDialog({
   const agent = agents.find((entry) => entry.id === item.persona)
   const team = agent?.team ? snapshot.teams.find((entry) => entry.id === agent.team) : undefined
   const editable = editableBeforeStart(item)
-  const byTask = indexByTask(snapshot.items)
-  const blockedBy = item.deps.map((id) => byTask.get(id)).filter((entry): entry is BoardItem => Boolean(entry))
-  const blocking = dependentsOf(item, snapshot.items)
+  const links = linkedCards(item, snapshot.items, snapshot.renamed)
   const started = parseUtc(item.createdAt)
   const finished = parseUtc(item.completedAt)
   const brief = briefBody(detail?.brief ?? '')
@@ -533,44 +531,9 @@ export function DetailDialog({
                   </div>
                 </Row>
               )}
-              {item.dependsOn.length > 0 && (
-                <Row label="Waits for">
-                  <ul className="space-y-0.5 text-xs">
-                    {item.dependsOn.map((title) => (
-                      <li key={title} title={title} className={cn('truncate', item.waitingFor.some((entry) => entry.startsWith(title)) ? 'text-status-review' : 'text-muted-foreground line-through')}>
-                        {title}
-                      </li>
-                    ))}
-                  </ul>
-                </Row>
-              )}
             </div>
 
-            {(blockedBy.length > 0 || blocking.length > 0) && (
-              <>
-                <Separator className="my-3" />
-                <div className="space-y-2">
-                  {blockedBy.length > 0 && (
-                    <Row label="Blocked by">
-                      <div className="space-y-1">
-                        {blockedBy.map((entry) => (
-                          <LinkCard key={entry.key} item={entry} onOpen={onOpen} />
-                        ))}
-                      </div>
-                    </Row>
-                  )}
-                  {blocking.length > 0 && (
-                    <Row label="Blocking">
-                      <div className="space-y-1">
-                        {blocking.map((entry) => (
-                          <LinkCard key={entry.key} item={entry} onOpen={onOpen} />
-                        ))}
-                      </div>
-                    </Row>
-                  )}
-                </div>
-              </>
-            )}
+            <LinkedWorkTasks links={links} agents={agents} onOpen={onOpen} />
 
             <Separator className="my-3" />
             <More>

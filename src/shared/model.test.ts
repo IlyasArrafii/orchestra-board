@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel } from '../protocol'
-import { automaticReviewer, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
+import { automaticReviewer, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -697,4 +697,36 @@ test('history: a merge the board detected is "Merged outside the board" with its
   )
   const byPerson = historySteps({ ...card, review: { verdict: 'Merged', lines: ['Merged — 2026-11-10 10:00 UTC (user via Orchestra Board).'] } })
   assert.deepEqual([byPerson[0].title, byPerson[0].aside], ['Merged', ''])
+})
+
+test('linked work tasks: a Depends on reaches its card, a rename included, and Orca dependencies join without duplicates', () => {
+  const design = item({ key: 'spec:ana-design', column: 'Done', state: 'merged', title: 'Design', specFile: 'tasks/ana-design.md', taskId: 'task_d' })
+  const api = item({ key: 'spec:ana-api', column: 'In Progress', state: 'working', title: 'API', specFile: 'tasks/ana-api.md', taskId: 'task_a' })
+  const moved = item({ key: 'spec:eko-docs', column: 'Backlog', state: 'not-started', title: 'Docs', specFile: 'tasks/eko-docs.md' })
+  const card = item({ key: 'spec:ana-ui', column: 'Backlog', state: 'waiting', title: 'UI', specFile: 'tasks/ana-ui.md', dependsOn: ['Design', 'tasks/ana-api.md', 'tasks/old-docs.md', 'Ghost', 'ghost '], deps: ['task_a', 'task_d', 'task_x'] })
+  const items = [design, api, moved, card]
+  const links = linkedCards(card, items, { old: 'eko' })
+  assert.deepEqual(links.blockedBy.map((entry) => [entry.item.key, entry.waited]), [['spec:ana-api', true], ['spec:eko-docs', true], ['spec:ana-design', false]], 'waited-for cards first, each once')
+  assert.deepEqual(links.missing, ['Ghost'], 'a missing title once, ignoring case')
+  assert.deepEqual(links.blocks, [])
+  assert.deepEqual(linkedCards(card, items).missing, ['tasks/old-docs.md', 'Ghost'], 'without the rename the moved spec is not on the board')
+})
+
+test('linked work tasks: a card blocks the cards whose Depends on names it and its Orca dependents, each once', () => {
+  const base = item({ key: 'spec:base', column: 'In Progress', state: 'working', title: 'Base', specFile: 'tasks/base.md', taskId: 'task_b' })
+  const byLine = item({ key: 'spec:one', column: 'Backlog', state: 'waiting', title: 'One', dependsOn: ['base'] })
+  const byOrca = item({ key: 'spec:two', column: 'In Progress', state: 'working', title: 'Two', deps: ['task_b'] })
+  const both = item({ key: 'spec:three', column: 'Backlog', state: 'waiting', title: 'Three', dependsOn: ['Base'], deps: ['task_b'] })
+  const other = item({ key: 'spec:four', column: 'Backlog', state: 'not-started', title: 'Four' })
+  const links = linkedCards(base, [base, byLine, byOrca, both, other])
+  assert.deepEqual(links.blocks.map((entry) => entry.item.key), ['spec:one', 'spec:three', 'spec:two'])
+  assert.deepEqual(links.blockedBy, [])
+  assert.deepEqual(linkedCards(other, [base, other]), { blockedBy: [], blocks: [], missing: [] }, 'a card with no links')
+})
+
+test('a linked card shows its column, or a Done card its verdict', () => {
+  assert.equal(linkStatus(item({ key: 'a', column: 'Under Review', state: 'reviewed' })), 'Under Review')
+  assert.equal(linkStatus(item({ key: 'b', column: 'Done', state: 'merged' })), 'Merged')
+  assert.equal(linkStatus(item({ key: 'c', column: 'Done', state: 'failed-resolved', review: { verdict: 'Closed', lines: [] } })), 'Closed')
+  assert.equal(linkStatus(item({ key: 'd', column: 'Done', state: 'cancelled' })), 'Done')
 })

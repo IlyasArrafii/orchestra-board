@@ -412,6 +412,48 @@ export function dependencyCard(ref: string, item: BoardItem, items: BoardItem[],
   return (moved && others.find((other) => other.specFile?.toLowerCase() === moved)) || null
 }
 
+/** One card in a "Linked work tasks" group; `waited` while it is not Done. */
+export type LinkedCard = { item: BoardItem; waited: boolean }
+/**
+ * `blockedBy`: the cards this card waits for, those still waited for first; `blocks`: the cards that wait for it;
+ * `missing`: its `**Depends on:**` entries that name no card on the board, which keep the card waiting like a card not Done.
+ */
+export type LinkedCards = { blockedBy: LinkedCard[]; blocks: LinkedCard[]; missing: string[] }
+
+/**
+ * A card's links in both directions, from `**Depends on:**` lines (dependencyCard, renames included) and Orca's task
+ * dependencies (`deps`), each card once.
+ */
+export function linkedCards(item: BoardItem, items: BoardItem[], renamed: RenameMap = {}): LinkedCards {
+  const missing: string[] = []
+  const before: BoardItem[] = []
+  for (const ref of item.dependsOn) {
+    const card = dependencyCard(ref, item, items, renamed)
+    if (card) before.push(card)
+    // Matching ignores case, so the same title in another case is the same missing card.
+    else if (!missing.some((title) => title.toLowerCase() === ref.trim().toLowerCase())) missing.push(ref.trim())
+  }
+  const byTask = indexByTask(items)
+  for (const id of item.deps) {
+    const card = byTask.get(id)
+    if (card) before.push(card)
+  }
+  const after = items.filter((other) => other.key !== item.key && other.dependsOn.some((ref) => dependencyCard(ref, other, items, renamed)?.key === item.key))
+  const linked = (cards: BoardItem[]): LinkedCard[] =>
+    [...new Map(cards.filter((card) => card.key !== item.key).map((card) => [card.key, card])).values()].map((card) => ({ item: card, waited: card.column !== 'Done' }))
+  // A stable sort: the cards still waited for first, each part in the order the spec and Orca name them.
+  const blockedBy = linked(before).sort((a, b) => Number(b.waited) - Number(a.waited))
+  return { blockedBy, blocks: linked([...after, ...dependentsOf(item, items)]), missing }
+}
+
+const DONE_VERDICTS: Verdict[] = ['Merged', 'Approved', 'Closed']
+
+/** A linked card's status: its column, or for a Done card its verdict (Merged, Approved or Closed) when it has one. */
+export function linkStatus(item: BoardItem): string {
+  if (item.column !== 'Done') return item.column
+  return DONE_VERDICTS.find((verdict) => verdict === item.review?.verdict || verdict.toLowerCase() === item.state) ?? 'Done'
+}
+
 /**
  * The team check: every card not Done whose `**Assignee:**` or `**Reviewer:**` line names no active agent (after
  * renames), whose `**Depends on:**` names no card on the board, or whose agent has no prompt. `prompts` holds each
