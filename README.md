@@ -6,13 +6,71 @@ A Linear-style board for agent teams in [Orca](https://www.onorca.dev). Plan the
 - **Board:** Backlog, In Progress, Under Review and Done, with drag and drop.
 - **Flow:** a canvas with one lane per agent, time from left to right, and dependency arrows.
 - **Card details:** the brief as the ticket body, then three tabs: **Report** (every round of work with its report, its commits on the task branch and the files they changed), **Reviewer** (every review round with its verdict; Open review shows the whole review) and **History** (every step with its time and who did it), plus status, assignee, priority, reviewer and branch in the side panel.
-- **Agents started from the board:** every start (a task, a review, Start session, the orchestra-board command) runs on the CLI, model and effort set for the agent in Settings → Agents, and a change there applies to the next start. Report and Reviewer show what each round ran with ("Round 2 · Bagas · claude-opus-5-5 · high").
+- **Agents started from the board:** every start (a task, a review, Start session, the orchestra-board command) runs on the CLI, model and effort set for the agent in Settings → Agents, and a change there applies to the next start. Report and Reviewer show what each round ran with ("Round 2 · Agent A · <model> · <effort>").
 - **Jev decisions (optional):** [TypeSafe](https://typesafe.ai)'s Jev picks the best agent for a task, rates how well every agent fits, and picks a reviewer who is not the implementer.
 - **Settings:** agents (CLI, model and effort detected from Orca), roles, teams, prompts, the Jev key and automation switches.
+
+To follow one task from writing it to its merge, read [How the board works](#how-the-board-works).
 
 Status: early (0.4.0). Built and tested on Windows with Orca 1.4.
 
 Known limit: Report reads a round's commits from the task branch (`git log --numstat` since the branch left its base) and gives each commit to the round that was running at its commit time. A rebase rewrites those times, so after one, every rebased commit shows under the latest round. The board's own workflow never rebases a task branch.
+
+## How the board works
+
+This is the whole path of one task, from writing it to merging it and cleaning up. It uses one example team: **Agent A** does the task, **Agent B** reviews it, **Agent C** is another teammate, the **lead agent** plans with you (when the team has one), and **you** are the person. The names stand for whatever agents your own team has: each agent's prompt says who it is, and the board decides how the team works together.
+
+**Who does what**
+
+- **The board** is the only coordinator. It starts every agent, writes the spec each one works from, and keeps each card's context: its rounds, reports, reviews and history.
+- **Jev**, when it is the picker, picks the worker and the reviewer for a task by how well each agent's prompt fits it.
+- **The agents** are your team's own (Agent A, Agent B, Agent C), each with its prompt.
+- **A lead agent** (optional) plans the work with you in a session and writes the tasks, naming who does each and who reviews it.
+- **You** make the final call on every card.
+
+```
+  a file in inbox/        New task        orchestra-board task
+          └──────────────────┼──────────────────┘
+                             ▼
+                          Backlog        waits for an assignee, or for its Depends on
+                             │           a clear pick, Start, or a drag to In Progress
+                             ▼
+                        In Progress      Agent A works in the task's own worktree
+                             │           Agent A reports
+                             ▼
+                        Under Review     Agent B reviews it, read-only
+                             │
+          ┌──────────────────┼───────────────────────────┐
+          │                  │                           │
+  you: Changes requested   you: Merged, Approved     a git merge made
+  (back to In Progress,      or Closed               outside the board
+   Agent A again)            │                           │
+                             ▼                           ▼
+                           Done ◀──────────────────── Merged
+                             │
+                             ▼
+                          Cleanup        Merged: sessions closed, worktree and branch removed
+```
+
+1. **Write a task.** An agent writes one file per task to `inbox/` (for example the lead agent in a session with you), or you type `orchestra-board task <title>` into a CLI agent, which writes that file for you. The board imports each file, writes its spec in `tasks/` and shows it as a card. You can also write one yourself with **New task**. See [Tasks from agents](#tasks-from-agents).
+2. **Who works on it, and when it starts.** The team's picker chooses the worker: Jev by fit, the lead agent through the task's `**Assignee:**` line, or you. With Jev or you as the picker, an Assignee line is only a suggestion. A task from `inbox/` with a clear pick starts at once; a task with a `**Depends on:**` line starts by itself once that task is Done. Any other card waits in Backlog until you press **Start** in its details or drag it to In Progress. See [Who picks the agents](#who-picks-the-agents).
+3. **Where it runs.** By default each task gets a branch `orchestra/<spec name>` and an Orca worktree of its own, made from the branch the team's checkout is on; its review and any rework run there too. A team or a task can choose the current checkout instead. See [Where tasks run](#where-tasks-run).
+4. **Agent A works.** The board starts Agent A in a session of its own, on the CLI, model and effort set for it in Settings. When Agent A asks a question, you get a notice and the board replies. When Agent A's process dies without a report, the card reads "Worker stopped" and **Retry** starts it again; a session that was stopped reads "Failed: needs a look". See [The board's own terminal and Run](#the-boards-own-terminal-and-run).
+5. **The report.** When Agent A reports, the card moves to Under Review within seconds, and the Report tab shows the round with its report, its commits and the files they changed. See [How cards move](#how-cards-move).
+6. **The review.** The review starts by itself: the reviewer is the task's `**Reviewer:**` line (with Jev or the lead agent as the picker), else, with Jev, Jev's reviewer or the best other fit, and never the implementer, here Agent B. Agent B gets a read-only review spec and works in the task's worktree; its verdict is shown as a suggestion. When there is no clear reviewer, you are the picker, or Settings says **Ask me**, the board asks you; **Review** in the card's details starts another review, for example by Agent C. See [Reviews](#reviews).
+7. **Changes requested.** You drag the card back to In Progress with a note, or use **Send back to Agent A with the review**. Agent A starts again on the same spec and worktree, and its next report starts the next review round. See [How cards move](#how-cards-move).
+8. **Done.** Done is always your call: a verdict on the board, **Merged**, **Approved** (PR open) or **Closed**, or a merge you make with git (step 9). The board never merges or pushes. See [When a card is Done](#when-a-card-is-done).
+9. **A merge made outside the board.** When you merge an Under Review card's branch with git into the branch it was made from, the board marks the card Done as Merged on its next refresh, names the merge commit, and cleans up. Only a real merge of the card's own `orchestra/…` branch counts: a merge commit that takes the branch in, with commits of the branch's own. A fast-forward, a cherry-pick, a squash, or a branch not under `orchestra/` leaves the card as it is. See [When a card is Done](#when-a-card-is-done).
+10. **The cleanup.** **Merged** closes the card's sessions and, once the branch has landed in its base, removes the task's worktree and deletes the branch, keeping the commits in the card's history. **Closed** closes the sessions and keeps the worktree and the branch; **Approved** changes nothing. Anything left over shows **Clean up** in the card's details. See [When a card is Done](#when-a-card-is-done).
+
+**Who decides what**
+
+| Who | Decides |
+|---|---|
+| The worker (Agent A) | How to do the task, and what its report says. |
+| The reviewer (Agent B) | Its review verdict, which is only a suggestion. |
+| Jev or the picker | Who does a task that has no assignee yet, and who reviews it when the task has no Reviewer line. |
+| You | Every move that is not automatic, the reviewer when there is no clear one, and every card's verdict: Changes requested, Merged, Approved or Closed. |
 
 ## Requirements
 
