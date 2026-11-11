@@ -1,0 +1,386 @@
+// Approve & merge against a temporary git repository: the landing shape, the merge in a temporary worktree, the
+// discovered checks and the --no-ff landing.
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
+import { assert, test } from 'orca/testing'
+import { readCardHistory, saveCardHistory, writeLanding } from './card-detail'
+import {
+  CHECK_PREFIX,
+  closeCheckWorktree,
+  conventionalSubject,
+  discoverChecks,
+  interrupted,
+  landBranch,
+  mergeMessage,
+  numstatTotals,
+  openCheckWorktree,
+  readTaskCommit,
+  resolveBrief,
+  runCheck,
+  shapeSteps,
+  sweepCheckWorktrees,
+  trialMerge
+} from './merge'
+import type { BoardItem, MergeView } from './protocol'
+import { approveWithChanges, mergeBlocker, recordedMerge } from './shared/model'
+import { gitCall } from './task-actions'
+import { normalizeBoard, validateBoard } from './team-store'
+
+const IDENTITY = ['-c', 'user.name=Test', '-c', 'user.email=test@example.com']
+const git = (cwd: string, ...args: string[]) => String(execFileSync('git', ['-C', cwd, ...IDENTITY, ...args], { stdio: 'pipe', encoding: 'utf8' }))
+const BRANCH = 'orchestra/bagas-ship-it'
+
+/**
+ * A repository on main (README.md, notes.md) inside its own parent folder, with the task branch's worktree next to
+ * it: `commits` commits there, the last one `feat: ship it`, changing README.md.
+ */
+function repoWithTask(commits = 1, author = IDENTITY): { parent: string; repo: string; wt: string; cleanup: () => void } {
+  const parent = mkdtempSync(join(tmpdir(), 'orchestra-merge-'))
+  const repo = join(parent, 'repo')
+  mkdirSync(repo)
+  git(repo, 'init', '-q', '-b', 'main')
+  writeFileSync(join(repo, 'README.md'), '# Repo\n')
+  writeFileSync(join(repo, 'notes.md'), 'one\n')
+  writeFileSync(join(repo, '.gitignore'), 'node_modules/\n')
+  git(repo, 'add', '.')
+  git(repo, 'commit', '-q', '-m', 'first')
+  const wt = join(parent, 'ship-it')
+  git(repo, 'worktree', 'add', '-q', '-b', BRANCH, wt)
+  for (let n = 1; n <= commits; n += 1) {
+    writeFileSync(join(wt, 'README.md'), `# Repo, shipped ${n}\n`)
+    execFileSync('git', ['-C', wt, ...author, 'commit', '-q', '-am', n === commits ? 'feat: ship it\n\nWhy it ships.' : `wip ${n}`], { stdio: 'pipe' })
+  }
+  return { parent, repo, wt, cleanup: () => rmSync(parent, { recursive: true, force: true }) }
+}
+
+test('a task commit message reads <type>: <summary>', () => {
+  for (const good of ['feat: merge from the board', 'fix(ui): the header', 'refactor!: drop the old flow']) assert.ok(conventionalSubject(good), good)
+  for (const bad of ['Ship it', 'feat:no space', 'wip: later', 'Feat: capital', ': nothing', 'fix review round 2']) assert.ok(!conventionalSubject(bad), bad)
+})
+
+test('numstat totals count files and lines; a binary file counts as a file', () => {
+  assert.deepEqual(numstatTotals('10\t2\tsrc/a.ts\n-\t-\tlogo.png\n3\t0\tREADME.md\n'), { files: 3, added: 13, removed: 2 })
+  assert.deepEqual(numstatTotals(''), { files: 0, added: 0, removed: 0 })
+})
+
+test('the task commit is read against its base: tip, fork, its own commits, the latest message and the totals', async () => {
+  const { repo, cleanup } = repoWithTask(3)
+  try {
+    const commit = await readTaskCommit(gitCall, repo, BRANCH, 'main')
+    assert.equal(commit.count, 3)
+    assert.equal(commit.subject, 'feat: ship it')
+    assert.equal(commit.body, 'Why it ships.')
+    assert.equal(commit.fork, git(repo, 'rev-parse', 'main').trim())
+    assert.equal(commit.baseTip, commit.fork)
+    assert.deepEqual(commit.totals, { files: 1, added: 1, removed: 1 })
+    await assert.rejects(() => readTaskCommit(gitCall, repo, 'orchestra/none', 'main'), /git has no branch orchestra\/none/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('the landing shape passes on a clean task and checkout, and says which check fails otherwise', async () => {
+  const { repo, wt, cleanup } = repoWithTask(1)
+  try {
+    const shape = async (base = 'main') =>
+      shapeSteps(gitCall, { commit: await readTaskCommit(gitCall, repo, BRANCH, 'main'), base, worktree: wt, checkout: { root: repo, uncommitted: async () => [] } })
+    assert.deepEqual((await shape()).map((entry) => entry.state), ['passed', 'passed', 'passed', 'passed'])
+    assert.deepEqual((await shape()).map((entry) => entry.worker), [true, true, true, false], "Send back only for the task's own shape, not the team's checkout")
+
+    // An uncommitted change in the task's worktree.
+    writeFileSync(join(wt, 'stray.txt'), 'x')
+    const dirty = await shape()
+    assert.equal(dirty[2].state, 'failed')
+    assert.match(dirty[2].detail, /stray\.txt/)
+    rmSync(join(wt, 'stray.txt'))
+
+    // A message that is not <type>: <summary>.
+    git(wt, 'commit', '-q', '--amend', '-m', 'Ship it')
+    const message = await shape()
+    assert.equal(message[1].state, 'failed')
+    assert.match(message[1].detail, /"Ship it" does not start with a type/)
+
+    // The team's checkout on another branch, and with uncommitted files.
+    git(repo, 'checkout', '-q', '-b', 'other')
+    const elsewhere = await shapeSteps(gitCall, { commit: await readTaskCommit(gitCall, repo, BRANCH, 'main'), base: 'main', worktree: wt, checkout: { root: repo, uncommitted: async () => ['a.txt'] } })
+    assert.equal(elsewhere[3].state, 'failed')
+    assert.match(elsewhere[3].detail, /it is on other, not main; it has uncommitted changes \(a\.txt\)/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('a branch with no commits of its own fails the shape', async () => {
+  const { repo, wt, cleanup } = repoWithTask(1)
+  try {
+    git(repo, 'merge', '-q', '--ff-only', BRANCH)
+    const steps = await shapeSteps(gitCall, { commit: await readTaskCommit(gitCall, repo, BRANCH, 'main'), base: 'main', worktree: wt, checkout: { root: repo, uncommitted: async () => [] } })
+    assert.equal(steps[0].state, 'failed')
+  } finally {
+    cleanup()
+  }
+})
+
+test('the merge in a temporary worktree finds the conflicting files, links the dependencies and is removed after, sparing node_modules', async () => {
+  const { parent, repo, cleanup } = repoWithTask(1)
+  try {
+    mkdirSync(join(repo, 'node_modules', 'dep'), { recursive: true })
+    writeFileSync(join(repo, 'node_modules', 'dep', 'index.js'), 'module.exports = 1\n')
+    const commit = await readTaskCommit(gitCall, repo, BRANCH, 'main')
+    const clean = await openCheckWorktree(gitCall, { repoRoot: repo, specName: 'bagas-ship-it', baseTip: commit.baseTip })
+    assert.ok(basename(clean.path).startsWith(`${CHECK_PREFIX}bagas-ship-it-`))
+    assert.equal(join(clean.path, '..'), parent, 'next to the checkout')
+    assert.ok(existsSync(join(clean.path, 'node_modules', 'dep', 'index.js')), "the checkout's dependencies are linked in")
+    assert.deepEqual(await trialMerge(gitCall, clean.path, commit.tip), { conflicts: [] })
+    assert.equal(readFileSync(join(clean.path, 'README.md'), 'utf8').replace(/\r\n/g, '\n'), '# Repo, shipped 1\n', 'the merged result is in the worktree')
+    assert.equal(await closeCheckWorktree(gitCall, repo, clean), null)
+    assert.ok(!existsSync(clean.path))
+    assert.ok(existsSync(join(repo, 'node_modules', 'dep', 'index.js')), "removing the worktree never removes the checkout's node_modules")
+
+    // main moves with a change to the same line: a conflict.
+    writeFileSync(join(repo, 'README.md'), '# Repo, elsewhere\n')
+    git(repo, 'commit', '-q', '-am', 'feat: elsewhere')
+    const moved = await readTaskCommit(gitCall, repo, BRANCH, 'main')
+    const conflicted = await openCheckWorktree(gitCall, { repoRoot: repo, specName: 'bagas-ship-it', baseTip: moved.baseTip })
+    assert.deepEqual(await trialMerge(gitCall, conflicted.path, moved.tip), { conflicts: ['README.md'] })
+    assert.equal(await closeCheckWorktree(gitCall, repo, conflicted), null)
+    assert.ok(!git(repo, 'worktree', 'list').includes(CHECK_PREFIX), 'git forgets the temporary worktrees')
+  } finally {
+    cleanup()
+  }
+})
+
+test('the sweep removes the temporary worktrees a stopped board left, and no other', async () => {
+  const { repo, wt, cleanup } = repoWithTask(1)
+  try {
+    const commit = await readTaskCommit(gitCall, repo, BRANCH, 'main')
+    const left = await openCheckWorktree(gitCall, { repoRoot: repo, specName: 'bagas-ship-it', baseTip: commit.baseTip })
+    const running = await openCheckWorktree(gitCall, { repoRoot: repo, specName: 'bagas-other', baseTip: commit.baseTip })
+    // A package deep in the tree gets its dependencies linked too; the sweep finds that link and spares the target.
+    const deep = join('packages', 'a', 'b', 'c')
+    mkdirSync(join(repo, deep, 'node_modules', 'dep'), { recursive: true })
+    writeFileSync(join(repo, deep, 'node_modules', 'dep', 'index.js'), 'module.exports = 1\n')
+    mkdirSync(join(left.path, deep), { recursive: true })
+    writeFileSync(join(left.path, deep, 'package.json'), '{}')
+    git(left.path, 'add', 'packages/a/b/c/package.json')
+    symlinkSync(join(repo, deep, 'node_modules'), join(left.path, deep, 'node_modules'), 'junction')
+    const removed = await sweepCheckWorktrees(gitCall, repo, new Set([running.path]))
+    assert.equal(removed.length, 1)
+    assert.ok(existsSync(join(repo, deep, 'node_modules', 'dep', 'index.js')), "the sweep never removes the checkout's node_modules through a deep link")
+    assert.ok(!existsSync(left.path))
+    assert.ok(existsSync(running.path), 'checks running now keep theirs')
+    assert.ok(existsSync(wt), "the task's own worktree stays")
+    await closeCheckWorktree(gitCall, repo, running)
+  } finally {
+    cleanup()
+  }
+})
+
+test('the checks come from the repository: package.json scripts with their package manager, the plugin tests, then the team', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orchestra-checks-'))
+  try {
+    execFileSync('git', ['-C', root, 'init', '-q'])
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: { test: 'node t.js', build: 'x', dev: 'serve' } }))
+    writeFileSync(join(root, 'package-lock.json'), '{}')
+    mkdirSync(join(root, 'ui'))
+    writeFileSync(join(root, 'ui', 'package.json'), JSON.stringify({ scripts: { typecheck: 'tsc', lint: 'eslint' } }))
+    writeFileSync(join(root, 'ui', 'bun.lock'), '')
+    mkdirSync(join(root, 'node_modules', 'x'), { recursive: true })
+    writeFileSync(join(root, 'node_modules', 'x', 'package.json'), JSON.stringify({ scripts: { test: 'no' } }))
+    writeFileSync(join(root, 'orca-plugin.json'), '{}')
+    execFileSync('git', ['-C', root, 'add', 'package.json', 'ui/package.json', 'orca-plugin.json'])
+    const checks = await discoverChecks(gitCall, root, [{ name: 'Worker typecheck', command: 'tsc -p .orca/tsconfig.worker.json' }], 'C:\\Program Files\\Orca\\orca.exe')
+    assert.deepEqual(checks, [
+      { name: 'Plugin types', command: '"C:\\Program Files\\Orca\\orca.exe" plugin types .', cwd: '', worker: false },
+      { name: 'build', command: 'npm run build', cwd: '' },
+      { name: 'test', command: 'npm run test', cwd: '' },
+      { name: 'ui: typecheck', command: 'bun run typecheck', cwd: 'ui' },
+      { name: 'ui: lint', command: 'bun run lint', cwd: 'ui' },
+      { name: 'Plugin tests', command: '"C:\\Program Files\\Orca\\orca.exe" plugin test .', cwd: '' },
+      { name: 'Worker typecheck', command: 'tsc -p .orca/tsconfig.worker.json', cwd: '' }
+    ])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("a plugin's repository writes its gitignored types before the first check, which a fresh worktree lacks", async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orchestra-checks-'))
+  try {
+    execFileSync('git', ['-C', root, 'init', '-q'])
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: { typecheck: 'tsc' } }))
+    writeFileSync(join(root, 'bun.lock'), '')
+    execFileSync('git', ['-C', root, 'add', 'package.json'])
+    const without = await discoverChecks(gitCall, root, [], 'orca')
+    assert.deepEqual(without.map((check) => check.name), ['typecheck'], 'no orca-plugin.json: no types step')
+    writeFileSync(join(root, 'orca-plugin.json'), '{}')
+    const checks = await discoverChecks(gitCall, root, [{ name: 'Worker typecheck', command: 'tsc -p .orca/tsconfig.worker.json' }], 'orca')
+    assert.deepEqual(checks[0], { name: 'Plugin types', command: 'orca plugin types .', cwd: '', worker: false })
+    assert.deepEqual(checks.map((check) => check.name), ['Plugin types', 'typecheck', 'Plugin tests', 'Worker typecheck'])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a check runs through the shell: its exit code and the end of its output', async () => {
+  const cwd = tmpdir()
+  const passed = await runCheck('node -e "console.log(42)"', cwd, process.env, 30_000)
+  assert.equal(passed.code, 0)
+  assert.match(passed.output, /42/)
+  const failed = await runCheck('node -e "console.error(\'broken\'); process.exit(3)"', cwd, process.env, 30_000)
+  assert.equal(failed.code, 3)
+  assert.match(failed.output, /broken/)
+  const slow = await runCheck('node -e "setTimeout(() => {}, 20000)"', cwd, process.env, 300)
+  assert.ok(slow.timedOut)
+  assert.notEqual(slow.code, 0)
+})
+
+test('three commits land as one with the latest message and author, and --no-ff keeps one merge commit with the why', async () => {
+  const { repo, wt, cleanup } = repoWithTask(3, ['-c', 'user.name=Agent A', '-c', 'user.email=agent-a@example.com'])
+  try {
+    const scratchDir = join(repo, '.scratch')
+    const commit = await readTaskCommit(gitCall, repo, BRANCH, 'main')
+    const message = mergeMessage(BRANCH, {
+      title: 'Ship it',
+      report: { subject: 'Shipped it', body: '## Summary\nShips the thing.\n\nBecause it was asked.' },
+      review: { verdict: 'Approve', reviewer: 'Tris', subject: 'Approve: looks good' }
+    })
+    assert.equal(message, "Merge branch 'orchestra/bagas-ship-it'\n\nTask: Ship it\n\nShipped it\nSummary\nShips the thing.\nBecause it was asked.\n\nReview: Approve by Tris: Approve: looks good\n")
+    const landed = await landBranch(gitCall, { repoRoot: repo, scratchDir, branch: BRANCH, base: 'main', commit, message })
+    const graph = git(repo, 'log', '--graph', '--format=%s', 'main')
+    assert.equal(graph.replace(/\s+$/gm, ''), "*   Merge branch 'orchestra/bagas-ship-it'\n|\\\n| * feat: ship it\n|/\n* first")
+    assert.equal(git(repo, 'rev-parse', BRANCH).trim(), landed.landed, 'the branch moved to the one commit')
+    assert.equal(git(repo, 'log', '-1', '--format=%B', landed.landed).trim(), 'feat: ship it\n\nWhy it ships.')
+    assert.equal(git(repo, 'log', '-1', '--format=%an <%ae> %aI', landed.landed), git(repo, 'log', '-1', '--format=%an <%ae> %aI', commit.tip), "the latest commit's author and date")
+    const committer = String(execFileSync('git', ['-C', repo, 'var', 'GIT_COMMITTER_IDENT'], { encoding: 'utf8' })).replace(/ <.*$/s, '')
+    assert.equal(git(repo, 'log', '-1', '--format=%cn', landed.landed).trim(), committer, "the checkout's identity commits it")
+    assert.equal(git(repo, 'rev-parse', `${landed.landed}^{tree}`).trim(), git(repo, 'rev-parse', `${commit.tip}^{tree}`).trim(), 'the same files')
+    assert.match(git(repo, 'log', '-1', '--format=%B', 'main'), /Task: Ship it[\s\S]*Review: Approve by Tris/)
+    assert.equal(git(wt, 'status', '--porcelain'), '', "the task's worktree stays clean")
+    git(repo, 'merge-base', '--is-ancestor', BRANCH, 'main')
+    assert.ok(!existsSync(join(scratchDir, 'merge-')), 'the message files are removed')
+  } finally {
+    cleanup()
+  }
+})
+
+test('the landing refuses when the checkout is elsewhere, the base or the branch moved since the checks', async () => {
+  const { repo, wt, cleanup } = repoWithTask(1)
+  try {
+    const scratchDir = join(repo, '.scratch')
+    const commit = await readTaskCommit(gitCall, repo, BRANCH, 'main')
+    const land = () => landBranch(gitCall, { repoRoot: repo, scratchDir, branch: BRANCH, base: 'main', commit, message: "Merge branch 'x'\n" })
+    git(repo, 'checkout', '-q', '-b', 'other')
+    await assert.rejects(land, /The team's checkout is on other, not main/)
+    git(repo, 'checkout', '-q', 'main')
+    writeFileSync(join(repo, 'notes.md'), 'two\n')
+    git(repo, 'commit', '-q', '-am', 'feat: notes')
+    await assert.rejects(land, /main moved while the checks ran/)
+    const now = await readTaskCommit(gitCall, repo, BRANCH, 'main')
+    writeFileSync(join(wt, 'README.md'), 'again\n')
+    git(wt, 'commit', '-q', '-am', 'feat: again')
+    await assert.rejects(() => landBranch(gitCall, { repoRoot: repo, scratchDir, branch: BRANCH, base: 'main', commit: now, message: 'm\n' }), /orchestra\/bagas-ship-it moved while the checks ran/)
+    assert.equal(git(repo, 'log', '--merges', '--format=%s', 'main'), '', 'nothing was merged')
+  } finally {
+    cleanup()
+  }
+})
+
+test("the resolve brief embeds the procedure, names the conflict and the checks, and is never taken for the card's round", () => {
+  const brief = resolveBrief({
+    title: 'Ship it',
+    specFile: 'tasks/bagas-ship-it.md',
+    specPath: 'C:\\team\\tasks\\bagas-ship-it.md',
+    branch: BRANCH,
+    base: 'main',
+    conflicts: ['README.md'],
+    checks: [{ name: 'ui: typecheck', command: 'bun run typecheck', cwd: 'ui' }],
+    reviewSpecs: ['C:\\team\\tasks\\tris-review-ship-it.md'],
+    checkout: 'C:\\repo'
+  })
+  assert.match(brief, /^# Resolve merge conflicts: Ship it$/m)
+  assert.ok(!/^# Task:/m.test(brief))
+  assert.match(brief, /^\*\*Resolves:\*\* tasks\/bagas-ship-it\.md$/m)
+  for (const part of ['git rebase main', 'primary sources', 'never abort', '`bun run typecheck` (from ui/)', 'The task stays one commit', '`README.md`', 'tris-review-ship-it.md']) assert.ok(brief.includes(part), part)
+})
+
+test('a run the board stopped while its checks ran reads as failed after a reload', () => {
+  const view = { key: 'spec:x', phase: 'checking', steps: [{ kind: 'check', name: 'a', command: 'a', state: 'running', detail: '', output: '', ms: null }] } as unknown as MergeView
+  const next = interrupted({ folder: { 'spec:x': view } }).folder['spec:x']
+  assert.equal(next.phase, 'failed')
+  assert.equal(next.steps[0].state, 'skipped')
+  assert.match(next.message ?? '', /The board stopped while the checks ran/)
+})
+
+test('the Merge section shows only on a final card: its own branch, the latest round reported, its review approves', () => {
+  const card = {
+    column: 'Under Review',
+    specFile: 'tasks/bagas-ship-it.md',
+    reviews: null,
+    branch: BRANCH,
+    status: 'completed',
+    taskId: 'task_2',
+    olderTaskIds: ['task_1'],
+    reviewer: { key: 'spec:tris-review', persona: 'tris', round: 2, status: 'completed' }
+  } as unknown as BoardItem
+  const review = (subject: string) => ({ report: { outcome: 'succeeded', subject, body: '', filesModified: [] } })
+  assert.equal(mergeBlocker(card, review('Approve')), null)
+  assert.equal(mergeBlocker(card, review('Approve with changes: two nits')), null)
+  assert.match(mergeBlocker(card, review('Request changes: the typecheck fails')) ?? '', /asks for changes/)
+  assert.match(mergeBlocker(card, review('Looks fine')) ?? '', /gave no verdict/)
+  assert.match(mergeBlocker({ ...card, reviewer: { ...card.reviewer!, status: 'dispatched' } }, review('Approve')) ?? '', /has not finished/)
+  assert.match(mergeBlocker({ ...card, reviewer: { ...card.reviewer!, round: 1 } }, review('Approve')) ?? '', /Round 2 has no review yet/, "an earlier round's review does not count")
+  assert.match(mergeBlocker({ ...card, branch: 'main' }, review('Approve')) ?? '', /branch of its own/)
+  assert.match(mergeBlocker({ ...card, column: 'In Progress' }, review('Approve')) ?? '', /Under Review/)
+})
+
+test('"Approve with changes" shows its subject and first findings from the card details; the snapshot has no body', () => {
+  const report = (subject: string, body: string) => ({ outcome: 'succeeded', subject, body, filesModified: [] })
+  // The snapshot's review card: lightItem blanked its body.
+  const light = { key: 'spec:tris-review', report: report('Approve with changes: one left', '') } as unknown as BoardItem
+  const body = '1. Read the findings from the details.\n\n2. Drop the spinner.\n3. Fix the README.\n4. Plugin types.\n5. Not shown.'
+  const detail = [{ ...light, report: report('Approve with changes: one left', body) }] as unknown as BoardItem[]
+  assert.deepEqual(approveWithChanges(light, detail), {
+    subject: 'Approve with changes: one left',
+    findings: ['1. Read the findings from the details.', '2. Drop the spinner.', '3. Fix the README.', '4. Plugin types.']
+  })
+  // The details moved the body to the review's latest round (the report shows once): read it there.
+  const moved = [{ ...light, report: report('Approve with changes: one left', ''), rounds: [{ report: report('Approve with changes: one left', body) }] }] as unknown as BoardItem[]
+  assert.equal(approveWithChanges(light, moved)?.findings.length, 4)
+  // Before the details load: the subject alone.
+  assert.deepEqual(approveWithChanges(light, undefined), { subject: 'Approve with changes: one left', findings: [] })
+  assert.equal(approveWithChanges({ ...light, report: report('Approve', '') }, detail), null, 'a plain Approve shows no line')
+  assert.equal(approveWithChanges(undefined, detail), null)
+})
+
+test("the board's own Merged line names its merge commit, as one found outside the board does", () => {
+  assert.equal(recordedMerge(['Merged — 2026-11-11 10:00 UTC (merged by Orchestra Board: orchestra/x is in main at abc1234).']), 'abc1234')
+  assert.equal(recordedMerge(['Merged — 2026-11-11 10:00 UTC (detected by Orchestra Board: orchestra/x is in main at def5678).']), 'def5678')
+})
+
+test('Settings keeps the merge checks and the conflict resolver; an unknown resolver is refused', () => {
+  const board = normalizeBoard({ checks: [{ name: '', command: 'tsc -p .\n' }, { name: 'empty', command: '  ' }, 'junk'], resolver: 'Tris' })
+  assert.deepEqual(board.checks, [{ name: 'tsc -p .', command: 'tsc -p .' }])
+  assert.equal(board.resolver, 'tris')
+  assert.deepEqual(normalizeBoard({}).checks, [])
+  assert.equal(normalizeBoard({}).resolver, null)
+  const config = { version: 1 as const, roles: [], teams: [], renamed: {}, board, agents: [{ id: 'tris', name: 'Tris', role: 'R', team: null, agent: null, model: null, effort: null, active: true, color: '#000000', note: '' }] }
+  assert.match(validateBoard(board, config).join(' '), /Tris is the lead, with no agent CLI/)
+  assert.match(validateBoard({ ...board, resolver: 'nobody' }, config).join(' '), /There is no agent "nobody"/)
+})
+
+test("the Merge section saved with the card's history stays when the cleanup saves the commits", async () => {
+  const { repo, cleanup } = repoWithTask(1)
+  try {
+    const folder = join(repo, '.orca-team')
+    const item = { key: 'spec:bagas-ship-it', title: 'Ship it', rounds: [] } as unknown as BoardItem
+    const landing = { key: item.key, phase: 'merged' } as MergeView
+    await writeLanding(folder, item, BRANCH, landing)
+    await saveCardHistory(folder, item, { repoRoot: repo, branch: BRANCH })
+    assert.deepEqual((await readCardHistory(folder, item.key))?.landing, landing)
+  } finally {
+    cleanup()
+  }
+})

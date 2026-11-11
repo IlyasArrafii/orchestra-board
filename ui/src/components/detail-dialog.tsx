@@ -4,12 +4,14 @@ import { toast } from 'sonner'
 import type { BoardItem, BoardSnapshot, Column, ItemState, Priority } from '@protocol'
 import {
   COLUMNS,
+  approveWithChanges,
   briefBody,
   countsAsFailed,
   editableBeforeStart,
   formatDuration,
   linkedCards,
   linkedSpecFile,
+  mergeBlocker,
   parseUtc,
   jevActsAlone,
   jevNobodyFits,
@@ -250,6 +252,18 @@ export function DetailDialog({
     setTab('reviewer')
   }
   const lockedReason = editable.ok ? null : editable.reason
+  // The Merge section at the end of the Report tab: on a final card (its review approves), and on a Merged one.
+  const merge = {
+    shown: !isReview && (item.state === 'merged' || mergeBlocker(item, reviewCard) === null),
+    resolverName: personaName(snapshot.board.resolver ?? item.persona, agents),
+    workerName: personaName(item.persona, agents),
+    onSendBack: (note: string) => onMove(item, 'In Progress', note),
+    // "Approve with changes" may merge, but the section says so plainly and offers Send back with the review.
+    review: (() => {
+      const shown = approveWithChanges(reviewCard, detail?.reviewTasks)
+      return shown && reviewCard ? { reviewer: personaName(reviewCard.persona, agents), ...shown, note: reviewNote } : null
+    })()
+  }
 
   const run = async (label: string, call: () => Promise<{ key?: string } | unknown>, done: string | ((result: { key?: string; message?: string }) => string)) => {
     setBusy(label)
@@ -321,6 +335,7 @@ export function DetailDialog({
                   onTab={setTab}
                   onOpenReview={(review) => setOpenReviewKey(review.key)}
                   onOpenConsult={(consult) => setOpenReviewKey(consult.key)}
+                  merge={merge}
                 />
               </>
             )}

@@ -240,7 +240,74 @@ export type ConsultMode = 'board' | 'in-session'
  * The team's rules, in team.json `board`. When the picker cannot decide, the board asks you. `commands`: the
  * board keeps the `orchestra-board` command (a Claude Code skill and .orca-team/ORCHESTRA.md) in the repository.
  */
-export type BoardPolicy = { picker: Picker; lead: string | null; branch: BranchMode; commands: boolean; reviews: ReviewMode; consults: ConsultMode }
+export type BoardPolicy = {
+  picker: Picker
+  lead: string | null
+  branch: BranchMode
+  commands: boolean
+  reviews: ReviewMode
+  consults: ConsultMode
+  /** Settings → Board, "Merge checks": commands Approve & merge runs from the repository root, in order, after the ones it finds. */
+  checks: MergeCheckConfig[]
+  /** Settings → Board, "Merge conflicts are resolved by": an agent ID, or null for the task's worker. */
+  resolver: string | null
+}
+
+/** A check a team adds itself: a name, and a command run from the repository root by the system shell. */
+export type MergeCheckConfig = { name: string; command: string }
+
+/**
+ * One step of Approve & merge, in the order it runs: the landing-shape checks (`shape`, no agent), the merge of the
+ * branch into a temporary worktree of the base (`merge`), then the project's checks there (`check`). `detail` says
+ * what a step found; `output` is the end of a check command's output.
+ */
+export type MergeStep = {
+  kind: 'shape' | 'merge' | 'check'
+  name: string
+  command: string | null
+  state: 'pending' | 'running' | 'passed' | 'failed' | 'skipped'
+  detail: string
+  output: string
+  ms: number | null
+  /** Whether the task's worker can fix this step when it fails (a check, or the task's own shape), so Send back is offered. */
+  worker: boolean
+}
+
+/** Lines changed against the base (`git diff --numstat <base>...<branch>`), summed. */
+export type MergeTotals = { files: number; added: number; removed: number }
+
+/**
+ * Where a card's Merge section is: `ready` (no click yet), `checking`, `failed` (a check failed or the board refused:
+ * nothing merged), `conflict`, `resolving` (an agent resolves the conflict), `resolved` (it reported), `merged`.
+ */
+export type MergePhase = 'ready' | 'checking' | 'failed' | 'conflict' | 'resolving' | 'resolved' | 'merged'
+
+/**
+ * What a card's Merge section shows. Before the merge, base, commit and totals are read from git on each look, with
+ * the last click's steps; after it, everything comes from the card's history (state/history/<spec>.json), so the
+ * section stays once the cleanup deleted the branch.
+ */
+export type MergeView = {
+  key: string
+  phase: MergePhase
+  base: string | null
+  branch: string | null
+  /** The task's own commits on its branch: the latest one's message is the one that lands. */
+  commit: { hash: string; subject: string; body: string; count: number } | null
+  totals: MergeTotals | null
+  steps: MergeStep[]
+  /** Files that conflict with the base (phase `conflict`). */
+  conflicts: string[]
+  /** Why nothing merged, or what went wrong. */
+  message: string | null
+  merge: { hash: string; at: string } | null
+  /** What the cleanup after the merge said; `cleanupLeft`: it kept something, so Clean up is offered. */
+  cleanup: string | null
+  cleanupLeft: boolean
+  /** `ended`: the resolver stopped without a report (Orca says its worker exited), so it no longer holds the card. */
+  resolver: { agent: string; name: string; taskId: string; dispatchId?: string; startedAt: string; report: string | null; ended?: boolean } | null
+  updatedAt: string
+}
 
 /**
  * `renamed`: old agent ID → the ID the agent has now, written when an agent is renamed (chained on repeated renames,
@@ -469,6 +536,18 @@ declare module 'orca' {
     'task.diffLines': { input: { key: string; base: string; head: string; path: string; start: number; end: number }; output: { lines: string[]; total: number } }
     /** Opens a changed file in Orca's editor, from the task's worktree. */
     'task.openChanged': { input: { key: string; path: string }; output: { opened: boolean } }
+    /** The card's Merge section; null when the board does not merge this card. */
+    'task.mergeStatus': { input: { key: string }; output: { view: MergeView | null } }
+    /**
+     * Approve & merge: checks the landing shape, merges into a temporary worktree of the base, runs the project's
+     * checks there, then merges with --no-ff into the team's checkout and marks the card Merged. It goes on after the
+     * answer; `merge.changed` brings each step.
+     */
+    'task.merge': { input: { key: string }; output: { view: MergeView } }
+    /** Starts the conflict resolver (Settings → Board) in the task's worktree with the resolve brief. */
+    'task.resolve': { input: { key: string }; output: { message: string; view: MergeView } }
+    /** Stops the conflict resolver that has not reported (it hangs, or died): the card is back at its conflict. */
+    'task.stopResolve': { input: { key: string }; output: { message: string; view: MergeView } }
     /** Start a review of the card's current round now; `reviewer` overrides Jev's pick. */
     'task.review': { input: { key: string; reviewer?: string }; output: { message: string } }
     /** Opens a working session with an agent: its CLI in a new terminal, told to write tasks to inbox/. */
@@ -485,5 +564,7 @@ declare module 'orca' {
      * verdict, a card that waits for you): shown as a toast. Orca's desktop notification says the same (notify.ts).
      */
     'board.notice': { message: string; tone: 'success' | 'warning' }
+    /** A card's Merge section changed: a step ran, the merge landed, the resolver started or reported. */
+    'merge.changed': MergeView
   }
 }

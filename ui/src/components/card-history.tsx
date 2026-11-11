@@ -24,6 +24,7 @@ import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { cn } from '@/lib/utils'
 import { DiffDialog } from './diff-view'
+import { MergeSection, type MergeProps } from './merge-section'
 import { AgentAvatar } from './icons'
 import { Markdown } from './markdown'
 
@@ -243,7 +244,8 @@ function RoundBlock({
   now,
   loaded,
   changes,
-  onViewChanges
+  onViewChanges,
+  merge
 }: {
   round: TaskRound
   persona: string
@@ -253,6 +255,8 @@ function RoundBlock({
   changes: boolean
   /** The latest round of a card with its own branch and commits: View changes, under its files. */
   onViewChanges?: () => void
+  /** The latest round of a final or Merged card: the Merge section under its files, which holds View changes. */
+  merge?: ReactNode
 }) {
   const started = parseUtc(round.createdAt)
   const finished = parseUtc(round.completedAt)
@@ -313,7 +317,8 @@ function RoundBlock({
           !report && <Empty>{finished !== null ? 'No report.' : 'No report yet.'}</Empty>
         )}
         {loaded && changes && <RoundChanges round={round} finished={finished !== null} />}
-        {loaded && onViewChanges && (
+        {loaded && merge}
+        {loaded && !merge && onViewChanges && (
           <div className="flex justify-end">
             <Button variant="outline" size="xs" onClick={onViewChanges}>
               <FileDiff /> View changes
@@ -326,7 +331,7 @@ function RoundBlock({
 }
 
 /** Every round of the work, the latest first, each with its report, commits and changed files (a review changes none). */
-export function ReportTab({ card, loaded, error, agents, now }: { card: BoardItem; loaded: boolean; error?: string | null; agents: Agent[]; now: number }) {
+export function ReportTab({ card, loaded, error, agents, now, merge }: { card: BoardItem; loaded: boolean; error?: string | null; agents: Agent[]; now: number; merge?: MergeProps }) {
   const [viewing, setViewing] = useState(false)
   const rounds = [...roundsOf(card)].reverse()
   if (error) return <Failed message={error} />
@@ -346,6 +351,9 @@ export function ReportTab({ card, loaded, error, agents, now }: { card: BoardIte
           loaded={loaded}
           changes={!card.reviews}
           onViewChanges={diffable && index === 0 ? () => setViewing(true) : undefined}
+          merge={
+            index === 0 && merge?.shown ? <MergeSection card={card} now={now} merge={merge} onViewChanges={diffable ? () => setViewing(true) : undefined} /> : undefined
+          }
         />
       ))}
       {viewing && <DiffDialog card={card} now={now} onClose={() => setViewing(false)} />}
@@ -508,7 +516,8 @@ export function CardTabs({
   tab,
   onTab,
   onOpenReview,
-  onOpenConsult
+  onOpenConsult,
+  merge
 }: {
   card: BoardItem
   loaded: boolean
@@ -519,6 +528,8 @@ export function CardTabs({
   onTab?: (tab: string) => void
   onOpenReview?: (review: BoardItem) => void
   onOpenConsult?: (consult: BoardItem) => void
+  /** A task card's Merge section (Approve & merge), at the end of its Report tab. */
+  merge?: MergeProps
 }) {
   const rounds = roundsOf(card).length
   const reviews = card.reviewTasks?.length ?? 0
@@ -530,7 +541,7 @@ export function CardTabs({
         <TabsTrigger value="history">History</TabsTrigger>
       </TabsList>
       <TabsContent value="report">
-        <ReportTab card={card} loaded={loaded} error={error} agents={agents} now={now} />
+        <ReportTab card={card} loaded={loaded} error={error} agents={agents} now={now} merge={merge} />
       </TabsContent>
       {onOpenReview && (
         <TabsContent value="reviewer">

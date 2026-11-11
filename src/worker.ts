@@ -8,7 +8,25 @@ import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { detectAgents } from './agents-detect'
 import { CardQueue, type CardLock } from './card-queue'
-import { cardConsults, cardDetail, cardHistoryFor, cardTaskIds, checkDetailSize, readCardHistory, saveCardHistory } from './card-detail'
+import { cardConsults, cardDetail, cardHistoryFor, cardTaskIds, checkDetailSize, readCardHistory, reviewTasksOf, saveCardHistory, writeLanding } from './card-detail'
+import {
+  CHECK_TIMEOUT_MS,
+  closeCheckWorktree,
+  discoverChecks,
+  landBranch,
+  mergeMessage,
+  MergeViews,
+  openCheckWorktree,
+  readTaskCommit,
+  resolveBrief,
+  runCheck,
+  shapeSteps,
+  step as mergeStep,
+  sweepCheckWorktrees,
+  trialMerge,
+  type MergeReason,
+  type TaskCommit
+} from './merge'
 import { diffRange, insideFolder, readDiff, readDiffFile, readLines, safeTreePath, sameRange, type DiffRange } from './diff'
 import { runGit } from './git-history'
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, runBoard, statusBarView } from './board-source'
@@ -23,9 +41,9 @@ import { AttentionStore, settleFailedStop, dispatchHealth, hiddenMark, readKille
 import { boardEvents, classifyEscalation, clock, CONTINUE_NOTE, pauseTiming, reviewerWaits, roundNumber, SentLog, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
-import { NOTIFY_SETTINGS, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type Column, type Decision, type DetectedAgent, type NotifyKind, type TeamConfig, type TeamState, type Verdict } from './protocol'
+import { NOTIFY_SETTINGS, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { automaticReviewer, briefSection, cardReviewer, consultDisagreement, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewer, teamProblems, cardsNeedingReviewer } from './shared/model'
+import { automaticReviewer, briefSection, cardReviewer, consultDisagreement, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, cardsNaming, mergeBlocker, recordedMerge, VERDICT_LABEL, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewer, teamProblems, cardsNeedingReviewer } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -53,7 +71,12 @@ import {
   createTaskWorktree,
   ensureBoardHome,
   gitCall,
+  gitCallWithin,
+  joinSpec,
   listRunTasks,
+  orcaCandidates,
+  promptHead,
+  recordBoardMerge,
   messagePayload,
   OrcaError,
   outsideMerge,
@@ -426,6 +449,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const folder = await teamFolder()
         if (!folder || stopped) return
         await notifyBoard(folder)
+        await sweepChecks(folder)
         await finishOutsideMerges(folder)
         await importInbox(folder)
         await retryPicks(folder)
@@ -854,6 +878,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function onReport(folder: string, message: InboxMessage): Promise<void> {
     const { taskId } = messagePayload(message)
     if (!taskId) return
+    // A conflict resolver's report goes to its card's Merge section; the card itself does not move.
+    if (await onResolverReport(folder, taskId, message)) return
     const { item } = await taskWorker(folder, taskId)
     const card = item ? cardOf(item) : null
     if (!card) return
@@ -1487,6 +1513,396 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
     if (finished) void load(true)
+  }
+
+  /** Each card's last Approve & merge (src/merge.ts), kept across reloads. */
+  const mergeViews = new MergeViews(orca.storage as never, (message) => orca.log(message))
+  /** Approve & merge runs now, by `<team folder>|<card key>`: what stops its running check. */
+  const merging = new Map<string, AbortController>()
+  /** The temporary worktrees of checks running now: the sweep leaves them. */
+  const checkWorktrees = new Set<string>()
+  /** Team folders whose leftover temporary worktrees were swept since the worker started. */
+  const swept = new Set<string>()
+  /** git for the merge's slow steps: a worktree checkout or a merge in a large repository. */
+  const slowGit = gitCallWithin(10 * 60_000)
+  disposers.push(() => {
+    for (const controller of merging.values()) controller.abort()
+  })
+
+  /** The landing running now in each repository: one at a time, so a merge never lands on a base its checks did not see. */
+  const landings = new Map<string, Promise<unknown>>()
+  function landingIn<T>(repoRoot: string, job: () => Promise<T>): Promise<T> {
+    const id = repoRoot.toLowerCase()
+    const next = (landings.get(id) ?? Promise.resolve()).catch(() => undefined).then(job)
+    const settled = next.catch(() => undefined)
+    landings.set(id, settled)
+    void settled.then(() => {
+      if (landings.get(id) === settled) landings.delete(id)
+    })
+    return next
+  }
+
+  /** Keeps a card's Merge section and shows it in every open editor. */
+  function publishMerge(folder: string, view: MergeView): void {
+    const copy: MergeView = { ...view, steps: view.steps.map((entry) => ({ ...entry })), conflicts: [...view.conflicts], updatedAt: new Date().toISOString() }
+    void mergeViews.set(folder, copy)
+    orca.panels.post('merge.changed', copy)
+  }
+
+  const emptyView = (key: string, branch: string | null): MergeView => ({
+    key,
+    phase: 'ready',
+    base: null,
+    branch,
+    commit: null,
+    totals: null,
+    steps: [],
+    conflicts: [],
+    message: null,
+    merge: null,
+    cleanup: null,
+    cleanupLeft: false,
+    resolver: null,
+    updatedAt: new Date().toISOString()
+  })
+
+  /** The review of the card's current round, as the board last read it (its report subject holds the verdict). */
+  const roundReview = (item: BoardItem) => (item.reviewer ? (fullItems.get(item.reviewer.key) ?? null) : null)
+
+  /**
+   * A card's Merge section. A Merged card shows what Approve & merge saved in its history. A final card (mergeBlocker)
+   * shows its base, commit and totals as git has them now, with the last click's steps; steps from a click on another
+   * commit are dropped (the branch moved since), apart from a resolver's. Null for any other card.
+   */
+  async function mergeView(folder: string, item: BoardItem): Promise<MergeView | null> {
+    const stored = await mergeViews.get(folder, item.key)
+    if (item.column === 'Done') {
+      if (item.state !== 'merged') return null
+      return (await readCardHistory(folder, item.key))?.landing ?? (stored?.phase === 'merged' ? stored : null)
+    }
+    if (stored?.phase === 'merged') return stored
+    if (mergeBlocker(item, roundReview(item))) return null
+    const repoRoot = dirname(folder)
+    const branch = item.branch as string
+    const view = emptyView(item.key, branch)
+    view.base = taskBase(await worktreeRows(cleanupDeps().orca).catch(() => []), repoRoot, branch)
+    if (!view.base) view.message = 'The board cannot tell which branch this task was made from.'
+    else {
+      try {
+        const commit = await readTaskCommit(gitCall, repoRoot, branch, view.base)
+        view.commit = { hash: commit.tip, subject: commit.subject, body: commit.body, count: commit.count }
+        view.totals = commit.totals
+      } catch (error) {
+        view.message = errorMessage(error)
+      }
+    }
+    if (!stored) return view
+    const kept = stored.phase === 'checking' || stored.phase === 'resolving' || stored.phase === 'resolved' || stored.commit?.hash === view.commit?.hash
+    if (!kept) return view
+    // A resolver that ended without a report shows as stopped, not as still resolving.
+    const resolver = stored.phase === 'resolving' && stored.resolver && !(await resolverRuns(folder, stored)) ? { ...stored.resolver, ended: true } : stored.resolver
+    return { ...stored, resolver, base: view.base ?? stored.base, commit: view.commit ?? stored.commit, totals: view.totals ?? stored.totals }
+  }
+
+  orca.panels.handle('task.mergeStatus', async (input) => {
+    if (!fullItems.size) await load(false)
+    const item = fullItems.get(String(input?.key ?? ''))
+    const folder = await teamFolder()
+    if (!item || !folder) return { view: null }
+    try {
+      return { view: await mergeView(folder, item) }
+    } catch (error) {
+      throw asHostError(error)
+    }
+  })
+
+  /**
+   * Approve & merge. Every click checks again, against the base as it is now: the landing shape, a merge into a
+   * temporary worktree of the base (a conflict stops there), then the project's checks in it. The request answers
+   * once the run started; `merge.changed` brings each step. Nothing is merged unless all pass (landCard).
+   */
+  orca.panels.handle('task.merge', async (input) => {
+    const seen = await currentItem(String(input?.key ?? ''))
+    const folder = await requireFolder()
+    const id = `${folder}|${seen.key}`
+    if (merging.has(id)) throw codedError('invalid_params', `Approve & merge of "${seen.title}" is running already.`)
+    const blocker = mergeBlocker(seen, roundReview(seen))
+    if (blocker) throw codedError('invalid_params', `"${seen.title}" is not ready to merge. ${blocker}`)
+    const stored = await mergeViews.get(folder, seen.key)
+    if (stored?.phase === 'resolving' && (await resolverRuns(folder, stored))) {
+      throw codedError('invalid_params', `${stored.resolver?.name ?? 'An agent'} is resolving the conflicts of "${seen.title}". Approve & merge once they report.`)
+    }
+    const controller = new AbortController()
+    merging.set(id, controller)
+    const view: MergeView = { ...emptyView(seen.key, seen.branch), phase: 'checking', resolver: stored?.resolver ?? null }
+    publishMerge(folder, view)
+    void checkAndLand(folder, seen, view, controller.signal)
+      .catch((error: unknown) => {
+        for (const entry of view.steps) if (entry.state === 'running' || entry.state === 'pending') entry.state = entry.state === 'running' ? 'failed' : 'skipped'
+        publishMerge(folder, { ...view, phase: 'failed', message: `Nothing was merged: ${errorMessage(error)}` })
+      })
+      .finally(() => merging.delete(id))
+    return { view }
+  })
+
+  /**
+   * Whether the conflict resolver may still be working: Orca lists its task and has not finished it, and does not say
+   * its worker exited. One that ended without a report (it died, or was stopped) no longer holds the card, so
+   * Approve & merge checks again.
+   */
+  async function resolverRuns(folder: string, view: MergeView): Promise<boolean> {
+    const taskId = view.resolver?.taskId
+    const home = await readBoardHome(folder)
+    if (!taskId || !home.runId) return false
+    try {
+      const task = (await listRunTasks(childEnv(process.env), home.runId)).find((entry) => entry.id === taskId)
+      if (!task || ['completed', 'failed', 'cancelled', 'blocked'].includes(task.status ?? '')) return false
+      const dispatchId = view.resolver?.dispatchId
+      return !dispatchId || (await dispatchHealth(cleanupDeps().orca, dispatchId)).verdict !== 'dead'
+    } catch {
+      // Orca could not say: the resolver may be working. The person can stop it from the card (task.stopResolve).
+      return true
+    }
+  }
+
+  /**
+   * Stop the resolver: the person ends a conflict resolver that hangs or died without reporting. Its dispatch is
+   * stopped (when the board knows it) and the card is back at its conflict, so Resolve conflicts or Approve & merge
+   * can run again.
+   */
+  orca.panels.handle('task.stopResolve', async (input) => {
+    const seen = await currentItem(String(input?.key ?? ''))
+    return cardCall(seen, 'stop resolver', async (item, _lock, folder) => {
+      const stored = await mergeViews.get(folder, item.key)
+      if (stored?.phase !== 'resolving' || !stored.resolver) throw codedError('invalid_params', `No agent is resolving the conflicts of "${item.title}".`)
+      const { name, dispatchId } = stored.resolver
+      if (dispatchId) await stopDispatch(dispatchId)
+      const view: MergeView = { ...stored, phase: 'conflict', message: `${name} was stopped before it reported. Resolve the conflicts again, or click Approve & merge to check ${stored.base ?? 'the base'} again.` }
+      publishMerge(folder, view)
+      return { message: `${name} stopped resolving the conflicts of "${item.title}".`, view }
+    })
+  })
+
+  /** The environment of a check: the board's, without Electron's Node switch, plus where the merge goes. */
+  function checkEnv(repoRoot: string, base: string, branch: string): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...childEnv(process.env), CI: '1', ORCHESTRA_CHECKOUT: repoRoot, ORCHESTRA_BASE: base, ORCHESTRA_BRANCH: branch }
+    delete env.ELECTRON_RUN_AS_NODE
+    return env
+  }
+
+  /** Approve & merge's run (see task.merge): it fills `view` and shows each change. */
+  async function checkAndLand(folder: string, seen: BoardItem, view: MergeView, signal: AbortSignal): Promise<void> {
+    const show = () => publishMerge(folder, view)
+    const refuse = (message: string) => {
+      Object.assign(view, { phase: 'failed', message })
+      show()
+    }
+    const repoRoot = dirname(folder)
+    const branch = seen.branch as string
+    const rows = await worktreeRows(cleanupDeps().orca)
+    const base = taskBase(rows, repoRoot, branch)
+    if (!base) return refuse('Nothing was merged: the board cannot tell which branch this task was made from.')
+    const commit = await readTaskCommit(gitCall, repoRoot, branch, base)
+    Object.assign(view, { base, commit: { hash: commit.tip, subject: commit.subject, body: commit.body, count: commit.count }, totals: commit.totals })
+    show()
+    const worktree = findTaskWorktree(rows, repoRoot, branch)?.path ?? null
+    view.steps = await shapeSteps(gitCall, { commit, base, worktree, checkout: { root: repoRoot, uncommitted: () => uncommittedFiles(repoRoot, folder) } })
+    show()
+    const failed = view.steps.filter((entry) => entry.state === 'failed')
+    if (failed.length) return refuse(`Nothing was merged: ${failed.map((entry) => `${entry.name.toLowerCase()} failed (${entry.detail.replace(/\.$/, '')})`).join('; ')}.`)
+
+    const trial = mergeStep('merge', `Merge into ${base}`)
+    view.steps.push(trial)
+    trial.state = 'running'
+    show()
+    const started = Date.now()
+    const temp = await openCheckWorktree(slowGit, { repoRoot, specName: specPathOf(folder, seen.key).name, baseTip: commit.baseTip })
+    checkWorktrees.add(temp.path)
+    try {
+      const { conflicts } = await trialMerge(slowGit, temp.path, commit.tip)
+      trial.ms = Date.now() - started
+      if (conflicts.length) {
+        Object.assign(trial, { state: 'failed', detail: `${conflicts.length} ${conflicts.length === 1 ? 'file conflicts' : 'files conflict'} with ${base}.` })
+        Object.assign(view, { phase: 'conflict', conflicts, message: `${branch} conflicts with ${base}, so nothing was merged.` })
+        return show()
+      }
+      Object.assign(trial, { state: 'passed', detail: `Merged cleanly into a temporary worktree of ${base} at ${commit.baseTip.slice(0, 7)}.` })
+      const config = await readConfig(folder)
+      const checks = await discoverChecks(gitCall, temp.path, config.board.checks, orcaCandidates()[0])
+      const steps = checks.map((check) => mergeStep('check', check.name, check.command, check.worker ?? true))
+      view.steps.push(...steps)
+      show()
+      const env = checkEnv(repoRoot, base, branch)
+      for (const [index, check] of checks.entries()) {
+        const entry = steps[index]
+        if (signal.aborted) throw new Error('the board stopped while the checks ran.')
+        entry.state = 'running'
+        show()
+        const at = Date.now()
+        const result = await runCheck(check.command, join(temp.path, check.cwd), env, CHECK_TIMEOUT_MS, signal)
+        entry.ms = Date.now() - at
+        if (result.code === 0) {
+          entry.state = 'passed'
+          continue
+        }
+        const why = result.timedOut ? `Stopped after ${CHECK_TIMEOUT_MS / 60_000} minutes.` : result.code === null ? 'It did not run.' : `Exit code ${result.code}.`
+        Object.assign(entry, { state: 'failed', detail: why, output: result.output })
+        for (const rest of steps.slice(index + 1)) rest.state = 'skipped'
+        return refuse(`${check.name} failed (\`${check.command}\`), so nothing was merged.`)
+      }
+    } finally {
+      const left = await closeCheckWorktree(slowGit, repoRoot, temp)
+      checkWorktrees.delete(temp.path)
+      if (left) orca.log(left)
+    }
+    if (signal.aborted) throw new Error('the board stopped while the checks ran.')
+    await landCard(folder, seen, view, commit)
+  }
+
+  /**
+   * Every check passed: under the card's lock, with the card read again (a person may have sent it back meanwhile),
+   * the merge into the team's checkout (landBranch), then the same path to Done as a merge made outside the board:
+   * the Merged verdict, the History entry and the cleanup. The Merge section is saved with the card's history first,
+   * so it stays once the cleanup deleted the branch.
+   */
+  async function landCard(folder: string, seen: BoardItem, view: MergeView, commit: TaskCommit): Promise<void> {
+    const repoRoot = dirname(folder)
+    const branch = seen.branch as string
+    const base = view.base as string
+    const land = mergeStep('merge', `Merge --no-ff into ${base}`)
+    view.steps.push(land)
+    land.state = 'running'
+    publishMerge(folder, view)
+    const done = await onCard(seen.key, 'merge', undefined, async (item, lock) => {
+      const blocker = mergeBlocker(item, roundReview(item))
+      if (blocker || item.branch !== branch) throw new Error(`"${item.title}" changed while the checks ran. ${blocker ?? ''}`.trim())
+      const dirty = await uncommittedFiles(repoRoot, folder)
+      if (dirty.length) throw new Error(`the team's checkout has uncommitted changes now (${dirty.slice(0, 5).join(', ')}).`)
+      const message = mergeMessage(branch, mergeReason(item))
+      // Making the branch one commit drops the earlier rounds' commits from it: each round's are saved first.
+      if (commit.count > 1) await saveCardHistory(folder, item, { repoRoot, branch })
+      const landed = await landingIn(repoRoot, () => landBranch(slowGit, { repoRoot, scratchDir: join(folder, 'state'), branch, base, commit, message }))
+      const keep = (next: MergeView) => writeLanding(folder, item, branch, next).catch((error: unknown) => orca.log(`The Merge section of "${item.title}" was not saved with its history: ${errorMessage(error)}`))
+      const squashed = landed.landed !== commit.tip ? ` The ${commit.count} commits landed as one, ${landed.landed.slice(0, 7)}.` : ''
+      let short = landed.merge.slice(0, 7)
+      Object.assign(land, { state: 'passed', detail: `Merge commit ${short}.${squashed}` })
+      const merged: MergeView = {
+        ...view,
+        phase: 'merged',
+        message: null,
+        commit: view.commit ? { ...view.commit, hash: landed.landed, count: 1 } : null,
+        merge: { hash: landed.merge, at: new Date().toISOString() },
+        steps: view.steps.map((entry) => ({ ...entry }))
+      }
+      // The merge is in the base now: whatever fails after it says so, and never that nothing was merged.
+      try {
+        short = (await gitCall(['rev-parse', '--short', landed.merge], repoRoot)).trim() || short
+        await recordBoardMerge(folder, lock.key, { branch, base, merge: short })
+      } catch (error) {
+        const failed: MergeView = { ...merged, message: `Merged into ${base} as ${short}, but the board could not mark the card Merged: ${errorMessage(error)} The next refresh finds the merge and finishes the card.` }
+        await keep(failed)
+        return { final: failed, title: item.title, short, doneKey: `done:${item.taskId ?? item.key}` }
+      }
+      await keep(merged)
+      const after = await cleanUpCard(folder, item, lock.key, true)
+      const runs = await readRuns(folder)
+      const left = await cleanupLeft(cleanupDeps(), { repoRoot, taskIds: cardTaskIds(item, [...fullItems.values()], runs, teamState?.config.renamed), branch, merged: true }).catch(() => null)
+      const final: MergeView = { ...merged, cleanup: after || null, cleanupLeft: Boolean(left) }
+      await keep(final)
+      return { final, title: item.title, short, doneKey: `done:${item.taskId ?? item.key}` }
+    })
+    publishMerge(folder, done.final)
+    // The card's history holds the section now; the plugin storage keeps only cards not merged yet.
+    if ((await readCardHistory(folder, seen.key))?.landing) await mergeViews.delete(folder, seen.key)
+    if (done.final.message) notice(`"${done.title}": ${done.final.message}`, 'warning')
+    // The same key as a merge found outside the board and a Merged verdict, so the card is told Done once.
+    else await notify(folder, { key: done.doneKey, kind: 'done', title: 'Done · Merged', body: `"${done.title}" is Done · Merged into ${base} (${done.short}).${done.final.cleanup ? ` ${done.final.cleanup}` : ''}`, tone: 'success' })
+    void load(true)
+  }
+
+  /** What the merge commit's body says: the task, the first lines of its latest report, the review's verdict. */
+  function mergeReason(item: BoardItem): MergeReason {
+    const review = roundReview(item)
+    const verdict = reviewVerdict(review?.report?.subject)
+    const agents = teamState?.config.agents ?? []
+    return {
+      title: item.title,
+      report: item.report ? { subject: item.report.subject, body: item.report.body } : null,
+      review: review && verdict ? { verdict: VERDICT_LABEL[verdict], reviewer: findAgent(review.persona, agents, teamState?.config.renamed)?.name ?? review.persona, subject: review.report?.subject ?? null } : null
+    }
+  }
+
+  /**
+   * Resolve conflicts: after Approve & merge found a conflict, starts the agent Settings → Board names (the task's
+   * worker by default) in the task's worktree, on the board's Run, with the resolve brief (src/merge.ts). Its spec is
+   * kept in state/resolve/, not tasks/, so it is no card; its run is recorded under the card, so the cleanup closes it.
+   */
+  orca.panels.handle('task.resolve', async (input) => {
+    const seen = await currentItem(String(input?.key ?? ''))
+    return cardCall(seen, 'resolve', async (item, lock, folder) => {
+      const stored = await mergeViews.get(folder, item.key)
+      if (stored?.phase !== 'conflict') throw codedError('invalid_params', `Approve & merge found no conflict on "${item.title}" to resolve. Click Approve & merge first.`)
+      const blocker = mergeBlocker(item, roundReview(item))
+      if (blocker) throw codedError('invalid_params', `"${item.title}" is not ready to merge. ${blocker}`)
+      const config = await readConfig(folder)
+      const agentId = config.board.resolver ?? item.persona
+      const agent = findAgent(agentId, config.agents, config.renamed)
+      if (!agent) throw codedError('invalid_params', `There is no agent "${agentId}" to resolve the conflicts. Pick one in Settings → Board.`)
+      if (!agent.active || !agent.agent) throw codedError('invalid_params', `${agent.name} cannot be started (inactive, or no agent CLI). Pick another in Settings → Board.`)
+      const repoRoot = dirname(folder)
+      const branch = item.branch as string
+      const name = specPathOf(folder, lock.key).name
+      const specPath = join(folder, 'state', 'resolve', `${name}-${Date.now()}.md`)
+      const brief = resolveBrief({
+        title: item.title,
+        specFile: item.specFile as string,
+        specPath: join(folder, item.specFile as string),
+        branch,
+        base: stored.base ?? 'the base branch',
+        conflicts: stored.conflicts,
+        checks: await discoverChecks(gitCall, repoRoot, config.board.checks, orcaCandidates()[0]).catch(() => []),
+        reviewSpecs: reviewTasksOf(item, [...fullItems.values()], config.renamed).map((review) => join(folder, review.specFile as string)),
+        checkout: repoRoot
+      })
+      await mkdir(dirname(specPath), { recursive: true })
+      await writeFile(specPath, joinSpec(await promptHead(folder, agent), brief), 'utf8')
+      const home = await boardHome(folder)
+      refuseIfStopped(item.title)
+      const worktree = worktreeSelector(branch, repoRoot)
+      const started = await startWorker(childEnv(process.env), { agent, specPath, title: `Resolve conflicts — ${item.title}`, worktree, home })
+      const { model, effort } = launchSettings(agent)
+      await recordRun(folder, { ...started, key: lock.key, agent: agent.id, kind: 'resolve', worktree, model, effort })
+      const resolver = { agent: agent.id, name: agent.name, taskId: started.taskId, dispatchId: started.dispatchId, startedAt: new Date().toISOString(), report: null }
+      const view: MergeView = { ...stored, phase: 'resolving', message: null, resolver }
+      publishMerge(folder, view)
+      return { message: `${agent.name} is resolving the conflicts of "${item.title}" in its worktree (Orca task ${started.taskId}).`, view }
+    })
+  })
+
+  /** A resolver's report: the card is ready for Approve & merge again, or, when it failed, back at its conflict. */
+  async function onResolverReport(folder: string, taskId: string, message: InboxMessage): Promise<boolean> {
+    const view = (await mergeViews.all(folder)).find((entry) => entry.phase === 'resolving' && entry.resolver?.taskId === taskId)
+    if (!view?.resolver) return false
+    const report = clip((message.subject || message.body || '').trim() || '(no report)')
+    const ok = messagePayload(message).outcome !== 'failed'
+    const resolver = { ...view.resolver, report }
+    if (ok) publishMerge(folder, { ...view, phase: 'resolved', resolver, steps: [], conflicts: [], message: null })
+    else publishMerge(folder, { ...view, phase: 'conflict', resolver, message: `${view.resolver.name} could not resolve the conflicts: ${report}` })
+    const title = fullItems.get(view.key)?.title ?? view.key
+    notice(ok ? `${view.resolver.name} resolved the conflicts of "${title}": ${report} Approve & merge checks it again.` : `${view.resolver.name} could not resolve the conflicts of "${title}": ${report}`, ok ? 'success' : 'warning')
+    return true
+  }
+
+  /** Once per team folder after the worker starts: the temporary worktrees of checks a stopped board left are removed. */
+  async function sweepChecks(folder: string): Promise<void> {
+    if (swept.has(folder)) return
+    swept.add(folder)
+    try {
+      const removed = await sweepCheckWorktrees(slowGit, dirname(folder), checkWorktrees)
+      if (removed.length) orca.log(`Removed the temporary worktrees of merge checks a stopped board left: ${removed.join(', ')}`)
+    } catch (error) {
+      orca.log(`The temporary worktrees of merge checks were not swept: ${errorMessage(error)}`)
+    }
   }
 
   /** The card as the board last saw it; actions refuse cards that are gone or changed state. */
@@ -2571,9 +2987,27 @@ ${section}` }
     refuse(seen)
     return cardCall(seen, 'cleanup', async (item, lock, folder) => {
       refuse(item)
-      return { message: (await cleanUpCard(folder, item, lock.key, item.state === 'merged')) || 'Nothing was left to clean up.' }
+      const message = (await cleanUpCard(folder, item, lock.key, item.state === 'merged')) || 'Nothing was left to clean up.'
+      if (item.state === 'merged') await cleanedAfterMerge(folder, item, message)
+      return { message }
     })
   })
+
+  /** Clean up on a card Approve & merge landed: its Merge section says what this cleanup did, and whether anything is left. */
+  async function cleanedAfterMerge(folder: string, item: BoardItem, message: string): Promise<void> {
+    try {
+      const history = await readCardHistory(folder, item.key)
+      if (!history?.landing) return
+      const runs = await readRuns(folder)
+      const input = { repoRoot: dirname(folder), taskIds: cardTaskIds(item, [...fullItems.values()], runs, teamState?.config.renamed), branch: item.branch, merged: true }
+      const left = await cleanupLeft(cleanupDeps(), input).catch(() => null)
+      const next: MergeView = { ...history.landing, cleanup: message, cleanupLeft: Boolean(left), updatedAt: new Date().toISOString() }
+      await writeLanding(folder, item, history.branch, next)
+      orca.panels.post('merge.changed', next)
+    } catch (error) {
+      orca.log(`The Merge section of "${item.title}" was not updated after Clean up: ${errorMessage(error)}`)
+    }
+  }
 
   /** Review in a card's details, and `orchestra-board review`. */
   async function reviewAction(input: { key: string; reviewer?: string }): Promise<{ message: string }> {

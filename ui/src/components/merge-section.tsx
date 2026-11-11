@@ -1,0 +1,298 @@
+// The Merge section at the end of the Report tab, under the latest round's commit and files: what lands where, each
+// check of Approve & merge as it runs, a conflict with its resolver, and after the merge what landed and what the
+// cleanup did. The worker runs it all (src/merge.ts, task.merge); this only shows it and asks for it.
+import { useEffect, useState } from 'react'
+import { Check, CircleDashed, FileDiff, GitMerge, Loader2, Minus, Wand2, X } from 'lucide-react'
+import { toast } from 'sonner'
+import type { BoardItem, MergeStep, MergeView } from '@protocol'
+import { formatDuration } from '@shared/model'
+import { Button } from '@/components/ui/button'
+import { messageOf, request } from '@/lib/orca'
+import { cn } from '@/lib/utils'
+
+const fullTime = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+
+/** What the section needs from the card's details beyond the card. */
+export type MergeProps = {
+  /** The card is final (mergeBlocker), or Merged: the section shows. */
+  shown: boolean
+  /** Who resolves a conflict: Settings → Board's agent, else the task's worker. */
+  resolverName: string
+  /** The task's worker, for Send back. */
+  workerName: string
+  /** Sends the card back to its worker with this note (the same confirm as moving it to In Progress). */
+  onSendBack: (note: string) => void
+  /**
+   * The review of the latest round when it approves with changes: it may merge, but the section says so, with the
+   * review's subject and first findings, and offers Send back with the review (`note`). Null for a plain Approve.
+   */
+  review: { reviewer: string; subject: string; findings: string[]; note: string } | null
+}
+
+const STEP_ICON: Record<MergeStep['state'], typeof Check> = { pending: CircleDashed, running: Loader2, passed: Check, failed: X, skipped: Minus }
+const STEP_CLASS: Record<MergeStep['state'], string> = {
+  pending: 'text-muted-foreground',
+  running: 'animate-spin text-status-progress',
+  passed: 'text-status-done',
+  failed: 'text-destructive',
+  skipped: 'text-muted-foreground'
+}
+
+function Totals({ view }: { view: MergeView }) {
+  if (!view.totals) return null
+  const { files, added, removed } = view.totals
+  return (
+    <span className="font-mono text-[11px] tabular-nums">
+      {files} {files === 1 ? 'file' : 'files'} <span className="text-status-done">+{added}</span> <span className="text-destructive">−{removed}</span>
+    </span>
+  )
+}
+
+function Steps({ steps }: { steps: MergeStep[] }) {
+  if (!steps.length) return null
+  return (
+    <ol className="space-y-1" aria-label="Checks">
+      {steps.map((entry, index) => {
+        const Icon = STEP_ICON[entry.state]
+        return (
+          <li key={`${entry.kind}-${index}`} className="text-xs">
+            <div className="flex min-w-0 items-baseline gap-2">
+              <Icon className={cn('size-3.5 shrink-0 translate-y-0.5', STEP_CLASS[entry.state])} aria-label={entry.state} />
+              <span className={cn('shrink-0', entry.state === 'skipped' && 'text-muted-foreground')}>{entry.name}</span>
+              {entry.command && (
+                <code className="min-w-0 truncate font-mono text-[11px] text-muted-foreground" title={entry.command}>
+                  {entry.command}
+                </code>
+              )}
+              {entry.ms !== null && entry.state !== 'running' && <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">{formatDuration(entry.ms)}</span>}
+            </div>
+            {entry.detail && <p className={cn('pl-5.5 text-[11px] [overflow-wrap:anywhere]', entry.state === 'failed' ? 'text-destructive' : 'text-muted-foreground')}>{entry.detail}</p>}
+            {entry.state === 'failed' && entry.output && (
+              <pre className="mt-1 ml-5.5 max-h-56 overflow-auto rounded-sm border bg-muted/40 p-2 font-mono text-[11px] leading-snug whitespace-pre-wrap [overflow-wrap:anywhere]">{entry.output.trimEnd()}</pre>
+            )}
+          </li>
+        )
+      })}
+    </ol>
+  )
+}
+
+/** The note Send back writes: the failing check, its command and the end of its output, or the refusal. */
+function failureNote(view: MergeView): string {
+  const failed = view.steps.find((entry) => entry.state === 'failed' && entry.worker)
+  if (!failed) return `Approve & merge did not merge: ${view.message ?? 'a check failed'}. Fix it, keep the task one commit, and report again.`
+  const output = failed.output.trim().split('\n').slice(-40).join('\n')
+  return [
+    `Approve & merge did not merge: the check "${failed.name}" failed${failed.command ? ` (\`${failed.command}\`)` : ''}. ${failed.detail}`.trim(),
+    ...(output ? ['', 'The end of its output:', '', '```', output, '```'] : []),
+    '',
+    'Fix it so the check passes, keep the task one commit (amend), and report again.'
+  ].join('\n')
+}
+
+export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardItem; now: number; merge: MergeProps; onViewChanges?: () => void }) {
+  const [view, setView] = useState<MergeView | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  /** The worker answered: a null view then means this card has no Merge section (one merged outside the board). */
+  const [answered, setAnswered] = useState(false)
+  // Read again when the card moves (a review, a resolver, the merge): base, commit and totals are git's as of now.
+  const stamp = `${card.key}|${card.column}|${card.state}|${card.taskId}|${card.reviewer?.status ?? ''}`
+  useEffect(() => {
+    if (!merge.shown) return
+    let live = true
+    request('task.mergeStatus', { key: card.key })
+      .then((answer) => {
+        if (!live) return
+        setView(answer.view)
+        setError(null)
+        setAnswered(true)
+      })
+      .catch((failure) => live && setError(messageOf(failure)))
+    const subscription = orca.plugin.on('merge.changed', (next) => {
+      if (next.key === card.key) setView(next)
+    })
+    return () => {
+      live = false
+      subscription.dispose()
+    }
+  }, [stamp, card.key, merge.shown])
+
+  if (!merge.shown) return null
+  if (answered && !view) {
+    return onViewChanges ? (
+      <div className="flex justify-end">
+        <Button variant="outline" size="xs" onClick={onViewChanges}>
+          <FileDiff /> View changes
+        </Button>
+      </div>
+    ) : null
+  }
+  const act = async (label: string, call: () => Promise<{ view: MergeView; message?: string }>) => {
+    setBusy(label)
+    try {
+      const answer = await call()
+      setView(answer.view)
+      if (answer.message) toast.success(answer.message)
+    } catch (failure) {
+      toast.error(messageOf(failure))
+    } finally {
+      setBusy(null)
+    }
+  }
+  const phase = view?.phase ?? 'ready'
+  const running = phase === 'checking' || busy === 'merge'
+  const base = view?.base ?? 'the base branch'
+  // Send back only for what the worker can fix: a failed check, or the task's own shape (not the team's checkout).
+  const failedStep = view?.steps.find((entry) => entry.state === 'failed' && entry.worker)
+  const merged = phase === 'merged' && view?.merge
+
+  return (
+    <section className="mt-1 space-y-2.5 border-t pt-3" aria-label="Merge">
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
+        <span className="flex items-center gap-1.5 text-[13px] font-semibold">
+          <GitMerge className="size-3.5" /> Merge
+        </span>
+        {merged && view ? (
+          <span className="text-status-done">
+            ✓ Merged to <span className="font-mono">{base}</span> · <code className="font-mono text-[11px]" title={view.merge?.hash}>{view.merge?.hash.slice(0, 7)}</code> ·{' '}
+            <time dateTime={view.merge?.at} title={view.merge ? fullTime.format(Date.parse(view.merge.at)) : undefined}>
+              {view.merge ? fullTime.format(Date.parse(view.merge.at)) : ''}
+            </time>
+          </span>
+        ) : (
+          view?.base && (
+            <span className="text-muted-foreground">
+              into <span className="font-mono text-foreground">{view.base}</span>
+            </span>
+          )
+        )}
+        {view && (
+          <span className="ml-auto">
+            <Totals view={view} />
+          </span>
+        )}
+      </div>
+      {error && <p className="text-xs text-destructive">{error}</p>}
+      {!view && !error && <p className="text-xs text-muted-foreground">Loading…</p>}
+      {view?.commit && (
+        <div className="text-xs">
+          <p className="flex min-w-0 items-baseline gap-2">
+            <code className="shrink-0 font-mono text-[11px] text-muted-foreground" title={view.commit.hash}>
+              {view.commit.hash.slice(0, 7)}
+            </code>
+            <span className="min-w-0 truncate font-medium" title={view.commit.subject}>
+              {view.commit.subject}
+            </span>
+          </p>
+          {!merged && view.commit.count > 1 && <p className="text-[11px] text-muted-foreground">{view.commit.count} commits on the branch: they land as one, with this message.</p>}
+        </div>
+      )}
+      {merge.review && !merged && (
+        <div className="rounded-sm border border-status-review/40 bg-status-review/5 px-2 py-1.5 text-xs">
+          <p className="[overflow-wrap:anywhere]">
+            <span className="font-medium text-status-review">Review: Approve with changes</span> by {merge.review.reviewer}
+            {merge.review.subject && <span className="text-muted-foreground"> · {merge.review.subject}</span>}
+          </p>
+          {merge.review.findings.length > 0 && (
+            <ul className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
+              {merge.review.findings.map((line, index) => (
+                <li key={index} className="[overflow-wrap:anywhere]">
+                  {line}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {view && <Steps steps={view.steps} />}
+      {view?.message && <p className={cn('text-xs [overflow-wrap:anywhere]', phase === 'failed' || phase === 'conflict' ? 'text-destructive' : 'text-muted-foreground')}>{view.message}</p>}
+      {phase === 'conflict' && view && view.conflicts.length > 0 && (
+        <div>
+          <p className="mb-1 text-xs font-medium text-muted-foreground">
+            {view.conflicts.length} {view.conflicts.length === 1 ? 'file conflicts' : 'files conflict'} with {base}
+          </p>
+          <ul className="space-y-0.5">
+            {view.conflicts.map((file) => (
+              <li key={file}>
+                <code className="block truncate font-mono text-[11px]" title={file}>
+                  {file}
+                </code>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {view?.resolver?.ended && phase === 'resolving' && (
+        <p className="text-xs text-status-review [overflow-wrap:anywhere]">
+          {view.resolver.name} stopped without reporting. Approve & merge checks the branch again; stop {view.resolver.name} to resolve the conflicts again.
+        </p>
+      )}
+      {view?.resolver && !view.resolver.ended && phase === 'resolving' && (
+        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <Loader2 className="size-3.5 animate-spin" /> {view.resolver.name} is resolving the conflicts in the task's worktree (started {formatDuration(Math.max(0, now - Date.parse(view.resolver.startedAt)))} ago).
+        </p>
+      )}
+      {view?.resolver?.report && phase === 'resolved' && (
+        <p className="text-xs [overflow-wrap:anywhere]">
+          <span className="text-status-done">{view.resolver.name} resolved the conflicts:</span> {view.resolver.report}
+        </p>
+      )}
+      {merged && view?.cleanup && <p className={cn('text-xs [overflow-wrap:anywhere]', view.cleanupLeft ? 'text-status-review' : 'text-muted-foreground')}>{view.cleanup}</p>}
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {failedStep && phase === 'failed' && view && (
+          <Button variant="outline" size="xs" disabled={busy !== null} onClick={() => merge.onSendBack(failureNote(view))}>
+            Send back to {merge.workerName} with this failure
+          </Button>
+        )}
+        {merge.review && !merged && (
+          <Button variant="outline" size="xs" disabled={busy !== null || running} onClick={() => merge.onSendBack(merge.review?.note ?? '')}>
+            Send back to {merge.workerName} with the review
+          </Button>
+        )}
+        {phase === 'resolving' && view?.resolver && (
+          <Button variant="outline" size="xs" disabled={busy !== null} title="Stops the resolver that has not reported, so the conflict can be resolved again" onClick={() => act('stop', () => request('task.stopResolve', { key: card.key }))}>
+            {busy === 'stop' && <Loader2 className="animate-spin" />} Stop {view.resolver.name}
+          </Button>
+        )}
+        {phase === 'conflict' && (
+          <Button variant="outline" size="xs" disabled={busy !== null} onClick={() => act('resolve', () => request('task.resolve', { key: card.key }))}>
+            {busy === 'resolve' ? <Loader2 className="animate-spin" /> : <Wand2 />} Resolve conflicts with {merge.resolverName}
+          </Button>
+        )}
+        {merged && view?.cleanupLeft && (
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={busy !== null}
+            title="Closes the open sessions; removes the worktree and its branch once the branch has landed"
+            onClick={() =>
+              act('cleanup', async () => {
+                const answer = await request('task.cleanup', { key: card.key })
+                const next = await request('task.mergeStatus', { key: card.key })
+                return { view: next.view ?? (view as MergeView), message: answer.message }
+              })
+            }
+          >
+            {busy === 'cleanup' && <Loader2 className="animate-spin" />} Clean up
+          </Button>
+        )}
+        {onViewChanges && (
+          <Button variant="outline" size="xs" onClick={onViewChanges}>
+            <FileDiff /> View changes
+          </Button>
+        )}
+        {!merged && (
+          <Button
+            size="xs"
+            disabled={busy !== null || running || !view}
+            title={`Checks the landing, runs the project's checks on the merge with ${base} in a temporary worktree, then merges with --no-ff. Nothing is pushed.`}
+            onClick={() => act('merge', () => request('task.merge', { key: card.key }))}
+          >
+            {running ? <Loader2 className="animate-spin" /> : <GitMerge />} {running ? 'Checking…' : 'Approve & merge'}
+          </Button>
+        )}
+      </div>
+    </section>
+  )
+}
