@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel } from '../protocol'
-import { automaticReviewer, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
+import { automaticReviewer, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -749,4 +749,23 @@ test('a linked card shows its column, or a Done card its verdict', () => {
   assert.equal(linkStatus(item({ key: 'b', column: 'Done', state: 'merged' })), 'Merged')
   assert.equal(linkStatus(item({ key: 'c', column: 'Done', state: 'failed-resolved', review: { verdict: 'Closed', lines: [] } })), 'Closed')
   assert.equal(linkStatus(item({ key: 'd', column: 'Done', state: 'cancelled' })), 'Done')
+})
+
+test('the session command rows leave out the topic; the agent goes by its name or, when the name has other characters, its ID', () => {
+  assert.deepEqual(sessionCommands({ id: 'ana', name: 'Ana' }).map((row) => row.text), ['orchestra-board agent ana --new', 'orchestra-board agent ana'])
+  assert.deepEqual(sessionCommands({ id: 'ana-2', name: 'Ana' }).map((row) => row.text), ['orchestra-board agent ana --new', 'orchestra-board agent ana'], 'a name that is a handle wins over a different ID')
+  assert.deepEqual(sessionCommands({ id: 'ana-lee', name: 'Ana Lee' }).map((row) => row.text), ['orchestra-board agent ana-lee --new', 'orchestra-board agent ana-lee'])
+})
+
+test('the file filter matches the path or old path ignoring case, and clearing it shows every file', () => {
+  const files = [
+    { path: 'src/App.tsx', oldPath: null },
+    { path: 'src/new-name.ts', oldPath: 'src/old-name.ts' },
+    { path: 'README.md', oldPath: null }
+  ]
+  assert.deepEqual(filterDiffFiles(files, ' app ').map((file) => file.path), ['src/App.tsx'])
+  assert.deepEqual(filterDiffFiles(files, 'OLD-NAME').map((file) => file.path), ['src/new-name.ts'])
+  assert.deepEqual(filterDiffFiles(files, 'nothing'), [])
+  assert.equal(filterDiffFiles(files, ''), files)
+  assert.equal(filterDiffFiles(files, '   '), files)
 })

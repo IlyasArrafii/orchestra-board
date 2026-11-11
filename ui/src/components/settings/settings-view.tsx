@@ -80,8 +80,8 @@ function useBoardPolicy(state: TeamState | null, onState: (state: TeamState) => 
 
 const COMMANDS = [
   { line: 'orchestra-board setup', what: 'checks the setup and says what is left to do' },
-  { line: 'orchestra-board agent budi plan billing', what: 'this session becomes Budi' },
-  { line: 'orchestra-board agent budi plan billing --new', what: 'Budi starts in a new Orca tab' },
+  { line: 'orchestra-board agent agent-a plan billing', what: 'this session becomes that agent' },
+  { line: 'orchestra-board agent agent-a plan billing --new', what: 'the agent starts in a new Orca tab' },
   { line: 'orchestra-board help', what: 'every command: agents, board, task, …' }
 ]
 
