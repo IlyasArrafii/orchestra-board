@@ -6,11 +6,12 @@
 // - reviewer (Choice): who should review the work, never the implementer;
 // - reviewer_fits (Noul): whether any of them can review it;
 // - priority (Score): how urgent it is.
+// A worker's consult is a request of its own (buildConsultRequest): consultant (Choice) and consultant_fits (Noul).
 // A role with a single candidate gets no Choice: that candidate is the pick and the Noul decides alone.
 // See https://docs.typesafe.ai/patterns/companion-noul.
 // Node only (uses crypto).
 import { createHash } from 'node:crypto'
-import type { Agent, BoardItem, Decision, FitLevel, FitScore, Priority } from './protocol'
+import type { Agent, BoardItem, Decision, FitLevel, FitScore, JevPick, Priority } from './protocol'
 
 export const SYSTEM_ONE_URL = 'https://api.typesafe.ai/v1/systemone'
 export const MODELS_URL = 'https://api.typesafe.ai/v1/models'
@@ -192,6 +193,66 @@ export function parseDecision(response: JevResponse, request: JevRequest, now = 
     reviewer: reviewer && reviewerFits !== null ? { agent: reviewer.agent, probability: reviewer.probabilities[reviewer.agent] ?? 0, anyFits: reviewerFits } : null,
     priority: { suggested: priorityFrom(priority.score), score: priority.score, confidence: clamp01(priority.confidence) }
   }
+}
+
+/** What the board asks Jev about a worker's consult: its text, the asking task, the card's reviewer and the candidates. */
+export type ConsultInput = {
+  question: string
+  task: Pick<BoardItem, 'title' | 'brief'>
+  asker: Pick<Agent, 'id' | 'name' | 'role'> | null
+  reviewer: Pick<Agent, 'id' | 'name' | 'role'> | null
+  /** Active agents with a CLI, never the asker. */
+  candidates: Agent[]
+}
+
+const QUESTION_LIMIT = 6_000
+
+/**
+ * Which teammate should answer a worker's consult: a Choice among the candidates (none when there is only one), with
+ * a companion Noul that asks whether any of them can answer, as the reviewer's pick does. Null without a candidate.
+ */
+export function buildConsultRequest(input: ConsultInput, prompts: Record<string, string>, model: string): JevRequest | null {
+  const { candidates } = input
+  if (!candidates.length) return null
+  const clip = (text: string, limit: number) => (text.length > limit ? `${text.slice(0, limit)}…` : text)
+  const brief = (input.task.brief ?? '').trim()
+  const state: Record<string, unknown> = {
+    question: clip(input.question.trim(), QUESTION_LIMIT),
+    task: { title: input.task.title, brief: clip(brief, BRIEF_LIMIT) },
+    agents: candidates.map((agent) => ({ id: agent.id, name: agent.name, role: agent.role, prompt_summary: summarize(prompts[agent.id] ?? '') }))
+  }
+  if (input.asker) state.asker = { id: input.asker.id, name: input.asker.name, role: input.asker.role }
+  if (input.reviewer) state.reviewer = { id: input.reviewer.id, name: input.reviewer.name, role: input.reviewer.role }
+  const questions: Record<string, JevQuestion> = {
+    consultant_fits: {
+      type: 'noul',
+      instructions:
+        'The agent in `asker` is working on the task in `task` and asks the question in `question` about a decision it has to make. Can at least one of these teammates in `agents` answer this question? Judge by each agent\'s role and `prompt_summary`. The answer is advice only: the teammate reads and never edits.',
+      criteria: {
+        true: "At least one agent's role and instructions cover the kind of decision the question asks about, so it can judge the options well.",
+        false: "No agent's role or instructions let it judge this kind of decision better than the asker."
+      }
+    }
+  }
+  if (candidates.length > 1) {
+    questions.consultant = {
+      type: 'choice',
+      instructions:
+        "The agent in `asker` is working on the task in `task` and asks the question in `question` about a decision it has to make. Which teammate in `agents` fits the question best? Judge by each agent's role and `prompt_summary`; the teammate only reads and advises. When `reviewer` is one of `agents` and fits the question as well as another, prefer the reviewer, so the design is agreed with the agent who reviews the work.",
+      criteria: choices(candidates)
+    }
+  }
+  return { model, state, questions }
+}
+
+/** Jev's pick for a consult: the Choice (or the only candidate) and the Noul's yes. Throws when an answer is missing. */
+export function parseConsultPick(response: JevResponse, request: JevRequest): JevPick {
+  const answers = response.answers ?? {}
+  const candidates = ((request.state.agents as Array<{ id: string }> | undefined) ?? []).map((agent) => agent.id)
+  const pick = pickFrom(answers.consultant, request.questions.consultant, candidates)
+  const fits = noulFrom(answers.consultant_fits)
+  if (!pick || fits === null) throw new Error('Jev answered without the consultant or consultant_fits answer')
+  return { agent: pick.agent, probability: pick.probabilities[pick.agent] ?? 0, anyFits: fits }
 }
 
 export class JevError extends Error {

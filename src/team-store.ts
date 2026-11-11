@@ -133,17 +133,18 @@ export function followRename(renamed: Record<string, string>, oldId: string, new
 }
 
 /**
- * Jev picks, every task gets its own branch, reviews start by themselves, and the repository has the orchestra-board
- * command, until Settings says otherwise.
+ * Jev picks, every task gets its own branch, reviews start by themselves, consults go through the board, and the
+ * repository has the orchestra-board command, until Settings says otherwise.
  */
-export const DEFAULT_BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'session' }
+export const DEFAULT_BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'board' }
 
 export function normalizeBoard(input: unknown): BoardPolicy {
   const value = input && typeof input === 'object' ? (input as Partial<BoardPolicy>) : {}
   const picker: Picker = value.picker === 'lead' || value.picker === 'me' ? value.picker : 'jev'
   const branch: BranchMode = value.branch === 'current' ? 'current' : 'new'
   const reviews: ReviewMode = value.reviews === 'ask' ? 'ask' : 'auto'
-  const consults: ConsultMode = value.consults === 'separate' ? 'separate' : 'session'
+  // Before consults went through the board by default, `session` was the default and `separate` the option: both read as the board.
+  const consults: ConsultMode = value.consults === 'in-session' ? 'in-session' : 'board'
   return { picker, lead: nullable(value.lead, 32)?.toLowerCase() ?? null, branch, commands: value.commands !== false, reviews, consults }
 }
 

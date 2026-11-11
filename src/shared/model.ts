@@ -633,6 +633,115 @@ export function suggestedAssignee(item: BoardItem, agents: Agent[], decision: De
   return rankedFits(decision)[0]?.agent ?? null
 }
 
+/** How the board picked a consult's teammate: Jev's clear pick, the worker's suggestion, the card's reviewer, or the best fit. */
+export type ConsultPick = { agent: string; how: 'jev' | 'suggested' | 'reviewer' | 'fit'; probability?: number }
+
+/** What the board answers a consult no teammate clearly fits. */
+export const NO_CONSULTANT = 'No teammate clearly fits; decide from the spec.'
+
+/**
+ * The teammate who answers a worker's consult, among `candidates` (active agents with a CLI, never the asker). A
+ * consult only reads, like a review, so Jev's pick counts at the reviewer's bar (jevVerdict). When Jev's Noul says
+ * nobody fits, nobody answers, as automaticReviewer skips its fallback; otherwise, without a clear pick (or without
+ * Jev), the worker's suggestion, then the card's reviewer, then the best Good or Strong fit of the card. Null: nobody.
+ */
+export function pickConsultant(input: {
+  candidates: string[]
+  jev: JevPick | null
+  suggestion: string | null
+  reviewer: string | null
+  decision: Decision | undefined
+}): ConsultPick | null {
+  const { candidates, jev } = input
+  const ok = (id: string | null | undefined): id is string => Boolean(id && candidates.includes(id))
+  if (jev && ok(jev.agent) && jevVerdict(jev, 'reviewer').act) return { agent: jev.agent, how: 'jev', probability: jev.probability }
+  if (jevNobodyFits(jev)) return null
+  if (ok(input.suggestion)) return { agent: input.suggestion, how: 'suggested' }
+  if (ok(input.reviewer)) return { agent: input.reviewer, how: 'reviewer' }
+  const fit = rankedFits(input.decision).find((entry) => entry.score >= CLEAR_FIT_SCORE && ok(entry.agent))
+  return fit ? { agent: fit.agent, how: 'fit' } : null
+}
+
+/** How a consult's teammate was picked, as History says it: "Jev 0.82", "suggested by the worker", … */
+export function consultPickLabel(pick: Pick<ConsultPick, 'how' | 'probability'>): string {
+  if (pick.how === 'jev') return `Jev ${(pick.probability ?? 0).toFixed(2)}`
+  if (pick.how === 'suggested') return 'suggested by the worker'
+  if (pick.how === 'reviewer') return "the card's reviewer"
+  return 'the best fit'
+}
+
+/**
+ * The card's reviewer, for a consult: the spec's `**Reviewer:**` line, else Jev's reviewer when jevVerdict acts on
+ * it; never the implementer. Null when there is no clear one.
+ */
+export function cardReviewer(item: BoardItem, agents: Agent[], decision: Decision | undefined, renamed: RenameMap = {}): string | null {
+  const named = resolveAgentRef(item.proposedReviewer, agents, renamed)
+  if (named) return named.id !== item.persona ? named.id : null
+  const jev = decision?.reviewer
+  return jev && jev.agent !== item.persona && jevVerdict(jev, 'reviewer').act ? jev.agent : null
+}
+
+/** A consult's verdict settles its decision: approve, or approve with changes once the worker applies them. */
+export const settlesDecision = (verdict: ReviewVerdict | null | undefined) => verdict === 'approve' || verdict === 'approve-with-changes'
+
+/** After this many "request changes" in a row on one decision, the person hears that worker and consultants disagree. */
+export const CONSULT_DISAGREEMENT = 3
+
+/** A consult's text that starts with `revised:` consults again on a revised approach to an earlier decision. */
+const REVISED = /^\s*revised\s*:\s*/i
+
+/** One consult of a card, in the order the board started them: its spec key, who answered, its text and verdict. */
+export type ConsultLink = { key: string; consultant: string; question: string; verdict: ReviewVerdict | null | undefined }
+
+/** A chain's consults that have a verdict: one with none yet (or answered without one) neither ends nor breaks it. */
+const answered = (chain: ConsultLink[]) => chain.filter((consult) => consult.verdict)
+
+/**
+ * A card's consults grouped by decision. A consult whose text starts with `revised:` continues the decision most
+ * recently answered with "request changes" (its latest verdict); any other consult, or a `revised:` one with no such
+ * decision, starts a new one. A consult in between on another decision, or one with no verdict, does not break the chain.
+ */
+export function consultChains(consults: ConsultLink[]): ConsultLink[][] {
+  const chains: ConsultLink[][] = []
+  for (const consult of consults) {
+    let open: ConsultLink[] | undefined
+    if (REVISED.test(consult.question)) {
+      let latest = -1
+      for (const chain of chains) {
+        const last = answered(chain).pop()
+        const at = last ? consults.indexOf(last) : -1
+        if (last?.verdict === 'request-changes' && at > latest) [open, latest] = [chain, at]
+      }
+    }
+    if (open) open.push(consult)
+    else chains.push([consult])
+  }
+  return chains
+}
+
+/**
+ * After the consult `key` was answered "request changes": the disagreement to tell the person, once, when that
+ * answer makes its decision's trailing "request changes" exactly CONSULT_DISAGREEMENT (consults with no verdict are
+ * skipped). Names the decision (the first line of the chain's first text) and every consultant of the chain. Null otherwise.
+ */
+export function consultDisagreement(consults: ConsultLink[], key: string): { decision: string; consultants: string[] } | null {
+  const chain = consultChains(consults).find((entry) => entry.some((consult) => consult.key === key))
+  const verdicts = chain ? answered(chain) : []
+  if (!chain || verdicts[verdicts.length - 1]?.key !== key || requestChangesInARow(verdicts.map((consult) => consult.verdict ?? null)) !== CONSULT_DISAGREEMENT) return null
+  const decision = chain[0].question.replace(REVISED, '').split('\n')[0].trim()
+  return { decision, consultants: [...new Set(chain.map((consult) => consult.consultant))] }
+}
+
+/** The "request changes" verdicts at the end of a run of consults, oldest first: how long a decision has been disputed. */
+export function requestChangesInARow(verdicts: Array<ReviewVerdict | null>): number {
+  let count = 0
+  for (const verdict of [...verdicts].reverse()) {
+    if (verdict !== 'request-changes') break
+    count += 1
+  }
+  return count
+}
+
 /** An unused ID from a name: "Dewi Lestari" → "dewi-lestari", then "-2", "-3" if taken. */
 export function idFromName(name: string, taken: string[]): string {
   const base = idForm(name) || 'agent'
@@ -915,9 +1024,17 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     const finished = parseUtc(consult.completedAt)
     const question = briefSection(consult.brief, 'Question')
     const answer = consult.rounds?.at(-1)?.report ?? consult.report
-    const detail = [question && `**Question:** ${question}`, answer?.subject && `**Answer:** ${answer.subject}`].filter(Boolean).join('\n\n')
-    const state = consult.status === 'failed' ? 'stopped' : finished === null ? 'answering' : ''
-    timed.push({ key: asked, title: `Consulted ${name(consult.persona)} · round ${consult.consultRound ?? 1}`, aside: state, when: asked, date: null, by: name(roundAt(rounds, asked)?.persona), detail, tone: consult.status === 'failed' ? 'danger' : 'note', consult: consult.key })
+    // The verdict comes first in the answer's subject, as a review's does; an approve settles the decision.
+    const verdict = finished === null ? null : reviewVerdict(answer?.subject)
+    const settled = settlesDecision(verdict)
+    const detail = [question && `**Question:** ${question}`, answer?.subject && `**Answer:** ${answer.subject}`, settled && 'The decision is settled.'].filter(Boolean).join('\n\n')
+    const failed = consult.status === 'failed'
+    const state = failed ? 'stopped' : finished === null ? 'answering' : verdict ? `${VERDICT_LABEL[verdict]}${settled ? ' · settled' : ''}` : ''
+    // `**Picked:**` says how the board picked the teammate; a consult started before the board wrote it has none.
+    const picked = briefField(consult.brief, 'Picked')
+    const title = `Consulted ${name(consult.persona)} · ${picked ? `${picked} · ` : ''}round ${consult.consultRound ?? 1}`
+    const tone: StepTone = failed ? 'danger' : verdict ? VERDICT_TONE[verdict] : 'note'
+    timed.push({ key: asked, title, aside: state, when: asked, date: null, by: name(roundAt(rounds, asked)?.persona), detail, tone, consult: consult.key })
   }
   for (const round of rounds) {
     const reported = parseUtc(round.completedAt)

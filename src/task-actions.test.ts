@@ -67,7 +67,7 @@ const config: TeamConfig = {
     { id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', team: 'core', agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' },
     { id: 'rizki', name: 'Rizki', role: 'Principal', team: null, agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' }
   ],
-  board: { picker: 'jev', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'session' },
+  board: { picker: 'jev', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board' },
   renamed: {}
 }
 

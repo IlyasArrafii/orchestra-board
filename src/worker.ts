@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { detectAgents } from './agents-detect'
 import { CardQueue, type CardLock } from './card-queue'
-import { cardDetail, cardTaskIds, checkDetailSize, readCardHistory, saveCardHistory } from './card-detail'
+import { cardConsults, cardDetail, cardHistoryFor, cardTaskIds, checkDetailSize, readCardHistory, saveCardHistory } from './card-detail'
 import { diffRange, insideFolder, readDiff, readDiffFile, readLines, safeTreePath, sameRange, type DiffRange } from './diff'
 import { runGit } from './git-history'
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, runBoard, statusBarView } from './board-source'
@@ -24,7 +24,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import type { Agent, BoardItem, BoardResult, BoardSnapshot, Column, Decision, DetectedAgent, TeamConfig, TeamState, Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { automaticReviewer, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewer, teamProblems } from './shared/model'
+import { automaticReviewer, briefSection, cardReviewer, consultDisagreement, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewer, teamProblems } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -35,11 +35,18 @@ import {
   cleanupLeft,
   consultAnswer,
   consultParagraph,
-  consultRefusal,
   consultSpecsOf,
+  consultAnswerFile,
+  consultLinks,
+  removeConsultAnswers,
+  CONSULTS_LINE,
+  setRunVerdict,
+  splitSpec,
   consultTeammates,
   consultWay,
   createConsultSpec,
+  CONSULT_ANSWER_LIMIT,
+  readConsultCode,
   createReviewSpec,
   createSpec,
   createTaskWorktree,
@@ -83,6 +90,7 @@ import {
   writeWorkRules,
   type BoardHome,
   type CleanupDeps,
+  type ConsultContext,
   type InboxMessage,
   type OrcaTaskRow,
   type RecordedRun
@@ -847,28 +855,133 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /**
    * A consultant's report is the answer to the question that asked for it: the board replies to that question with
-   * the report, which wakes the asking worker. Any other report changes nothing here.
+   * the whole report, which wakes the asking worker in its own session. An answer too long for one reply is kept whole
+   * in state/consult-answers/, and the reply ends with that file's path. When the reply fails, the answer is kept
+   * there and a short reply that names the file is tried once, so the waiting worker wakes. Any other report changes
+   * nothing here.
    */
   async function answerConsult(folder: string, home: BoardHome, message: InboxMessage): Promise<void> {
     const { taskId, outcome } = messagePayload(message)
     if (!taskId) return
     const run = (await readRuns(folder)).filter((entry) => entry.taskId === taskId && entry.kind === 'consult' && entry.question).pop()
     if (!run?.question) return
+    const question = run.question
     const consultant = findAgent(run.agent, teamState?.config.agents ?? [], teamState?.config.renamed)?.name ?? run.agent
+    const body = (message.body ?? '').trim()
+    const report = { subject: message.subject, body: message.body, outcome }
+    const env = childEnv(process.env)
+    let fullPath: string | null = null
+    const keep = async (): Promise<string | null> => {
+      const file = consultAnswerFile(folder, run.key)
+      try {
+        await mkdir(dirname(file), { recursive: true })
+        await writeFile(file, `# ${(message.subject ?? '').trim() || 'Consult answer'}\n\n${body}\n`, 'utf8')
+        return file
+      } catch (error) {
+        orca.log(`${consultant}'s whole answer was not kept: ${errorMessage(error)}`)
+        return null
+      }
+    }
+    if (body.length > CONSULT_ANSWER_LIMIT) fullPath = await keep()
     try {
-      await replyToQuestion(childEnv(process.env), home, run.question, consultAnswer(consultant, { subject: message.subject, body: message.body, outcome }))
+      await replyToQuestion(env, home, question, consultAnswer(consultant, report, fullPath))
     } catch (error) {
-      notice(`${consultant} answered a consult, but the answer did not reach the worker who asked: ${errorMessage(error)}`, 'warning')
+      orca.log(`${consultant}'s answer did not reach the worker who asked (${errorMessage(error)}); trying a short reply.`)
+      try {
+        fullPath ??= await keep()
+        const pointer = fullPath ? `The whole answer is in \`${fullPath}\`: read it.` : 'The board could not pass on the answer: decide from the spec.'
+        await replyToQuestion(env, home, question, consultAnswer(consultant, { ...report, body: pointer }))
+      } catch (retry) {
+        notice(`${consultant} answered a consult, but the answer did not reach the worker who asked: ${errorMessage(retry)}`, 'warning')
+      }
+    }
+    // The verdict and the disagreement notice are extras: their failure must not keep onReport from settling the report.
+    try {
+      const verdict = reviewVerdict(message.subject)
+      await setRunVerdict(folder, taskId, verdict)
+      if (verdict === 'request-changes') await tellDisagreement(folder, run)
+    } catch (error) {
+      orca.log(`The verdict of ${consultant}'s consult was not recorded: ${errorMessage(error)}`)
     }
   }
 
   /**
-   * A worker's `consult <name>: <question>`: the board starts that teammate read-only in the asking task's worktree
-   * with a consult spec, under the card's lock, and replies with the teammate's report (answerConsult). It refuses at
-   * once, saying why, a consult of the worker itself, of an unknown, inactive or CLI-less agent, a third one in a
-   * round, and one from a task that is not a card's current work.
+   * After a "request changes" answer: when it makes CONSULT_DISAGREEMENT of them in a row on one decision (the chain
+   * of consults linked by `revised:`, see consultChains), the person hears, once, that the worker and the chain's
+   * consultants disagree, and may step in. It stops nothing. Read from disk (the consult specs and the verdicts on the
+   * run records), not the board, which may not have read the latest answers.
    */
-  async function onConsult(folder: string, home: BoardHome, message: InboxMessage, consult: { ref: string; question: string }): Promise<void> {
+  async function tellDisagreement(folder: string, run: RecordedRun): Promise<void> {
+    const text = await readFile(specPathOf(folder, run.key).file, 'utf8').catch(() => '')
+    const config = await readConfig(folder)
+    const specFile = CONSULTS_LINE.exec(aboveReview(text))?.[1]
+    const linked = specFile ? reviewLink(folder, config.renamed)(specFile) : null
+    if (!linked) return
+    const links = consultLinks(await readRuns(folder), await consultSpecsOf(folder, config, linked))
+    const found = consultDisagreement(links, run.key)
+    if (!found) return
+    const { name } = await taskWorker(folder, run.asker)
+    const names = found.consultants.map((id) => findAgent(id, config.agents, config.renamed)?.name ?? id)
+    const decision = clip(found.decision || 'a decision of their task', 200)
+    notice(`${name} and ${names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0]} disagree on: ${decision}`, 'warning')
+  }
+
+  /**
+   * Who answers a worker's consult (pickConsultant): Jev is asked which candidate fits the question, when it has a
+   * token; without a clear pick, the worker's suggestion, the card's reviewer, then the best fit. Null: nobody fits.
+   */
+  async function consultantFor(folder: string, config: TeamConfig, item: BoardItem, asker: string, consult: { suggestion: string | null; question: string }): Promise<ConsultPick | null> {
+    const candidates = consultTeammates(folder, config.agents, asker, 'brokered')
+    if (!candidates.length) return null
+    const decision = engine.current()[item.key]
+    const reviewer = cardReviewer(item, config.agents, decision, config.renamed)
+    const agent = (id: string | null) => config.agents.find((entry) => entry.id === id) ?? null
+    const brief = (fullItems.get(item.key) ?? item).brief
+    const { pick: jev } = await engine.pickConsultant(
+      { question: consult.question, task: { title: item.title, brief }, asker: agent(asker), reviewer: agent(reviewer), candidates },
+      AbortSignal.timeout(JEV_PICK_TIMEOUT_MS)
+    )
+    const suggestion = resolveAgentRef(consult.suggestion, config.agents, config.renamed)?.id ?? null
+    return pickConsultant({ candidates: candidates.map((entry) => entry.id), jev, suggestion, reviewer, decision })
+  }
+
+  /** The asking task's code for a consult spec, read where the consultant starts (`selector`); the reason when git cannot. */
+  async function consultCode(folder: string, card: BoardItem, selector: string): Promise<ConsultContext['code']> {
+    const repoRoot = dirname(folder)
+    try {
+      if (selector.startsWith('path:')) return await readConsultCode(runGit, selector.slice('path:'.length), null)
+      const rows = await worktreeRows(cleanupDeps().orca)
+      const path = findTaskWorktree(rows, repoRoot, card.branch)?.path
+      if (!path) return { reason: `Orca names no worktree of ${card.branch ?? 'the task'}` }
+      return await readConsultCode(runGit, path, taskBase(rows, repoRoot, card.branch))
+    } catch (error) {
+      return { reason: errorMessage(error) }
+    }
+  }
+
+  /** What the consultant reads besides the question, from what the board keeps of the card (see ConsultContext). */
+  async function consultContext(folder: string, config: TeamConfig, card: BoardItem, taskId: string, selector: string, picked: string, runs: RecordedRun[]): Promise<ConsultContext> {
+    const full = fullItems.get(card.key) ?? card
+    const all = [...fullItems.values()]
+    const { reports, reviews } = cardHistoryFor(full, all, { runs, agents: config.agents, renamed: config.renamed }, taskId)
+    return {
+      picked,
+      acceptance: briefSection(full.brief, 'Acceptance criteria'),
+      reviewLines: full.review?.lines ?? [],
+      reports,
+      reviews,
+      consults: cardConsults(full, all, config.agents, config.renamed),
+      code: await consultCode(folder, full, selector)
+    }
+  }
+
+  /**
+   * A worker's `consult: <text>`: the board picks the teammate who fits the question (consultantFor), writes a consult
+   * spec with the task's whole picture, starts the teammate read-only in the asking task's worktree under the card's
+   * lock, and replies with its report (answerConsult). It refuses at once, saying why, when no teammate fits or the
+   * task is not a card's current work. A worker consults as often as a decision needs.
+   */
+  async function onConsult(folder: string, home: BoardHome, message: InboxMessage, consult: { suggestion: string | null; question: string }): Promise<void> {
     const { taskId } = messagePayload(message)
     const { item, name } = await taskWorker(folder, taskId)
     const env = childEnv(process.env)
@@ -879,37 +992,41 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!taskId || !item || item.taskId !== taskId || !item.specFile || item.reviews || item.consults) {
       return refuse("only the worker of a task on the board consults, in the task's current round. Decide from the spec and your prompt.")
     }
-    let outcome: { reason: string } | { consultant: string; title: string }
+    let outcome: { reason: string } | { consultant: string; title: string; how: string }
     try {
-      outcome = await onCard(item.key, 'consult', item, async (card, lock) => {
-        if (card.taskId !== taskId || card.column !== 'In Progress' || !card.specFile) return { reason: 'the task is no longer in progress.' }
-        const config = await readConfig(folder)
-        const round = roundOf(card)
-        const runs = await readRuns(folder)
-        const asker = runs.filter((run) => run.taskId === taskId).pop()?.agent ?? card.persona
-        const asked = (await consultSpecsOf(folder, config, card.specFile, round)).length
-        const choice = consultRefusal({ ref: consult.ref, asker, agents: config.agents, renamed: config.renamed, asked, teamFolder: folder })
-        if ('reason' in choice) return choice
-        const target = { name: specPathOf(folder, lock.key).name, specFile: card.specFile, title: card.title, priority: card.priority, asker, taskId, round }
-        const spec = await createConsultSpec(folder, config, target, choice.agent.id, consult.question, asked + 1)
-        // The asking task's own worktree and branch: a consult never gets one of its own.
-        const worktree = runs.filter((run) => run.taskId === taskId).pop()?.worktree ?? worktreeSelector(await readSpecBranch(folder, lock.key), dirname(folder))
-        try {
-          await launch(folder, choice.agent.id, spec.key, 'consult', spec.title, { home, worktree, consult: { question: message.id, asker: taskId } })
-        } catch (error) {
-          // A launch Orca refused leaves no consult; one it may have started (the board stopped waiting) keeps its spec.
-          if (!(error instanceof OrcaError && error.timedOut)) await rm(specPathOf(folder, spec.key).file, { force: true })
-          throw error
-        }
-        return { consultant: choice.agent.name, title: card.title }
-      })
+      const config = await readConfig(folder)
+      const runs = await readRuns(folder)
+      const asker = runs.filter((run) => run.taskId === taskId).pop()?.agent ?? item.persona
+      // Jev is asked before the card's lock: nothing on the card waits for TypeSafe.
+      const pick = await consultantFor(folder, config, item, asker, consult)
+      outcome = !pick
+        ? { reason: NO_CONSULTANT }
+        : await onCard(item.key, 'consult', item, async (card, lock) => {
+            if (card.taskId !== taskId || card.column !== 'In Progress' || !card.specFile) return { reason: 'the task is no longer in progress.' }
+            const round = roundOf(card)
+            const n = (await consultSpecsOf(folder, config, card.specFile, round)).length + 1
+            const target = { name: specPathOf(folder, lock.key).name, specFile: card.specFile, title: card.title, priority: card.priority, asker, taskId, round }
+            // The asking task's own worktree and branch: a consult never gets one of its own.
+            const worktree = runs.filter((run) => run.taskId === taskId).pop()?.worktree ?? worktreeSelector(await readSpecBranch(folder, lock.key), dirname(folder))
+            const how = consultPickLabel(pick)
+            const context = await consultContext(folder, config, card, taskId, worktree, how, runs)
+            const spec = await createConsultSpec(folder, config, target, pick.agent, consult.question, n, context)
+            try {
+              await launch(folder, pick.agent, spec.key, 'consult', spec.title, { home, worktree, consult: { question: message.id, asker: taskId } })
+            } catch (error) {
+              // A launch Orca refused leaves no consult; one it may have started (the board stopped waiting) keeps its spec.
+              if (!(error instanceof OrcaError && error.timedOut)) await rm(specPathOf(folder, spec.key).file, { force: true })
+              throw error
+            }
+            return { consultant: findAgent(pick.agent, config.agents, config.renamed)?.name ?? pick.agent, title: card.title, how }
+          })
     } catch (error) {
       notice(`${name}'s consult on "${item.title}" did not start: ${errorMessage(error)}`, 'warning')
       await replyToQuestion(env, home, message.id, `The consult did not start: ${errorMessage(error)} Go on without it.`)
       return
     }
     if ('reason' in outcome) return refuse(outcome.reason)
-    notice(`${name} consults ${outcome.consultant} on "${outcome.title}".`, 'success')
+    notice(`${name} consults ${outcome.consultant} (${outcome.how}) on "${outcome.title}".`, 'success')
     void load(true)
   }
 
@@ -1153,6 +1270,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       const repoRoot = dirname(folder)
       // Before the branch goes, each round's commits are kept in state/history/ for the Report tab.
       const saveHistory = (branch: string) => saveCardHistory(folder, item, { repoRoot, branch })
+      // The whole answers kept for the card's consults go with the card; what the worker needed is in its session.
+      const specFile = item.specFile
+      if (specFile) {
+        // The config is read inside the caught promise: a team.json read mid-write must not skip the cleanup.
+        await (async () => removeConsultAnswers(folder, await readConfig(folder), specFile))().catch((error: unknown) => {
+          orca.log(`The consult answers of "${item.title}" were not removed: ${errorMessage(error)}`)
+        })
+      }
       return await cleanUpTask(cleanupDeps(), { repoRoot, teamFolder: folder, taskIds, branch: await readSpecBranch(folder, key), merged, saveHistory })
     } catch (error) {
       return `The board could not clean up after the task: ${errorMessage(error)}`
@@ -1853,7 +1978,8 @@ ${section}` }
           persona: item.persona,
           taskId: item.taskId,
           round,
-          report: full.report ? { subject: full.report.subject, body: full.report.body, filesModified: full.report.filesModified } : null
+          report: full.report ? { subject: full.report.subject, body: full.report.body, filesModified: full.report.filesModified } : null,
+          consults: cardConsults(full, [...fullItems.values()], config.agents, config.renamed)
         },
         reviewerId
       )

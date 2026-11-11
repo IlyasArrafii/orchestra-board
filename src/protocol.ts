@@ -218,10 +218,11 @@ export type BranchMode = 'new' | 'current'
 /** When a worker reports: the board starts the review with the picked reviewer (`auto`), or asks you who reviews (`ask`). */
 export type ReviewMode = 'auto' | 'ask'
 /**
- * How a worker consults a teammate: inside its own session (a subagent) when its CLI can do that, else through the
- * board (`session`), or always through the board, which starts the teammate read-only in the asking task's worktree.
+ * How a worker consults a teammate: through the board (`board`, the default), where Jev picks the teammate and the
+ * board starts it read-only in the asking task's worktree with the task's full context; or inside the worker's own
+ * session (a subagent) when its CLI can do that (`in-session`), else through the board.
  */
-export type ConsultMode = 'session' | 'separate'
+export type ConsultMode = 'board' | 'in-session'
 /**
  * The team's rules, in team.json `board`. When the picker cannot decide, the board asks you. `commands`: the
  * board keeps the `orchestra-board` command (a Claude Code skill and .orca-team/ORCHESTRA.md) in the repository.
