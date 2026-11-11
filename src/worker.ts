@@ -8,7 +8,9 @@ import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { detectAgents } from './agents-detect'
 import { CardQueue, type CardLock } from './card-queue'
-import { cardDetail, cardTaskIds, checkDetailSize, saveCardHistory } from './card-detail'
+import { cardDetail, cardTaskIds, checkDetailSize, readCardHistory, saveCardHistory } from './card-detail'
+import { diffRange, insideFolder, readDiff, readDiffFile, readLines, safeTreePath, sameRange, type DiffRange } from './diff'
+import { runGit } from './git-history'
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, runBoard, statusBarView } from './board-source'
 import { awaitingPick, awaitingWorker, CheckoutWait, PickWait, ReviewWait, reviewWaits, roundOf, unstarted, type PendingReview } from './card-wait'
 import { DecisionEngine } from './decisions'
@@ -20,7 +22,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import type { Agent, BoardItem, BoardResult, BoardSnapshot, Decision, DetectedAgent, TeamConfig, TeamState } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { automaticReviewer, cardsNaming, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, planMove, rankedFits, resolveAgentRef, suggestedReviewer, teamProblems } from './shared/model'
+import { automaticReviewer, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, planMove, rankedFits, resolveAgentRef, suggestedReviewer, teamProblems } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -62,6 +64,7 @@ import {
   uncommittedFiles,
   worktreeLine,
   worktreeRows,
+  findTaskWorktree,
   worktreeSelector,
   type BoardHome,
   type CleanupDeps,
@@ -477,6 +480,89 @@ export default function activate(orca: OrcaWorkerApi): void {
       throw asHostError(error)
     }
     return answer
+  })
+
+  /** A task card of the board, with the repository its team folder sits in; reviews and loose cards have no diff. */
+  async function diffCard(key: unknown): Promise<{ item: BoardItem; repoRoot: string; folder: string }> {
+    if (!fullItems.size) await load(false)
+    const item = fullItems.get(String(key ?? ''))
+    if (!item) throw codedError('invalid_params', `The card ${String(key)} is no longer on the board.`)
+    if (!item.specFile || item.reviews) throw codedError('invalid_params', `"${item.title}" is not a task with a branch of its own.`)
+    const folder = await requireFolder()
+    return { item, repoRoot: dirname(folder), folder }
+  }
+
+  /** The card's range: its branch, else the merge its Merged verdict or its saved history names. */
+  async function cardRange(item: BoardItem, repoRoot: string, folder: string): Promise<DiffRange | string> {
+    const merge = recordedMerge(item.review?.lines ?? []) ?? (await readCardHistory(folder, item.key))?.merge ?? null
+    return diffRange(repoRoot, { branch: item.branch, merge }, runGit)
+  }
+
+  /**
+   * The range the open view was drawn from. Lines and Load diff read only that range: when a later round moved the
+   * branch, the view's line numbers no longer match its tip, so the person reopens View changes instead.
+   */
+  async function requireRange(input: { key?: unknown; base?: unknown; head?: unknown } | undefined): Promise<{ item: BoardItem; repoRoot: string; range: DiffRange }> {
+    const { item, repoRoot, folder } = await diffCard(input?.key)
+    const range = await cardRange(item, repoRoot, folder)
+    if (typeof range === 'string') throw codedError('action_failed', range)
+    if (!sameRange(range, input)) throw codedError('action_failed', `The change of "${item.title}" moved since View changes opened. Reopen View changes.`)
+    return { item, repoRoot, range }
+  }
+
+  /** The task's worktree, while Orca still has it; null when it is gone or Orca could not be asked. */
+  async function existingWorktree(item: BoardItem, repoRoot: string): Promise<string | null> {
+    const rows = await worktreeRows(cleanupDeps().orca).catch(() => [])
+    return findTaskWorktree(rows, repoRoot, item.branch)?.path ?? null
+  }
+
+  orca.panels.handle('task.diff', async (input) => {
+    const { item, repoRoot, folder } = await diffCard(input?.key)
+    try {
+      const range = await cardRange(item, repoRoot, folder)
+      if (typeof range === 'string') return { diff: null, reason: range }
+      const [worktree, diff] = await Promise.all([existingWorktree(item, repoRoot), readDiff(runGit, repoRoot, range)])
+      return { diff: { ...diff, canOpen: Boolean(worktree) }, reason: null }
+    } catch (error) {
+      throw codedError('action_failed', `git could not read the change of "${item.title}": ${errorMessage(error)}`)
+    }
+  })
+
+  orca.panels.handle('task.diffFile', async (input) => {
+    const { repoRoot, range } = await requireRange(input)
+    const path = safeTreePath(String(input?.path ?? ''))
+    const oldPath = input?.oldPath ? safeTreePath(String(input.oldPath)) : null
+    if (!path) throw codedError('invalid_params', 'path must be a file of the repository.')
+    try {
+      return { file: await readDiffFile(runGit, repoRoot, range, path, oldPath) }
+    } catch (error) {
+      throw asHostError(error)
+    }
+  })
+
+  orca.panels.handle('task.diffLines', async (input) => {
+    const { repoRoot, range } = await requireRange(input)
+    const start = Number(input?.start)
+    const end = Number(input?.end)
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 1 || end < start) throw codedError('invalid_params', 'start and end must be line numbers, start first.')
+    try {
+      return await readLines(runGit, repoRoot, range.head, String(input?.path ?? ''), start, end)
+    } catch (error) {
+      throw asHostError(error)
+    }
+  })
+
+  orca.panels.handle('task.openChanged', async (input) => {
+    const { item, repoRoot } = await diffCard(input?.key)
+    const path = safeTreePath(String(input?.path ?? ''))
+    // On Windows a `\` separates folders, so a tree path holding one would name another file on disk.
+    if (!path || path.includes('\\')) throw codedError('invalid_params', 'path must be a file of the repository.')
+    const worktree = await existingWorktree(item, repoRoot)
+    if (!worktree) throw codedError('action_failed', `The worktree of "${item.title}" is gone, so its files cannot be opened.`)
+    const file = insideFolder(worktree, path)
+    if (!file) throw codedError('invalid_params', 'path must be a file of the repository.')
+    if (!existsSync(file)) throw codedError('action_failed', `${path} is not in the task's worktree.`)
+    return { opened: await openInOrca(file) }
   })
 
   orca.panels.handle('board.openSpec', async (input) => {

@@ -4,7 +4,7 @@ import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Agent, BoardItem, RoundCommit, TaskRound } from './protocol'
 import { linkedSpecFile, type RenameMap } from './shared/model'
-import { assignCommits, branchCommits, runGit, safeBranch, type GitRunner } from './git-history'
+import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
 import type { RecordedRun } from './task-actions'
 
 export type DetailContext = {
@@ -68,7 +68,8 @@ function withoutDuplicateReport(item: BoardItem): BoardItem {
 }
 
 /** What state/history/<spec>.json keeps of a card: each round's commits, saved before the board deletes its branch. */
-export type CardHistory = { version: 1; branch: string; savedAt: string; rounds: Array<{ round: number; taskId: string; commits: RoundCommit[] }> }
+/** `merge`: the merge commit that landed the branch in the team checkout's HEAD, when there was one (View changes). */
+export type CardHistory = { version: 1; branch: string; savedAt: string; merge?: string; rounds: Array<{ round: number; taskId: string; commits: RoundCommit[] }> }
 
 const SPEC_NAME = /^spec:([a-z0-9][a-z0-9-]*)$/
 
@@ -88,13 +89,21 @@ export async function saveCardHistory(teamFolder: string, item: BoardItem, input
   const commits = await branchCommits(input.repoRoot, input.branch, input.git ?? runGit)
   if (!commits) throw new Error(`git could not read the commits of ${input.branch}`)
   const rounds = assignCommits(item.rounds ?? [], commits).map((round) => ({ round: round.round, taskId: round.taskId, commits: round.commits ?? [] }))
-  const history: CardHistory = { version: 1, branch: input.branch, savedAt: new Date().toISOString(), rounds }
+  const merge = await landedIn(input.repoRoot, input.branch, input.git ?? runGit)
+  const history: CardHistory = { version: 1, branch: input.branch, savedAt: new Date().toISOString(), ...(merge ? { merge } : {}), rounds }
   await mkdir(join(teamFolder, 'state', 'history'), { recursive: true })
   // Written whole, then renamed: a cut-off write never leaves half a file in its place.
   const temp = `${file}.${process.pid}.tmp`
   await writeFile(temp, `${JSON.stringify(history, null, 2)}\n`, 'utf8')
   await rename(temp, file)
   return file
+}
+
+/** The merge commit that landed `branch` in HEAD, so its diff still shows once the branch is deleted; null when none. */
+async function landedIn(repoRoot: string, branch: string, git: GitRunner): Promise<string | null> {
+  const range = await branchRange(repoRoot, branch, git).catch(() => null)
+  if (!range) return null
+  return (await landingMerge(git, repoRoot, range.tip, 'HEAD').catch(() => null))?.merge ?? null
 }
 
 /** The saved history of a card, or null when there is none or it does not read. */

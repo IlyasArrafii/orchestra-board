@@ -722,6 +722,15 @@ type Keyed = Step & { key: number }
 /** The Merged line the board writes for a merge made with git outside it (recordOutsideMerge in task-actions.ts). */
 const OUTSIDE_MERGE = /^detected by Orchestra Board: (\S+) is in (\S+) at ([0-9a-f]+)$/
 
+/** The merge commit a Merged verdict names (one the board detected outside it), the latest first; null when none does. */
+export function recordedMerge(lines: string[]): string | null {
+  for (const entry of reviewEntries(lines).reverse()) {
+    const found = entry.head === 'Merged' ? OUTSIDE_MERGE.exec(entry.by ?? '') : null
+    if (found) return found[3]
+  }
+  return null
+}
+
 /** "Merged outside the board · <merge commit>", by the board, for that line; nothing for any other line. */
 function outsideMergeStep(entry: ReviewEntry): Partial<Step> {
   const found = entry.head === 'Merged' ? OUTSIDE_MERGE.exec(entry.by ?? '') : null

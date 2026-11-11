@@ -47,6 +47,42 @@ export type BoardReview = { verdict: string | null; lines: string[] }
 export type ChangedFile = { path: string; added: number | null; removed: number | null }
 export type RoundCommit = { hash: string; subject: string; committedAt: string; files: ChangedFile[] }
 
+/** One hunk of a file's diff: `lines` start with ' ' (unchanged), '-' (removed) or '+' (added). */
+export type DiffHunk = { oldStart: number; oldLines: number; newStart: number; newLines: number; section: string; lines: string[] }
+
+/** One file of a task's diff. `path` is the new path (the old one for a deleted file); `oldPath` is set on a rename. */
+export type DiffFile = {
+  path: string
+  oldPath: string | null
+  status: 'M' | 'A' | 'D' | 'R'
+  /** Null for a binary file, which has no lines. */
+  added: number | null
+  removed: number | null
+  binary: boolean
+  /** Too large to send with the others: no hunks, and Load diff asks `task.diffFile` for it alone. */
+  folded: boolean
+  hunks: DiffHunk[]
+  /** The last hunk reaches the end of the new file, so no unchanged lines follow it. */
+  endsAtEnd: boolean
+}
+
+export type DiffCommit = { hash: string; subject: string; author: string; committedAt: string }
+
+/**
+ * A task's whole change: from where its branch left the base (`base`) to its tip (`head`), or after the branch is
+ * gone, from the recorded merge's first parent's merge base to its second parent (`source: 'merge'`).
+ */
+export type TaskDiff = {
+  base: string
+  head: string
+  source: 'branch' | 'merge'
+  /** The range's commits, newest first. */
+  commits: DiffCommit[]
+  files: DiffFile[]
+  /** The task's worktree still exists, so a file's path opens in Orca's editor (`task.openChanged`). */
+  canOpen: boolean
+}
+
 /** One Orca task of a card: the first start is round 1, and each rework adds a round. */
 export type TaskRound = {
   round: number
@@ -380,6 +416,14 @@ declare module 'orca' {
     'task.retry': { input: { key: string }; output: { message: string } }
     /** How the board's watch on its Run's mail is doing. */
     'watch.status': { output: WatchStatus }
+    /** The card's whole change as a diff; `reason` says why there is none (no branch, no commits, the branch is gone). */
+    'task.diff': { input: { key: string }; output: { diff: TaskDiff | null; reason: string | null } }
+    /** One file of the card's diff, for a file `task.diff` sent folded (Load diff); `base` and `head` are the open view's. */
+    'task.diffFile': { input: { key: string; base: string; head: string; path: string; oldPath?: string | null }; output: { file: DiffFile } }
+    /** Lines `start` to `end` (1-based, inclusive) of a file as the open view's head has it, for folded unchanged lines. */
+    'task.diffLines': { input: { key: string; base: string; head: string; path: string; start: number; end: number }; output: { lines: string[]; total: number } }
+    /** Opens a changed file in Orca's editor, from the task's worktree. */
+    'task.openChanged': { input: { key: string; path: string }; output: { opened: boolean } }
     /** Start a review of the card's current round now; `reviewer` overrides Jev's pick. */
     'task.review': { input: { key: string; reviewer?: string }; output: { message: string } }
     /** Opens a working session with an agent: its CLI in a new terminal, told to write tasks to inbox/. */
