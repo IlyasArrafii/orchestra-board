@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel } from '../protocol'
-import { automaticReviewer, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
+import { automaticReviewer, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -480,12 +480,17 @@ test('agent references, waiting cards, and who the board suggests for work and r
   assert.equal(needsReviewer({ ...reported, reviews: 'tasks/x.md' }), false, 'a review card needs no reviewer')
   assert.equal(suggestedReviewer({ ...reported, proposedReviewer: 'Rizki' }, team, undefined), 'rizki')
   assert.equal(suggestedReviewer({ ...reported, proposedReviewer: 'bagas' }, team, undefined), null, 'never the implementer')
-  const decision = { model: 'm', assessedAt: 0, suggested: { agent: 'rizki', probability: 0.9, confidence: 0.9, probabilities: {} }, fits: {}, fit: null, reviewer: { agent: 'rizki', probability: 0.8, confidence: 0.8 }, priority: { suggested: 'P2' as const, score: 0.5, confidence: 0.5 } }
+  const decision = { model: 'm', assessedAt: 0, suggested: { agent: 'rizki', probability: 0.9, anyFits: 0.9, probabilities: {} }, fits: {}, fit: null, reviewer: { agent: 'rizki', probability: 0.8, anyFits: 0.9 }, priority: { suggested: 'P2' as const, score: 0.5, confidence: 0.5 } }
   assert.equal(suggestedReviewer(reported, team, decision), 'rizki')
   const open = item({ key: 'o', column: 'Backlog', state: 'not-started', specFile: 'tasks/o.md', persona: '-', proposedAssignee: 'bagas' })
   assert.equal(suggestedAssignee(open, team, decision), 'bagas', "the task's own line comes before Jev")
   assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, decision), 'rizki')
   assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, undefined), null)
+  const nobody = { ...decision, suggested: { ...decision.suggested, anyFits: 0.2 }, reviewer: { ...decision.reviewer, anyFits: 0.2 } }
+  assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, nobody), null, 'no agent fits: no suggestion')
+  assert.equal(suggestedReviewer(reported, team, nobody), null, 'no agent fits: no suggestion')
+  const unsure = { ...decision, suggested: { ...decision.suggested, anyFits: 0.5 } }
+  assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, unsure), 'rizki', 'unsure whether anyone fits: the pick is still the suggestion')
 })
 
 test('the reviewer the board starts by itself is clear and never the implementer; otherwise it asks you', () => {
@@ -499,20 +504,21 @@ test('the reviewer the board starts by itself is clear and never the implementer
   const decision = (reviewer: string | null, fits: Record<string, number>) => ({
     model: 'm',
     assessedAt: 0,
-    suggested: { agent: 'bagas', probability: 0.9, confidence: 0.9, probabilities: {} },
+    suggested: { agent: 'bagas', probability: 0.9, anyFits: 0.9, probabilities: {} },
     fits: Object.fromEntries(Object.entries(fits).map(([agent, score]) => [agent, fit(score)])),
     fit: null,
-    reviewer: reviewer ? { agent: reviewer, probability: 0.8, confidence: 0.8 } : null,
+    reviewer: reviewer ? { agent: reviewer, probability: 0.8, anyFits: 0.9 } : null,
     priority: { suggested: 'P2' as const, score: 0.5, confidence: 0.5 }
   })
-  const unsure = (probability: number, confidence: number) => ({ ...decision('dewi', { rizki: 3 }), reviewer: { agent: 'dewi', probability, confidence } })
+  const unsure = (probability: number, anyFits: number) => ({ ...decision('dewi', { rizki: 3 }), reviewer: { agent: 'dewi', probability, anyFits } })
   const auto = { picker: 'jev' as const, reviews: 'auto' as const }
   assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Rizki' }, auto, team, undefined), 'rizki', "the spec's Reviewer line first")
   assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'bagas' }, auto, team, decision('rizki', {})), null, 'a Reviewer line naming the implementer starts nothing')
   assert.equal(automaticReviewer(reported, auto, team, decision('dewi', { rizki: 3 })), 'dewi', "Jev's reviewer")
-  assert.equal(automaticReviewer(reported, auto, team, unsure(0.6, 0.5)), 'dewi', "Jev's reviewer at the assignee thresholds")
-  assert.equal(automaticReviewer(reported, auto, team, unsure(0.59, 0.9)), 'rizki', "Jev's reviewer below the probability threshold: the best clear fit")
-  assert.equal(automaticReviewer(reported, auto, team, unsure(0.9, 0.49)), 'rizki', "Jev's reviewer below the confidence threshold: the best clear fit")
+  assert.equal(automaticReviewer(reported, auto, team, unsure(0.5, 0.7)), 'dewi', "Jev's reviewer at the reviewer's bar and a clear Noul")
+  assert.equal(automaticReviewer(reported, auto, team, unsure(0.49, 0.9)), 'rizki', "Jev's reviewer under the bar: the best clear fit")
+  assert.equal(automaticReviewer(reported, auto, team, unsure(0.9, 0.69)), 'rizki', 'Jev unsure whether anyone fits: the best clear fit')
+  assert.equal(automaticReviewer(reported, auto, team, unsure(0.9, 0.3)), null, 'Jev says nobody fits: no fallback, you are asked')
   assert.equal(automaticReviewer(reported, auto, team, decision('bagas', { bagas: 3, rizki: 2 })), 'rizki', 'the implementer is skipped for the best other clear fit')
   assert.equal(automaticReviewer(reported, auto, team, decision(null, { bagas: 3, rizki: 1 })), null, 'no clear fit: you are asked')
   assert.equal(automaticReviewer(reported, auto, team, undefined), null, 'no Jev decision yet')
@@ -520,6 +526,54 @@ test('the reviewer the board starts by itself is clear and never the implementer
   assert.equal(automaticReviewer(reported, { picker: 'lead', reviews: 'auto' }, team, decision('rizki', { rizki: 3 })), null, 'the lead named nobody')
   assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Rizki' }, { picker: 'me', reviews: 'auto' }, team, decision('rizki', {})), null, 'you pick')
   assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Rizki' }, { picker: 'jev', reviews: 'ask' }, team, decision('rizki', {})), null, 'reviews ask')
+})
+
+
+test("the board acts on Jev's pick by its probability behind a clear Noul, never by a Choice's confidence", () => {
+  const pick = (probability: number, anyFits: number) => ({ agent: 'b', probability, anyFits })
+  assert.equal(JEV_ASSIGNEE_BAR, 0.6)
+  assert.equal(JEV_REVIEWER_BAR, 0.5)
+  assert.deepEqual(jevVerdict(pick(0.66, 0.9), 'reviewer'), { act: true }, 'a reviewer at 66% among three options with a clear Noul starts')
+  assert.deepEqual(jevVerdict(pick(0.45, 0.9), 'reviewer'), { act: false, reason: 'under-bar' })
+  assert.deepEqual(jevVerdict(pick(0.9, 0.5), 'reviewer'), { act: false, reason: 'unsure-fits' })
+  assert.deepEqual(jevVerdict(pick(0.9, 0.2), 'reviewer'), { act: false, reason: 'nobody-fits' })
+  assert.deepEqual(jevVerdict(pick(0.55, 0.9), 'assignee'), { act: false, reason: 'under-bar' })
+  assert.deepEqual(jevVerdict(pick(0.62, 0.9), 'assignee'), { act: true })
+  assert.deepEqual(jevVerdict(pick(0.6, 0.7), 'assignee'), { act: true }, 'at both bars')
+  assert.deepEqual(jevVerdict(pick(0.9, 0.31), 'assignee'), { act: false, reason: 'unsure-fits' })
+  assert.deepEqual(jevVerdict(pick(0.9, 0.3), 'assignee'), { act: false, reason: 'nobody-fits' })
+  assert.equal(jevWhyNot(pick(0.66, 0.9), 'reviewer'), null)
+  assert.match(jevWhyNot(pick(0.9, 0.2), 'reviewer') ?? '', /^No agent fits/)
+  assert.match(jevWhyNot(pick(0.9, 0.5), 'assignee') ?? '', /unsure whether any agent fits \(50%\)/)
+  assert.match(jevWhyNot(pick(0.45, 0.9), 'reviewer') ?? '', /at 45%, under the 50% bar/)
+  assert.ok(!/confidence/i.test(jevWhyNot(pick(0.45, 0.9), 'reviewer') ?? ''))
+})
+
+test("the same reviewer pick decides the same way in a team of two, three and six", () => {
+  const worker = (id: string): Agent => ({ id, name: id, role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' })
+  const reported = item({ key: 'r', column: 'Under Review', state: 'not-reviewed', status: 'completed', specFile: 'tasks/r.md', taskId: 't', persona: 'w0' })
+  const auto = { picker: 'jev' as const, reviews: 'auto' as const }
+  const decision = (probability: number, anyFits: number) => ({
+    model: 'm',
+    assessedAt: 0,
+    suggested: { agent: 'w0', probability: 0.9, anyFits: 0.9, probabilities: {} },
+    fits: {},
+    fit: null,
+    reviewer: { agent: 'w1', probability, anyFits },
+    priority: { suggested: 'P2' as const, score: 0.5, confidence: 0.5 }
+  })
+  for (const size of [3, 6]) {
+    const team = Array.from({ length: size }, (_, n) => worker(`w${n}`))
+    assert.equal(automaticReviewer(reported, auto, team, decision(0.66, 0.9)), 'w1', `a team of ${size}: 66% with a clear Noul starts`)
+    assert.equal(automaticReviewer(reported, auto, team, decision(0.45, 0.9)), null, `a team of ${size}: 45% waits`)
+    assert.equal(automaticReviewer(reported, auto, team, decision(0.9, 0.5)), null, `a team of ${size}: an unsure Noul waits`)
+    assert.equal(automaticReviewer(reported, auto, team, decision(0.9, 0.2)), null, `a team of ${size}: nobody fits`)
+  }
+  // A team of two has one reviewer candidate: Jev is asked no Choice, so the pick has probability 1 and the Noul decides alone.
+  const pair = [worker('w0'), worker('w1')]
+  assert.equal(automaticReviewer(reported, auto, pair, decision(1, 0.9)), 'w1', 'a team of two: a clear Noul starts the only candidate')
+  assert.equal(automaticReviewer(reported, auto, pair, decision(1, 0.5)), null, 'a team of two: an unsure Noul waits')
+  assert.equal(automaticReviewer(reported, auto, pair, decision(1, 0.2)), null, 'a team of two: nobody fits')
 })
 
 const team: Agent[] = [

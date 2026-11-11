@@ -87,11 +87,11 @@ Settings → Decisions → **Who picks the agents** sets the team's picker (team
 
 | Picker | A task without an assignee | A reviewer |
 |---|---|---|
-| **Jev** (default) | Jev's pick when it is clear (60% or more, confidence 0.5 or more), else the best fit rated Good or Strong. Otherwise, or without a key, the board asks you. | Suggested by Jev. |
+| **Jev** (default) | Jev's pick when Jev is clear that some agent fits and the pick has 60% or more (see [Jev](#jev-typesafe)), else, unless Jev says no agent fits, the best fit rated Good or Strong. Otherwise, or without a key, the board asks you. | Jev's pick when it has 50% or more behind the same clear yes, else, unless Jev says no agent can review, the best other fit rated Good or Strong. Otherwise the board asks you. |
 | **A lead agent** | The agent on the task's `**Assignee:**` line, which the lead writes (for example in a session started with it). Without one, the board asks you. | Suggested from the task's `**Reviewer:**` line. |
 | **Me** | The board asks you, showing Jev's suggestion when there is one. | Suggested by Jev when there is a key. |
 
-"The board asks you" means the card waits in Backlog and the bar under the header says **N tasks have no assignee**; **Assign** lists them with the suggestion already chosen. Dragging such a card to In Progress asks the same question.
+"The board asks you" means the card waits in Backlog and the bar under the header says **N tasks have no assignee**; **Assign** lists them with the suggestion already chosen, its probability, and why the board did not act on it: no agent fits, Jev is unsure whether any agent fits, or the pick is under the bar. Dragging such a card to In Progress asks the same question.
 
 ## Tasks from agents
 
@@ -174,7 +174,7 @@ A Done card that still has open sessions, or a Merged card that still has its wo
 
 Settings → Decisions → **Start reviews** (team.json `board.reviews`) says what happens when a worker reports:
 
-- **Automatically** (default): the board starts the review by itself with the picker's reviewer, never the implementer: the task's `**Reviewer:**` line (with Jev or a lead as picker), else (with Jev) Jev's reviewer or the best other fit rated Good or Strong. A notice says who reviews what. When there is no clear reviewer (you pick the agents, the lead named nobody, or nobody fits), the board asks you as below.
+- **Automatically** (default): the board starts the review by itself with the picker's reviewer, never the implementer: the task's `**Reviewer:**` line (with Jev or a lead as picker), else (with Jev) Jev's reviewer when it is clear (see [Jev](#jev-typesafe)) or, unless Jev says no agent can review, the best other fit rated Good or Strong. A notice says who reviews what. When there is no clear reviewer (you pick the agents, the lead named nobody, or no agent fits), the board asks you as below.
 - **Ask me**: the bar under the header says **N cards need a reviewer**; **Choose reviewers** lists them with the picker's suggestion chosen (never the implementer).
 
 Starting a review, by the board or by **Start review**:
@@ -190,10 +190,22 @@ The card shows "In review: <name>", then "Reviewed by <name>", and the review ap
 
 With a key saved in Settings → Decisions, the worker asks Jev one request per card at `https://api.typesafe.ai/v1/systemone` (model `jev-latest` by default):
 
-- `assignee`: which agent should do it (Choice);
+- `assignee`: which active agent should do it (Choice, among the agents only);
+- `assignee_fits`: can at least one of them do it, judged by each agent's role and prompt, including what an agent must never do (Noul: the probability of yes);
 - `fit:<id>`: how well each active agent fits (Score: Poor, Partial, Good or Strong);
-- `reviewer`: which other agent should review it (Choice);
+- `reviewer`: which other agent should review it (Choice, never the implementer);
+- `reviewer_fits`: can at least one agent other than the implementer review it; a read-only reviewer is fine (Noul);
 - `priority`: a P1–P3 suggestion (Score).
+
+When a role has a single candidate, the board asks no Choice for it: that agent is the pick, and the Noul decides alone. A Choice always picks one option, even when none fits, so the question whether anyone fits is a Noul of its own rather than a "none" option ([companion Noul](https://docs.typesafe.ai/patterns/companion-noul)).
+
+The board acts on a pick by itself (starts the worker, or the reviewer when the worker reports) by one rule:
+
+- the Noul at 0.3 or under: no agent fits, and the board asks you, saying so;
+- the Noul at 0.7 or over and the pick's probability at its role's bar or over: the board acts on the pick;
+- anything else: the board asks you, with the pick and its probability as the suggestion. Unless the Noul said no agent fits, the best fit rated Good or Strong is used first.
+
+The bars are on the probability of the pick, not on a Choice's confidence, which only restates that probability ([probability routing](https://docs.typesafe.ai/patterns/probability-routing)); so the same pick decides the same way however many agents the team has. The assignee's bar is 60%; the reviewer's is 50%, lower because a review only reads and can be redone with another reviewer, while the worker changes things ([confidence](https://docs.typesafe.ai/confidence)).
 
 It sends the card's title and brief (up to 12,000 characters), and each active worker's name, role and the first 900 characters of its prompt. Answers are cached until the card, the agents, the prompts or the model change. The key is stored in Orca's encrypted plugin secrets and never reaches the editor page. Jev picks only when it is the picker; otherwise its answers are suggestions.
 

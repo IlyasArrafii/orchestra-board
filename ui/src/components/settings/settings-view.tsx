@@ -494,7 +494,7 @@ function JevPanel({ status, onStatus, picker }: { status: JevStatus | null; onSt
             <span className="font-medium text-foreground">What is sent.</span> One request per card, with all its questions: its title and brief (up to 12,000 characters), and each active worker's name, role and the first 900 characters of its prompt.
           </p>
           <p>
-            <span className="font-medium text-foreground">What comes back.</span> The best agent with a probability for each, how well every active agent fits (Poor / Partial / Good / Strong), the best reviewer other than the implementer, and a P1–P3 suggestion. Cached until the card or the agents change.
+            <span className="font-medium text-foreground">What comes back.</span> The best agent with a probability for each, and whether any agent fits at all; how well every active agent fits (Poor / Partial / Good / Strong); the best reviewer other than the implementer, and whether anyone can review; and a P1–P3 suggestion. Cached until the card or the agents change.
           </p>
           <p>
             <span className="font-medium text-foreground">Cost.</span> TypeSafe charges per input token ($0.042 per million for Jev 1.14, per its docs on 2026-11-08); a card is a few thousand tokens.

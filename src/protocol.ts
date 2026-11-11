@@ -187,18 +187,25 @@ export type TeamConfig = { version: 1; roles: string[]; teams: Team[]; agents: A
 
 export type FitLevel = 'Poor fit' | 'Partial fit' | 'Good fit' | 'Strong fit'
 
+/**
+ * Jev's pick for a role (assignee or reviewer): the agent its Choice picked, with that option's probability, and
+ * `anyFits`, the companion Noul's probability that any candidate fits at all (a Choice always picks one option).
+ * With a single candidate no Choice is asked: the candidate is the pick, with probability 1.
+ */
+export type JevPick = { agent: string; probability: number; anyFits: number }
+
 /** Jev's judgments about one card. Probabilities and confidence are Jev's own numbers. */
 export type Decision = {
   model: string
   assessedAt: number
-  /** Best agent for the task; null when Jev picked "none of these agents fits". */
-  suggested: { agent: string | null; probability: number; confidence: number; probabilities: Record<string, number> }
+  /** Best agent for the task, with the probability of every candidate. */
+  suggested: JevPick & { probabilities: Record<string, number> }
   /** Fit of every active worker for this task, by agent id. */
   fits: Record<string, FitScore>
   /** How well the assigned agent fits; null when the card has no assigned agent on the team. */
   fit: ({ agent: string } & FitScore) | null
-  /** Who should review the work: never the implementer; null agent when none fits. */
-  reviewer: { agent: string | null; probability: number; confidence: number } | null
+  /** Who should review the work: never the implementer; null when no other agent can review. */
+  reviewer: JevPick | null
   priority: { suggested: Exclude<Priority, '-'>; score: number; confidence: number }
 }
 

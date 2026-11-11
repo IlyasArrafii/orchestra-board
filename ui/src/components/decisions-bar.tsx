@@ -6,7 +6,7 @@ import { automaticReviewer, dependencyCard, needsReviewer, personaName, suggeste
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { messageOf, request } from '@/lib/orca'
-import { AgentSelect, suggestionSource } from './agent-select'
+import { AgentSelect, noSuggestion, suggestionSource } from './agent-select'
 import { AgentAvatar, ColumnDot, PriorityIcon } from './icons'
 
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`
@@ -328,7 +328,8 @@ function ChoiceRow({ item, snapshot, kind, onChanged }: { item: BoardItem; snaps
         value={agent}
         onChange={setAgent}
         suggested={suggested}
-        source={suggestionSource(kind === 'review' ? item.proposedReviewer : item.proposedAssignee, snapshot.agents, suggested, decision, snapshot.renamed)}
+        source={suggestionSource(kind === 'review' ? item.proposedReviewer : item.proposedAssignee, snapshot.agents, suggested, decision, kind === 'review' ? 'reviewer' : 'assignee', snapshot.board, snapshot.renamed)}
+        empty={noSuggestion(decision, kind === 'review' ? 'reviewer' : 'assignee')}
         exclude={kind === 'review' ? item.persona : undefined}
         labelledBy={labelId}
         disabled={busy !== null}

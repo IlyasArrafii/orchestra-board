@@ -18,9 +18,9 @@ import { launchFlags, launchSettings } from './launch'
 import { AttentionStore, settleFailedStop, dispatchHealth, readKilledCheck, RunWatcher, watchTiming, withAttention, type DispatchHealth } from './run-watch'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
-import type { BoardItem, BoardResult, BoardSnapshot, Decision, DetectedAgent, TeamConfig, TeamState } from './protocol'
+import type { Agent, BoardItem, BoardResult, BoardSnapshot, Decision, DetectedAgent, TeamConfig, TeamState } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { automaticReviewer, cardsNaming, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, JEV_CLEAR_CONFIDENCE, JEV_CLEAR_PROBABILITY, needsReviewer, planMove, rankedFits, resolveAgentRef, teamProblems } from './shared/model'
+import { automaticReviewer, cardsNaming, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, planMove, rankedFits, resolveAgentRef, suggestedReviewer, teamProblems } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -1218,17 +1218,20 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /**
-   * Jev's worker for a card: its pick when that is clear, else the best fit when Good or Strong; else why not.
+   * Jev's worker for a card: its pick when jevVerdict acts on it, else, unless Jev says no agent fits, the best fit
+   * when Good or Strong; else why not.
    * `ask` false takes only the decision Jev has for the card as it is now, and does not wait for Jev.
    */
-  async function jevWorker(key: string, ask: boolean): Promise<{ agent: string | null; why: string }> {
+  async function jevWorker(key: string, agents: Agent[], ask: boolean): Promise<{ agent: string | null; why: string }> {
     const { decision, error } = ask ? await engine.decide(key, AbortSignal.timeout(JEV_PICK_TIMEOUT_MS)) : { decision: engine.current()[key] ?? null, error: 'no current decision' }
     if (!decision) return { agent: null, why: `Jev could not decide: ${error ?? 'no decision'}` }
     const pick = decision.suggested
-    if (pick.agent && pick.probability >= JEV_CLEAR_PROBABILITY && pick.confidence >= JEV_CLEAR_CONFIDENCE) return { agent: pick.agent, why: 'Jev picked it' }
+    if (jevVerdict(pick, 'assignee').act) return { agent: pick.agent, why: 'Jev picked it' }
+    const whyNot = jevWhyNot(pick, 'assignee') as string
+    if (jevNobodyFits(pick)) return { agent: null, why: whyNot }
     const best = rankedFits(decision)[0]
     if (best && best.score >= 1.5) return { agent: best.agent, why: `the best fit (${best.level})` }
-    return { agent: null, why: 'Jev found no clear fit for this task' }
+    return { agent: null, why: `${whyNot}, and no agent is a Good or Strong fit; Jev suggests ${agents.find((agent) => agent.id === pick.agent)?.name ?? pick.agent}` }
   }
 
   /**
@@ -1243,7 +1246,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { agent: null, why: item.proposedAssignee ? `the lead named "${item.proposedAssignee}", who is not an active agent with a CLI` : 'the lead named no assignee' }
     }
     if (config.board.picker === 'me') return { agent: null, why: 'you pick the assignees (Settings → Decisions)' }
-    return jevWorker(item.key, ask)
+    return jevWorker(item.key, config.agents, ask)
   }
 
   /** Who starts a card: the agent you chose, else its assignee, else the team's picker. */
@@ -1493,10 +1496,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const named = resolveAgentRef(item.proposedReviewer, config.agents, config.renamed)
     if (named && named.id !== item.persona) return named.id
     const { decision, error } = await engine.decide(item.key)
-    const pick = decision?.reviewer?.agent
-    if (pick && pick !== item.persona) return pick
-    const fallback = rankedFits(decision ?? undefined).find((fit) => fit.agent !== item.persona)
-    if (fallback) return fallback.agent
+    // Jev's pick, else the best other fit, as the side panel suggests; nobody when Jev's Noul says no agent can review.
+    const pick = suggestedReviewer(item, config.agents, decision ?? undefined, config.renamed)
+    if (pick) return pick
+    if (decision?.reviewer && jevNobodyFits(decision.reviewer)) throw codedError('invalid_params', `${jevWhyNot(decision.reviewer, 'reviewer')}. Pick a reviewer.`)
     throw codedError('invalid_params', error ? `Jev could not pick a reviewer: ${error}` : 'No other active agent can review this. Pick a reviewer.')
   }
 
@@ -1824,14 +1827,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         await load(true)
         const { decision, error } = await engine.assess(lock.key)
         const pick = decision?.suggested
-        if (pick?.agent && pick.probability >= JEV_CLEAR_PROBABILITY && decision && decision.suggested.confidence >= JEV_CLEAR_CONFIDENCE) {
+        if (pick && jevVerdict(pick, 'assignee').act) {
           const item = fullItems.get(lock.key)
           if (item) await refuseEditAfterStart(folder, lock, item)
           await renameCard(folder, lock, (await assignSpec(folder, config, lock.key, pick.agent)).key)
           const fit = decision.fits?.[pick.agent]
           return { key: lock.key, assigned: pick.agent, message: `Jev picked ${config.agents.find((agent) => agent.id === pick.agent)?.name ?? pick.agent}${fit ? ` (${fit.level})` : ''}.` }
         }
-        const why = error ?? (pick?.agent ? `Jev leaned to ${pick.agent} (${Math.round(pick.probability * 100)}%) but was not sure enough.` : 'Jev found no agent that fits.')
+        const why = error ?? (pick ? `${jevWhyNot(pick, 'assignee')}${jevNobodyFits(pick) ? '' : `; Jev suggests ${config.agents.find((agent) => agent.id === pick.agent)?.name ?? pick.agent}`}.` : 'Jev could not decide.')
         return { key: lock.key, assigned: null, message: `Created ${created.specFile} unassigned. ${why}` }
       })
     })

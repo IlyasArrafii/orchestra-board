@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react'
 import { ArrowRight, Loader2 } from 'lucide-react'
-import type { Agent, BoardItem, Column, Decision, Verdict } from '@protocol'
+import type { Agent, BoardItem, BoardPolicy, Column, Decision, Verdict } from '@protocol'
 import { personaName, suggestedAssignee, type MovePlan, type RenameMap } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
-import { AgentSelect, suggestionSource } from './agent-select'
+import { AgentSelect, noSuggestion, suggestionSource } from './agent-select'
 import { ColumnDot } from './icons'
 
 /** `note` prefills the note, as "Send back with the review" does. */
@@ -25,6 +25,7 @@ export function MoveDialog({
   agents,
   renamed,
   decision,
+  board,
   onCancel,
   onConfirm
 }: {
@@ -33,6 +34,8 @@ export function MoveDialog({
   /** team.json `renamed`, so an Assignee line naming an old ID still suggests the agent. */
   renamed: RenameMap
   decision?: Decision
+  /** The team's picker and reviews, so the suggestion names the bar only when the board would act by itself. */
+  board?: Pick<BoardPolicy, 'picker' | 'reviews'>
   onCancel: () => void
   onConfirm: (input: { verdict?: Verdict; note: string; agent?: string }) => Promise<void>
 }) {
@@ -96,7 +99,8 @@ export function MoveDialog({
               value={agent}
               onChange={setAgent}
               suggested={suggestedAssignee(item, agents, decision, renamed)}
-              source={suggestionSource(item.proposedAssignee, agents, suggestedAssignee(item, agents, decision, renamed), decision, renamed)}
+              source={suggestionSource(item.proposedAssignee, agents, suggestedAssignee(item, agents, decision, renamed), decision, 'assignee', board, renamed)}
+              empty={noSuggestion(decision, 'assignee')}
               labelledBy="move-agent-label"
             />
           </div>

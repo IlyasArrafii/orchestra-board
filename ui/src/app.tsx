@@ -267,7 +267,7 @@ export function App() {
           }}
         />
       )}
-      <MoveDialog pending={pending} agents={snapshot?.agents ?? []} renamed={snapshot?.renamed ?? {}} decision={pending ? snapshot?.decisions[pending.item.key] : undefined} onCancel={() => setPending(null)} onConfirm={confirmMove} />
+      <MoveDialog pending={pending} agents={snapshot?.agents ?? []} renamed={snapshot?.renamed ?? {}} decision={pending ? snapshot?.decisions[pending.item.key] : undefined} board={snapshot?.board} onCancel={() => setPending(null)} onConfirm={confirmMove} />
       <SessionDialog open={sessionOpen} agents={snapshot?.agents ?? []} teamFolder={folder} board={snapshot?.board} jevReady={Boolean(jev?.configured)} onClose={() => setSessionOpen(false)} onAddAgent={() => openSettings('agents')} />
       <NewTaskDialog
         open={creating}
