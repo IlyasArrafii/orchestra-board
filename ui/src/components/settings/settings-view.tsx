@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { AlertTriangle, Bot, Gauge, Loader2, Plus, Sparkles, Users } from 'lucide-react'
 import { toast } from 'sonner'
-import type { Agent, BoardPolicy, DetectedAgent, JevStatus, Team, TeamState, WatchStatus } from '@protocol'
+import { NOTIFY_SETTINGS, type Agent, type BoardPolicy, type DetectedAgent, type JevStatus, type NotifyKind, type Team, type TeamState, type WatchStatus } from '@protocol'
 import { nameFromId, relativeTime, renamedFrom } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -566,6 +566,62 @@ function WatchLine() {
   )
 }
 
+const NOTIFY_KINDS: Array<{ kind: NotifyKind; title: string; detail: string }> = [
+  { kind: 'results', title: 'Finished work and reviews', detail: 'A worker reported, or a review finished with its verdict.' },
+  { kind: 'waits', title: 'Waits for you', detail: 'A card waits for you to pick a reviewer or an assignee, or to start it.' },
+  { kind: 'done', title: 'Done', detail: 'A card is Done (merged outside the board, or a verdict), with what the cleanup did.' },
+  { kind: 'problems', title: 'Problems', detail: 'A worker stopped, failed, asked a question, escalated, or hit a usage limit.' }
+]
+
+/**
+ * Orca's desktop notifications, which reach you with the board closed: on by default, one switch for all and one per
+ * kind. The worker reads the same plugin settings before each one.
+ */
+function NotificationsSection() {
+  const [values, setValues] = useState<Record<string, boolean>>({})
+  useEffect(() => {
+    let live = true
+    const keys = [NOTIFY_SETTINGS.all, ...NOTIFY_KINDS.map(({ kind }) => NOTIFY_SETTINGS[kind])]
+    Promise.all(keys.map(async (key) => [key, (await orca.settings.get(key).catch(() => undefined)) !== false] as const)).then((pairs) => live && setValues(Object.fromEntries(pairs)))
+    return () => {
+      live = false
+    }
+  }, [])
+  const on = (key: string) => values[key] ?? true
+  const save = (key: string, value: boolean) => {
+    setValues((current) => ({ ...current, [key]: value }))
+    orca.settings.set(key, value).catch((error) => {
+      setValues((current) => ({ ...current, [key]: !value }))
+      toast.error(messageOf(error))
+    })
+  }
+  const all = on(NOTIFY_SETTINGS.all)
+  return (
+    <div className="grid gap-2">
+      <div className="flex items-center justify-between rounded-md border px-3 py-2.5">
+        <div>
+          <Label htmlFor="notify-all">Desktop notifications</Label>
+          <p className="text-[11px] text-muted-foreground">Orca tells you, with the board closed, once per card and event. The board's toasts stay as they are.</p>
+        </div>
+        <Switch id="notify-all" checked={all} onCheckedChange={(value) => save(NOTIFY_SETTINGS.all, value)} />
+      </div>
+      <div className="divide-y overflow-hidden rounded-lg border">
+        {NOTIFY_KINDS.map(({ kind, title, detail }) => (
+          <div key={kind} className="flex items-center justify-between gap-3 px-3 py-2">
+            <div>
+              <Label htmlFor={`notify-${kind}`} className={cn(!all && 'text-muted-foreground')}>
+                {title}
+              </Label>
+              <p className="text-[11px] text-muted-foreground">{detail}</p>
+            </div>
+            <Switch id={`notify-${kind}`} checked={all && on(NOTIFY_SETTINGS[kind])} disabled={!all} onCheckedChange={(value) => save(NOTIFY_SETTINGS[kind], value)} />
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 /** The warning for a team folder inside the board's own plugin folder (board.setup), read again when the folder changes. */
 function usePluginFolderWarning(folder: string | null): string | null {
   const [warning, setWarning] = useState<string | null>(null)
@@ -591,7 +647,7 @@ function BoardPanel({ folder, state, onState, onFolderChanged, onResetLayout }: 
   }, [])
   return (
     <div className="max-w-2xl">
-      <PanelHeader title="Board" description="Where the board reads from and how often it refreshes." />
+      <PanelHeader title="Board" description="Where the board reads from, how often it refreshes, and what it tells you." />
       <div className="grid gap-5">
         <div className="grid gap-1.5">
           <Label id="team-folder-label">Team folder</Label>
@@ -643,6 +699,7 @@ function BoardPanel({ folder, state, onState, onFolderChanged, onResetLayout }: 
           <p className="text-[11px] text-muted-foreground">The board also refreshes when tasks/, agents/, teams/ or inbox/ change, and when an agent changes status.</p>
         </div>
         <WatchLine />
+        <NotificationsSection />
         {state && (
           <div className="grid gap-2">
             <Label id="branch-label">Where tasks run</Label>

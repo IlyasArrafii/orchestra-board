@@ -1,6 +1,6 @@
 import { CircleDot } from 'lucide-react'
 import type { Agent, BoardItem, Decision } from '@protocol'
-import { activityTime, relativeTime, stateTone } from '@shared/model'
+import { activityTime, markNeedsYou, relativeTime, stateTone } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
 import { AgentAvatar, PriorityIcon, StatusIcon } from './icons'
@@ -17,10 +17,13 @@ const TONE_CLASS: Record<string, string> = {
   '': 'text-muted-foreground'
 }
 
-/** A card whose worker needs you (stopped with no report, or escalated) reads as a problem whatever its state. */
+/**
+ * A card whose worker needs you (stopped with no report, or escalated) reads as a problem whatever its state. A
+ * paused worker (an idle turn, a usage limit) needs nobody yet: its label says so, in a neutral tone.
+ */
 export function StateBadge({ item, className }: { item: BoardItem; className?: string }) {
   return (
-    <Badge variant="outline" className={cn('h-5 max-w-full truncate rounded-full px-2 text-[11px] font-normal', TONE_CLASS[item.attention ? 'danger' : stateTone(item.state)], className)}>
+    <Badge variant="outline" className={cn('h-5 max-w-full truncate rounded-full px-2 text-[11px] font-normal', TONE_CLASS[markNeedsYou(item.attention) ? 'danger' : item.attention ? '' : stateTone(item.state)], className)}>
       {item.label}
     </Badge>
   )

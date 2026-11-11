@@ -36,6 +36,7 @@ import {
   consultWay,
   createConsultSpec,
   createReviewSpec,
+  FOREGROUND_RULE,
   parseConsult,
   readConsultCode,
   readRuns,
@@ -115,6 +116,15 @@ test('the brokered paragraph says when to consult, what the text holds and what 
     const none = consultParagraph({ way: 'brokered', teamFolder: dir, teammates: [] })
     assert.equal(none, 'No teammate can be consulted on this task: decide from the spec and your prompt.', 'no candidate: only that no teammate can be consulted, with no when-to-consult line')
   }))
+
+test('every work spec section ends with the foreground rule, for any CLI: long checks in the foreground, no turn ends before worker_done', () => {
+  assert.match(FOREGROUND_RULE, /^Run long checks \(tests, builds, type checks\) in the foreground, or wait until they finish/)
+  assert.match(FOREGROUND_RULE, /Do not end your turn before you send worker_done/)
+  // The consult paragraph says to end the turn after asking: the rule makes that its one exception, so they agree.
+  assert.match(FOREGROUND_RULE, /The one exception: right after you ask a question or a consult through the board \(`orca orchestration ask`\), end your turn, because that is how the answer arrives\./)
+  assert.ok(workRulesSection('Consult A.').trimEnd().endsWith(FOREGROUND_RULE))
+  assert.ok(workRulesSection('No teammate can be consulted on this task: decide from the spec and your prompt.').includes(FOREGROUND_RULE))
+})
 
 test('the commit paragraph keeps a task as one commit, amended in later rounds, and never a commit for a consult', () => {
   assert.match(COMMIT_PARAGRAPH, /^Keep this task as one commit on your branch\. Commit once, when the work is done and the checks pass, just before you report/)

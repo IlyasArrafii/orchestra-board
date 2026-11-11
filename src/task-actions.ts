@@ -889,6 +889,7 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
     '- [ ] Each finding names a file and line.',
     '',
     '## Evidence & reporting',
+    `- ${FOREGROUND_RULE}`,
     '- Finish with worker_done, outcome succeeded once the review is done, whatever the verdict; put the verdict in the subject.',
     ''
   ]
@@ -908,6 +909,15 @@ export const COMMIT_PARAGRAPH =
   'with the message `<type>: <what the change does>` (type: feat, fix, refactor, test, docs or chore) and a body that lists the changes. ' +
   'In every later round (changes requested, a lead\'s hold, conflicts to resolve), amend that commit (`git commit --amend`) and update its message: ' +
   'never add a commit for a round, and never name a round or a review in a message. Never commit to consult anyone.'
+
+/**
+ * Every work and review spec gets this, whatever the CLI: a worker that ends its turn while its checks run in the
+ * background, or before worker_done, leaves its task paused until someone looks.
+ */
+export const FOREGROUND_RULE =
+  'Run long checks (tests, builds, type checks) in the foreground, or wait until they finish: never end your turn while one runs in the background. ' +
+  'Do not end your turn before you send worker_done; a turn that ends without it leaves the task paused until someone looks. ' +
+  'The one exception: right after you ask a question or a consult through the board (`orca orchestration ask`), end your turn, because that is how the answer arrives.'
 
 /** What a consultant reads, and that nobody commits for a consult: said in both paragraphs and the consult spec. */
 const READS_UNCOMMITTED =
@@ -987,9 +997,9 @@ export function consultParagraph(input: { way: ConsultWay; teamFolder: string; t
   ].join('\n')
 }
 
-/** The section the board writes into a work spec at its first start: the consult paragraph, then the commit paragraph. */
+/** The section the board writes into a work spec at its first start: the consult paragraph, the commit paragraph, then the foreground rule. */
 export function workRulesSection(consult: string): string {
-  return `${WORK_RULES_HEADING}\n\n${consult}\n\n${COMMIT_PARAGRAPH}\n`
+  return `${WORK_RULES_HEADING}\n\n${consult}\n\n${COMMIT_PARAGRAPH}\n\n${FOREGROUND_RULE}\n`
 }
 
 /**

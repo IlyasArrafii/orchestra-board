@@ -403,8 +403,16 @@ export async function settleFailedStop(orca: OrcaCall, dispatchId: string): Prom
   return state !== null && STOPPED_WORKER_STATES.has(state)
 }
 
-/** A mark the board keeps on a task (by Orca task ID): its worker escalated, died and was stopped, or went silent. */
-export type AttentionEntry = ItemAttention & { taskId: string; dispatchId?: string; detail?: string }
+/**
+ * A mark the board keeps on a task (by Orca task ID): its worker escalated, died and was stopped, went silent, or is
+ * paused. An idle turn's pause stays after its worker works again, hidden (`activeAt`: when Orca last showed it
+ * working), because Orca reports only the first idle turn of a dispatch: the board keeps watching for the next one.
+ * `idle`: an escalation the board set itself after an idle turn with no activity, which goes if the worker works again.
+ */
+export type AttentionEntry = ItemAttention & { taskId: string; dispatchId?: string; detail?: string; activeAt?: string; idle?: boolean }
+
+/** A mark the board keeps only to watch its task: not shown on the card, not counted. */
+export const hiddenMark = (entry: AttentionEntry) => entry.kind === 'paused' && Boolean(entry.activeAt)
 
 type Storage = { get(key: string): Promise<unknown>; set(key: string, value: never): Promise<void> }
 const STORAGE_KEY = 'attention'
@@ -444,6 +452,30 @@ export class AttentionStore {
   async set(folder: string, entry: AttentionEntry): Promise<void> {
     await this.loaded
     await this.write(folder, { ...(this.byFolder[folder] ?? {}), [entry.taskId]: entry })
+  }
+
+  /**
+   * Replaces the task's mark with `entry` only while it is still `expected`, unchanged since it was read: a check that
+   * awaited something else in between must not bring back a mark a report dropped. True when it was replaced.
+   */
+  async replace(folder: string, expected: AttentionEntry, entry: AttentionEntry): Promise<boolean> {
+    await this.loaded
+    const entries = this.byFolder[folder] ?? {}
+    const now = entries[expected.taskId]
+    if (!now || JSON.stringify(now) !== JSON.stringify(expected)) return false
+    await this.write(folder, { ...entries, [entry.taskId]: entry })
+    return true
+  }
+
+  /** Drops the task's mark only while it is still `expected`, as replace does. True when it was dropped. */
+  async remove(folder: string, expected: AttentionEntry): Promise<boolean> {
+    await this.loaded
+    const entries = this.byFolder[folder] ?? {}
+    const now = entries[expected.taskId]
+    if (!now || JSON.stringify(now) !== JSON.stringify(expected)) return false
+    const { [expected.taskId]: _dropped, ...rest } = entries
+    await this.write(folder, rest)
+    return true
   }
 
   /** Drops the task's mark; `kind` drops it only when it is of that kind. True when one was dropped. */
@@ -487,19 +519,28 @@ export class AttentionStore {
   }
 }
 
+/** The label a mark puts on its card instead of the card's own; null keeps the card's (an escalation shows a badge). */
+export function attentionLabel(entry: ItemAttention): string | null {
+  if (entry.kind === 'stopped') return `Worker stopped: ${entry.agent} left no report`
+  if (entry.kind === 'silent') return `Worker not answering: ${entry.agent}`
+  if (entry.kind === 'paused' && entry.reason === 'limit') return entry.resets ? `Paused: usage limit, resets ${entry.resets}` : 'Paused: usage limit'
+  if (entry.kind === 'paused') return `Paused: ${entry.agent} ended its turn without reporting`
+  return null
+}
+
 /**
  * The cards as the board shows them with its marks: a card carries its current task's mark, else its current
- * review's. A stopped or silent worker's mark replaces the card's label.
+ * review's. A stopped, silent or paused worker's mark replaces the card's label (attentionLabel).
  */
 export function withAttention(items: BoardItem[], entries: Record<string, AttentionEntry>): BoardItem[] {
   if (!Object.keys(entries).length) return items
   const taskOf = new Map(items.map((item) => [item.key, item.taskId]))
   return items.map((item) => {
     const reviewTask = item.reviewer ? taskOf.get(item.reviewer.key) : null
-    const entry = (item.taskId ? entries[item.taskId] : undefined) ?? (reviewTask ? entries[reviewTask] : undefined)
+    const shown = (taskId: string | null | undefined) => (taskId && entries[taskId] && !hiddenMark(entries[taskId]) ? entries[taskId] : undefined)
+    const entry = shown(item.taskId) ?? shown(reviewTask)
     if (!entry) return item
-    const attention: ItemAttention = { kind: entry.kind, agent: entry.agent, text: entry.text, at: entry.at }
-    const label = entry.kind === 'stopped' ? `Worker stopped: ${entry.agent} left no report` : entry.kind === 'silent' ? `Worker not answering: ${entry.agent}` : item.label
-    return { ...item, label, attention }
+    const { taskId: _task, dispatchId: _dispatch, detail: _detail, activeAt: _active, idle: _idle, ...attention } = entry
+    return { ...item, label: attentionLabel(entry) ?? item.label, attention: attention as ItemAttention }
   })
 }

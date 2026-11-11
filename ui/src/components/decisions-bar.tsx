@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { AlertTriangle, Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, BoardSnapshot, CardIssue, CardProblem } from '@protocol'
-import { automaticReviewer, dependencyCard, needsReviewer, personaName, suggestedAssignee, suggestedReviewer } from '@shared/model'
+import { cardsNeedingReviewer, dependencyCard, personaName, suggestedAssignee, suggestedReviewer, unassignedCards } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { messageOf, request } from '@/lib/orca'
@@ -10,11 +10,6 @@ import { AgentSelect, noSuggestion, suggestionSource } from './agent-select'
 import { AgentAvatar, ColumnDot, PriorityIcon } from './icons'
 
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`
-
-/** Cards with no assignee yet, which only a person (or the picker) can give one. */
-export function unassignedCards(items: BoardItem[]): BoardItem[] {
-  return items.filter((item) => item.specFile && !item.reviews && item.persona === '-' && (item.state === 'not-started' || item.state === 'waiting'))
-}
 
 /** What the team check found, as the bar says it: one phrase per kind of problem. */
 export function problemSummary(problems: CardProblem[]): string[] {
@@ -28,16 +23,6 @@ export function problemSummary(problems: CardProblem[]): string[] {
     depends.length ? `${plural(depends.length, 'card depends', 'cards depend')} on a task that is not on the board` : '',
     prompts.length ? `${plural(prompts.length, 'card has', 'cards have')} an agent with no prompt` : ''
   ].filter(Boolean)
-}
-
-/**
- * Reported cards whose review waits for you: with reviews `auto`, the board starts the others itself (a clear
- * reviewer, see automaticReviewer), so they are not asked about, unless that start failed (reviewFailed).
- */
-export function cardsNeedingReviewer(snapshot: BoardSnapshot): BoardItem[] {
-  return snapshot.items.filter(
-    (item) => needsReviewer(item) && (snapshot.reviewFailed.includes(item.key) || !automaticReviewer(item, snapshot.board, snapshot.agents, snapshot.decisions[item.key], snapshot.renamed))
-  )
 }
 
 /**
