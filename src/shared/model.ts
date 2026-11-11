@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CatalogModel, CardProblem, Column, Decision, FitScore, ItemState, JevPick, TaskRound, Verdict } from '../protocol'
+import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CatalogModel, CardProblem, Column, DiffFile, Decision, FitScore, ItemState, JevPick, TaskRound, Verdict } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -1100,4 +1100,23 @@ export function effortChoices(models: CatalogModel[], cli: string, model: string
 export function keepsEffort(models: CatalogModel[], nextModel: string, effort: string): boolean {
   if (!models.length) return true
   return Boolean(models.find((entry) => entry.id === nextModel)?.efforts.some((entry) => entry.value === effort))
+}
+
+/**
+ * Start session's command rows: the orchestra-board command for an agent, in a new tab and in the session it is
+ * typed in. Neither carries the dialog's topic; the person adds one after the command when they want it.
+ */
+export function sessionCommands(agent: Pick<Agent, 'id' | 'name'>): { label: string; text: string }[] {
+  const handle = /^[a-z0-9-]+$/i.test(agent.name) ? agent.name.toLowerCase() : agent.id
+  return [
+    { label: 'In a new tab, from any CLI agent in this repository', text: `orchestra-board agent ${handle} --new` },
+    { label: 'In the session you type it in', text: `orchestra-board agent ${handle}` }
+  ]
+}
+
+/** View changes' file filter: the files whose path or old path holds the text, ignoring case; an empty filter keeps them all. */
+export function filterDiffFiles<T extends Pick<DiffFile, 'path' | 'oldPath'>>(files: T[], filter: string): T[] {
+  const needle = filter.trim().toLowerCase()
+  if (!needle) return files
+  return files.filter((file) => file.path.toLowerCase().includes(needle) || Boolean(file.oldPath?.toLowerCase().includes(needle)))
 }

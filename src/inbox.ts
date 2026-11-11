@@ -386,15 +386,15 @@ Starts a working session with an Orchestra Board agent in this terminal, as Star
 in a new tab: the agent's CLI (claude, codex or gemini), model and effort from the board's agent settings, with its brief
 from sessions/<agent>.md as the first message. Written by the Orchestra Board plugin; it rewrites this file.${noEffortHelp}
 
-  pwsh .orca-team/session.ps1 budi                        the agent's CLI, model and effort, in this terminal
-  pwsh .orca-team/session.ps1 budi "plan the billing page"
-  pwsh .orca-team/session.ps1 budi "plan billing" -NewTab  in a new Orca tab
-  pwsh .orca-team/session.ps1 budi -Cli codex             another CLI, on its default model and effort
-  pwsh .orca-team/session.ps1 budi -Model m -Effort high  another model (and effort) on the agent's CLI
-                                                         (-Effort needs a model: with -Cli, pass -Model too)
-  pwsh .orca-team/session.ps1 budi -PrintOnly             print the command instead of running it
+  pwsh .orca-team/session.ps1 agent-a                         the agent's CLI, model and effort, in this terminal
+  pwsh .orca-team/session.ps1 agent-a "plan the billing page"
+  pwsh .orca-team/session.ps1 agent-a "plan billing" -NewTab  in a new Orca tab
+  pwsh .orca-team/session.ps1 agent-a -Cli codex              another CLI, on its default model and effort
+  pwsh .orca-team/session.ps1 agent-a -Model m -Effort high   another model (and effort) on the agent's CLI
+                                                              (-Effort needs a model: with -Cli, pass -Model too)
+  pwsh .orca-team/session.ps1 agent-a -PrintOnly              print the command instead of running it
 
-Inside a CLI agent, \`orchestra-board agent budi\` does this for you (ORCHESTRA.md).
+Inside a CLI agent, \`orchestra-board agent agent-a\` does this for you (ORCHESTRA.md).
 #>
 param(
   [Parameter(Mandatory, Position = 0)][string]$Agent,

@@ -7,20 +7,16 @@ import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import { messageOf, request } from '@/lib/orca'
+import { sessionCommands } from '@shared/model'
 import { AgentAvatar } from './icons'
 
 /**
  * The same session from a CLI agent: the orchestra-board command (ORCHESTRA.md), either in a new tab or in the
- * session you are typing in. Agents are found by name or ID. Only the new-tab row carries the topic: in a session
- * that is already open the person types the topic after the command themselves.
+ * session you are typing in. Agents are found by name or ID. The rows never follow the Topic field: the person
+ * adds a topic after the agent's name when they want one.
  */
-function CliCommands({ agent, topic }: { agent: Agent; topic: string }) {
-  const handle = /^[a-z0-9-]+$/i.test(agent.name) ? agent.name.toLowerCase() : agent.id
-  const words = topic.trim() ? ` ${topic.trim().replace(/\s+/g, ' ').replace(/["`$%]/g, '')}` : ''
-  const rows = [
-    { label: 'In a new tab, from any CLI agent in this repository', text: `orchestra-board agent ${handle}${words} --new` },
-    { label: 'In the session you type it in', text: `orchestra-board agent ${handle}` }
-  ]
+function CliCommands({ agent }: { agent: Agent }) {
+  const rows = sessionCommands(agent)
   const copy = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text)
@@ -36,16 +32,16 @@ function CliCommands({ agent, topic }: { agent: Agent; topic: string }) {
         <div key={row.label} className="grid gap-1">
           <span className="text-[11px] text-muted-foreground">{row.label}</span>
           <div className="flex items-center gap-2">
-            <code className="min-w-0 flex-1 truncate rounded-md border bg-muted/40 px-2.5 py-1.5 font-mono text-xs select-all" title={row.text}>
+            <code className="min-w-0 flex-1 truncate [contain:inline-size] rounded-md border bg-muted/40 px-2.5 py-1.5 font-mono text-xs select-all" title={row.text}>
               {row.text}
             </code>
-            <Button variant="outline" size="xs" className="h-7" onClick={() => void copy(row.text)} aria-label={`Copy: ${row.text}`}>
+            <Button variant="outline" size="xs" className="h-7 shrink-0" onClick={() => void copy(row.text)} aria-label={`Copy: ${row.text}`}>
               Copy
             </Button>
           </div>
         </div>
       ))}
-      <p className="text-[11px] text-muted-foreground">Claude Code knows orchestra-board in this repository; other CLIs read .orca-team/ORCHESTRA.md first. Settings → Board turns the command on or off.</p>
+      <p className="text-[11px] text-muted-foreground">Add a topic after the agent's name when you want one. Claude Code knows orchestra-board in this repository; other CLIs read .orca-team/ORCHESTRA.md first. Settings → Board turns the command on or off.</p>
     </div>
   )
 }
@@ -133,7 +129,7 @@ export function SessionDialog({
               <p className="text-[11px] text-muted-foreground">Optional. Without a topic the agent asks what you are working on.</p>
             </div>
             {board?.picker === 'jev' && !jevReady && <p className="rounded-md border px-3 py-2 text-xs text-muted-foreground">No Jev key yet: new tasks wait in Backlog for you to assign. Settings → Decisions takes the key or sets another picker.</p>}
-            {chosen && teamFolder && <CliCommands agent={chosen} topic={topic} />}
+            {chosen && teamFolder && <CliCommands agent={chosen} />}
           </div>
         ) : (
           <p className="text-sm text-muted-foreground">A session needs an active agent with an Agent CLI. Add one in Settings → Agents first.</p>

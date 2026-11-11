@@ -1,6 +1,6 @@
 // View changes: a task's whole change against its base, as a pull request shows its files changed. The header
 // has the totals and the controls; each file opens to its diff, split or unified, with folded unchanged lines.
-import { Fragment, memo, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ChevronRight, ChevronsDownUp, ChevronsUpDown, Columns2, File, FileBraces, FileCode, FileImage, FileText, Rows2, Search, UnfoldVertical, X } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, DiffFile, TaskDiff } from '@protocol'
@@ -11,7 +11,7 @@ import { fileParts, gapLines, markedPieces, splitRows, type Gap, type Line } fro
 import { messageOf, request } from '@/lib/orca'
 import { languageOf } from '@/lib/syntax'
 import { cn } from '@/lib/utils'
-import { relativeTime } from '@shared/model'
+import { filterDiffFiles, relativeTime } from '@shared/model'
 
 type Mode = 'split' | 'unified'
 
@@ -367,6 +367,7 @@ export function DiffDialog({ card, now, onClose }: { card: BoardItem; now: numbe
   const [open, setOpen] = useState<Set<string>>(new Set())
   const [filter, setFilter] = useState('')
   const [mode, setModeState] = useState<Mode>(readMode)
+  const filterInput = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     let live = true
@@ -389,8 +390,7 @@ export function DiffDialog({ card, now, onClose }: { card: BoardItem; now: numbe
     saveMode(next)
   }
 
-  const needle = filter.trim().toLowerCase()
-  const shown = needle ? files.filter((file) => file.path.toLowerCase().includes(needle) || file.oldPath?.toLowerCase().includes(needle)) : files
+  const shown = filterDiffFiles(files, filter)
   const allOpen = shown.length > 0 && shown.every((file) => open.has(fileKey(file)))
   const added = files.reduce((sum, file) => sum + (file.added ?? 0), 0)
   const removed = files.reduce((sum, file) => sum + (file.removed ?? 0), 0)
@@ -424,18 +424,7 @@ export function DiffDialog({ card, now, onClose }: { card: BoardItem; now: numbe
   else if (!files.length) content = <p className="px-4 py-6 text-sm text-muted-foreground">The commits change no files.</p>
   else {
     content = (
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 sm:px-4">
-        <div className="flex items-center gap-2 py-2">
-          <span className="text-xs text-muted-foreground">
-            {shown.length === files.length ? `${files.length} ${files.length === 1 ? 'file' : 'files'}` : `${shown.length} of ${files.length} files`}
-          </span>
-          {shown.length > 0 && (
-            <Button variant="ghost" size="xs" onClick={() => setAll(!allOpen)}>
-              {allOpen ? <ChevronsDownUp /> : <ChevronsUpDown />}
-              {allOpen ? 'Collapse all' : `Expand all ${shown.length} ${shown.length === 1 ? 'file' : 'files'}`}
-            </Button>
-          )}
-        </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 sm:px-4">
         {shown.length ? (
           <div className="space-y-3">
             {shown.map((file) => (
@@ -460,7 +449,11 @@ export function DiffDialog({ card, now, onClose }: { card: BoardItem; now: numbe
 
   return (
     <Dialog open onOpenChange={(value) => !value && onClose()}>
-      <DialogContent showCloseButton={false} className="flex h-[96vh] w-[min(1400px,98vw)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none">
+      <DialogContent
+        showCloseButton={false}
+        // Escape in the filter clears it (its own keydown); only an empty filter lets Escape close the view.
+        onEscapeKeyDown={(event) => event.target === filterInput.current && filter && event.preventDefault()}
+        className="flex h-[96vh] w-[min(1400px,98vw)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none">
         <header className="flex flex-col gap-2 border-b px-3 py-3 sm:px-4">
           <div className="flex min-w-0 items-start gap-2">
             <div className="min-w-0 flex-1">
@@ -509,11 +502,44 @@ export function DiffDialog({ card, now, onClose }: { card: BoardItem; now: numbe
           </div>
           {diff && files.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-40 flex-1">
+              <div className="relative w-full sm:w-72">
                 <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-                <Input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Filter files…" aria-label="Filter files" className="h-8 pl-7 text-xs md:text-xs" />
+                <Input
+                  ref={filterInput}
+                  value={filter}
+                  onChange={(event) => setFilter(event.target.value)}
+                  onKeyDown={(event) => event.key === 'Escape' && filter && setFilter('')}
+                  placeholder="Filter files…"
+                  aria-label="Filter files"
+                  className="h-8 pr-8 pl-7 text-xs md:text-xs"
+                />
+                {filter && (
+                  <button
+                    type="button"
+                    aria-label="Clear the filter"
+                    title="Clear the filter"
+                    onClick={() => {
+                      setFilter('')
+                      filterInput.current?.focus()
+                    }}
+                    className="absolute top-1/2 right-1 flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                )}
               </div>
-              <ViewToggle mode={mode} onMode={setMode} />
+              <span className="text-xs whitespace-nowrap text-muted-foreground">
+                {shown.length === files.length ? `${files.length} ${files.length === 1 ? 'file' : 'files'}` : `${shown.length} of ${files.length} files`}
+              </span>
+              {shown.length > 0 && (
+                <Button variant="ghost" size="xs" onClick={() => setAll(!allOpen)}>
+                  {allOpen ? <ChevronsDownUp /> : <ChevronsUpDown />}
+                  {allOpen ? 'Collapse all' : `Expand all ${shown.length} ${shown.length === 1 ? 'file' : 'files'}`}
+                </Button>
+              )}
+              <div className="ml-auto">
+                <ViewToggle mode={mode} onMode={setMode} />
+              </div>
             </div>
           )}
         </header>
