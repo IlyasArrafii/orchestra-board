@@ -1,9 +1,9 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { archiveInboxFile, COMMANDS_FILE, START_RULE, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath } from './inbox'
+import { archiveInboxFile, CHAT_SESSION_RULE, COMMANDS_FILE, REQUEST_SCRIPT, REQUESTS_DIR, START_RULE, TASKS_SCRIPT, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath } from './inbox'
 import type { Agent } from './protocol'
 
 const ana: Agent = { id: 'ana', name: 'Ana', role: 'Project Manager', team: 'core', agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' }
@@ -108,6 +108,10 @@ test('a session prompt is one line: who the agent is, where its prompts are, and
   assert.match(prompt, /Topic: plan the billing page$/)
   assert.match(prompt, /You pick the worker and the reviewer of each task/)
   assert.ok(prompt.includes(START_RULE), 'a session starts teammates only through the board')
+  assert.ok(prompt.includes(CHAT_SESSION_RULE), 'a session never coordinates workers itself')
+  assert.match(CHAT_SESSION_RULE, /never run `orca orchestration worker-start`, `ask`, `reply` or `check` for board tasks/)
+  assert.match(CHAT_SESSION_RULE, /A worker on a dispatched task is not a chat session: it asks questions and consults with `orca orchestration ask`/)
+  assert.ok(prompt.includes(`are in ${join('C:', 'repo', '.orca-team', COMMANDS_FILE)}. Keep track of your own work: open by listing your open cards`), 'and opens with its own cards')
   assert.match(START_RULE, /never run `orca orchestration worker-start`.*never pass --model or --effort/)
   const noTopic = sessionPrompt({ agent: ana, teamFolder: 'x', hasTeamPrompt: false, topic: '', picksAgents: false })
   assert.match(noTopic, /The board picks the worker of each task/)
@@ -183,6 +187,21 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     assert.ok(manual.includes("use `agent <name> [topic] --new` instead"), "--new runs on the agent's own")
     assert.ok(manual.includes(`pwsh -NoLogo -NoProfile -File "${join(team, 'session.ps1')}" <id> "<topic>" -NewTab`))
     assert.ok(manual.includes(`-File "${on.boardScript}" -TeamFolder "${team}"`), 'board shows the columns with the plugin\'s own board.ps1')
+    for (const line of ['orchestra-board tasks ', 'orchestra-board assign <task> <agent> ', 'orchestra-board start <task> [agent] ', 'orchestra-board review <task> <agent> ']) {
+      assert.ok(manual.includes(`    ${line}`), `help lists ${line.trim()}`)
+    }
+    for (const action of ['assign "<task>" "<agent>"', 'start "<task>" "<agent>"', 'review "<task>" "<agent>"']) {
+      assert.ok(manual.includes(`pwsh -NoLogo -NoProfile -File "${join(team, REQUEST_SCRIPT)}" ${action}`), `${action.split(' ')[0]} runs request.ps1`)
+    }
+    const tasks = `pwsh -NoLogo -NoProfile -File "${join(team, TASKS_SCRIPT)}"`
+    assert.ok(manual.includes(`## tasks\n\nRun this and show its output as it is:\n\n    ${tasks}\n`), 'tasks runs tasks.ps1, not the whole board JSON')
+    assert.ok(!manual.includes('-Json'), 'no command reads the raw board JSON')
+    assert.ok(manual.includes(`Chat sessions: ${CHAT_SESSION_RULE}`), 'agent sessions start, assign and review only through these commands')
+    assert.match(manual, /Open with the agent's own work: run this with the agent's ID[^\n]*\n\n {4}[^\n]*tasks\.ps1" -Agent <id>\n\n[^\n]*When it prints "No open cards\.", say "No open cards for <name>\."/)
+    assert.match(manual, /Before the session ends[^\n]*run the same command again/)
+    assert.ok(existsSync(join(team, REQUESTS_DIR)), 'requests/ is there to watch')
+    assert.ok(existsSync(join(team, REQUEST_SCRIPT)))
+    assert.ok(readFileSync(join(team, TASKS_SCRIPT), 'utf8').includes(`& '${on.boardScript}' -TeamFolder $PSScriptRoot -Json`), "tasks.ps1 runs the plugin's board.ps1")
     const skill = readFileSync(skillPath(repo), 'utf8')
     assert.match(skill, /^---\nname: orchestra-board\n/)
     assert.ok(skill.includes(SKILL_MARKER))
@@ -196,5 +215,105 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     assert.equal(readFileSync(skillPath(repo), 'utf8'), 'my own skill', 'a skill that is not ours is never replaced')
   } finally {
     rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+/**
+ * Runs request.ps1 in `dir` and answers its request with `outcome` as the worker does: null claims it and never
+ * answers, 'unclaimed' leaves it where it is (no board running).
+ */
+async function runRequest(dir: string, args: string[], outcome: { ok: boolean; message: string } | null | 'unclaimed'): Promise<{ code: number | null; stdout: string; request: unknown }> {
+  const child = spawn('pwsh', ['-NoProfile', '-NonInteractive', '-File', join(dir, REQUEST_SCRIPT), ...args], { windowsHide: true })
+  let stdout = ''
+  child.stdout.on('data', (chunk) => (stdout += String(chunk)))
+  const exited = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)))
+  const requests = join(dir, REQUESTS_DIR)
+  let request: unknown = null
+  const end = Date.now() + 30_000
+  while (!request && outcome !== 'unclaimed' && Date.now() < end) {
+    const name = existsSync(requests) ? readdirSync(requests).find((entry) => entry.endsWith('.json')) : undefined
+    if (name) {
+      request = JSON.parse(readFileSync(join(requests, name), 'utf8'))
+      rmSync(join(requests, name))
+      if (outcome) {
+        mkdirSync(join(requests, 'done'), { recursive: true })
+        writeFileSync(join(requests, 'done', name), JSON.stringify(outcome))
+      }
+    } else if (child.exitCode !== null) break
+    else await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  return { code: await exited, stdout: stdout.trim(), request }
+}
+
+test('request.ps1 writes one JSON request, prints the outcome, removes it, and exits 0, 1 or 2', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-request-'))
+  try {
+    await ensureGuide(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'session' }, agents: [ana] })
+    const title = 'Fix "quotes" and \'apostrophes\' in $HOME'
+    const done = await runRequest(dir, ['start', title], { ok: true, message: 'Ana started on it (Orca task task_1).' })
+    assert.deepEqual(done.request, { action: 'start', task: title, agent: null })
+    assert.deepEqual([done.code, done.stdout], [0, 'Ana started on it (Orca task task_1).'])
+    assert.deepEqual(readdirSync(join(dir, REQUESTS_DIR, 'done')), [], 'the outcome is removed once read')
+    const refused = await runRequest(dir, ['review', 'tasks/ana-x.md', 'Ana'], { ok: false, message: 'The implementer cannot review their own work.' })
+    assert.deepEqual(refused.request, { action: 'review', task: 'tasks/ana-x.md', agent: 'Ana' })
+    assert.deepEqual([refused.code, refused.stdout], [1, 'The implementer cannot review their own work.'])
+    const noAgent = await runRequest(dir, ['assign', 'x'], null)
+    assert.deepEqual([noAgent.code, noAgent.stdout, noAgent.request], [1, 'assign needs an agent: orchestra-board assign <task> <agent>.', null], 'no request without its agent')
+    const working = await runRequest(dir, ['start', 'x', '-TimeoutSeconds', '1'], null)
+    assert.deepEqual([working.code, working.stdout], [2, 'The board is still working on it: check with orchestra-board tasks.'], 'a claimed request is left to the board')
+    const off = await runRequest(dir, ['start', 'x', '-TimeoutSeconds', '1'], 'unclaimed')
+    assert.deepEqual([off.code, off.stdout], [2, 'The board is not running in Orca: the request was withdrawn, nothing changed.'])
+    assert.deepEqual(readdirSync(join(dir, REQUESTS_DIR)).filter((entry) => entry.endsWith('.json')), [], 'a withdrawn request never runs when the board next starts')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+/** Runs tasks.ps1 in `dir` with `args`. */
+async function runTasks(dir: string, args: string[] = []): Promise<{ code: number | null; stdout: string }> {
+  const child = spawn('pwsh', ['-NoProfile', '-NonInteractive', '-File', join(dir, TASKS_SCRIPT), ...args], { windowsHide: true })
+  let stdout = ''
+  child.stdout.on('data', (chunk) => (stdout += String(chunk)))
+  const code = await new Promise<number | null>((resolve) => child.on('exit', (exit) => resolve(exit)))
+  return { code, stdout: stdout.trim() }
+}
+
+test('tasks.ps1 prints one short line per open card, past every Done card, and -Agent keeps that agent\'s work and reviews', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-tasks-'))
+  try {
+    const card = (fields: Record<string, unknown>) => ({ column: 'Done', label: 'Approved', persona: '-', priority: 'P2', time: '2026-11-01T00:00:00Z', specFile: null, reviews: null, consults: null, reviewer: null, brief: '', report: null, ...fields })
+    const done = Array.from({ length: 4 }, (_, index) => card({ title: `Old work ${index}`, persona: 'agent-a', specFile: `tasks/agent-a-old-${index}.md`, brief: 'x'.repeat(20_000) }))
+    const items = [
+      ...done,
+      card({ column: 'Under Review', label: 'Review not started: Agent B', persona: 'agent-a', title: 'Add the login endpoint', specFile: 'tasks/agent-a-add-the-login-endpoint.md', brief: 'y'.repeat(20_000), reviewer: { persona: 'agent-b', round: 1 } }),
+      card({ column: 'Backlog', label: 'Not started', persona: 'agent-b', priority: 'P1', title: 'Fix the footer', specFile: 'tasks/agent-b-fix-the-footer.md' }),
+      card({ column: 'Backlog', label: 'Not started', persona: 'agent-b', title: 'Review: Add the login endpoint', specFile: 'tasks/agent-b-review.md', reviews: 'agent-a-add-the-login-endpoint' }),
+      card({ column: 'In Progress', label: 'Working', persona: 'agent-a', title: 'Consult: how', specFile: 'tasks/agent-a-consult.md', consults: 'agent-b-fix-the-footer' }),
+    ]
+    const boardFile = join(dir, 'board.json')
+    writeFileSync(boardFile, JSON.stringify({ columns: ['Backlog', 'In Progress', 'Under Review', 'Done'], items }))
+    assert.ok(JSON.stringify(items).indexOf('Add the login endpoint') > 30_000, 'the first open card sits past where a CLI cuts output')
+    const boardScript = join(dir, 'fake-board.ps1')
+    writeFileSync(boardScript, `param([string]$TeamFolder, [switch]$Json)\nGet-Content -Raw -LiteralPath '${boardFile}'\n`)
+    const agentB: Agent = { ...ana, id: 'agent-b', name: 'Agent B' }
+    const agentC: Agent = { ...ana, id: 'agent-c', name: 'Agent C' }
+    await ensureGuide(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'session' }, agents: [agentB, agentC], boardScript })
+    writeFileSync(join(dir, 'team.json'), JSON.stringify({ agents: [agentB, agentC] }))
+    const footer = 'Backlog | agent-b | Not started | Fix the footer | tasks/agent-b-fix-the-footer.md'
+    const login = 'Under Review | agent-a | Review not started: Agent B | Add the login endpoint | tasks/agent-a-add-the-login-endpoint.md | reviewer agent-b'
+    const all = await runTasks(dir)
+    assert.deepEqual([all.code, all.stdout.split(/\r?\n/)], [0, [footer, login]], 'open cards by column, no Done, review or consult item')
+    assert.ok(all.stdout.length < 400, 'a few hundred bytes, not the board')
+    const forA = await runTasks(dir, ['-Agent', 'agent-a'])
+    assert.deepEqual(forA.stdout.split(/\r?\n/), [login], 'the card agent-a does')
+    const forB = await runTasks(dir, ['-Agent', 'Agent B'])
+    assert.deepEqual(forB.stdout.split(/\r?\n/), [footer, login], 'by name: its card and the review it owes')
+    assert.deepEqual(await runTasks(dir, ['-Agent', 'agent-c']), { code: 0, stdout: 'No open cards.' })
+    await ensureGuide(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'session' }, agents: [agentB] })
+    const unopened = await runTasks(dir)
+    assert.equal(unopened.code, 1)
+    assert.match(unopened.stdout, /^This needs the board: open it once in Orca/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })

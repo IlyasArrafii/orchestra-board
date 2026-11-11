@@ -1,0 +1,70 @@
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { assert, test } from 'orca/testing'
+import type { BoardItem } from './protocol'
+import { claimRequest, findRequestCard, finishRequest, INTERRUPTED_MESSAGE, parseRequest, readyRequests, recoverRequests, REQUESTS_DIR } from './requests'
+
+test('a request names an action, a task and, except for start, an agent', () => {
+  assert.deepEqual(parseRequest('{"action":"assign","task":" Build the API ","agent":"Bagas"}'), { action: 'assign', task: 'Build the API', agent: 'Bagas' })
+  assert.deepEqual(parseRequest('﻿{"action":"start","task":"tasks/bagas-build-the-api.md","agent":null}'), { action: 'start', task: 'tasks/bagas-build-the-api.md', agent: null })
+  assert.deepEqual(parseRequest('{"action":"start","task":"x"}'), { action: 'start', task: 'x', agent: null })
+  assert.deepEqual(parseRequest('{"action":"review","task":"x","agent":""}'), { error: 'review needs an agent: orchestra-board review <task> <agent>.' })
+  assert.deepEqual(parseRequest('{"action":"merge","task":"x"}'), { error: '"action" must be one of assign, start, review.' })
+  assert.deepEqual(parseRequest('{"action":"start","task":"  "}'), { error: '"task" must name a card by its title or spec file.' })
+  assert.deepEqual(parseRequest('{"action":"start","task":"x","agent":3}'), { error: '"agent" must be an agent name or ID.' })
+  assert.deepEqual(parseRequest('{"action":"start"'), { error: 'The request is not JSON.' })
+  assert.deepEqual(parseRequest('[]'), { error: 'The request is not a JSON object.' })
+})
+
+const card = (fields: Partial<BoardItem>): BoardItem => ({ column: 'Backlog', reviews: null, consults: null, ...fields }) as BoardItem
+
+test('a request finds its card by spec file or title; reviews and consults are not cards; a shared title is an error', () => {
+  const api = card({ key: 'spec:bagas-build-the-api', title: 'Build the API', specFile: 'tasks/bagas-build-the-api.md' })
+  const review = card({ key: 'spec:tris-review-build-the-api', title: 'Build the API', specFile: 'tasks/tris-review-build-the-api.md', reviews: 'tasks/bagas-build-the-api.md' })
+  const oldDocs = card({ key: 'spec:bagas-docs', title: 'Write docs', specFile: 'tasks/bagas-docs.md', column: 'Done' })
+  const docs = card({ key: 'spec:tris-docs', title: 'Write docs', specFile: 'tasks/tris-docs.md' })
+  const items = [api, review, oldDocs, docs]
+  assert.equal(findRequestCard('build  the api', items), api)
+  assert.equal(findRequestCard('tasks/bagas-build-the-api.md', items), api)
+  assert.equal(findRequestCard('bagas-build-the-api', items), api)
+  assert.equal(findRequestCard('C:\\repo\\.orca-team\\tasks\\bagas-build-the-api.md', items), api)
+  assert.ok('error' in findRequestCard('tris-review-build-the-api', items), 'a review task is not a card')
+  assert.equal(findRequestCard('Write docs', items), docs, 'the open card of two with one title')
+  assert.match((findRequestCard('Write docs', [oldDocs, docs, card({ ...docs, key: 'spec:x', specFile: 'tasks/x.md' })]) as { error: string }).error, /^2 cards are titled "Write docs": tasks\/tris-docs\.md, tasks\/x\.md\. Name the spec file instead\.$/)
+  assert.match((findRequestCard('Nothing like it', items) as { error: string }).error, /^No card on the board is titled "Nothing like it"/)
+})
+
+test('requests are claimed once, answered in done/, and one cut off by a restart is marked interrupted, never run again', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-requests-'))
+  try {
+    const requests = join(dir, REQUESTS_DIR)
+    mkdirSync(requests)
+    const now = Date.now()
+    writeFileSync(join(requests, 'a.json'), '{"action":"start","task":"Build the API"}')
+    writeFileSync(join(requests, 'half.json'), '{"action":"st')
+    writeFileSync(join(requests, 'broken.json'), 'not json')
+    utimesSync(join(requests, 'broken.json'), new Date(now - 60_000), new Date(now - 60_000))
+    writeFileSync(join(requests, 'notes.txt'), 'ignored')
+    assert.deepEqual(await readyRequests(dir, now), { ready: ['a.json', 'broken.json'], waiting: 1 }, 'a file that does not parse yet waits, unless it is old')
+    mkdirSync(join(requests, 'done'))
+    writeFileSync(join(requests, 'done', 'a.json'), '{"ok":true,"message":"an older answer"}')
+    assert.deepEqual(await claimRequest(dir, 'a.json'), { action: 'start', task: 'Build the API', agent: null })
+    assert.ok(!existsSync(join(requests, 'done', 'a.json')), 'a stale outcome of the same name goes')
+    assert.equal(await claimRequest(dir, 'a.json'), null, 'a request is claimed once')
+    assert.deepEqual(await claimRequest(dir, 'broken.json'), { error: 'The request is not JSON.' })
+    await finishRequest(dir, 'broken.json', { ok: false, message: 'The request is not JSON.' })
+    assert.deepEqual(JSON.parse(readFileSync(join(requests, 'done', 'broken.json'), 'utf8')), { ok: false, message: 'The request is not JSON.' })
+    // a.json is still in processing/: the worker stopped before it finished. A second one finished but kept its claim.
+    mkdirSync(join(requests, 'processing'), { recursive: true })
+    writeFileSync(join(requests, 'processing', 'b.json'), '{"action":"start","task":"x"}')
+    writeFileSync(join(requests, 'done', 'b.json'), '{"ok":true,"message":"started"}')
+    assert.deepEqual(await recoverRequests(dir), ['a.json'])
+    assert.deepEqual(readdirSync(join(requests, 'processing')), [])
+    assert.deepEqual(JSON.parse(readFileSync(join(requests, 'done', 'a.json'), 'utf8')), { ok: false, message: INTERRUPTED_MESSAGE })
+    assert.deepEqual(JSON.parse(readFileSync(join(requests, 'done', 'b.json'), 'utf8')), { ok: true, message: 'started' }, 'an outcome already written stays')
+    assert.deepEqual((await readyRequests(dir, Date.now() + 60_000)).ready, ['half.json'], 'a file left half-written is answered once it is old, as not JSON')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
