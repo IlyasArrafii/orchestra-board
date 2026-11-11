@@ -88,6 +88,11 @@ async function withFolder(run: (dir: string) => Promise<void>): Promise<void> {
 test('the brief template drops its title, priority and comment', () =>
   withFolder(async (dir) => {
     assert.equal(await briefTemplate(dir), '## Goal\n<goal>')
+    rmSync(join(dir, 'templates', 'task-brief.md'))
+    const fallback = await briefTemplate(dir)
+    assert.ok(fallback.startsWith('## Goal\n'), "without a team template, New task starts from the board's own brief")
+    assert.deepEqual([...fallback.matchAll(/^## (.+)$/gm)].map((match) => match[1]), ['Goal', 'Context', 'Scope', 'Out of scope', 'Acceptance criteria'])
+    assert.ok(fallback.includes('Decisions taken:'))
   }))
 
 test('a new task is team prompt + agent prompt + --- + brief, or starts at --- when unassigned', () =>

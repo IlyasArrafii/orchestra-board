@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:f
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { landingMerge, safeBranch } from './git-history'
+import { DEFAULT_BRIEF } from './inbox'
 import { launchFlags, type LaunchSettings } from './launch'
 import type { Agent, BoardItem, CleanupLeft, Priority, TeamConfig } from './protocol'
 import type { WorkspaceEntry } from './setup'
@@ -55,9 +56,9 @@ export async function promptHead(teamFolder: string, agent: Agent): Promise<stri
   return team ? `${team}\n\n${own}` : own
 }
 
-/** templates/task-brief.md without its title, priority and instruction-comment lines. */
+/** templates/task-brief.md, or the board's own brief without one, less its title, priority and instruction-comment lines. */
 export async function briefTemplate(teamFolder: string): Promise<string> {
-  const text = await readPromptFile(join(teamFolder, 'templates', 'task-brief.md'))
+  const text = (await readPromptFile(join(teamFolder, 'templates', 'task-brief.md'))) || DEFAULT_BRIEF
   return text
     .replace(/^# Task:.*\n?/m, '')
     .replace(/^\*\*Priority:\*\*.*\n?/m, '')

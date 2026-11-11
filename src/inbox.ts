@@ -55,7 +55,8 @@ export function inboxBrief(task: InboxTask, agents: Agent[]): string {
 }
 
 const TEMPLATE_FILE = join('templates', 'task-brief.md')
-const DEFAULT_BRIEF = `# Task: <short title>
+/** The brief CREATING-TASKS.md gives agents, and New task's when the team has no templates/task-brief.md. */
+export const DEFAULT_BRIEF = `# Task: <short title>
 
 **Priority:** P1 | P2 | P3
 
@@ -63,10 +64,27 @@ const DEFAULT_BRIEF = `# Task: <short title>
 <One sentence: what must be true when this is done.>
 
 ## Context
-<What the worker needs to know: decisions taken, contracts, files to read.>
+<The current behaviour, and what the worker needs to know: contracts, files to read.>
+
+Decisions taken:
+- <A decision>: <its reason>
+
+## Scope
+<The desired behaviour: what the change does, and the interfaces it touches.>
+
+## Out of scope
+- <What this task leaves as it is>
 
 ## Acceptance criteria
-- [ ] <A check anyone can run or see>`
+- [ ] <A check anyone can run or see on its own>`
+
+/** How an agent gathers what a brief needs before it writes one: in CREATING-TASKS.md and ORCHESTRA.md's `task`. */
+export const ASKING_RULES = [
+  'Look up whatever the repository or the board can answer (the code, the files in the team folder, the cards in tasks/) yourself; never ask the person that.',
+  'Ask the person the rest in rounds. Each round holds only the questions whose prerequisites are settled, numbered, each with your recommended answer, so the person can agree or change one by its number.',
+  'Ask another round until nothing in the brief is assumed. Only then write the file, with every answer in it: each decision under "Decisions taken", with its reason.',
+]
+const askingSteps = () => ASKING_RULES.map((rule, index) => `${index + 1}. ${rule}`).join('\n')
 
 const indent = (text: string) =>
   text
@@ -125,12 +143,19 @@ Under the **Priority:** line, add the lines that apply:
 - **Depends on:** the card waits in Backlog and the board starts it once every task named there is Done. The board reads only these lines, not a Dependencies section.
 - **Branch:** ${team.board.branch === 'new' ? 'leave it out and the task gets a new branch and worktree of its own; current runs it in the current checkout.' : 'leave it out and the task runs in the current checkout; name a branch to run it there.'}
 ${roster}
+## Before you write
+
+${askingSteps()}
+
 ## Rules
 
 - One task per file, with any name that ends in .md, for example add-login-endpoint.md.
 - Write the whole file at once. The board reads a file about two seconds after it last changed, then moves it to processed/ (or to rejected/ when it has no "# Task:" title).
 - Write each brief so one worker can finish it alone: workers do not see your conversation.
 - Name files by their path from the repository root, such as src/worker.ts, never by the absolute path of a checkout. A worker may run in a worktree of its own, and an absolute path sends it to edit another checkout.
+- Describe behaviour and interfaces: what the change does and the commands, functions, messages or screens it touches, not each edit. Files you name are hints for the worker; never point at line numbers, which change.
+- Whatever the template, the brief says the current and the desired behaviour, the decisions taken with their reasons, and what is out of scope.
+- Write each acceptance criterion so it can be checked on its own: one check per item, saying what to run or look at.
 - Do not write to tasks/ yourself, and do not put a line that is only --- in a brief.
 - ${START_RULE}
 `
@@ -218,7 +243,10 @@ ${board ? `Run this and show its output as it is:\n\n    ${board}` : 'Open the b
 
 ## task <title>
 
-Write one task for the board as ${join(teamFolder, GUIDE_FILE)} describes: ask for what the brief needs and is missing first, then write the file to ${join(teamFolder, INBOX_DIR)}. Say which file you wrote.
+Write one task for the board as ${join(teamFolder, GUIDE_FILE)} describes:
+
+${askingSteps()}
+${ASKING_RULES.length + 1}. Write the file to ${join(teamFolder, INBOX_DIR)}, and say which file you wrote.
 `
 }
 
