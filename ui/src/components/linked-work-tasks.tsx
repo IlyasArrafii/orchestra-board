@@ -36,8 +36,9 @@ function GroupLabel({ children }: { children: string }) {
 
 function LinkRow({ link, agents, onOpen, marked = false }: { link: LinkedCard; agents: Agent[]; onOpen: (key: string) => void; marked?: boolean }) {
   const { item } = link
-  // Only "Is blocked by" marks the cards still waited for, in the color the Waiting state uses.
+  // Only "Is blocked by" marks the cards still waited for, in the color the Waiting state uses; its other rows are muted.
   const waited = marked && link.waited
+  const muted = item.column === 'Done' || (marked && !link.waited)
   const ident = identOf(item)
   const status = linkStatus(item)
   return (
@@ -46,7 +47,7 @@ function LinkRow({ link, agents, onOpen, marked = false }: { link: LinkedCard; a
       className={cn(
         'flex w-full min-w-0 items-center gap-2 rounded-md border px-2 py-1.5 text-left text-xs hover:bg-accent',
         waited && 'border-status-review/40',
-        item.column === 'Done' && 'text-muted-foreground'
+        muted && 'text-muted-foreground'
       )}
       onClick={() => onOpen(item.key)}>
       <span className={cn('max-w-[38%] shrink-0 truncate font-mono text-[11px]', waited ? 'text-status-review' : 'text-muted-foreground')} title={ident}>
@@ -70,6 +71,14 @@ export function LinkedWorkTasks({ links, agents, onOpen }: { links: LinkedCards;
   if (!count) return null
   const waited = links.blockedBy.filter((link) => link.waited)
   const done = links.blockedBy.filter((link) => !link.waited)
+  const missingRows = links.missing.map((title) => (
+    <div
+      key={title}
+      className={cn('truncate rounded-md border border-dashed px-2 py-1.5 text-xs', links.waiting ? 'border-status-review/40 text-status-review/80' : 'text-muted-foreground')}
+      title={`${title} · not on the board`}>
+      {title} · not on the board
+    </div>
+  ))
   const toggle = () => {
     writeCollapsed(open)
     setOpen(!open)
@@ -90,15 +99,12 @@ export function LinkedWorkTasks({ links, agents, onOpen }: { links: LinkedCards;
               {waited.map((link) => (
                 <LinkRow key={link.item.key} link={link} agents={agents} onOpen={onOpen} marked />
               ))}
-              {/* A title with no card keeps this card waiting too, so it sits with the waited-for rows, before the Done ones. */}
-              {links.missing.map((title) => (
-                <div key={title} className="truncate rounded-md border border-dashed border-status-review/40 px-2 py-1.5 text-xs text-status-review/80" title={`${title} · not on the board`}>
-                  {title} · not on the board
-                </div>
-              ))}
+              {/* While this card waits, a title with no card keeps it waiting too, so it sits with the waited-for rows, before the Done ones. */}
+              {links.waiting && missingRows}
               {done.map((link) => (
                 <LinkRow key={link.item.key} link={link} agents={agents} onOpen={onOpen} marked />
               ))}
+              {!links.waiting && missingRows}
             </>
           )}
           {links.blocks.length > 0 && (
