@@ -99,7 +99,7 @@ export function parseSnapshot(stdout: string): ScriptSnapshot {
 
 /** board.load answers at most 1 MiB, so it leaves out each card's brief, report body and rounds; board.item sends them. */
 export function lightItem(item: BoardItem): BoardItem {
-  const { brief: _brief, rounds: _rounds, reviewTasks: _reviews, ...rest } = item
+  const { brief: _brief, rounds: _rounds, reviewTasks: _reviews, consultTasks: _consults, ...rest } = item
   return { ...rest, report: item.report ? { ...item.report, body: '' } : null }
 }
 

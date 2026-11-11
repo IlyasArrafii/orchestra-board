@@ -25,6 +25,7 @@ export type ItemState =
   | 'reviewing'
   | 'reviewed'
   | 'review-done'
+  | 'consult-done'
   | 'unknown'
 
 export type Priority = 'P1' | 'P2' | 'P3' | '-'
@@ -150,6 +151,12 @@ export type BoardItem = {
   /** Review cards: the spec they review (`**Reviews:** tasks/x.md (round n)`). */
   reviews: string | null
   reviewRound: number | null
+  /**
+   * Consult cards: the spec whose worker asked (`**Consults:** tasks/x.md (n)`, n the asking round). A consult is a
+   * teammate's read-only answer to a worker's question in the middle of its task; it lives inside that task's card.
+   */
+  consults?: string | null
+  consultRound?: number | null
   /** Original cards: the review of their current round, when one exists. */
   reviewer: { key: string; persona: string; round: number; status: string | null; workerEnded?: boolean } | null
   /** The task brief (the spec below its persona prompt). Only `board.item` sends it. */
@@ -161,6 +168,8 @@ export type BoardItem = {
    * rounds), so the details can open a review whether or not it shows as a card.
    */
   reviewTasks?: BoardItem[]
+  /** Only `board.item`: the brokered consults of this card, every round, oldest first, each in full like a review. */
+  consultTasks?: BoardItem[]
   /**
    * Only `board.item`, for a Done card: what it still holds (open sessions, and on Merged its worktree or branch), which
    * Clean up (`task.cleanup`) closes and removes. Left out when nothing is left or Orca could not be read.
@@ -209,10 +218,15 @@ export type BranchMode = 'new' | 'current'
 /** When a worker reports: the board starts the review with the picked reviewer (`auto`), or asks you who reviews (`ask`). */
 export type ReviewMode = 'auto' | 'ask'
 /**
+ * How a worker consults a teammate: inside its own session (a subagent) when its CLI can do that, else through the
+ * board (`session`), or always through the board, which starts the teammate read-only in the asking task's worktree.
+ */
+export type ConsultMode = 'session' | 'separate'
+/**
  * The team's rules, in team.json `board`. When the picker cannot decide, the board asks you. `commands`: the
  * board keeps the `orchestra-board` command (a Claude Code skill and .orca-team/ORCHESTRA.md) in the repository.
  */
-export type BoardPolicy = { picker: Picker; lead: string | null; branch: BranchMode; commands: boolean; reviews: ReviewMode }
+export type BoardPolicy = { picker: Picker; lead: string | null; branch: BranchMode; commands: boolean; reviews: ReviewMode; consults: ConsultMode }
 
 /**
  * `renamed`: old agent ID → the ID the agent has now, written when an agent is renamed (chained on repeated renames,

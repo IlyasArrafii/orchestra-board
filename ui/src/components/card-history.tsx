@@ -446,8 +446,8 @@ export function ReviewerTab({
   )
 }
 
-/** Every step, oldest first, with its time and who did it; a note shows two lines and opens on click. */
-export function HistoryTab({ card, agents, now }: { card: BoardItem; agents: Agent[]; now: number }) {
+/** Every step, oldest first, with its time and who did it; a note shows two lines and opens on click. A consult through the board opens. */
+export function HistoryTab({ card, agents, now, onOpenConsult }: { card: BoardItem; agents: Agent[]; now: number; onOpenConsult?: (consult: BoardItem) => void }) {
   const steps = historySteps(card, agents)
   if (!steps.length) return <Empty>Nothing yet.</Empty>
   return (
@@ -480,6 +480,14 @@ export function HistoryTab({ card, agents, now }: { card: BoardItem; agents: Age
                 <Markdown source={step.detail} className="text-xs leading-relaxed" />
               </Clamp>
             )}
+            {step.consult && onOpenConsult && (() => {
+              const consult = card.consultTasks?.find((entry) => entry.key === step.consult)
+              return consult ? (
+                <Button variant="link" size="sm" className="h-auto px-0 text-xs" onClick={() => onOpenConsult(consult)}>
+                  <ExternalLink /> Open consult
+                </Button>
+              ) : null
+            })()}
           </div>
         </li>
       ))}
@@ -499,7 +507,8 @@ export function CardTabs({
   now,
   tab,
   onTab,
-  onOpenReview
+  onOpenReview,
+  onOpenConsult
 }: {
   card: BoardItem
   loaded: boolean
@@ -509,6 +518,7 @@ export function CardTabs({
   tab?: string
   onTab?: (tab: string) => void
   onOpenReview?: (review: BoardItem) => void
+  onOpenConsult?: (consult: BoardItem) => void
 }) {
   const rounds = roundsOf(card).length
   const reviews = card.reviewTasks?.length ?? 0
@@ -528,7 +538,7 @@ export function CardTabs({
         </TabsContent>
       )}
       <TabsContent value="history">
-        <HistoryTab card={card} agents={agents} now={now} />
+        <HistoryTab card={card} agents={agents} now={now} onOpenConsult={onOpenConsult} />
       </TabsContent>
     </Tabs>
   )
@@ -538,7 +548,7 @@ function Count({ n }: { n: number }) {
   return <span className="rounded-full bg-muted px-1.5 text-[11px] font-normal text-muted-foreground">{n}</span>
 }
 
-/** A review opened from the Reviewer tab, inside the task's details: its brief, report and history. */
+/** A review opened from the Reviewer tab (or a consult from History), inside the task's details: its brief, report and history. */
 export function ReviewDetail({ review, taskTitle, agents, now, onBack, title }: { review: BoardItem; taskTitle: string; agents: Agent[]; now: number; onBack: () => void; title: ReactNode }) {
   const brief = briefBody(review.brief ?? '')
   return (

@@ -822,7 +822,7 @@ test('a start in a new branch is refused while the checkout has uncommitted work
     { board: { branch: 'new' }, git: true }
   ))
 
-test('a rework leaves the spec above its review as Orca copied it, so the card keeps both rounds', () => {
+test('a rework leaves the spec Orca copied at the start of the file, so the card keeps both rounds', () => {
   // A spec as a first start in its own worktree left it before the Worktree line existed: a Branch line only.
   const started = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
   return withBoard(
@@ -836,7 +836,11 @@ test('a rework leaves the spec above its review as Orca copied it, so the card k
       const reply = (await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'In Progress', note: 'Fix it.' })) as { message: string }
       assert.match(reply.message, /^Bagas is reworking it with your note \(Orca task task_2\)/)
       const text = readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8')
-      assert.equal(text.slice(0, text.indexOf('\n\n## Review')), started.trimEnd(), 'the text above ## Review is as it was')
+      // A spec started before the board wrote the commit paragraph gets it after the brief; what Orca copied stays the
+      // start of the file.
+      const above = text.slice(0, text.indexOf('\n\n## Review'))
+      assert.ok(above.startsWith(`${started.trimEnd()}\n\n## Consults and commits\n`), 'the text Orca copied is as it was, then the section')
+      assert.equal(rulesOf(text), 1)
       const start = fake.starts[0]
       assert.equal(start[start.indexOf('--worktree') + 1], 'branch:orchestra/bagas-ship-it')
       assert.ok(!fake.calls.slice(before).includes('worktree list'), 'a rework neither makes a worktree nor reads the branches')
@@ -1706,7 +1710,7 @@ test('with reviews ask, a report waits for you; switching to automatically start
       assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-ship-it.md'])
       assert.equal((await shipItCard(worker))?.state, 'not-reviewed')
 
-      const state = (await worker.request('team.saveBoard', { board: { picker: 'lead', lead: 'bagas', branch: 'current', commands: true, reviews: 'auto' } })) as TeamState
+      const state = (await worker.request('team.saveBoard', { board: { picker: 'lead', lead: 'bagas', branch: 'current', commands: true, reviews: 'auto', consults: 'session' } })) as TeamState
       assert.equal(state.config.board.reviews, 'auto')
       await refreshUntil(worker, () => (reviewStarted(worker).length ? true : undefined))
       assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
@@ -2539,4 +2543,251 @@ test('a batch Orca handed a check the board killed is not lost: the next check a
       }
     },
     { timing: { waitMs: 300, keepaliveMs: 1000, backoffMs: 100, maxBackoffMs: 200 } }
+  ))
+
+const PLAIN = `${HEAD}# Task: Plain\n\n**Priority:** P2\n\nDo it.\n`
+const CODEX = { id: 'cody', name: 'Cody', role: 'Engineer', agent: 'codex', active: true }
+const DEWI = { id: 'dewi', name: 'Dewi', role: 'Designer', agent: 'claude', active: false }
+const rulesOf = (text: string) => text.split('## Consults and commits').length - 1
+
+test("a work spec's first start gets the consult paragraph by its worker's CLI and the commit paragraph once, also after a second round", () =>
+  withBoard(
+    { 'bagas-plain.md': PLAIN, 'cody-plain.md': PLAIN.replace('# Task: Plain', '# Task: Plain two') },
+    async ({ dir, bin, fake, worker }) => {
+      await worker.request('board.load', { force: true })
+      await worker.request('task.move', { key: 'spec:bagas-plain', to: 'In Progress' })
+      await worker.request('task.move', { key: 'spec:cody-plain', to: 'In Progress' })
+      const bagas = readFileSync(join(dir, 'tasks', 'bagas-plain.md'), 'utf8')
+      const cody = readFileSync(join(dir, 'tasks', 'cody-plain.md'), 'utf8')
+      // Claude Code: a subagent with the teammate's prompt file, never the worker itself, nor an inactive agent.
+      assert.match(bagas, /start a subagent whose instructions are that teammate's prompt file/)
+      assert.ok(bagas.includes(join(dir, 'agents', 'tris.md')) && bagas.includes(join(dir, 'agents', 'cody.md')))
+      assert.ok(!bagas.includes(join(dir, 'agents', 'bagas.md')) && !bagas.includes(join(dir, 'agents', 'dewi.md')))
+      assert.match(bagas, /\*\*Consults\*\* heading/)
+      // Any other CLI: through the board.
+      assert.match(cody, /orca orchestration ask --question "consult <name>: <question>"/)
+      assert.ok(!cody.includes('subagent'))
+      for (const text of [bagas, cody]) {
+        assert.equal(rulesOf(text), 1)
+        assert.match(text, /Keep this task as one commit on your branch\./)
+        assert.match(text, /`git commit --amend`/)
+        assert.match(text, /reads the work in progress in this worktree as it is: `git status`, `git diff`, and the new files/)
+        assert.match(text, /Nobody commits for a consult\./)
+      }
+      assert.equal(readFileSync(fake.made[0][fake.made[0].indexOf('--spec-file') + 1], 'utf8'), bagas, "Orca's copy has the paragraphs")
+
+      // Round 2 finds the paragraphs where they were: nothing above ## Review changes.
+      const round1: OrcaTaskRow = { id: 'task_1', spec: bagas, status: 'completed', task_title: 'Bagas: Plain', created_at: '2026-11-09 08:00:00' }
+      fake.tasks.splice(0, fake.tasks.length, round1)
+      boardSees(bin, [round1])
+      await worker.request('board.load', { force: true })
+      await worker.request('task.move', { key: 'spec:bagas-plain', to: 'In Progress', note: 'Fix it.' })
+      const reworked = readFileSync(join(dir, 'tasks', 'bagas-plain.md'), 'utf8')
+      assert.equal(rulesOf(reworked), 1, 'the commit paragraph is there once after round 2')
+      assert.equal(reworked.slice(0, reworked.indexOf('\n\n## Review')), bagas.trimEnd())
+    },
+    { agents: [TRIS, CODEX, DEWI] }
+  ))
+
+test('a spec started before the board wrote the commit paragraph gets it at its next round, after the brief and above its review', () =>
+  withBoard(
+    { 'bagas-plain.md': PLAIN },
+    async ({ dir, bin, fake, worker }) => {
+      const file = join(dir, 'tasks', 'bagas-plain.md')
+      const round1: OrcaTaskRow = { id: 'task_1', spec: PLAIN, status: 'completed', task_title: 'Bagas: Plain', created_at: '2026-11-09 08:00:00' }
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await worker.request('board.load', { force: true })
+      assert.equal(rulesOf(readFileSync(file, 'utf8')), 0)
+      await worker.request('task.move', { key: 'spec:bagas-plain', to: 'In Progress', note: 'Fix it.' })
+      const reworked = readFileSync(file, 'utf8')
+      assert.equal(rulesOf(reworked), 1)
+      assert.match(reworked, /Keep this task as one commit on your branch\./)
+      assert.ok(reworked.startsWith(PLAIN.trimEnd()), 'after the brief')
+      assert.ok(reworked.indexOf('## Consults and commits') < reworked.indexOf('## Review'), 'above the review')
+    },
+    { agents: [TRIS] }
+  ))
+
+test('a third round of a spec started before the board wrote the commit paragraph keeps the spec as it is and sends the paragraph as the dispatch note', () => {
+  const round2 = `${SHIPPED.trimEnd()}\n\n## Review\nChanges requested — 2026-11-09 09:00 UTC (user via Orchestra Board). Fix it.\nRework — 2026-11-09 09:00 UTC (user via Orchestra Board). Bagas restarted with the changes above.\n`
+  const review2 = reviewSpec(2)
+  return withBoard(
+    { 'bagas-ship-it.md': round2, 'tris-review-ship-it-r2.md': review2 },
+    async ({ dir, bin, fake, worker }) => {
+      const file = join(dir, 'tasks', 'bagas-ship-it.md')
+      fake.tasks.push(
+        shippedTask('task_1', '2026-11-09 08:00:00'),
+        { id: 'task_2', spec: round2, status: 'completed', task_title: 'Ship it', created_at: '2026-11-09 09:00:00' },
+        { id: 'task_r2', spec: review2, status: 'completed', task_title: 'Review — Ship it', created_at: '2026-11-09 09:30:00' }
+      )
+      boardSees(bin, fake.tasks)
+      const before = await cardIn(worker, 'spec:bagas-ship-it')
+      assert.deepEqual([before?.taskId, before?.olderTaskIds, before?.reviewer?.key], ['task_2', ['task_1'], 'spec:tris-review-ship-it-r2'])
+
+      await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'In Progress', note: 'Fix it again.' })
+      const reworked = readFileSync(file, 'utf8')
+      assert.equal(rulesOf(reworked), 0, 'nothing is added above the review')
+      assert.ok(reworked.startsWith(round2.trimEnd()), "round 2's copy is still the start of the file")
+      const started = fake.tasks[fake.tasks.length - 1]
+      assert.equal(started.spec, reworked, "Orca's copy of round 3 is the spec")
+      const note = fake.sent.find((args) => args[args.indexOf('--to') + 1] === `dispatch:ctx_${started.id}`)
+      assert.ok(note, 'round 3 gets a dispatch note')
+      assert.equal(note[note.indexOf('--subject') + 1], 'Consults and commits')
+      assert.match(note[note.indexOf('--body') + 1], /Keep this task as one commit on your branch\./)
+      assert.match(note[note.indexOf('--body') + 1], /start a subagent whose instructions are that teammate's prompt file/)
+
+      boardSees(bin, fake.tasks)
+      const card = await cardIn(worker, 'spec:bagas-ship-it')
+      assert.deepEqual([card?.taskId, card?.olderTaskIds], [started.id, ['task_1', 'task_2']], 'the card keeps three rounds')
+      assert.equal(card?.reviewer ?? null, null, "round 2's review does not attach to round 3")
+    },
+    { agents: [TRIS] }
+  )
+})
+
+// Orca says the consultant exited, or its terminal is gone while Orca cannot say (the "not answering" case).
+for (const [how, liveness] of [['exits', 'exited'], ['stops answering', 'unknown']] as const) test(`a consultant that ${how} without answering is stopped with no Retry, and its asker is told to go on without it`, () =>
+  withBoard(
+    {
+      'bagas-ship-it.md': SHIPPED,
+      'tris-consult-ship-it-r1-1.md': '# Tris\n\n---\n\n# Task: Consult — Ship it (Bagas, round 1, 1)\n\n**Priority:** P1\n**Consults:** tasks/bagas-ship-it.md (1)\n\n## Question\nPort?\n'
+    },
+    async ({ dir, bin, fake, worker }) => {
+      const consult = readFileSync(join(dir, 'tasks', 'tris-consult-ship-it-r1-1.md'), 'utf8')
+      fake.tasks.push(
+        { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' },
+        { id: 'task_2', spec: consult, status: 'dispatched', task_title: 'Tris: Consult', created_at: '2026-11-09 08:10:00' }
+      )
+      fake.shows = {
+        ctx_task_1: { runId: 'run_board', taskId: 'task_1', terminal: 'term_live', liveness: 'alive', state: 'ready' },
+        ctx_task_2: { runId: 'run_board', taskId: 'task_2', terminal: 'term_gone', liveness, state: 'ready' }
+      }
+      fake.terminalErrors = { term_gone: 'terminal_handle_stale' }
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      const told = await waitFor(() => notices(worker).find((message) => message.startsWith('Consult stopped:')), 20_000)
+      assert.ok(!notices(worker).some((message) => message.startsWith('Worker not answering:')), 'no Stop and retry is offered')
+      assert.equal(told, 'Consult stopped: Tris left no answer on "Ship it", so the board stopped it and told the worker who asked to go on without it.')
+      assert.ok(!notices(worker).some((message) => message.startsWith('Worker stopped:')), 'no Retry is offered')
+      assert.deepEqual(fake.stops, ['ctx_task_2'])
+      const reply = fake.replies.find((args) => argOf(args, '--id') === 'msg_question')
+      assert.equal(argOf(reply as string[], '--body'), 'Tris stopped without answering your consult. Go on without it.')
+      boardSees(bin, fake.tasks)
+      assert.equal((await cardIn(worker, 'spec:tris-consult-ship-it-r1-1'))?.attention ?? null, null)
+      await assert.rejects(() => worker.request('task.retry', { key: 'spec:tris-consult-ship-it-r1-1' }), /has no stopped worker to start again/)
+    },
+    {
+      agents: [TRIS],
+      timing: { deadCheckMs: 1000 },
+      runs: [
+        boardRun('task_1', 'spec:bagas-ship-it'),
+        { ...boardRun('task_2', 'spec:tris-consult-ship-it-r1-1'), agent: 'tris', kind: 'consult', worktree: 'branch:orchestra/bagas-ship-it', question: 'msg_question', asker: 'task_1' }
+      ]
+    }
+  ))
+
+test('with consults always as a separate session, a Claude Code worker gets the brokered paragraph', () =>
+  withBoard(
+    { 'bagas-plain.md': PLAIN },
+    async ({ dir, worker }) => {
+      await worker.request('board.load', { force: true })
+      await worker.request('task.move', { key: 'spec:bagas-plain', to: 'In Progress' })
+      const text = readFileSync(join(dir, 'tasks', 'bagas-plain.md'), 'utf8')
+      assert.match(text, /orca orchestration ask --question "consult <name>: <question>"/)
+      assert.ok(!text.includes('subagent'))
+      assert.equal(rulesOf(text), 1)
+    },
+    { agents: [TRIS], board: { consults: 'separate' } }
+  ))
+
+test("a brokered consult starts the teammate read-only in the asking task's worktree and answers with its report; the board refuses self, unknown, inactive and a third consult at once", () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      assert.equal((await shipItCard(worker))?.column, 'In Progress')
+      // The board's own files (the team folder, its skill) are gitignored in a real checkout.
+      const status = () => String(git(repo, 'status', '--porcelain', '--untracked-files=all', '--', '.', ':(exclude).orca-team', ':(exclude).claude'))
+      const tip = () => String(git(repo, 'rev-parse', 'HEAD')).trim()
+      const branches = () => String(git(repo, 'branch', '--list'))
+      const before = [status(), tip(), branches()]
+      assert.equal(before[0], '?? src/api.ts\n')
+      const replyTo = (id: string) => fake.replies.find((args) => argOf(args, '--id') === id)
+      const question = (body: string) => sendMail(bin, { type: 'question', body, payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
+      const ask = async (body: string) => {
+        const id = question(body)
+        return argOf(await waitFor(() => replyTo(id), 20_000), '--body')
+      }
+
+      const first = question('consult tris: Should the API listen on 8080 or 3000?')
+      const start = await waitFor(() => fake.made.find((args) => specArg(args) === 'tris-consult-ship-it-r1-1.md'), 20_000)
+      assert.equal(argOf(start, '--worktree'), 'branch:orchestra/bagas-ship-it', "the asking task's worktree")
+      assert.ok(!fake.calls.includes('worktree create'), 'no worktree or branch of its own')
+      const spec = readFileSync(join(dir, 'tasks', 'tris-consult-ship-it-r1-1.md'), 'utf8')
+      assert.match(spec, /^\*\*Consults:\*\* tasks\/bagas-ship-it\.md \(1\)$/m)
+      assert.match(spec, /## Question\nShould the API listen on 8080 or 3000\?/)
+      assert.ok(spec.includes(join(dir, 'tasks', 'bagas-ship-it.md')), "the asking task's spec path")
+      assert.match(spec, /\*\*Read-only:\*\* do not edit files/)
+      assert.match(spec, /`git status`, `git diff`, and the new files, which `git diff` does not show\. Nobody commits for a consult\./)
+      assert.match(spec, /Answer the question, do not edit files, then finish with worker_done/)
+      assert.equal(replyTo(first), undefined, 'the asker waits for the answer')
+      let run: RecordedRun | undefined
+      for (const end = Date.now() + 10_000; !run && Date.now() < end; await sleep(100)) run = (await readRuns(dir)).find((entry) => entry.kind === 'consult')
+      assert.deepEqual([run?.agent, run?.question, run?.asker], ['tris', first, 'task_1'])
+      assert.deepEqual([status(), tip(), branches()], before, 'the consult leaves the branch and the worktree as they were')
+
+      // The consultant reports: the asker gets the report as the answer.
+      const consultTask = fake.tasks.find((task) => task.spec?.includes('**Consults:**')) as OrcaTaskRow
+      consultTask.status = 'completed'
+      boardSees(bin, [round1, consultTask])
+      sendMail(bin, { type: 'worker_done', subject: 'Use 8080', body: 'The gateway already proxies 8080.', payload: { taskId: consultTask.id, dispatchId: `ctx_${consultTask.id}`, outcome: 'succeeded' } })
+      const answer = argOf(await waitFor(() => replyTo(first), 20_000), '--body')
+      assert.match(answer, /^Tris answers your consult/)
+      assert.match(answer, /\*\*Use 8080\*\*/)
+      assert.match(answer, /The gateway already proxies 8080\./)
+      const board = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.ok(board.ok)
+      assert.equal(board.snapshot.items.find((item) => item.key === 'spec:tris-consult-ship-it-r1-1')?.state, 'consult-done')
+      assert.ok(!reviewStarted(worker).length, 'a consult is never reviewed')
+
+      assert.match(await ask('consult bagas: Am I right?'), /You cannot consult yourself\./)
+      assert.match(await ask('consult nobody: Hello?'), /There is no agent "nobody"/)
+      assert.match(await ask('consult Dewi: Which colour?'), /Dewi is inactive/)
+      const second = question('consult tris: And the timeout?')
+      await waitFor(() => fake.made.find((args) => specArg(args) === 'tris-consult-ship-it-r1-2.md'), 20_000)
+      assert.equal(replyTo(second), undefined)
+      assert.match(await ask('consult tris: And a third?'), /This round has had its 2 consults already/)
+      assert.equal(fake.made.filter((args) => specArg(args).includes('-consult-')).length, 2)
+      await worker.request('board.load', { force: true })
+      const card = ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item
+      assert.deepEqual(card.consultTasks?.map((entry) => entry.key), ['spec:tris-consult-ship-it-r1-1', 'spec:tris-consult-ship-it-r1-2'])
+    },
+    // Work in progress, not committed: the consult reads it as it is and leaves it so.
+    { agents: [TRIS, DEWI], git: true, uncommitted: { 'src/api.ts': 'export const port = 8080\n' } }
+  ))
+
+test("Closed closes a brokered consultant's session with the card's others", () =>
+  withBoard(
+    {
+      'bagas-ship-it.md': SHIPPED,
+      'tris-consult-ship-it-r1-1.md': '# Tris\n\n---\n\n# Task: Consult — Ship it (Bagas, round 1, 1)\n\n**Priority:** P1\n**Consults:** tasks/bagas-ship-it.md (1)\n\n## Question\nPort?\n'
+    },
+    async ({ dir, bin, fake, worker }) => {
+      const consult = readFileSync(join(dir, 'tasks', 'tris-consult-ship-it-r1-1.md'), 'utf8')
+      const tasks: OrcaTaskRow[] = [shippedTask('task_1', '2026-11-09 08:00:00'), { id: 'task_2', spec: consult, status: 'completed', task_title: 'Tris: Consult', created_at: '2026-11-09 08:10:00' }]
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      const board = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.ok(board.ok)
+      assert.equal(board.snapshot.items.find((item) => item.key === 'spec:tris-consult-ship-it-r1-1')?.consults, 'tasks/bagas-ship-it.md')
+      assert.equal((await shipItCard(worker))?.column, 'Under Review')
+      const closed = (await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'Done', verdict: 'Closed' })) as { message: string }
+      assert.match(closed.message, /Closed 2 sessions of the task\./)
+      assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released', task_9: 'retained' })
+    },
+    { agents: [TRIS], workers: [retained('task_1'), retained('task_2'), retained('task_9')] }
   ))

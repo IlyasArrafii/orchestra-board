@@ -209,8 +209,9 @@ export function DetailDialog({
   const finished = parseUtc(item.completedAt)
   const brief = briefBody(detail?.brief ?? '')
   // The board's card is the fresher one; the details add the brief, the full reports, the rounds and the reviews.
-  const card: BoardItem = detail ? { ...item, brief: detail.brief, report: detail.report, rounds: detail.rounds, reviewTasks: detail.reviewTasks } : item
-  const openReview = openReviewKey ? detail?.reviewTasks?.find((entry) => entry.key === openReviewKey) : undefined
+  const card: BoardItem = detail ? { ...item, brief: detail.brief, report: detail.report, rounds: detail.rounds, reviewTasks: detail.reviewTasks, consultTasks: detail.consultTasks } : item
+  // A review from the Reviewer tab, or a consult from History: both open in the left column until Back.
+  const openReview = openReviewKey ? [...(detail?.reviewTasks ?? []), ...(detail?.consultTasks ?? [])].find((entry) => entry.key === openReviewKey) : undefined
   const branch = item.branch && item.branch !== 'new' && item.branch !== 'current' ? item.branch : null
   // Only the details of a Done card carry it, while that card still holds sessions (or, Merged, its worktree).
   const cleanup = item.column === 'Done' ? detail?.cleanup : null
@@ -319,6 +320,7 @@ export function DetailDialog({
                   tab={tab}
                   onTab={setTab}
                   onOpenReview={(review) => setOpenReviewKey(review.key)}
+                  onOpenConsult={(consult) => setOpenReviewKey(consult.key)}
                 />
               </>
             )}

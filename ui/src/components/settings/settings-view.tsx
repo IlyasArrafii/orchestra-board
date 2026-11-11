@@ -209,6 +209,32 @@ function PickerSection({ state, onState, jevReady }: { state: TeamState; onState
         />
       </div>
       <p className="text-[11px] text-muted-foreground">The implementer never reviews their own work. The verdict stays yours: Approve, Send back or Merged, with the reviewer's verdict as the suggestion.</p>
+      <Label id="consults-label" className="mt-4">
+        Consults run
+      </Label>
+      <div className="divide-y overflow-hidden rounded-lg border" role="radiogroup" aria-labelledby="consults-label">
+        <Choice
+          name="consults"
+          value="session"
+          checked={board.consults !== 'separate'}
+          disabled={busy}
+          onPick={() => void save({ consults: 'session' })}
+          title="Inside the worker's session when its CLI supports it"
+          detail="A Claude Code worker asks a teammate through a read-only subagent in its own session and lists the consult in its report. Any other CLI asks the board, which starts the teammate read-only in the task's worktree."
+        />
+        <Choice
+          name="consults"
+          value="separate"
+          checked={board.consults === 'separate'}
+          disabled={busy}
+          onPick={() => void save({ consults: 'separate' })}
+          title="Always as a separate session"
+          detail="Every worker asks the board, which starts the teammate read-only in the asking task's worktree and passes the answer back."
+        />
+      </div>
+      <p className="text-[11px] text-muted-foreground">
+        At most 2 consults per round, never the worker itself or an inactive agent. A consult is advice and never replaces the review; nobody commits for one. The setting applies to tasks started from now on.
+      </p>
     </div>
   )
 }

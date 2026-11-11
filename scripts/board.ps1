@@ -50,6 +50,7 @@ $StateLabels = @{
   'reviewing'         = 'In review'
   'reviewed'          = 'Reviewed'
   'review-done'       = 'Review delivered'
+  'consult-done'      = 'Consult delivered'
   'failed-resolved'   = 'Failed, resolved'
   'inline-done'       = 'Inline: reviewed in parent spec'
   'approved'          = 'Approved'
@@ -201,6 +202,12 @@ function Get-ReviewsRound([string]$Text) {
   [pscustomobject]@{ Reviews = $Matches[1]; Round = if ($Matches[2]) { [int]$Matches[2] } else { 1 } }
 }
 
+# The card and round a consult spec answers, from its `**Consults:** tasks/x.md (n)` line (src/task-actions.ts).
+function Get-ConsultsRound([string]$Text) {
+  if ($Text -notmatch '(?m)^\*\*Consults:\*\*\s*(tasks/[^\s]+\.md)(?:\s*\((?:round\s*)?(\d+)\))?') { return $null }
+  [pscustomobject]@{ Consults = $Matches[1]; Round = if ($Matches[2]) { [int]$Matches[2] } else { 1 } }
+}
+
 function Read-Spec([System.IO.FileInfo]$File) {
   $text = (Get-Content -Raw -Encoding utf8 $File.FullName) -replace "`r`n", "`n"
   # The owner is the longest agent ID the file name starts with, since IDs may hold dashes ("dewi-lestari").
@@ -224,6 +231,14 @@ function Read-Spec([System.IO.FileInfo]$File) {
     $reviews = $reviewed.Reviews
     $reviewRound = $reviewed.Round
   }
+  # A consult spec names the card whose worker asked, and the round it asked in; it is linked like a review.
+  $consults = $null
+  $consultRound = $null
+  $consulted = if ($reviewed) { $null } else { Get-ConsultsRound $beforeReview }
+  if ($consulted) {
+    $consults = $consulted.Consults
+    $consultRound = $consulted.Round
+  }
   # Assigned outside `if`: an `if` expression unrolls a one-element array into a plain string. A line keeps its
   # indent: an indented line continues the note of the line above, and Get-Verdict never reads it as a verdict.
   $reviewLines = @()
@@ -244,6 +259,8 @@ function Read-Spec([System.IO.FileInfo]$File) {
     ReviewLines = $reviewLines
     Reviews     = $reviews
     ReviewRound = $reviewRound
+    Consults    = $consults
+    ConsultRound = $consultRound
     Assignee    = Get-SpecField $briefPart 'Assignee'
     Reviewer    = Get-SpecField $briefPart 'Reviewer'
     Branch      = Get-SpecField $briefPart 'Branch'
@@ -338,8 +355,10 @@ function Get-Placement($Task, $Spec) {
     'completed' {
       if (-not $Spec) { return 'Done', 'inline-done' }
       if ($Spec.Verdict -in $DoneVerdicts) { return 'Done', $Spec.Verdict.ToLower() }
-      # A finished review is done; its verdict shows on the card it reviews.
+      # A finished review is done; its verdict shows on the card it reviews. So is a finished consult: its answer
+      # went to the worker who asked.
       if ($Spec.Reviews -and -not $Spec.Verdict) { return 'Done', 'review-done' }
+      if ($Spec.Consults -and -not $Spec.Verdict) { return 'Done', 'consult-done' }
       if ($Spec.Verdict -eq 'Changes requested') { return 'In Progress', 'changes-requested' }
       if ($Spec.Verdict -eq 'Interim') { return 'Under Review', 'interim' }
       return 'Under Review', 'not-reviewed'
@@ -397,6 +416,8 @@ function New-Item-Record($Entry, $Spec) {
     specFile     = if ($Spec) { "tasks/$($Spec.File.Name)" } else { $null }
     reviews      = if ($Spec) { $Spec.Reviews } else { $null }
     reviewRound  = if ($Spec) { $Spec.ReviewRound } else { $null }
+    consults     = if ($Spec) { $Spec.Consults } else { $null }
+    consultRound = if ($Spec) { $Spec.ConsultRound } else { $null }
     reviewer     = $null
     proposedAssignee = if ($Spec) { $Spec.Assignee } else { $null }
     proposedReviewer = if ($Spec) { $Spec.Reviewer } else { $null }
@@ -440,9 +461,9 @@ foreach ($file in @(Get-ChildItem -Path $TasksDir -Filter '*.md' -File -ErrorAct
   $spec = Read-Spec $file
   # Orca keeps the spec as it was at start; reviews are only appended ("## Review"), so the file starts with it.
   $hits = @($tasks | Where-Object { $_.Spec -and $spec.Text.StartsWith($_.Spec, [StringComparison]::Ordinal) })
-  # Fallback for a spec edited after start, e.g. a changed Priority line. Not for a review spec: every review of a
-  # card has the same heading, and nothing edits a review spec after its start, so it links by its start only.
-  if (-not $hits -and $spec.Heading -and -not $spec.Reviews) {
+  # Fallback for a spec edited after start, e.g. a changed Priority line. Not for a review or a consult spec: every
+  # review of a card has the same heading, and nothing edits either after its start, so they link by their start only.
+  if (-not $hits -and $spec.Heading -and -not $spec.Reviews -and -not $spec.Consults) {
     $hits = @($tasks | Where-Object { ($_.Spec -split "`n") -ccontains $spec.Heading })
   }
   $hits | ForEach-Object { $_.Used = $true }

@@ -33,7 +33,7 @@ test('the spec brief names who proposed the task', () => {
 })
 
 const bagas: Agent = { ...ana, id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer' }
-const jevTeam = { board: { picker: 'jev' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'auto' as const }, agents: [ana, bagas] }
+const jevTeam = { board: { picker: 'jev' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'session' as const }, agents: [ana, bagas] }
 
 test('the guide names the inbox folder and is rewritten only when it changes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-inbox-'))
@@ -63,12 +63,12 @@ test("the guide uses the team's brief template, and says who picks the worker", 
     assert.ok(guide.includes('    ## Goal\n    <Satu kalimat>'))
     assert.match(guide, /Jev, the board's judge, picks/)
     assert.ok(!guide.includes('## The team'), 'only a lead picker needs the roster')
-    const byLead = guideText(dir, { board: { picker: 'lead', lead: 'ana', branch: 'current', commands: false, reviews: 'auto' }, agents: [ana, bagas], template: null })
+    const byLead = guideText(dir, { board: { picker: 'lead', lead: 'ana', branch: 'current', commands: false, reviews: 'auto', consults: 'session' }, agents: [ana, bagas], template: null })
     assert.match(byLead, /as the lead \(Ana\) picked/)
     assert.ok(byLead.includes('| bagas | Bagas | Senior Software Engineer |'))
     assert.match(byLead, /\*\*Assignee:\*\* <agent id>   \(required: who does it\)/)
     assert.match(byLead, /leave it out and the task runs in the current checkout/)
-    assert.match(guideText(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto' }, agents: [ana], template: null }), /a person picks who does it/)
+    assert.match(guideText(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'session' }, agents: [ana], template: null }), /a person picks who does it/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -119,7 +119,7 @@ test('sessions/<id>.md and session.ps1 start the same session in any terminal; -
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-session-'))
   try {
     const lead: Agent = { ...ana, id: 'lena', name: 'Lena', role: 'Lead', agent: null, team: null }
-    const team = { board: { picker: 'lead' as const, lead: 'ana', branch: 'new' as const, commands: false, reviews: 'auto' as const }, agents: [{ ...ana, model: 'claude-opus-5-5', effort: 'high' }, bagas, lead] }
+    const team = { board: { picker: 'lead' as const, lead: 'ana', branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'session' as const }, agents: [{ ...ana, model: 'claude-opus-5-5', effort: 'high' }, bagas, lead] }
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, roles: [], teams: [], agents: team.agents, board: team.board }))
     mkdirSync(join(dir, 'sessions'))
     writeFileSync(join(dir, 'sessions', 'gone.md'), 'old agent')
@@ -173,7 +173,7 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
   try {
     const team = join(repo, '.orca-team')
     mkdirSync(team)
-    const on = { board: { picker: 'jev' as const, lead: null, branch: 'new' as const, commands: true, reviews: 'auto' as const }, agents: [ana], boardScript: join('C:', 'plugin', 'scripts', 'board.ps1') }
+    const on = { board: { picker: 'jev' as const, lead: null, branch: 'new' as const, commands: true, reviews: 'auto' as const, consults: 'session' as const }, agents: [ana], boardScript: join('C:', 'plugin', 'scripts', 'board.ps1') }
     await ensureGuide(team, on)
     const manual = readFileSync(join(team, COMMANDS_FILE), 'utf8')
     assert.ok(manual.includes('orchestra-board agent <name> [topic] --new'))
