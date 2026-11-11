@@ -412,13 +412,22 @@ export function dependencyCard(ref: string, item: BoardItem, items: BoardItem[],
   return (moved && others.find((other) => other.specFile?.toLowerCase() === moved)) || null
 }
 
-/** One card in a "Linked work tasks" group; `waited` while it is not Done. */
+/**
+ * One card in a "Linked work tasks" group. `waited` in `blockedBy`: the card keeps this one from starting (this one
+ * waits and the card is not Done); in `blocks`: the card is not Done.
+ */
 export type LinkedCard = { item: BoardItem; waited: boolean }
 /**
- * `blockedBy`: the cards this card waits for, those still waited for first; `blocks`: the cards that wait for it;
- * `missing`: its `**Depends on:**` entries that name no card on the board, which keep the card waiting like a card not Done.
+ * `blockedBy`: the cards this card depends on, while it waits those still waited for first; `blocks`: the cards that
+ * depend on it; `missing`: its `**Depends on:**` entries that name no card on the board; `waiting`: the card waits to
+ * start, so its waited-for cards and missing entries are what keep it waiting.
  */
-export type LinkedCards = { blockedBy: LinkedCard[]; blocks: LinkedCard[]; missing: string[] }
+export type LinkedCards = { blockedBy: LinkedCard[]; blocks: LinkedCard[]; missing: string[]; waiting: boolean }
+
+/** A card waits to start as board.ps1 decides: not started and something it depends on is not Done or not on the board. */
+function waitsToStart(item: BoardItem): boolean {
+  return item.state === 'waiting' && item.waitingFor.length > 0
+}
 
 /**
  * A card's links in both directions, from `**Depends on:**` lines (dependencyCard, renames included) and Orca's task
@@ -439,11 +448,13 @@ export function linkedCards(item: BoardItem, items: BoardItem[], renamed: Rename
     if (card) before.push(card)
   }
   const after = items.filter((other) => other.key !== item.key && other.dependsOn.some((ref) => dependencyCard(ref, other, items, renamed)?.key === item.key))
-  const linked = (cards: BoardItem[]): LinkedCard[] =>
-    [...new Map(cards.filter((card) => card.key !== item.key).map((card) => [card.key, card])).values()].map((card) => ({ item: card, waited: card.column !== 'Done' }))
-  // A stable sort: the cards still waited for first, each part in the order the spec and Orca name them.
-  const blockedBy = linked(before).sort((a, b) => Number(b.waited) - Number(a.waited))
-  return { blockedBy, blocks: linked([...after, ...dependentsOf(item, items)]), missing }
+  const waiting = waitsToStart(item)
+  const linked = (cards: BoardItem[], marks: boolean): LinkedCard[] =>
+    [...new Map(cards.filter((card) => card.key !== item.key).map((card) => [card.key, card])).values()].map((card) => ({ item: card, waited: marks && card.column !== 'Done' }))
+  // A stable sort: the cards still waited for first, each part in the order the spec and Orca name them. A card that
+  // no longer waits marks none, so they keep that order.
+  const blockedBy = linked(before, waiting).sort((a, b) => Number(b.waited) - Number(a.waited))
+  return { blockedBy, blocks: linked([...after, ...dependentsOf(item, items)], true), missing, waiting }
 }
 
 const DONE_VERDICTS: Verdict[] = ['Merged', 'Approved', 'Closed']

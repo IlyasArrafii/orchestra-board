@@ -703,7 +703,7 @@ test('linked work tasks: a Depends on reaches its card, a rename included, and O
   const design = item({ key: 'spec:ana-design', column: 'Done', state: 'merged', title: 'Design', specFile: 'tasks/ana-design.md', taskId: 'task_d' })
   const api = item({ key: 'spec:ana-api', column: 'In Progress', state: 'working', title: 'API', specFile: 'tasks/ana-api.md', taskId: 'task_a' })
   const moved = item({ key: 'spec:eko-docs', column: 'Backlog', state: 'not-started', title: 'Docs', specFile: 'tasks/eko-docs.md' })
-  const card = item({ key: 'spec:ana-ui', column: 'Backlog', state: 'waiting', title: 'UI', specFile: 'tasks/ana-ui.md', dependsOn: ['Design', 'tasks/ana-api.md', 'tasks/old-docs.md', 'Ghost', 'ghost '], deps: ['task_a', 'task_d', 'task_x'] })
+  const card = item({ key: 'spec:ana-ui', column: 'Backlog', state: 'waiting', waitingFor: ['API', 'Docs', 'Ghost (no such task)'], title: 'UI', specFile: 'tasks/ana-ui.md', dependsOn: ['Design', 'tasks/ana-api.md', 'tasks/old-docs.md', 'Ghost', 'ghost '], deps: ['task_a', 'task_d', 'task_x'] })
   const items = [design, api, moved, card]
   const links = linkedCards(card, items, { old: 'eko' })
   assert.deepEqual(links.blockedBy.map((entry) => [entry.item.key, entry.waited]), [['spec:ana-api', true], ['spec:eko-docs', true], ['spec:ana-design', false]], 'waited-for cards first, each once')
@@ -721,7 +721,27 @@ test('linked work tasks: a card blocks the cards whose Depends on names it and i
   const links = linkedCards(base, [base, byLine, byOrca, both, other])
   assert.deepEqual(links.blocks.map((entry) => entry.item.key), ['spec:one', 'spec:three', 'spec:two'])
   assert.deepEqual(links.blockedBy, [])
-  assert.deepEqual(linkedCards(other, [base, other]), { blockedBy: [], blocks: [], missing: [] }, 'a card with no links')
+  assert.deepEqual(linkedCards(other, [base, other]), { blockedBy: [], blocks: [], missing: [], waiting: false }, 'a card with no links')
+})
+
+test('linked work tasks: only a card that waits to start marks what it waits for; a started or Done card marks none', () => {
+  const design = item({ key: 'spec:design', column: 'Done', state: 'merged', title: 'Design' })
+  const api = item({ key: 'spec:api', column: 'In Progress', state: 'working', title: 'API' })
+  const links = { dependsOn: ['Design', 'API', 'Gone'], title: 'UI' }
+  const waiting = item({ key: 'spec:ui', column: 'Backlog', state: 'waiting', waitingFor: ['API', 'Gone (no such task)'], ...links })
+  const started = item({ key: 'spec:ui', column: 'In Progress', state: 'working', ...links })
+  const reviewed = item({ key: 'spec:ui', column: 'Under Review', state: 'reviewing', ...links })
+  const done = item({ key: 'spec:ui', column: 'Done', state: 'merged', ...links })
+  const marks = (card: BoardItem) => {
+    const linked = linkedCards(card, [design, api, card])
+    return { order: linked.blockedBy.map((entry) => [entry.item.key, entry.waited]), missing: linked.missing, waiting: linked.waiting }
+  }
+  assert.deepEqual(marks(waiting), { order: [['spec:api', true], ['spec:design', false]], missing: ['Gone'], waiting: true }, 'the waited-for card first, the missing title marked')
+  const unmarked = { order: [['spec:design', false], ['spec:api', false]], missing: ['Gone'], waiting: false }
+  assert.deepEqual(marks(started), unmarked, 'a started card keeps the spec order and marks nothing')
+  assert.deepEqual(marks(reviewed), unmarked, 'an under-review card marks nothing')
+  assert.deepEqual(marks(done), unmarked, 'a Done card marks nothing, a title not on the board included')
+  assert.equal(marks({ ...waiting, waitingFor: [] }).waiting, false, 'nothing waits once waitingFor is empty')
 })
 
 test('a linked card shows its column, or a Done card its verdict', () => {
