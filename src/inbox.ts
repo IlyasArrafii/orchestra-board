@@ -6,6 +6,7 @@ import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from 'no
 import { basename, dirname, join } from 'node:path'
 import { CLIS_WITHOUT_EFFORT, launchFlags, SCRIPT_CLIS } from './launch'
 import type { Agent, BoardPolicy, Priority } from './protocol'
+import { DEFAULT_BRIEF } from './shared/brief'
 
 export const INBOX_DIR = 'inbox'
 export const GUIDE_FILE = 'CREATING-TASKS.md'
@@ -55,34 +56,13 @@ export function inboxBrief(task: InboxTask, agents: Agent[]): string {
 }
 
 const TEMPLATE_FILE = join('templates', 'task-brief.md')
-/** The brief CREATING-TASKS.md gives agents, and New task's when the team has no templates/task-brief.md. */
-export const DEFAULT_BRIEF = `# Task: <short title>
-
-**Priority:** P1 | P2 | P3
-
-## Goal
-<One sentence: what must be true when this is done.>
-
-## Context
-<The current behaviour, and what the worker needs to know: contracts, files to read.>
-
-Decisions taken:
-- <A decision>: <its reason>
-
-## Scope
-<The desired behaviour: what the change does, and the interfaces it touches.>
-
-## Out of scope
-- <What this task leaves as it is>
-
-## Acceptance criteria
-- [ ] <A check anyone can run or see on its own>`
+export { DEFAULT_BRIEF }
 
 /** How an agent gathers what a brief needs before it writes one: in CREATING-TASKS.md and ORCHESTRA.md's `task`. */
 export const ASKING_RULES = [
   'Look up whatever the repository or the board can answer (the code, the files in the team folder, the cards in tasks/) yourself; never ask the person that.',
   'Ask the person the rest in rounds. Each round holds only the questions whose prerequisites are settled, numbered, each with your recommended answer, so the person can agree or change one by its number.',
-  'Ask another round until nothing in the brief is assumed. Only then write the file, with every answer in it: each decision under "Decisions taken", with its reason.',
+  'Ask another round until nothing in the brief is assumed. Only then write the file, with every answer in it: each decision with its reason, under "Decisions taken" when the brief has that list, else in its context.',
 ]
 const askingSteps = () => ASKING_RULES.map((rule, index) => `${index + 1}. ${rule}`).join('\n')
 

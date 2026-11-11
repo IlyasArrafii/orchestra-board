@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { TeamConfig } from './protocol'
+import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import {
   appendReview,
   applyErrorPaths,
@@ -93,6 +94,7 @@ test('the brief template drops its title, priority and comment', () =>
     assert.ok(fallback.startsWith('## Goal\n'), "without a team template, New task starts from the board's own brief")
     assert.deepEqual([...fallback.matchAll(/^## (.+)$/gm)].map((match) => match[1]), ['Goal', 'Context', 'Scope', 'Out of scope', 'Acceptance criteria'])
     assert.ok(fallback.includes('Decisions taken:'))
+    assert.equal(fallback, templateBody(DEFAULT_BRIEF), 'the New task dialog falls back to this same brief')
   }))
 
 test('a new task is team prompt + agent prompt + --- + brief, or starts at --- when unassigned', () =>
