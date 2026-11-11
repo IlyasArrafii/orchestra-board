@@ -80,14 +80,24 @@ async function forkPoint(git: GitRunner, repoRoot: string, branch: string, tip: 
   return created && created !== tip ? created : null
 }
 
-/** The commits of `branch` since it left its base, newest first; null when the branch does not exist or git fails. */
-export async function branchCommits(repoRoot: string, branchName: string | null, git: GitRunner = runGit): Promise<RoundCommit[] | null> {
+/**
+ * The task's own range of `branch`: its tip and where it left the team checkout's HEAD (forkPoint), fork null when
+ * the branch has no commits of its own. Null when the branch does not exist; throws when git fails.
+ */
+export async function branchRange(repoRoot: string, branchName: string | null, git: GitRunner = runGit): Promise<{ fork: string | null; tip: string } | null> {
   const branch = safeBranch(branchName)
   if (!branch) return null
+  const tip = (await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], repoRoot).catch(() => '')).trim()
+  if (!tip) return null
+  return { fork: await forkPoint(git, repoRoot, branch, tip, 'HEAD'), tip }
+}
+
+/** The commits of `branch` since it left its base, newest first; null when the branch does not exist or git fails. */
+export async function branchCommits(repoRoot: string, branchName: string | null, git: GitRunner = runGit): Promise<RoundCommit[] | null> {
   try {
-    const tip = (await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], repoRoot)).trim()
-    if (!tip) return null
-    const fork = await forkPoint(git, repoRoot, branch, tip, 'HEAD')
+    const range = await branchRange(repoRoot, branchName, git)
+    if (!range) return null
+    const { fork, tip } = range
     if (!fork) return []
     const out = await git(['log', '--numstat', `--max-count=${MAX_COMMITS}`, `--format=${RECORD}%H${FIELD}%cI${FIELD}%s`, `${fork}..${tip}`, '--'], repoRoot)
     return parseNumstatLog(out)

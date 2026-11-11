@@ -1,7 +1,7 @@
 // The tabs under a card's description: Report (every round of work), Reviewer (every review round) and
 // History (every step). Agent-written text renders through Markdown, as text only.
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowLeft, ChevronRight, ExternalLink } from 'lucide-react'
+import { ArrowLeft, ChevronRight, ExternalLink, FileDiff } from 'lucide-react'
 import type { Agent, BoardItem, RoundCommit, TaskRound } from '@protocol'
 import {
   VERDICT_LABEL,
@@ -23,6 +23,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { cn } from '@/lib/utils'
+import { DiffDialog } from './diff-view'
 import { AgentAvatar } from './icons'
 import { Markdown } from './markdown'
 
@@ -235,7 +236,24 @@ function RoundChanges({ round, finished }: { round: TaskRound; finished: boolean
   )
 }
 
-function RoundBlock({ round, persona, agents, now, loaded, changes }: { round: TaskRound; persona: string; agents: Agent[]; now: number; loaded: boolean; changes: boolean }) {
+function RoundBlock({
+  round,
+  persona,
+  agents,
+  now,
+  loaded,
+  changes,
+  onViewChanges
+}: {
+  round: TaskRound
+  persona: string
+  agents: Agent[]
+  now: number
+  loaded: boolean
+  changes: boolean
+  /** The latest round of a card with its own branch and commits: View changes, under its files. */
+  onViewChanges?: () => void
+}) {
   const started = parseUtc(round.createdAt)
   const finished = parseUtc(round.completedAt)
   const status = roundStatus(round)
@@ -295,6 +313,13 @@ function RoundBlock({ round, persona, agents, now, loaded, changes }: { round: T
           !report && <Empty>{finished !== null ? 'No report.' : 'No report yet.'}</Empty>
         )}
         {loaded && changes && <RoundChanges round={round} finished={finished !== null} />}
+        {loaded && onViewChanges && (
+          <div className="flex justify-end">
+            <Button variant="outline" size="xs" onClick={onViewChanges}>
+              <FileDiff /> View changes
+            </Button>
+          </div>
+        )}
       </div>
     </section>
   )
@@ -302,14 +327,28 @@ function RoundBlock({ round, persona, agents, now, loaded, changes }: { round: T
 
 /** Every round of the work, the latest first, each with its report, commits and changed files (a review changes none). */
 export function ReportTab({ card, loaded, error, agents, now }: { card: BoardItem; loaded: boolean; error?: string | null; agents: Agent[]; now: number }) {
+  const [viewing, setViewing] = useState(false)
   const rounds = [...roundsOf(card)].reverse()
   if (error) return <Failed message={error} />
   if (!rounds.length) return <Empty>Not started yet. Each round of work shows here once an agent starts it.</Empty>
+  // A task card with a branch of its own and at least one commit on it (also one the board saved before deleting the branch).
+  const ownBranch = Boolean(card.specFile && !card.reviews && card.branch && card.branch !== 'new' && card.branch !== 'current')
+  const diffable = ownBranch && rounds.some((round) => (round.commits ?? []).length > 0)
   return (
     <div className="space-y-3">
-      {rounds.map((round) => (
-        <RoundBlock key={round.taskId} round={round} persona={card.persona} agents={agents} now={now} loaded={loaded} changes={!card.reviews} />
+      {rounds.map((round, index) => (
+        <RoundBlock
+          key={round.taskId}
+          round={round}
+          persona={card.persona}
+          agents={agents}
+          now={now}
+          loaded={loaded}
+          changes={!card.reviews}
+          onViewChanges={diffable && index === 0 ? () => setViewing(true) : undefined}
+        />
       ))}
+      {viewing && <DiffDialog card={card} now={now} onClose={() => setViewing(false)} />}
     </div>
   )
 }
