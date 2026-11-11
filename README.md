@@ -272,3 +272,23 @@ Notes:
 - Type checking `src/` needs Node's typings: extend `.orca/types/tsconfig.json` in a scratch tsconfig and add `node` to `types`.
 - Orca reloads the plugin on every save in a development folder, so it can crash briefly while several files change. `orca plugin list` should show `running` when you are done.
 - Never test drag moves on real specs: a start or a Changes requested move runs a real agent.
+
+## Developing the board
+
+You need this only if you develop the board while you use it on the board's own repository. If you install the board (`orca plugin install`), skip this section: an installed plugin runs from a copy in Orca's plugins folder, and Orca does not watch that copy.
+
+**Why.** `orca plugin dev load <folder>` reloads the plugin whenever any file in that folder changes, and there is no way to exclude a path. When the team folder (`.orca-team`) sits inside the dev-loaded checkout, every verdict, history file, spec and state file the board writes restarts the board in the middle of what it is doing. You see "worker disconnected before responding", worker starts that never happen, and "plugin is not enabled with current consent" on storage writes. Settings → Board warns when the team folder is inside the board's own plugin folder.
+
+**The fix.** Dev-load a runtime folder, a detached worktree of your branch, and leave the team folder in the checkout. The **Team folder** setting keeps pointing at `<checkout>/.orca-team`, and the board finds its scripts in the folder it runs from, so the board's writes never reload it. `scripts/dev-runtime.ps1` (PowerShell 7) sets this up:
+
+```powershell
+pwsh scripts/dev-runtime.ps1 setup    # create or update the runtime, unload the checkout, load the runtime, probe
+pwsh scripts/dev-runtime.ps1 update   # move the runtime to the branch's commit: the board reloads once
+pwsh scripts/dev-runtime.ps1 status   # the dev-loaded folder, the runtime's commit against the branch, the probe
+pwsh scripts/dev-runtime.ps1 remove   # unload the runtime, load the checkout back (it asks first), remove the worktree
+```
+
+- `setup` creates the worktree (`git worktree add --detach`), or moves it when it exists, runs `orca plugin dev unload` for every loaded worktree of the repository other than the runtime (the checkout, or a runtime set up somewhere else), and `orca plugin dev load` for the runtime. When Orca needs approval, the script shows what it would grant and asks you; it passes `--approve` only after a yes.
+- The probe writes `.dev-runtime-probe.tmp` in the team folder, waits for Orca to notice it, checks that the plugin's `devChangeCount` (`orca plugin list --json`) did not move, and then deletes the file. That file is the only thing the script writes in the team folder.
+- **Run `update` after each merge.** The runtime does not follow your branch by itself.
+- Options: `-Repo` (default: the repository the script is in), `-Runtime` (default: `<repo>-runtime`, next to the checkout), `-Ref` (default: the checkout's current branch) and `-TeamFolder` for the probe (default: `<repo>/.orca-team`).
