@@ -15,6 +15,7 @@ import {
   checksOutsideMerge,
   cleanupLeft,
   createReviewSpec,
+  FOREGROUND_RULE,
   createSpec,
   createTaskWorktree,
   ensureBoardHome,
@@ -183,6 +184,7 @@ test('a review spec carries the reviewer prompts, links back to the card and quo
     assert.ok(body.includes('> ***'), 'a --- line in the report cannot split the spec')
     assert.ok(body.includes('**Read-only:**'))
     assert.ok(body.includes('`apps/api/src/login.ts`'))
+    assert.ok(body.includes(`- ${FOREGROUND_RULE}`), 'a reviewer runs its checks in the foreground and reports before its turn ends')
     const again = await createReviewSpec(dir, config, target, 'rizki')
     assert.notEqual(again.key, spec.key, 'a second review of the same round gets its own file')
     await assert.rejects(() => createReviewSpec(dir, config, target, 'ghost'), /no agent/)

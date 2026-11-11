@@ -65,6 +65,41 @@
         "maximum": 3600
       },
       {
+        "key": "notifications",
+        "title": "Desktop notifications",
+        "description": "Orca desktop notifications when work finishes, a review gives its verdict, a card waits for you, a card is Done, or a worker has a problem. Each kind has its own switch below and in the board's Settings → Board.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyResults",
+        "title": "Notify: finished work and reviews",
+        "description": "A worker reported, or a review finished with its verdict.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyWaits",
+        "title": "Notify: waits for you",
+        "description": "A card waits for you to pick a reviewer or an assignee, or to start it.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyDone",
+        "title": "Notify: Done",
+        "description": "A card is Done (merged outside the board, or a verdict), with what the cleanup did.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyProblems",
+        "title": "Notify: problems",
+        "description": "A worker stopped, failed, asked a question, escalated, or hit a usage limit.",
+        "type": "boolean",
+        "default": true
+      },
+      {
         "key": "jevAuto",
         "title": "Assess cards with Jev automatically",
         "description": "When a TypeSafe token is saved, ask Jev about each card whose brief or agents changed.",
@@ -101,6 +136,9 @@
     },
     {
       "kind": "secrets:own"
+    },
+    {
+      "kind": "notifications:show"
     }
   ]
 }

@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from 'react'
-import { Check, ChevronRight, CircleDot, Copy, ExternalLink, Eye, Loader2, Play, RotateCcw, Sparkles } from 'lucide-react'
+import { Check, ChevronRight, CircleDot, Copy, ExternalLink, Eye, Loader2, Play, RotateCcw, Sparkles, StepForward } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, BoardSnapshot, Column, ItemState, Priority } from '@protocol'
 import {
@@ -328,7 +328,31 @@ export function DetailDialog({
 
           <aside className="min-h-0 overflow-x-hidden overflow-y-auto border-t bg-muted/20 px-4 py-4 md:border-t-0 md:border-l" aria-label="Properties">
             <div className="space-y-1">
-              {item.attention && (
+              {item.attention?.kind === 'paused' && (
+                <Row label="Paused">
+                  <div className="space-y-1">
+                    <p className="text-xs leading-snug text-muted-foreground">
+                      {item.attention.reason === 'limit'
+                        ? item.attention.resets
+                          ? `${item.attention.text} The board tells ${item.attention.agent} to continue a minute after it resets ${item.attention.resets}.`
+                          : `${item.attention.text} The message names no reset time.`
+                        : `${item.attention.text} It turns into Needs you after 15 minutes without a report or any activity.`}
+                    </p>
+                    {item.attention.reason === 'idle' && item.attention.lastLine && <p className="truncate font-mono text-[11px] text-muted-foreground" title={item.attention.lastLine}>{item.attention.lastLine}</p>}
+                    {item.attention.reason === 'limit' && !item.attention.resetAt && (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={busy !== null}
+                        title={`Tells ${item.attention.agent} to continue where it stopped and finish with worker_done`}
+                        onClick={() => run('continue', () => request('task.continue', { key: item.key }), (result) => result.message ?? 'Told to continue.')}>
+                        {busy === 'continue' ? <Loader2 className="animate-spin" /> : <StepForward />} Continue
+                      </Button>
+                    )}
+                  </div>
+                </Row>
+              )}
+              {item.attention && item.attention.kind !== 'paused' && (
                 <Row label="Needs you">
                   <div className="space-y-1">
                     <p className="text-xs leading-snug text-destructive">

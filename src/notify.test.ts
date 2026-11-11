@@ -1,0 +1,186 @@
+// What the board tells the person by itself: the events it reads off its cards, the sent keys it keeps, and how it
+// reads Orca's escalations that only pause a worker (an idle turn, a usage limit).
+import { assert, test } from 'orca/testing'
+import type { BoardItem } from './protocol'
+import { boardEvents, classifyEscalation, lastOutputLine, readReset, reviewerWaits, SentLog, waitKey } from './notify'
+
+const IDLE_BODY = [
+  'Worker structworker_1 ended its turn without sending worker_done for task "Ana: Build it" (task_1).',
+  'The Dispatch is still open. Answer it with your Orca CLI\'s `orchestration send --to dispatch:ctx_1 --subject "<topic>" --body "<guidance>"`, retry it, or stop the worker.',
+  'If it is idle on purpose, leave it: its later idle turns are not reported until you write to it.',
+  'Last output:',
+  'Running the tests now.',
+  'The test run is still going. I will wait for it to finish.',
+  'Full output: orchestration worker-read --dispatch ctx_1'
+].join('\n')
+
+const LIMIT_BODY = [
+  'Worker structworker_2 hit an error while running task "Ben: Review — Build it" (task_2).',
+  'Error: The agent hit its session limit.',
+  "Details from the agent: You've hit your 5-hour limit · resets 6:40pm (Asia/Jakarta)",
+  'The task is still assigned to this chat, which keeps its history.'
+].join('\n')
+
+test('an idle turn, a usage limit and a worker\'s own escalation are told apart', () => {
+  const now = Date.parse('2026-11-11T10:00:00Z')
+  const idle = classifyEscalation({ id: 'm1', type: 'escalation', subject: 'Worker stopped without reporting', body: IDLE_BODY, payload: { taskId: 'task_1', stopReason: 'finished' } }, now)
+  assert.deepEqual(idle, { kind: 'idle', lastLine: 'The test run is still going. I will wait for it to finish.' })
+
+  const limit = classifyEscalation(
+    { id: 'm2', type: 'escalation', subject: 'Agent hit an error: The agent hit its session limit.', body: LIMIT_BODY, payload: JSON.stringify({ taskId: 'task_2', failureKind: 'usageLimitReached', detail: "You've hit your 5-hour limit · resets 6:40pm (Asia/Jakarta)" }) },
+    now
+  )
+  assert.equal(limit.kind, 'limit')
+  if (limit.kind !== 'limit') return
+  assert.equal(limit.detail, "You've hit your 5-hour limit · resets 6:40pm (Asia/Jakarta)")
+  assert.equal(limit.reset?.text, '6:40pm (Asia/Jakarta)')
+  assert.equal(new Date(limit.reset?.at ?? 0).toISOString(), '2026-11-11T11:40:00.000Z')
+
+  // Orca's own error escalation with no failure kind: read from its text.
+  const byText = classifyEscalation({ id: 'm3', type: 'escalation', subject: 'Usage limit reached', body: 'Try again later.', payload: { taskId: 'task_2', turnOutcome: 'error' } }, now)
+  assert.deepEqual(byText, { kind: 'limit', reset: null, detail: 'Usage limit reached' })
+
+  // A worker's own escalation that mentions a limit asks for the person: it is no usage-limit pause.
+  const workerSent = { id: 'm5', type: 'escalation', subject: 'Blocked: GitHub API rate limit exceeded', body: 'I need a token. The limit resets at 10:00.', payload: { taskId: 'task_1', dispatchId: 'ctx_1' } }
+  assert.deepEqual(classifyEscalation(workerSent, now), { kind: 'other' })
+  assert.deepEqual(classifyEscalation({ ...workerSent, payload: undefined }, now), { kind: 'other' })
+
+  // A CLI in a terminal that hits its limit ends its turn: the last output says so, with the reset time.
+  const idleLimit = classifyEscalation(
+    { id: 'm6', type: 'escalation', subject: 'Worker stopped without reporting', body: IDLE_BODY.replace('The test run is still going. I will wait for it to finish.', "You've hit your usage limit · resets 6:40pm (Asia/Jakarta)"), payload: { taskId: 'task_1', stopReason: 'finished' } },
+    now
+  )
+  assert.equal(idleLimit.kind, 'limit')
+  if (idleLimit.kind === 'limit') assert.equal(new Date(idleLimit.reset?.at ?? 0).toISOString(), '2026-11-11T11:40:00.000Z')
+  // The plain wording, with no qualifier before "limit", reads the same.
+  const plain = classifyEscalation(
+    { id: 'm8', type: 'escalation', subject: 'Worker stopped without reporting', body: IDLE_BODY.replace('The test run is still going. I will wait for it to finish.', "You've hit your limit · resets 6:40pm (Asia/Jakarta)"), payload: { taskId: 'task_1', stopReason: 'finished' } },
+    now
+  )
+  assert.equal(plain.kind, 'limit')
+  if (plain.kind === 'limit') assert.equal(plain.reset?.text, '6:40pm (Asia/Jakarta)')
+  // Without a reset time it stays an idle turn.
+  const idleNoTime = classifyEscalation({ id: 'm7', type: 'escalation', subject: 'Worker stopped without reporting', body: IDLE_BODY.replace('The test run is still going. I will wait for it to finish.', 'Usage limit reached.'), payload: { taskId: 'task_1', stopReason: 'finished' } }, now)
+  assert.deepEqual(idleNoTime, { kind: 'idle', lastLine: 'Usage limit reached.' })
+
+  // A context window, token or length limit is about one prompt: no reset clears it, so it is no usage-limit pause.
+  for (const error of ['The context limit was exceeded.', 'Agent hit the maximum token limit', 'Prompt is too long: token limit exceeded', 'The input hit the context window limit']) {
+    assert.deepEqual(classifyEscalation({ id: 'm9', type: 'escalation', subject: 'Agent hit an error', body: error, payload: { taskId: 'task_2', turnOutcome: 'error', error } }, now), { kind: 'other' }, error)
+  }
+  assert.deepEqual(classifyEscalation({ id: 'm10', type: 'escalation', subject: 'Agent hit an error', body: 'Too long.', payload: { taskId: 'task_2', failureKind: 'contextLimitExceeded' } }, now), { kind: 'other' })
+
+  assert.deepEqual(classifyEscalation({ id: 'm4', type: 'escalation', subject: 'Blocked: the schema is missing', body: 'I need the schema file.', payload: { taskId: 'task_1' } }, now), { kind: 'other' })
+})
+
+test('the last output line is the last non-empty line under "Last output:"; none without it', () => {
+  assert.equal(lastOutputLine(IDLE_BODY), 'The test run is still going. I will wait for it to finish.')
+  assert.equal(lastOutputLine('No output here.'), '')
+  assert.equal(lastOutputLine('Last output:\n\n'), '')
+})
+
+test('a reset time is the next time the clock in its time zone shows it; one passed less than an hour ago is that one', () => {
+  const at = (text: string, now: string) => {
+    const reset = readReset(text, Date.parse(now))
+    return reset ? new Date(reset.at).toISOString() : null
+  }
+  // 17:00 in Jakarta (UTC+7): 6:40pm is today.
+  assert.equal(at('resets 6:40pm (Asia/Jakarta)', '2026-11-11T10:00:00Z'), '2026-11-11T11:40:00.000Z')
+  // 19:00 in Jakarta: 6:40pm passed 20 minutes ago, so that is the reset (the message waited).
+  assert.equal(at('resets 6:40pm (Asia/Jakarta)', '2026-11-11T12:00:00Z'), '2026-11-11T11:40:00.000Z')
+  // 21:00 in Jakarta: the next 6:40pm is tomorrow.
+  assert.equal(at('resets 6:40pm (Asia/Jakarta)', '2026-11-11T14:00:00Z'), '2026-11-12T11:40:00.000Z')
+  assert.equal(at('Resets at 18:40 (UTC)', '2026-11-11T10:00:00Z'), '2026-11-11T18:40:00.000Z')
+  assert.equal(at('resets 12am (UTC)', '2026-11-11T10:00:00Z'), '2026-11-12T00:00:00.000Z')
+  assert.equal(readReset('resets 6:40pm (Asia/Jakarta)', Date.parse('2026-11-11T10:00:00Z'))?.text, '6:40pm (Asia/Jakarta)')
+  // No time, or one that is not a time.
+  assert.equal(readReset('You hit your usage limit. Try again later.', Date.now()), null)
+  assert.equal(readReset('resets 13pm', Date.now()), null)
+  assert.equal(readReset('resets 25:10', Date.now()), null)
+})
+
+const card = (patch: Partial<BoardItem>): BoardItem =>
+  ({
+    key: 'spec:a-build-it',
+    column: 'Under Review',
+    state: 'not-reviewed',
+    label: 'Not reviewed',
+    priority: 'P1',
+    persona: 'a',
+    name: 'a-build-it',
+    title: 'Build it',
+    specFile: 'tasks/a-build-it.md',
+    specModified: null,
+    taskId: 'task_1',
+    olderTaskIds: [],
+    runId: 'run_1',
+    runObjective: null,
+    status: 'completed',
+    deps: [],
+    createdAt: null,
+    completedAt: null,
+    time: '',
+    report: { outcome: 'succeeded', subject: 'Built it', body: '', filesModified: [] },
+    review: null,
+    proposedAssignee: null,
+    proposedReviewer: null,
+    dependsOn: [],
+    waitingFor: [],
+    branch: null,
+    reviews: null,
+    reviewRound: null,
+    reviewer: null,
+    ...patch
+  }) as BoardItem
+
+test('a report says whether the review starts or waits for a reviewer; a review says its verdict; a failed task is a problem', () => {
+  const names: Record<string, string> = { a: 'Ana', b: 'Ben' }
+  const reported = card({ olderTaskIds: ['task_0'] })
+  const review = card({ key: 'spec:b-review-build-it', persona: 'b', title: 'Review — Build it', specFile: 'tasks/b-review-build-it.md', taskId: 'task_9', column: 'Done', state: 'review-done', reviews: 'tasks/a-build-it.md', report: { outcome: 'succeeded', subject: 'Approve, with changes', body: '', filesModified: [] } })
+  const failed = card({ key: 'spec:a-fix-it', title: 'Fix it', taskId: 'task_5', status: 'failed', state: 'failed' })
+  const working = card({ key: 'spec:a-other', taskId: 'task_6', status: 'dispatched', column: 'In Progress', state: 'working' })
+  const ctx = (starts: boolean) => ({ name: (id: string) => names[id] ?? id, reviewStarts: () => starts, waitsForReviewer: () => !starts, cardOf: (item: BoardItem) => (item.reviews ? reported : item) })
+
+  const events = boardEvents([reported, review, failed, working], ctx(false))
+  assert.deepEqual(
+    events.map((event) => [event.key, event.kind, event.body]),
+    [
+      ['report:task_1', 'results', 'Build it: Ana finished round 2; waits for a reviewer'],
+      ['review:task_9', 'results', 'Build it: Ben approves with changes'],
+      ['failed:task_5', 'problems', 'Fix it: Ana failed without a report in round 1.']
+    ]
+  )
+  assert.deepEqual(events[0].also, [waitKey('review', 'task_1')], 'the report is the wait for a reviewer too')
+  assert.equal(boardEvents([reported], ctx(true))[0].body, 'Build it: Ana finished round 2; the review starts')
+  // A failed task a verdict closed is over.
+  assert.deepEqual(boardEvents([card({ status: 'failed', column: 'Done', state: 'failed-resolved' })], ctx(true)), [])
+  assert.deepEqual(
+    reviewerWaits([reported], (id) => names[id] ?? id).map((event) => [event.key, event.kind, event.body]),
+    [['wait:review:task_1', 'waits', 'Build it: Ana finished; pick a reviewer.']]
+  )
+})
+
+function memoryStorage(): { data: Record<string, unknown>; get(key: string): Promise<unknown>; set(key: string, value: never): Promise<void> } {
+  const data: Record<string, unknown> = {}
+  return {
+    data,
+    get: async (key) => (key in data ? JSON.parse(JSON.stringify(data[key])) : null),
+    set: async (key, value) => {
+      data[key] = JSON.parse(JSON.stringify(value))
+    }
+  }
+}
+
+test('the sent keys outlive the worker: a new log reads them, a forgotten key can be told again', async () => {
+  const storage = memoryStorage()
+  const log = new SentLog(storage, () => undefined)
+  assert.equal(await log.seeded('/team'), false)
+  await log.add('/team', ['report:task_1'], true)
+  await log.add('/team', ['review:task_2'])
+  const again = new SentLog(storage, () => undefined)
+  assert.equal(await again.seeded('/team'), true)
+  assert.equal(await again.has('/team', 'report:task_1'), true)
+  assert.equal(await again.has('/team', 'review:task_2'), true)
+  assert.equal(await again.has('/other', 'report:task_1'), false)
+  await again.forget('/team', ['report:task_1'])
+  assert.equal(await new SentLog(storage, () => undefined).has('/team', 'report:task_1'), false)
+})

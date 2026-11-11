@@ -73,6 +73,29 @@ test('before a team exists the status bar asks for setup instead of an error', (
   assert.equal(statusBarView(withCards).text, 'Orchestra 1 · 0 · 0')
 })
 
+test('while cards wait for the person the status bar says how many, in the warning tone, with the cards in its tooltip; a paused worker does not count', () => {
+  const base = { generatedAt: '', teamFolder: 'C:/team', columns: [], agents: [], teams: [], board: { ...BOARD, reviews: 'ask' as const }, renamed: {}, problems: [], decisions: {}, reviewFailed: [] }
+  const card = (patch: Partial<BoardItem>) => ({ column: 'In Progress', state: 'working', status: 'dispatched', persona: 'a', specFile: null, reviews: null, consults: null, taskId: null, olderTaskIds: [], reviewer: null, ...patch }) as BoardItem
+  const escalated = card({ key: 'k1', title: 'Build it', attention: { kind: 'escalation', agent: 'Ana', text: 'Blocked: the schema is missing', at: '' } })
+  const reported = card({ key: 'k2', title: 'Ship it', column: 'Under Review', state: 'not-reviewed', status: 'completed', specFile: 'tasks/a-ship-it.md', taskId: 'task_2' })
+  const paused = card({ key: 'k3', title: 'Fix it', label: 'Paused: usage limit, resets 6:40pm (Asia/Jakarta)', attention: { kind: 'paused', reason: 'limit', agent: 'Ana', text: 'limit', resets: '6:40pm (Asia/Jakarta)', resetAt: null, at: '' } })
+  const working = card({ key: 'k4', title: 'Write docs' })
+  const waiting: BoardResult = { ok: true, loadedAt: 1, snapshot: { ...base, items: [escalated, reported, paused, working] } }
+  const view = statusBarView(waiting)
+  assert.equal(view.text, 'Orchestra · 2 need you')
+  assert.equal(view.tone, 'warning')
+  const lines = view.tooltip.split('\n')
+  assert.equal(lines[0], 'Orchestra Board: 2 cards need you')
+  assert.equal(lines[1], '• Build it: Ana: Blocked: the schema is missing')
+  assert.equal(lines[2], '• Ship it: pick a reviewer')
+  assert.match(lines[3], /^Orchestra Board — Backlog 0 · In Progress 3 · Under Review 1 · Done 0$/)
+
+  // Nothing waits: the counts, as before.
+  const calm: BoardResult = { ok: true, loadedAt: 1, snapshot: { ...base, items: [paused, working] } }
+  assert.equal(statusBarView(calm).text, 'Orchestra 0 · 2 · 0')
+  assert.equal(statusBarView(calm).tone, 'accent')
+})
+
 test('board.load leaves out the brief and the report body', () => {
   const full = { key: 'k', brief: 'long brief', report: { outcome: 'succeeded', subject: 's', body: 'long body', filesModified: [] } } as unknown as BoardItem
   const light = lightItem(full)

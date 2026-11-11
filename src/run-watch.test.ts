@@ -119,6 +119,35 @@ function memoryStorage() {
   return { data, storage: { get: async (key: string) => data[key], set: async (key: string, value: never) => void (data[key] = value) } }
 }
 
+test('a mark is replaced only while it is the one read: a report that dropped it meanwhile is not undone', async () => {
+  const { storage } = memoryStorage()
+  const store = new AttentionStore(storage, () => undefined)
+  const read = mark('task_1', 'escalation')
+  await store.set('/team', read)
+  const next = { ...read, text: 'replaced' }
+  assert.equal(await store.replace('/team', read, next), true)
+  assert.equal(store.current('/team').task_1?.text, 'replaced')
+  // The check read `read`, which is gone now: nothing changes.
+  assert.equal(await store.replace('/team', read, { ...read, text: 'stale' }), false)
+  await store.delete('/team', 'task_1')
+  assert.equal(await store.replace('/team', next, { ...next, text: 'back' }), false)
+  assert.deepEqual(store.current('/team'), {})
+})
+
+test('a mark is removed only while it is the one read: a newer mark set meanwhile stays', async () => {
+  const { storage } = memoryStorage()
+  const store = new AttentionStore(storage, () => undefined)
+  const read = mark('task_1', 'paused')
+  await store.set('/team', read)
+  const newer = { ...read, text: 'paused again' }
+  await store.set('/team', newer)
+  assert.equal(await store.remove('/team', read), false)
+  assert.equal(store.current('/team').task_1?.text, 'paused again')
+  assert.equal(await store.remove('/team', newer), true)
+  assert.deepEqual(store.current('/team'), {})
+  assert.equal(await store.remove('/team', newer), false)
+})
+
 test("marks stay in the plugin's storage until their task settles: an escalation ends with the task, a stopped worker's at Retry or Done", async () => {
   const { data, storage } = memoryStorage()
   const store = new AttentionStore(storage, () => undefined)

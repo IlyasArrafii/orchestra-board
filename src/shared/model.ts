@@ -251,6 +251,8 @@ export function reviewVerdict(subject: string | null | undefined): ReviewVerdict
   // Words may be joined by spaces, hyphens or commas ("approve-with-changes", "Approve, with changes"). The
   // approve-with-changes check runs before approve, which would match its first word.
   // "With no changes" (or zero) is a plain approve.
+  // A negated approval ("Not approved", "Cannot approve") asks for changes; it runs first, as approve would match it.
+  if (/^(?:not|cannot|can['’]t|do(?:es)?\s+not|do(?:es)?n['’]t|won['’]t)[\s,-]+approv/.test(text)) return 'request-changes'
   if (/^approved?[\s,-]+(?:with|w\/)[\s,-]+(?:(?!no\b|zero\b|0\b)\w+[\s,-]+)?changes\b/.test(text)) return 'approve-with-changes'
   if (/^approved?\b/.test(text)) return 'approve'
   if (/^(?:request(?:s|ed|ing)?[\s,-]+changes|changes[\s,-]+requested)\b/.test(text)) return 'request-changes'
@@ -611,6 +613,52 @@ export function automaticReviewer(item: BoardItem, board: Pick<BoardPolicy, 'pic
   if (jev && startableOther(jev.agent) && jevVerdict(jev, 'reviewer').act) return jev.agent
   if (jevNobodyFits(jev)) return null
   return rankedFits(decision).find((fit) => fit.score >= CLEAR_FIT_SCORE && startableOther(fit.agent))?.agent ?? null
+}
+
+/** Cards with no assignee yet, which only a person (or the picker) can give one. */
+export function unassignedCards(items: BoardItem[]): BoardItem[] {
+  return items.filter((item) => item.specFile && !item.reviews && item.persona === '-' && (item.state === 'not-started' || item.state === 'waiting'))
+}
+
+/**
+ * Reported cards whose review waits for you: with reviews `auto`, the board starts the others itself (a clear
+ * reviewer, see automaticReviewer), so they are not asked about, unless that start failed (reviewFailed).
+ */
+export function cardsNeedingReviewer(snapshot: Pick<BoardSnapshot, 'items' | 'board' | 'agents' | 'decisions' | 'renamed' | 'reviewFailed'>): BoardItem[] {
+  return snapshot.items.filter(
+    (item) => needsReviewer(item) && (snapshot.reviewFailed.includes(item.key) || !automaticReviewer(item, snapshot.board, snapshot.agents, snapshot.decisions[item.key], snapshot.renamed))
+  )
+}
+
+/** A mark that asks for the person: every kind but a pause (an idle turn or a usage limit the board waits out). */
+export function markNeedsYou(attention: BoardItem['attention']): boolean {
+  return Boolean(attention && attention.kind !== 'paused')
+}
+
+/**
+ * The cards that wait for the person, each with why, as the status bar counts them: a worker that needs you (an
+ * escalation, a stopped or silent worker), a failed task, a reported card whose reviewer you pick, and a task with no
+ * assignee. Reviews count on their card.
+ */
+export function cardsNeedingYou(snapshot: Pick<BoardSnapshot, 'items' | 'board' | 'agents' | 'decisions' | 'renamed' | 'reviewFailed'>): Array<{ item: BoardItem; why: string }> {
+  const cards = taskItems(snapshot.items, snapshot.renamed)
+  const reviewer = new Set(cardsNeedingReviewer(snapshot).map((item) => item.key))
+  const unassigned = new Set(unassignedCards(cards).map((item) => item.key))
+  const found: Array<{ item: BoardItem; why: string }> = []
+  for (const item of cards) {
+    if (item.column === 'Done') continue
+    const why = markNeedsYou(item.attention)
+      ? `${item.attention?.agent}: ${item.attention?.text}`
+      : item.state === 'failed'
+        ? 'its worker failed'
+        : reviewer.has(item.key)
+          ? 'pick a reviewer'
+          : unassigned.has(item.key)
+            ? 'pick an assignee'
+            : null
+    if (why) found.push({ item, why })
+  }
+  return found
 }
 
 /** Who should review a card, as the team's picker suggests: the lead's `**Reviewer:**`, else Jev's pick, else the best other fit. */

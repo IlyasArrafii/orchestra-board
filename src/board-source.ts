@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { BoardCounts, BoardItem, BoardResult, BoardSnapshot, Column, TaskRound } from './protocol'
-import { isEmptyTeam, taskItems, type RenameMap } from './shared/model'
+import { cardsNeedingYou, isEmptyTeam, taskItems, type RenameMap } from './shared/model'
 
 /** What board.ps1 -Json prints; the worker adds agents, teams and decisions to make a BoardSnapshot. */
 export type ScriptSnapshot = Pick<BoardSnapshot, 'generatedAt' | 'teamFolder' | 'columns' | 'items'>
@@ -166,6 +166,9 @@ export function boardSignature(items: BoardItem[]): string {
     .join('\n')
 }
 
+/** The cards the status bar tooltip lists by name; the rest are counted. */
+const NEEDS_YOU_LISTED = 8
+
 export type StatusBarView = { text: string; tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'; tooltip: string }
 
 export function statusBarView(result: BoardResult): StatusBarView {
@@ -177,6 +180,13 @@ export function statusBarView(result: BoardResult): StatusBarView {
   }
   const counts = countColumns(result.snapshot.items, result.snapshot.renamed)
   const tooltip = `Orchestra Board — Backlog ${counts.Backlog} · In Progress ${counts['In Progress']} · Under Review ${counts['Under Review']} · Done ${counts.Done}`
+  // Cards that wait for the person come first: the count, and each card with why in the tooltip.
+  const waiting = cardsNeedingYou(result.snapshot)
+  if (waiting.length) {
+    const lines = waiting.slice(0, NEEDS_YOU_LISTED).map(({ item, why }) => `• ${item.title}: ${why.length > 120 ? `${why.slice(0, 119)}…` : why}`)
+    if (waiting.length > NEEDS_YOU_LISTED) lines.push(`• and ${waiting.length - NEEDS_YOU_LISTED} more`)
+    return { text: `Orchestra · ${waiting.length} need you`, tone: 'warning', tooltip: [`Orchestra Board: ${waiting.length === 1 ? 'a card needs' : `${waiting.length} cards need`} you`, ...lines, tooltip].join('\n') }
+  }
   const text = `Orchestra ${counts.Backlog} · ${counts['In Progress']} · ${counts['Under Review']}`
   const tone = counts['Under Review'] > 0 ? 'warning' : counts['In Progress'] > 0 ? 'accent' : 'neutral'
   return { text, tone, tooltip }

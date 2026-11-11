@@ -8,8 +8,9 @@ import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
-import { NO_COORDINATOR_REPLY, readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
+import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
 import { setWaitSpawner, setWatchTiming, type WatchTiming } from './run-watch'
+import { setClock, setPauseTiming } from './notify'
 import type { Agent, BoardItem, BoardResult, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 
@@ -41,7 +42,7 @@ type FakeOrca = {
   /** Every `orchestration reply` (the board's answer to a question), as its arguments. */
   replies: string[][]
   /** What `worker-show` says about each dispatch. */
-  shows: Record<string, { runId?: string; taskId?: string; terminal?: string | null; liveness?: string; state?: string }>
+  shows: Record<string, { runId?: string; taskId?: string; terminal?: string | null; liveness?: string; state?: string; activity?: string }>
   /** The error code `terminal show` answers for a handle (terminal_handle_stale, ...); other handles answer. */
   terminalErrors: Record<string, string>
   /** Every dispatch `worker-stop` stopped: as in Orca, its worker is stopped and its task blocked. */
@@ -2609,6 +2610,30 @@ test('a spec started before the board wrote the commit paragraph gets it at its 
     { agents: [TRIS] }
   ))
 
+test('a started spec whose rules section predates the foreground rule stays as it is at a rework, and the rule goes to the worker as the dispatch note', () => {
+  const older = `${PLAIN.trimEnd()}\n\n## Consults and commits\n\nKeep this task as one commit on your branch.\n`
+  return withBoard(
+    { 'bagas-plain.md': older },
+    async ({ dir, bin, fake, worker }) => {
+      const file = join(dir, 'tasks', 'bagas-plain.md')
+      const round1: OrcaTaskRow = { id: 'task_1', spec: older, status: 'completed', task_title: 'Bagas: Plain', created_at: '2026-11-09 08:00:00' }
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await worker.request('board.load', { force: true })
+      await worker.request('task.move', { key: 'spec:bagas-plain', to: 'In Progress', note: 'Fix it.' })
+      const reworked = readFileSync(file, 'utf8')
+      assert.equal(reworked.slice(0, reworked.indexOf('\n\n## Review')), older.trimEnd(), 'nothing above the review changed')
+      assert.ok(!reworked.includes(FOREGROUND_RULE))
+      const started = fake.tasks[fake.tasks.length - 1]
+      const note = fake.sent.find((args) => args[args.indexOf('--to') + 1] === `dispatch:ctx_${started.id}`)
+      assert.ok(note, 'the rework gets a dispatch note')
+      assert.equal(note[note.indexOf('--subject') + 1], 'Checks and reporting')
+      assert.equal(note[note.indexOf('--body') + 1], FOREGROUND_RULE)
+    },
+    { agents: [TRIS] }
+  )
+})
+
 test('a third round of a spec started before the board wrote the commit paragraph keeps the spec as it is and sends the paragraph as the dispatch note', () => {
   const round2 = `${SHIPPED.trimEnd()}\n\n## Review\nChanges requested — 2026-11-09 09:00 UTC (user via Orchestra Board). Fix it.\nRework — 2026-11-09 09:00 UTC (user via Orchestra Board). Bagas restarted with the changes above.\n`
   const review2 = reviewSpec(2)
@@ -2887,3 +2912,381 @@ test('a request cut off by a restart is marked interrupted by the next worker an
     }
   )
 })
+
+/** The desktop notifications the worker asked Orca to show, in order. */
+const shown = (host: ReturnType<typeof boardHost>) => host.callsOf('notifications.show') as Array<{ title: string; body: string }>
+const shownBodies = (host: ReturnType<typeof boardHost>) => shown(host).map((entry) => entry.body)
+/** The board recorded what it shows as told: from now on a change is news. */
+const seeded = (host: ReturnType<typeof boardHost>, dir: string) =>
+  waitFor(() => ((host.data().storage.notified as Record<string, { seeded?: boolean }> | undefined)?.[dir]?.seeded ? true : undefined), 15_000)
+const withResult = (task: OrcaTaskRow, subject: string): OrcaTaskRow => Object.assign(task, { status: 'completed', result: JSON.stringify({ outcome: 'succeeded', subject, body: '', filesModified: [] }) })
+
+test('a report, a verdict, a card that waits for you and a Done card each give one desktop notification, with the toast; none comes again on a refresh or after a reload', () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED, 'bagas-build-it.md': BUILD },
+    async ({ dir, bin, fake, worker, host }) => {
+      const ship: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+      const build: OrcaTaskRow = { id: 'task_2', spec: BUILD, status: 'dispatched', task_title: 'Bagas: Build it', created_at: '2026-11-09 08:00:00' }
+      fake.tasks.push(ship, build)
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      await seeded(host, dir)
+
+      // The inbox card the lead named no assignee for waits for the person.
+      const waits = 'Write docs: no clear assignee (the lead named no assignee); pick one.'
+      await waitFor(() => shownBodies(host).find((body) => body === waits), 15_000)
+      assert.equal(shown(host).find((entry) => entry.body === waits)?.title, 'Waits for you')
+
+      // Both workers report: Ship it's review starts (its spec names the reviewer), Build it waits for a reviewer.
+      ship.status = 'completed'
+      build.status = 'completed'
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      const starts = 'Ship it: Bagas finished round 1; the review starts'
+      const waitsReviewer = 'Build it: Bagas finished round 1; waits for a reviewer'
+      await waitFor(() => (shownBodies(host).includes(starts) && shownBodies(host).includes(waitsReviewer) ? true : undefined), 15_000)
+      assert.ok(notices(worker).includes(starts), 'the toast says it too')
+      assert.equal(shown(host).find((entry) => entry.body === starts)?.title, 'Work finished')
+      assert.ok(!shownBodies(host).includes('Build it: Bagas finished; pick a reviewer.'), 'the report was the wait for a reviewer')
+
+      // The reviewer approves.
+      const review = await waitFor(() => fake.tasks.find((task) => task.id === 'task_3'), 15_000)
+      withResult(review, 'Approve: every criterion is met')
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      await waitFor(() => shownBodies(host).find((body) => body === 'Ship it: Tris approves; ready to merge'), 15_000)
+
+      // The person merges it: Done, with what the cleanup did.
+      await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'Done', verdict: 'Merged' })
+      const done = await waitFor(() => shown(host).find((entry) => entry.body.startsWith('"Ship it" is Done · Merged.')), 15_000)
+      assert.equal(done.title, 'Done · Merged')
+
+      // Refreshes tell nothing again.
+      const told = shownBodies(host).slice()
+      assert.equal(new Set(told).size, told.length, 'each event once')
+      for (let round = 0; round < 2; round += 1) {
+        await worker.request('board.load', { force: true })
+        await sleep(1000)
+      }
+      assert.deepEqual(shownBodies(host), told)
+
+      // Nor does a reload: the sent keys are in the plugin's storage.
+      await worker.deactivate()
+      const reloaded = await mountWorker(workerModule, { host })
+      try {
+        await reloaded.request('board.load', { force: true })
+        await sleep(1500)
+        await reloaded.request('board.load', { force: true })
+        await sleep(1000)
+        assert.deepEqual(shownBodies(host), told)
+      } finally {
+        await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
+    },
+    { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS], inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n' } }
+  ))
+
+test('a kind switched off in Settings shows no desktop notification while its toast stays; another kind still notifies', () =>
+  withBoard(
+    { 'bagas-build-it.md': BUILD },
+    async ({ dir, bin, fake, worker, host }) => {
+      const build: OrcaTaskRow = { id: 'task_1', spec: BUILD, status: 'dispatched', task_title: 'Bagas: Build it', created_at: '2026-11-09 08:00:00' }
+      fake.tasks.push(build)
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      await seeded(host, dir)
+      build.status = 'completed'
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      await waitFor(() => notices(worker).find((message) => message === 'Build it: Bagas finished round 1; waits for a reviewer'), 15_000)
+      assert.deepEqual(shown(host), [])
+      sendMail(bin, { type: 'escalation', subject: 'Blocked: the schema is missing', payload: { taskId: 'task_9' } })
+      await waitFor(() => shownBodies(host).find((body) => body === 'A worker needs you: Blocked: the schema is missing'), 15_000)
+    },
+    { settings: { notifyResults: false } }
+  ))
+
+const IDLE_BODY = [
+  'Worker structworker_1 ended its turn without sending worker_done for task "Bagas: Ship it" (task_1).',
+  'The Dispatch is still open.',
+  'Last output:',
+  'The test run is still going. I will wait for it to finish.',
+  'Full output: orchestration worker-read --dispatch ctx_task_1'
+].join('\n')
+const idleTurn = { type: 'escalation', subject: 'Worker stopped without reporting', body: IDLE_BODY, payload: { taskId: 'task_1', dispatchId: 'ctx_task_1', stopReason: 'finished' } }
+
+/** Runs `run` with the board's pauses checked every 200 ms on a clock the test moves; the real clock comes back after. */
+async function withPauseClock(start: string, run: (clock: { set: (iso: string) => void }) => Promise<void>): Promise<void> {
+  let now = Date.parse(start)
+  setClock(() => now)
+  setPauseTiming({ checkMs: 200 })
+  try {
+    await run({
+      set: (iso) => {
+        now = Date.parse(iso)
+      }
+    })
+  } finally {
+    setClock(null)
+    setPauseTiming(null)
+  }
+}
+
+/** Ship it's card, read again until `ok` holds. */
+async function waitForCard(worker: Awaited<ReturnType<typeof mountWorker>>, ok: (item: BoardItem) => boolean, ms = 15_000): Promise<BoardItem> {
+  const end = Date.now() + ms
+  for (;;) {
+    const card = await shipItCard(worker)
+    if (card && ok(card)) return card
+    if (Date.now() > end) throw new Error(`Ship it's card stayed ${card?.label} (${JSON.stringify(card?.attention ?? null)})`)
+    await sleep(200)
+  }
+}
+
+const statusText = (host: ReturnType<typeof boardHost>) => (host.callsOf('statusBar.update') as Array<{ text: string }>).at(-1)?.text
+
+test('an idle turn shows Paused with its last output and no notification, turns into Needs you after 15 minutes without a report or activity, and clears when the worker works again', () =>
+  withPauseClock('2026-11-11T10:00:00Z', (clock) =>
+    withBoard({ 'bagas-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker, host }) => {
+      const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+      fake.tasks.push(round1)
+      fake.shows.ctx_task_1 = { runId: 'run_board', taskId: 'task_1', liveness: 'live', state: 'ready', activity: 'idle' }
+      boardSees(bin, fake.tasks)
+      await shipItCard(worker)
+      await seeded(host, dir)
+
+      sendMail(bin, idleTurn)
+      const paused = await waitForCard(worker, (item) => item.attention?.kind === 'paused')
+      assert.equal(paused.label, 'Paused: Bagas ended its turn without reporting')
+      assert.equal(paused.attention?.reason, 'idle')
+      assert.equal(paused.attention?.lastLine, 'The test run is still going. I will wait for it to finish.')
+      assert.deepEqual(shown(host), [])
+      assert.ok(!notices(worker).some((message) => message.includes('needs you')))
+
+      // 14 minutes on: still only paused.
+      clock.set('2026-11-11T10:14:00Z')
+      await sleep(800)
+      assert.equal((await shipItCard(worker))?.attention?.kind, 'paused')
+      assert.deepEqual(shown(host), [])
+
+      // 16 minutes without a report or activity: Needs you, told once.
+      clock.set('2026-11-11T10:16:00Z')
+      const needs = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
+      assert.match(needs.attention?.text ?? '', /^Bagas ended its turn without reporting and has shown no activity for 15 minutes\. Last output: The test run is still going/)
+      await waitFor(() => (shown(host).length === 1 ? true : undefined), 5_000)
+      assert.equal(shown(host)[0].title, 'Bagas needs you')
+      // The status bar counts it at once, with no refresh of the board.
+      await waitFor(() => (statusText(host) === 'Orchestra · 1 need you' ? true : undefined), 5_000)
+      await sleep(800)
+      assert.equal(shown(host).length, 1)
+
+      // The worker works again: Needs you goes, like a pause, and the status bar no longer counts it.
+      fake.shows.ctx_task_1 = { ...fake.shows.ctx_task_1, activity: 'working' }
+      clock.set('2026-11-11T10:18:00Z')
+      await waitForCard(worker, (item) => !item.attention)
+      await waitFor(() => (statusText(host) !== 'Orchestra · 1 need you' ? true : undefined), 5_000)
+
+      // It goes quiet again with no report, and Orca sends no new escalation: Needs you 15 minutes after the work was last seen.
+      fake.shows.ctx_task_1 = { ...fake.shows.ctx_task_1, activity: 'idle' }
+      clock.set('2026-11-11T10:30:00Z')
+      await sleep(800)
+      assert.equal((await shipItCard(worker))?.attention ?? null, null)
+      clock.set('2026-11-11T10:34:00Z')
+      const again = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
+      assert.match(again.attention?.text ?? '', /^Bagas worked again after an idle turn, then has shown no activity for 15 minutes\.$/)
+      await waitFor(() => (shown(host).length === 2 ? true : undefined), 5_000)
+      await sleep(800)
+      assert.equal(shown(host).length, 2)
+    })
+  ))
+
+test('after a pause clears because the worker works again, a later idle turn with no escalation from Orca turns into Needs you after 15 minutes, told once; a report ends it', () =>
+  withPauseClock('2026-11-11T10:00:00Z', (clock) =>
+    withBoard({ 'bagas-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker, host }) => {
+      const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+      fake.tasks.push(round1)
+      fake.shows.ctx_task_1 = { runId: 'run_board', taskId: 'task_1', liveness: 'live', state: 'ready', activity: 'idle' }
+      boardSees(bin, fake.tasks)
+      await shipItCard(worker)
+      await seeded(host, dir)
+
+      // Orca reports the first idle turn only.
+      sendMail(bin, idleTurn)
+      await waitForCard(worker, (item) => item.attention?.kind === 'paused')
+
+      // Within the grace after the turn, "working" is the turn itself: the pause stays.
+      fake.shows.ctx_task_1 = { ...fake.shows.ctx_task_1, activity: 'working' }
+      await sleep(800)
+      assert.equal((await shipItCard(worker))?.attention?.kind, 'paused')
+      clock.set('2026-11-11T10:02:00Z')
+      await waitForCard(worker, (item) => !item.attention)
+
+      // It ends its turn again without worker_done; nothing new arrives.
+      fake.shows.ctx_task_1 = { ...fake.shows.ctx_task_1, activity: 'idle' }
+      clock.set('2026-11-11T10:10:00Z')
+      await sleep(800)
+      assert.equal((await shipItCard(worker))?.attention ?? null, null)
+      assert.deepEqual(shown(host), [])
+      clock.set('2026-11-11T10:18:00Z')
+      const needs = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
+      assert.match(needs.attention?.text ?? '', /^Bagas worked again after an idle turn, then has shown no activity for 15 minutes\.$/)
+      await waitFor(() => (shown(host).length === 1 ? true : undefined), 5_000)
+      assert.equal(shown(host)[0].title, 'Bagas needs you')
+      await sleep(800)
+      assert.equal(shown(host).length, 1)
+
+      // The worker reports: the mark goes.
+      sendMail(bin, { type: 'worker_done', subject: 'Done', body: 'Shipped.', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
+      await waitForCard(worker, (item) => !item.attention)
+    })
+  ))
+
+test("a failed activity read is no sign of idleness: the pause stays and nobody is told", () =>
+  withPauseClock('2026-11-11T10:00:00Z', (clock) =>
+    withBoard({ 'bagas-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker, host }) => {
+      fake.tasks.push({ ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' })
+      fake.shows.ctx_task_1 = { runId: 'run_board', taskId: 'task_1', liveness: 'live', state: 'ready', activity: 'idle' }
+      boardSees(bin, fake.tasks)
+      await shipItCard(worker)
+      await seeded(host, dir)
+      sendMail(bin, idleTurn)
+      await waitForCard(worker, (item) => item.attention?.kind === 'paused')
+      // Orca cannot say what the worker does (busy or restarting).
+      delete fake.shows.ctx_task_1
+      clock.set('2026-11-11T10:20:00Z')
+      await sleep(1000)
+      assert.equal((await shipItCard(worker))?.attention?.kind, 'paused')
+      assert.deepEqual(shown(host), [])
+    })
+  ))
+
+const ANA = { id: 'ana', name: 'Ana', role: 'Reviewer', agent: 'claude', active: true }
+
+test("a worker that waits for its brokered consult is not idle: the watch starts again from the answer", () =>
+  withPauseClock('2026-11-11T10:00:00Z', (clock) =>
+    withBoard(
+      { 'bagas-ship-it.md': SHIPPED },
+      async ({ dir, bin, fake, worker, host }) => {
+        const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+        fake.tasks.push(round1)
+        fake.shows.ctx_task_1 = { runId: 'run_board', taskId: 'task_1', liveness: 'live', state: 'ready', activity: 'idle' }
+        boardSees(bin, fake.tasks)
+        await shipItCard(worker)
+        await seeded(host, dir)
+        const needsYou = () => shown(host).filter((entry) => entry.title === 'Bagas needs you')
+
+        // An idle turn, then the worker works again: the board watches without a mark.
+        sendMail(bin, idleTurn)
+        await waitForCard(worker, (item) => item.attention?.kind === 'paused')
+        fake.shows.ctx_task_1 = { ...fake.shows.ctx_task_1, activity: 'working' }
+        clock.set('2026-11-11T10:02:00Z')
+        await waitForCard(worker, (item) => !item.attention)
+
+        // It asks a consult through the board and ends its turn, as told; the consultant takes 16 minutes.
+        fake.shows.ctx_task_1 = { ...fake.shows.ctx_task_1, activity: 'idle' }
+        writeFileSync(join(dir, 'tasks', 'ana-consult-ship-it-r1-1.md'), '# Ana\n\n---\n\n# Task: Consult — Ship it (Bagas, round 1, 1)\n\n**Priority:** P1\n**Consults:** tasks/bagas-ship-it.md (1)\n\n## Question\nPort?\n')
+        const consult: OrcaTaskRow = { id: 'task_2', spec: readFileSync(join(dir, 'tasks', 'ana-consult-ship-it-r1-1.md'), 'utf8'), status: 'dispatched', task_title: 'Ana: Consult', created_at: '2026-11-09 08:10:00' }
+        fake.tasks.push(consult)
+        fake.shows.ctx_task_2 = { runId: 'run_board', taskId: 'task_2', liveness: 'live', state: 'ready', activity: 'working' }
+        boardSees(bin, fake.tasks)
+        await worker.request('board.load', { force: true })
+        clock.set('2026-11-11T10:10:00Z')
+        await sleep(800)
+        clock.set('2026-11-11T10:18:00Z')
+        await sleep(800)
+        assert.equal((await shipItCard(worker))?.attention ?? null, null)
+        assert.deepEqual(needsYou(), [])
+
+        // The answer arrives at 10:18 and the worker stays quiet: the 15 minutes count from then.
+        consult.status = 'completed'
+        boardSees(bin, fake.tasks)
+        await worker.request('board.load', { force: true })
+        clock.set('2026-11-11T10:30:00Z')
+        await sleep(800)
+        assert.equal((await shipItCard(worker))?.attention ?? null, null)
+        assert.deepEqual(needsYou(), [])
+        clock.set('2026-11-11T10:34:00Z')
+        const needs = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
+        assert.match(needs.attention?.text ?? '', /^Bagas worked again after an idle turn, then has shown no activity for 15 minutes\.$/)
+        await waitFor(() => (needsYou().length === 1 ? true : undefined), 5_000)
+      },
+      {
+        agents: [ANA],
+        runs: [boardRun('task_1', 'spec:bagas-ship-it'), { ...boardRun('task_2', 'spec:ana-consult-ship-it-r1-1'), agent: 'ana', kind: 'consult', worktree: 'branch:orchestra/bagas-ship-it', question: 'msg_question', asker: 'task_1' }]
+      }
+    )
+  ))
+
+const LIMIT_BODY = [
+  'Worker structworker_2 hit an error while running task "Bagas: Ship it" (task_1).',
+  'Error: The agent hit its session limit.',
+  "Details from the agent: You've hit your 5-hour limit · resets 6:40pm (Asia/Jakarta)",
+  'The task is still assigned to this chat, which keeps its history.'
+].join('\n')
+const limitHit = (body: string) => ({
+  type: 'escalation',
+  subject: 'Agent hit an error: The agent hit its session limit.',
+  body,
+  payload: { taskId: 'task_1', dispatchId: 'ctx_task_1', failureKind: 'usageLimitReached', error: 'The agent hit its session limit.' }
+})
+const continues = (fake: FakeOrca) => fake.sent.filter((args) => argOf(args, '--to') === 'dispatch:ctx_task_1' && argOf(args, '--subject') === 'Continue')
+
+test('a usage limit with "resets 6:40pm" shows Paused with its reset, notifies once, and gets one continue message a minute after the reset; one with no time waits for Continue', () =>
+  withPauseClock('2026-11-11T10:00:00Z', (clock) =>
+    withBoard({ 'bagas-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker, host }) => {
+      const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+      fake.tasks.push(round1)
+      boardSees(bin, fake.tasks)
+      await shipItCard(worker)
+      await seeded(host, dir)
+
+      // Orca sends the same limit more than once.
+      sendMail(bin, limitHit(LIMIT_BODY))
+      sendMail(bin, limitHit(LIMIT_BODY))
+      const paused = await waitForCard(worker, (item) => item.attention?.kind === 'paused')
+      assert.equal(paused.label, 'Paused: usage limit, resets 6:40pm (Asia/Jakarta)')
+      assert.equal(paused.attention?.resetAt, '2026-11-11T11:40:00.000Z')
+      await waitFor(() => (shown(host).length ? true : undefined), 5_000)
+      await sleep(800)
+      assert.deepEqual(
+        shown(host).map((entry) => entry.title),
+        ['Paused: usage limit']
+      )
+      assert.equal(shown(host)[0].body, 'Ship it: Bagas hit a usage limit; the board continues the session after it resets 6:40pm (Asia/Jakarta).')
+
+      // Not before a minute after the reset.
+      clock.set('2026-11-11T11:40:30Z')
+      await sleep(800)
+      assert.deepEqual(continues(fake), [])
+      clock.set('2026-11-11T11:41:01Z')
+      await waitFor(() => (continues(fake).length ? true : undefined), 5_000)
+      await sleep(800)
+      assert.equal(continues(fake).length, 1, 'one continue message')
+      const sent = continues(fake)[0]
+      assert.equal(argOf(sent, '--run'), 'run_board')
+      assert.equal(argOf(sent, '--from'), 'term_board')
+      assert.match(argOf(sent, '--body'), /Continue where you stopped.*worker_done/)
+      assert.equal((await shipItCard(worker))?.attention ?? null, null)
+
+      // A copy of that limit read late changes nothing.
+      sendMail(bin, limitHit(LIMIT_BODY))
+      await sleep(1000)
+      assert.equal((await shipItCard(worker))?.attention ?? null, null)
+      assert.equal(continues(fake).length, 1)
+
+      // A limit with no time: no message by itself, Continue sends one.
+      sendMail(bin, limitHit('Error: The agent hit its usage limit. Try again later.'))
+      const noTime = await waitForCard(worker, (item) => item.attention?.kind === 'paused')
+      assert.equal(noTime.label, 'Paused: usage limit')
+      assert.equal(noTime.attention?.resetAt, null)
+      clock.set('2026-11-12T11:41:01Z')
+      await sleep(800)
+      assert.equal(continues(fake).length, 1)
+      const reply = (await worker.request('task.continue', { key: 'spec:bagas-ship-it' })) as { message: string }
+      assert.equal(reply.message, 'Bagas was told to continue on "Ship it" and finish with worker_done.')
+      assert.equal(continues(fake).length, 2)
+      assert.equal((await shipItCard(worker))?.attention ?? null, null)
+      await assert.rejects(() => worker.request('task.continue', { key: 'spec:bagas-ship-it' }), /has no paused worker to continue/)
+    })
+  ))

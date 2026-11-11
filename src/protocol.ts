@@ -186,8 +186,21 @@ export type BoardItem = {
 /**
  * A worker that needs the person: `escalation` (it said so), `stopped` (it died without a report; the board stopped
  * it), or `silent` (its terminal is gone but Orca cannot say it exited, so the person decides to stop and retry).
+ * `paused` needs nobody yet: the worker ended its turn without reporting (`reason: 'idle'`; "Needs you" after 15
+ * minutes without a report or activity), or hit a usage limit (`'limit'`; the board continues it after the reset).
  */
-export type ItemAttention = { kind: 'escalation' | 'stopped' | 'silent'; agent: string; text: string; at: string }
+export type ItemAttention = {
+  kind: 'escalation' | 'stopped' | 'silent' | 'paused'
+  agent: string
+  text: string
+  at: string
+  reason?: 'idle' | 'limit'
+  /** A limit: when it resets as the text says it ("6:40pm (Asia/Jakarta)"), and that moment (ISO); null when the text names no time. */
+  resets?: string | null
+  resetAt?: string | null
+  /** An idle turn: the last line of the worker's output, as Orca quoted it. */
+  lastLine?: string
+}
 
 /**
  * Open sessions of a card's tasks (work and reviews, every round), the path of its own worktree (Merged only), if any,
@@ -349,6 +362,18 @@ export type FolderSuggestion = { path: string; workspace: string; branch: string
 export type SetupInfo = { teamFolder: string | null; suggestions: FolderSuggestion[]; pluginFolderWarning: string | null }
 
 
+/** The kinds of desktop notification the board shows, each with its switch in Settings → Board. */
+export type NotifyKind = 'results' | 'waits' | 'done' | 'problems'
+
+/** The plugin settings behind those switches (orca-plugin.json): one for all, then one per kind. Each is on unless false. */
+export const NOTIFY_SETTINGS: { all: string } & Record<NotifyKind, string> = {
+  all: 'notifications',
+  results: 'notifyResults',
+  waits: 'notifyWaits',
+  done: 'notifyDone',
+  problems: 'notifyProblems'
+}
+
 export type Verdict = 'Merged' | 'Approved' | 'Closed'
 
 export type JevStatus = {
@@ -428,6 +453,11 @@ declare module 'orca' {
      * report; for a worker that is not answering, it stops the dispatch first.
      */
     'task.retry': { input: { key: string }; output: { message: string } }
+    /**
+     * Tells a paused worker (a usage limit with no time to wait for, or an idle turn) to continue where it stopped and
+     * finish with worker_done, as the board's Run.
+     */
+    'task.continue': { input: { key: string }; output: { message: string } }
     /** How the board's watch on its Run's mail is doing. */
     'watch.status': { output: WatchStatus }
     /** The card's whole change as a diff; `reason` says why there is none (no branch, no commits, the branch is gone). */
@@ -449,7 +479,10 @@ declare module 'orca' {
     'jev.changed': JevStatus
     /** The watch on the board's Run started, read a message, failed or stopped. */
     'watch.changed': WatchStatus
-    /** Something the board did on its own (tasks from inbox/, a task whose dependencies are Done): shown as a toast. */
+    /**
+     * Something the board did on its own (tasks from inbox/, a task whose dependencies are Done) or heard (a report, a
+     * verdict, a card that waits for you): shown as a toast. Orca's desktop notification says the same (notify.ts).
+     */
     'board.notice': { message: string; tone: 'success' | 'warning' }
   }
 }

@@ -1,0 +1,316 @@
+// What the board tells the person by itself: Orca desktop notifications (with the board's toast), one per card and
+// event, and the escalations that only pause a worker (an idle turn, a usage limit). The worker (worker.ts) decides
+// when; this module keeps the rules, the sent keys and the clock. Node only.
+import type { BoardItem, NotifyKind } from './protocol'
+import type { InboxMessage } from './task-actions'
+import { reviewVerdict, type ReviewVerdict } from './shared/model'
+
+/**
+ * One thing the person hears about. `key` names the Orca task (or the card) and the event, so it is told once;
+ * `also` marks other keys told by this one (a report that says it waits for a reviewer is that wait's notice too).
+ */
+export type BoardEvent = { key: string; kind: NotifyKind; title: string; body: string; tone: 'success' | 'warning'; also?: string[] }
+
+/** The clock the board's pauses read; tests move it with setClock. */
+export const clock = { now: (): number => Date.now() }
+
+/** Tests set the time the board's pauses see; null goes back to the real clock. */
+export function setClock(now: (() => number) | null): void {
+  clock.now = now ?? (() => Date.now())
+}
+
+export type PauseTiming = {
+  /** How often the board looks at its paused workers. */
+  checkMs: number
+  /** An idle turn turns into "Needs you" after this long without a report or activity. */
+  idleMs: number
+  /** The board continues a session this long after its usage limit resets. */
+  continueAfterMs: number
+  /** Activity seen this soon after the idle turn may be the turn that just ended, so it does not clear the pause. */
+  graceMs: number
+}
+
+const DEFAULT_PAUSE_TIMING: PauseTiming = { checkMs: 60_000, idleMs: 15 * 60_000, continueAfterMs: 60_000, graceMs: 60_000 }
+
+/** The pauses' timing; tests shorten it with setPauseTiming. */
+export const pauseTiming: PauseTiming = { ...DEFAULT_PAUSE_TIMING }
+
+export function setPauseTiming(timing: Partial<PauseTiming> | null): void {
+  Object.assign(pauseTiming, DEFAULT_PAUSE_TIMING, timing ?? {})
+}
+
+type Storage = { get(key: string): Promise<unknown>; set(key: string, value: never): Promise<void> }
+const SENT_KEY = 'notified'
+/** Kept per team folder; the oldest go first. */
+const SENT_LIMIT = 2_000
+
+type FolderLog = { seeded: boolean; keys: Record<string, number> }
+
+/**
+ * The events the board has told, by team folder, in the plugin's storage, so a reload or an Orca restart does not
+ * tell them again. A folder the board has not seen yet is `seeded` first: what the board shows then is not news.
+ */
+export class SentLog {
+  private byFolder: Record<string, FolderLog> = {}
+  private readonly loaded: Promise<void>
+  private saving: Promise<void> = Promise.resolve()
+
+  constructor(
+    private readonly storage: Storage,
+    private readonly log: (message: string) => void
+  ) {
+    this.loaded = storage.get(SENT_KEY).then(
+      (stored) => {
+        if (stored && typeof stored === 'object') this.byFolder = stored as Record<string, FolderLog>
+      },
+      (error: unknown) => log(`The notifications the board sent could not be read: ${errorText(error)}`)
+    )
+  }
+
+  async seeded(folder: string): Promise<boolean> {
+    await this.loaded
+    return Boolean(this.byFolder[folder]?.seeded)
+  }
+
+  async has(folder: string, key: string): Promise<boolean> {
+    await this.loaded
+    return key in (this.byFolder[folder]?.keys ?? {})
+  }
+
+  /** Records the keys as told; `seed` also marks the folder as seen. */
+  async add(folder: string, keys: string[], seed = false): Promise<void> {
+    await this.loaded
+    const before = this.byFolder[folder] ?? { seeded: false, keys: {} }
+    const now = Date.now()
+    const entries = Object.entries({ ...before.keys, ...Object.fromEntries(keys.map((key) => [key, now])) })
+      .sort((a, b) => a[1] - b[1])
+      .slice(-SENT_LIMIT)
+    await this.write(folder, { seeded: before.seeded || seed, keys: Object.fromEntries(entries) })
+  }
+
+  /** Forgets keys, so their event can be told again (a worker started again may fail again). */
+  async forget(folder: string, keys: string[]): Promise<void> {
+    await this.loaded
+    const before = this.byFolder[folder]
+    if (!before || !keys.some((key) => key in before.keys)) return
+    const rest = Object.fromEntries(Object.entries(before.keys).filter(([key]) => !keys.includes(key)))
+    await this.write(folder, { ...before, keys: rest })
+  }
+
+  private write(folder: string, entry: FolderLog): Promise<void> {
+    this.byFolder = { ...this.byFolder, [folder]: entry }
+    const snapshot = this.byFolder
+    this.saving = this.saving
+      .then(() => this.storage.set(SENT_KEY, snapshot as never))
+      .catch((error: unknown) => this.log(`The notifications the board sent could not be saved: ${errorText(error)}`))
+    return this.saving
+  }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** The round of a card's current task: the first start is round 1. */
+export const roundNumber = (item: Pick<BoardItem, 'taskId' | 'olderTaskIds'>) => (item.taskId ? item.olderTaskIds.length + 1 : 1)
+
+const VERDICT_TEXT: Record<ReviewVerdict, string> = {
+  approve: 'approves; ready to merge',
+  'approve-with-changes': 'approves with changes',
+  'request-changes': 'requests changes'
+}
+
+/**
+ * What the board reads off its cards after a refresh: a worker's report, a finished review with its verdict, and a
+ * task that failed. `name` gives an agent's name; `reviewStarts` whether the board starts the card's review itself;
+ * `cardOf` the card a review belongs to.
+ */
+export function boardEvents(
+  items: BoardItem[],
+  ctx: { name: (persona: string) => string; reviewStarts: (item: BoardItem) => boolean; cardOf: (item: BoardItem) => BoardItem | null; waitsForReviewer: (item: BoardItem) => boolean }
+): BoardEvent[] {
+  const events: BoardEvent[] = []
+  for (const item of items) {
+    if (!item.taskId || item.consults) continue
+    // A failed task that is Done (cancelled, or a verdict closed it) is over.
+    const failed = item.column !== 'Done' && (item.status === 'failed' || (item.status === 'blocked' && item.workerEnded === true))
+    if (item.reviews) {
+      const card = ctx.cardOf(item)
+      const title = card?.title ?? item.title
+      if (failed) {
+        events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: 'Review failed', body: `${title}: ${ctx.name(item.persona)}'s review failed without a report.`, tone: 'warning' })
+      } else if (item.status === 'completed') {
+        const verdict = reviewVerdict(item.report?.subject)
+        const said = verdict ? VERDICT_TEXT[verdict] : `finished the review${item.report?.subject ? `: ${item.report.subject}` : ''}`
+        events.push({ key: `review:${item.taskId}`, kind: 'results', title: 'Review finished', body: `${title}: ${ctx.name(item.persona)} ${said}`, tone: verdict === 'request-changes' ? 'warning' : 'success' })
+      }
+      continue
+    }
+    if (!item.specFile) continue
+    if (failed) {
+      events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: 'Worker failed', body: `${item.title}: ${ctx.name(item.persona)} failed without a report in round ${roundNumber(item)}.`, tone: 'warning' })
+      continue
+    }
+    if (item.status !== 'completed' || item.column !== 'Under Review') continue
+    const starts = ctx.reviewStarts(item)
+    const waits = !starts && ctx.waitsForReviewer(item)
+    events.push({
+      key: `report:${item.taskId}`,
+      kind: 'results',
+      title: 'Work finished',
+      body: `${item.title}: ${ctx.name(item.persona)} finished round ${roundNumber(item)}; ${starts ? 'the review starts' : waits ? 'waits for a reviewer' : 'it is under review'}`,
+      tone: 'success',
+      also: waits ? [waitKey('review', item.taskId)] : []
+    })
+  }
+  return events
+}
+
+/** The key of a card's wait for the person: a reviewer to pick (by its round's task), an assignee or a start (by card). */
+export const waitKey = (what: 'review' | 'assign' | 'start', id: string) => `wait:${what}:${id}`
+
+/** The wait events of cards whose reviewer the person picks. */
+export function reviewerWaits(items: BoardItem[], name: (persona: string) => string): BoardEvent[] {
+  return items
+    .filter((item) => item.taskId)
+    .map((item) => ({ key: waitKey('review', item.taskId as string), kind: 'waits' as const, title: 'Waits for you', body: `${item.title}: ${name(item.persona)} finished; pick a reviewer.`, tone: 'warning' as const }))
+}
+
+/** How the board reads an escalation: Orca's idle turn, a usage limit (with its reset when the text says it), or any other. */
+/** `detail`: what the agent said about the limit, else Orca's error, else the subject. */
+export type EscalationKind = { kind: 'idle'; lastLine: string } | { kind: 'limit'; reset: Reset | null; detail: string } | { kind: 'other' }
+
+export type Reset = { at: number; text: string }
+
+function payloadOf(message: InboxMessage): Record<string, unknown> {
+  let payload = message.payload
+  if (typeof payload === 'string') {
+    try {
+      payload = JSON.parse(payload)
+    } catch {
+      return {}
+    }
+  }
+  return payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {}
+}
+
+/**
+ * A usage or session limit: what resets with time. A context window, token or length limit ("the context limit was
+ * exceeded", "hit the maximum token limit") is about one prompt, and no wait clears it.
+ */
+const LIMIT_TEXT = /\b(?:usage|session|rate|weekly|daily|monthly|\d+-hour)\s+limit\b|(?<!\b(?:context|token|tokens|length|window|output|input|size|prompt)[\s-]+)\blimit\s+(?:reached|exceeded)\b|\bhit\s+(?:your|its|the)\s+(?:(?!(?:context|token|tokens|length|window|output|input|size|prompt|maximum|max)\b)\w+[\s-]+)?limit\b|\bout of (?:usage|credits)\b/i
+
+/** A failure kind that names a limit, unless it is a context window, token or length one. */
+const limitKind = (kind: unknown) => typeof kind === 'string' && /limit/i.test(kind) && !/context|token|length|window/i.test(kind)
+
+/** Orca's own escalation about a worker carries what happened to the turn; one a worker sends itself carries only its task. */
+const fromOrca = (payload: Record<string, unknown>) => ['error', 'turnOutcome', 'stopReason', 'failureKind'].some((key) => payload[key] !== undefined && payload[key] !== null)
+
+/**
+ * An escalation Orca sent because the worker ended its turn without worker_done (`stopReason: "finished"`) is an
+ * idle turn, unless its last output says the agent hit a usage limit with a reset time (a CLI in a terminal stops
+ * that way); one of Orca's own whose payload or text says the agent hit a usage or session limit is a limit. A
+ * worker's own escalation is never a limit: it asks for the person whatever it says. `now` is when it came.
+ */
+export function classifyEscalation(message: InboxMessage, now: number): EscalationKind {
+  const payload = payloadOf(message)
+  if (payload.stopReason === 'finished') {
+    const lastLine = lastOutputLine(message.body ?? '')
+    const reset = LIMIT_TEXT.test(lastLine) ? readReset(lastLine, now) : null
+    return reset ? { kind: 'limit', reset, detail: lastLine } : { kind: 'idle', lastLine }
+  }
+  if (!fromOrca(payload)) return { kind: 'other' }
+  const text = [message.subject, message.body, payload.error, payload.detail].filter((part) => typeof part === 'string').join('\n')
+  const limited = limitKind(payload.failureKind) || LIMIT_TEXT.test(text)
+  if (!limited) return { kind: 'other' }
+  const said = [payload.detail, payload.error, message.subject].find((part): part is string => typeof part === 'string' && part.trim() !== '')
+  return { kind: 'limit', reset: readReset(text, now), detail: said?.trim() ?? '' }
+}
+
+/** The last line of the worker's output that Orca quotes under "Last output:" in an idle-turn escalation. */
+export function lastOutputLine(body: string): string {
+  const lines = body.replace(/\r\n?/g, '\n').split('\n')
+  const start = lines.findIndex((line) => /^\s*Last output:\s*$/i.test(line))
+  if (start < 0) return ''
+  const output = []
+  for (const line of lines.slice(start + 1)) {
+    if (/^\s*Full output:/i.test(line)) break
+    if (line.trim()) output.push(line.trim())
+  }
+  const last = output.pop() ?? ''
+  return last.length > 300 ? `${last.slice(0, 299)}…` : last
+}
+
+const RESET_TEXT = /\bresets?\s+(?:at\s+)?((\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?(?:\s*\(([^)]+)\))?|(\d{1,2}):(\d{2})(?:\s*\(([^)]+)\))?)/i
+
+/**
+ * When a limit resets, from text such as "resets 6:40pm (Asia/Jakarta)" or "resets at 18:40": the first time after
+ * `now` that the clock in that time zone (the machine's without one) shows it. A time that passed less than an hour
+ * ago is that time: the message waited before the board read it. Null when the text names no time.
+ */
+export function readReset(text: string, now: number): Reset | null {
+  const match = RESET_TEXT.exec(text)
+  if (!match) return null
+  const twelve = match[2] !== undefined
+  let hour = Number(twelve ? match[2] : match[6])
+  const minute = Number((twelve ? match[3] : match[7]) ?? 0)
+  const zone = (twelve ? match[5] : match[8])?.trim()
+  if (twelve) {
+    if (hour < 1 || hour > 12) return null
+    hour = (hour % 12) + (match[4].toLowerCase() === 'p' ? 12 : 0)
+  }
+  if (hour > 23 || minute > 59) return null
+  const tz = validZone(zone) ?? localZone()
+  const today = wallDate(now, tz)
+  let at = zonedTime(today.year, today.month, today.day, hour, minute, tz)
+  if (at < now - 60 * 60_000) {
+    const next = wallDate(at + 24 * 60 * 60_000, tz)
+    at = zonedTime(next.year, next.month, next.day, hour, minute, tz)
+  }
+  return { at, text: match[1].trim().replace(/\s+/g, ' ') }
+}
+
+function validZone(zone: string | undefined): string | null {
+  if (!zone) return null
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: zone })
+    return zone
+  } catch {
+    return null
+  }
+}
+
+function localZone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+}
+
+function wallParts(ms: number, zone: string): Record<'year' | 'month' | 'day' | 'hour' | 'minute' | 'second', number> {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(ms))
+  const get = (type: string) => Number(parts.find((part) => part.type === type)?.value ?? 0)
+  return { year: get('year'), month: get('month'), day: get('day'), hour: get('hour') % 24, minute: get('minute'), second: get('second') }
+}
+
+function wallDate(ms: number, zone: string): { year: number; month: number; day: number } {
+  const { year, month, day } = wallParts(ms, zone)
+  return { year, month, day }
+}
+
+/** How far the zone's clock is ahead of UTC at `ms`. */
+function zoneOffset(ms: number, zone: string): number {
+  const wall = wallParts(ms, zone)
+  return Date.UTC(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute, wall.second) - Math.floor(ms / 1000) * 1000
+}
+
+/** The moment the zone's clock shows this date and time. */
+function zonedTime(year: number, month: number, day: number, hour: number, minute: number, zone: string): number {
+  const guess = Date.UTC(year, month - 1, day, hour, minute)
+  const first = guess - zoneOffset(guess, zone)
+  const second = guess - zoneOffset(first, zone)
+  return second
+}
+
+/** The message the board sends a session paused by a usage limit, once the limit has reset. */
+export const CONTINUE_NOTE = {
+  subject: 'Continue',
+  body: 'The usage limit has reset. Continue where you stopped, run any long checks in the foreground, and finish with worker_done.'
+}
