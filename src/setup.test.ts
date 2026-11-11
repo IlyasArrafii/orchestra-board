@@ -1,6 +1,6 @@
 import { join, resolve } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { BOARD_FILE, boardFileTarget, checkTeamFolder, comparable, defaultTeamFolder, focusedWorkspace, folderSuggestions, LEGACY_BOARD_FILE, ownerOf, TEAM_DIR, type WorkspaceEntry } from './setup'
+import { BOARD_FILE, boardFileTarget, checkTeamFolder, comparable, defaultTeamFolder, focusedWorkspace, folderSuggestions, LEGACY_BOARD_FILE, ownerOf, PLUGIN_FOLDER_WARNING, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
 
 const win = process.platform === 'win32'
 const p = (unix: string) => (win ? `C:${unix.replace(/\//g, '\\')}` : unix)
@@ -91,4 +91,19 @@ test('a new board file is named Orchestra Board; a folder that has only the old 
   assert.equal(boardFileTarget(team, all, null, process.platform, () => true)?.file, join(team, BOARD_FILE), 'with both, the new one opens')
   const inDocs = join(p('/code/docs'), TEAM_DIR)
   assert.equal(boardFileTarget(null, all, docs, process.platform, (path) => path === join(inDocs, LEGACY_BOARD_FILE))?.file, join(inDocs, LEGACY_BOARD_FILE))
+})
+
+test('Settings → Board warns when the team folder is inside the plugin folder, and not when it is outside or the board is installed', () => {
+  const checkout = String.raw`C:\code\orchestra-board`
+  const runtime = String.raw`C:\code\orchestra-board-runtime`
+  assert.equal(pluginFolderWarning(String.raw`C:\code\orchestra-board\.orca-team`, checkout, 'win32'), PLUGIN_FOLDER_WARNING, 'dev-loaded checkout')
+  assert.equal(pluginFolderWarning('c:/Code/Orchestra-Board/.orca-team/', checkout, 'win32'), PLUGIN_FOLDER_WARNING, 'case and slashes do not hide it')
+  assert.equal(pluginFolderWarning(checkout, checkout, 'win32'), PLUGIN_FOLDER_WARNING, 'the plugin folder itself')
+  assert.equal(pluginFolderWarning(String.raw`C:\code\orchestra-board\.orca-team`, runtime, 'win32'), null, 'runtime folder next to the checkout')
+  assert.equal(pluginFolderWarning(String.raw`C:\code\orchestra-board-runtime-team\.orca-team`, runtime, 'win32'), null, 'a sibling that shares the name prefix')
+  const installed = String.raw`C:\Users\me\AppData\Roaming\orca\plugins\orchestra-board`
+  assert.equal(pluginFolderWarning(String.raw`C:\code\app\.orca-team`, installed, 'win32'), null, 'installed board')
+  assert.equal(pluginFolderWarning('/home/me/app/.orca-team', '/home/me/.config/orca/plugins/orchestra-board', 'linux'), null, 'installed board on Linux')
+  assert.equal(pluginFolderWarning('/home/me/Board/.orca-team', '/home/me/board', 'linux'), null, 'case counts outside Windows')
+  assert.equal(pluginFolderWarning(null, checkout, 'win32'), null, 'no team folder yet')
 })

@@ -124,3 +124,19 @@ export function checkTeamFolder(input: string, exists: (path: string) => boolean
   if (!exists(dirname(folder))) throw new SetupError(`${dirname(folder)} does not exist. Pick a folder inside an existing one.`)
   return folder
 }
+
+/** What Settings → Board says when the team folder lies inside the board's own plugin folder (README, "Developing the board"). */
+export const PLUGIN_FOLDER_WARNING =
+  "The team folder is inside the board's own plugin folder. In Orca's dev mode every write here reloads the board. Run scripts/dev-runtime.ps1 setup."
+
+/**
+ * The warning for a team folder inside `pluginRoot`, the folder the board runs from, else null. Orca's dev mode reloads
+ * the plugin on every change in that folder; an installed board runs from a copy in Orca's plugins folder, which holds
+ * no team folder, so it never warns.
+ */
+export function pluginFolderWarning(teamFolder: string | null, pluginRoot: string, platform: NodeJS.Platform = process.platform): string | null {
+  if (!teamFolder) return null
+  const target = comparable(teamFolder, platform)
+  const root = comparable(pluginRoot, platform)
+  return target === root || target.startsWith(`${root}/`) ? PLUGIN_FOLDER_WARNING : null
+}

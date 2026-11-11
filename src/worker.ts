@@ -19,7 +19,7 @@ import { AttentionStore, settleFailedStop, dispatchHealth, readKilledCheck, RunW
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import type { BoardItem, BoardResult, BoardSnapshot, Decision, DetectedAgent, TeamConfig, TeamState } from './protocol'
-import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, TEAM_DIR, type WorkspaceEntry } from './setup'
+import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
 import { automaticReviewer, cardsNaming, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, JEV_CLEAR_CONFIDENCE, JEV_CLEAR_PROBABILITY, needsReviewer, planMove, rankedFits, resolveAgentRef, teamProblems } from './shared/model'
 import {
   answerQuestion,
@@ -489,12 +489,13 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('board.setup', async () => {
     const folder = await teamFolder()
+    const warning = pluginFolderWarning(folder, pluginRoot)
     try {
       const { all, focused } = await workspaces()
-      return { teamFolder: folder, suggestions: folderSuggestions(all, focused) }
+      return { teamFolder: folder, suggestions: folderSuggestions(all, focused), pluginFolderWarning: warning }
     } catch (error) {
       orca.log(`Change folder could not list workspaces: ${errorMessage(error)}`)
-      return { teamFolder: folder, suggestions: [] }
+      return { teamFolder: folder, suggestions: [], pluginFolderWarning: warning }
     }
   })
 

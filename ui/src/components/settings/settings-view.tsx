@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import { Bot, Gauge, Loader2, Plus, Sparkles, Users } from 'lucide-react'
+import { AlertTriangle, Bot, Gauge, Loader2, Plus, Sparkles, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import type { Agent, BoardPolicy, DetectedAgent, JevStatus, Team, TeamState, WatchStatus } from '@protocol'
 import { nameFromId, relativeTime, renamedFrom } from '@shared/model'
@@ -540,10 +540,26 @@ function WatchLine() {
   )
 }
 
+/** The warning for a team folder inside the board's own plugin folder (board.setup), read again when the folder changes. */
+function usePluginFolderWarning(folder: string | null): string | null {
+  const [warning, setWarning] = useState<string | null>(null)
+  useEffect(() => {
+    let live = true
+    request('board.setup')
+      .then((info) => live && setWarning(info.pluginFolderWarning))
+      .catch(() => live && setWarning(null))
+    return () => {
+      live = false
+    }
+  }, [folder])
+  return warning
+}
+
 function BoardPanel({ folder, state, onState, onFolderChanged, onResetLayout }: { folder: string | null; state: TeamState | null; onState: (state: TeamState) => void; onFolderChanged: () => void; onResetLayout: () => void }) {
   const [changing, setChanging] = useState(false)
   const [seconds, setSeconds] = useState('60')
   const policy = useBoardPolicy(state, onState)
+  const warning = usePluginFolderWarning(folder)
   useEffect(() => {
     orca.settings.get('refreshSeconds').then((value) => typeof value === 'number' && setSeconds(String(value)))
   }, [])
@@ -571,6 +587,12 @@ function BoardPanel({ folder, state, onState, onFolderChanged, onResetLayout }: 
                 {folder ? 'Change folder' : 'Choose a folder'}
               </Button>
             </div>
+          )}
+          {warning && (
+            <p role="alert" className="flex items-start gap-1.5 rounded-md border border-status-review/40 bg-status-review/10 px-3 py-2 text-xs">
+              <AlertTriangle className="mt-px size-3.5 shrink-0 text-status-review" aria-hidden />
+              <span>{warning}</span>
+            </p>
           )}
           <p className="text-[11px] text-muted-foreground">
             Where the board saves the team: team.json, the prompts in agents/ and teams/, and one spec per card in tasks/. Optional: by default it is .orca-team in the workspace you open the board from. Agents work in the folder that contains it.

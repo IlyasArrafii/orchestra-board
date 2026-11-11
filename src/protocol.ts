@@ -288,7 +288,8 @@ export type DetectedAgent = {
 /** A folder Setup offers: a workspace's .orca-team. `workspace` is the workspace folder's name. */
 export type FolderSuggestion = { path: string; workspace: string; branch: string | null; hasTeam: boolean; focused: boolean }
 
-export type SetupInfo = { teamFolder: string | null; suggestions: FolderSuggestion[] }
+/** `pluginFolderWarning`: set when the team folder lies inside the board's own plugin folder (see src/setup.ts). */
+export type SetupInfo = { teamFolder: string | null; suggestions: FolderSuggestion[]; pluginFolderWarning: string | null }
 
 
 export type Verdict = 'Merged' | 'Approved' | 'Closed'
