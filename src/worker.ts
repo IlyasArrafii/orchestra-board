@@ -50,7 +50,8 @@ import {
 } from './merge'
 import { diffRange, insideFolder, readDiff, readDiffFile, readLines, safeTreePath, sameRange, type DiffRange } from './diff'
 import { runGit } from './git-history'
-import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, runBoard, statusBarView } from './board-source'
+import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, runBoard, statusBarView, type ScriptSnapshot } from './board-source'
+import { BoardReader, readBoard, readerMode, SharedReads } from './board-read'
 import { awaitingPick, awaitingWorker, CheckoutWait, PickWait, ReviewWait, reviewWaits, roundOf, unstarted, type PendingReview } from './card-wait'
 import { DecisionEngine } from './decisions'
 import { safeBranch } from './git-history'
@@ -62,7 +63,7 @@ import { AttentionStore, settleFailedStop, dispatchHealth, hiddenMark, readKille
 import { boardEvents, classifyEscalation, clock, CONTINUE_NOTE, pauseTiming, reviewerWaits, roundNumber, SentLog, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
-import { NOTIFY_SETTINGS, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
+import { NOTIFY_SETTINGS, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type ReaderStatus, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
 import { assigneeChoice, automaticReviewerPick, boardReviewerPick, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD } from './shared/model'
 import {
@@ -206,7 +207,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   let cache: BoardResult | null = null
   let fullItems = new Map<string, BoardItem>()
   let teamState: TeamState | null = null
-  let inflight: Promise<BoardResult> | null = null
   let signature = ''
   let pending: ReturnType<typeof setTimeout> | null = null
   let interval: ReturnType<typeof setInterval> | null = null
@@ -406,6 +406,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     post(cache)
   }
 
+  /** The reader the Board reader setting names (board-read.ts): Node by default, board.ps1 as its fallback. */
+  const reader = new BoardReader({
+    log: (message) => orca.log(message),
+    node: (folder) => readBoard(folder),
+    powershell: (folder) => runBoard(folder, join(pluginRoot, 'scripts', 'board.ps1')),
+    onFallback: () => void readerStatus().then((status) => !stopped && orca.panels.post('reader.changed', status))
+  })
+
+  async function readerStatus(): Promise<ReaderStatus> {
+    return { mode: readerMode(await orca.settings.get('boardReader')), fallbacks: reader.fallbacks }
+  }
+
+  async function readScript(folder: string): Promise<ScriptSnapshot> {
+    return reader.read(folder, readerMode(await orca.settings.get('boardReader')))
+  }
+
   async function refresh(): Promise<BoardResult> {
     await ready
     await attention.ready()
@@ -413,7 +429,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     let result: BoardResult
     try {
       // No team folder yet: an empty board, which points to Settings.
-      const [script, state] = folder ? await Promise.all([runBoard(folder, join(pluginRoot, 'scripts', 'board.ps1')), readTeamState(folder)]) : [emptySnapshot(null), NO_TEAM]
+      const [script, state] = folder ? await Promise.all([readScript(folder), readTeamState(folder)]) : [emptySnapshot(null), NO_TEAM]
       fullItems = new Map(script.items.map((item) => [item.key, item]))
       teamState = state
       // The marks of tasks that reported, settled or left the board go (the board's memory, not a card change).
@@ -434,15 +450,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     return result
   }
 
-  function load(force: boolean): Promise<BoardResult> {
-    if (!force && cache && Date.now() - cache.loadedAt < CACHE_MS) return Promise.resolve(cache)
-    if (inflight) return inflight
-    const current = refresh().finally(() => {
-      inflight = null
-    })
-    inflight = current
+  /** Reads shared by everyone who asks at about the same time (SharedReads); the board's own work follows each. */
+  const reads = new SharedReads(async (): Promise<BoardResult> => {
+    // A read queued behind one that ran when the worker stopped never starts: it would watch folders again.
+    if (stopped) return cache ?? { ok: false, error: 'The board stopped.', teamFolder: null, loadedAt: Date.now() }
+    const current = refresh()
     current.then(afterRefresh, () => undefined)
     return current
+  })
+
+  /**
+   * Without `force` the cache or a running read will do. With `force` (an action, a report, a refresh) the read starts
+   * after the call: the caller waits for the next read, which every caller arriving meanwhile shares.
+   */
+  function load(force: boolean): Promise<BoardResult> {
+    if (!force && cache && Date.now() - cache.loadedAt < CACHE_MS) return Promise.resolve(cache)
+    return reads.get(force)
   }
 
   /**
@@ -722,8 +745,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       throw asHostError(error)
     }
     await orca.settings.set('teamFolder', folder)
-    // A refresh already running read the old folder; wait it out so this one reads the new folder.
-    if (inflight) await inflight.catch(() => undefined)
+    // A forced load starts after this call, so it reads the new folder, not one already running on the old.
     await load(true)
     return { teamFolder: folder }
   })
@@ -770,7 +792,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       const state = await saving
       if (renames) {
         // The cards under their new names, so the team check and the counts Settings shows read them.
-        if (inflight) await inflight.catch(() => undefined)
         await load(true)
       }
       return state
@@ -898,7 +919,6 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** A refresh that reads the board after now: one already running may have read it before the news. */
   async function freshLoad(): Promise<BoardResult> {
-    if (inflight) await inflight.catch(() => undefined)
     return load(true)
   }
 
@@ -1678,6 +1698,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('watch.status', () => watcher.status)
+  orca.panels.handle('board.reader', () => readerStatus())
 
   /** The orca CLI and git, as the cleanup after a Done verdict calls them. */
   function cleanupDeps(): CleanupDeps {
@@ -2178,8 +2199,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const duringRename = renaming
       if (duringRename) await duringRename
       if (seen && !lock.waited && !duringRename && seen.key === lock.key) return job(seen, lock)
-      // A refresh already running may have read the card before the job ahead of this one changed it.
-      if (inflight) await inflight.catch(() => undefined)
+      // currentItem reads the board again after now: a read already running may predate the job ahead of this one.
       return job(await currentItem(lock.key), lock)
     })
   }
@@ -2582,7 +2602,6 @@ ${section}` }
       const followUps: string[] = []
       if (created.length) {
         // The picker reads the new cards from the board (Jev's request, the lead's **Assignee:** line, what each waits for).
-        if (inflight) await inflight.catch(() => undefined)
         await load(true)
         for (const task of created) {
           // A worker that is stopping starts nothing; the reloaded worker asks the picker about the rest.
@@ -3876,6 +3895,10 @@ ${section}` }
     if (key === 'teamFolder') {
       void load(true)
       watcher.restart()
+    }
+    if (key === 'boardReader') {
+      void load(true)
+      void readerStatus().then((status) => orca.panels.post('reader.changed', status))
     }
     if (key === 'jevModel' || key === 'jevAuto') {
       void (async () => {

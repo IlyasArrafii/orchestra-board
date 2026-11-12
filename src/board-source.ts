@@ -79,6 +79,11 @@ export function parseSnapshot(stdout: string): ScriptSnapshot {
   if (!snapshot || !Array.isArray(snapshot.items)) {
     throw new Error('board.ps1 printed JSON without an items list')
   }
+  return normalizeSnapshot(snapshot)
+}
+
+/** The board's shape of a snapshot, whichever reader built it (board.ps1, or the Node reader in board-read.ts). */
+export function normalizeSnapshot(snapshot: ScriptSnapshot): ScriptSnapshot {
   // PowerShell's JSON can turn a one-item list into a plain string; the board always reads lists.
   const list = (entry: unknown): string[] => (Array.isArray(entry) ? entry.map(String) : entry ? [String(entry)] : [])
   for (const item of snapshot.items) {
