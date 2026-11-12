@@ -11,9 +11,10 @@ import { tasksOfSpec } from './start-guard'
 import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
 import { setWaitSpawner, setWatchTiming, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
-import type { Agent, BoardItem, BoardResult, MergeView, TeamState, WatchStatus } from './protocol'
+import type { Agent, BoardItem, BoardResult, CleanupResult, MergeView, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { historySteps, reviewHandbackNote, roundsOf } from './shared/model'
+import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
@@ -1871,14 +1872,25 @@ test('Approve & merge runs the checks on the merge in a temporary worktree, land
           'Message is <type>: <summary>: passed',
           "Task's worktree is clean: passed",
           "Team's checkout is clean and on main: passed",
-          'Trial merge with main: passed',
+          'Merges cleanly with main: passed',
           'The merge has the change: passed',
           'Merge into main: passed'
         ]
       )
+      assert.deepEqual(done.steps.map((entry) => entry.kind), ['shape', 'shape', 'shape', 'shape', 'trial', 'check', 'land'])
+      assert.deepEqual(done.steps.filter((entry) => entry.name.startsWith('Merge ')).map((entry) => entry.kind), ['land'], 'only the merge is named Merge')
+      assert.deepEqual(
+        mergeGroups(done.steps).map((group) => [group.name, group.steps.map((entry) => entry.name), group.open]),
+        [
+          ['Ready to land', ['One commit of its own', 'Message is <type>: <summary>', "Task's worktree is clean", "Team's checkout is clean and on main"], false],
+          ['Checks on the merge result', ['Merges cleanly with main', 'The merge has the change'], false],
+          ['Merge', ['Merge into main'], true]
+        ]
+      )
+      assert.match(done.steps[4].detail, /^Tried in a temporary worktree of main at [0-9a-f]{7}: no conflicts\.$/)
+      assert.match(done.steps[6].detail, /^Merge commit [0-9a-f]{7,} in the team's checkout \(git merge --no-ff\)\. The 3 commits landed as one, [0-9a-f]{7}\.$/)
       assert.match(done.steps[0].detail, /3 commits: they land as one/)
-      assert.match(done.steps[4].detail, /^Merged cleanly into a temporary worktree of main at [0-9a-f]{7}\.$/)
-      assert.match(done.steps[6].detail, /^Merge commit [0-9a-f]{7} \(git merge --no-ff\)\. The 3 commits landed as one, [0-9a-f]{7}\.$/)
+      assert.equal(done.steps[5].command, readmeHas('shipped 3'), 'the command that runs is saved whole')
       // One commit and its merge commit on main; the branch, its worktree and the checks' worktree are gone.
       assert.equal(String(git(repo, 'log', '--graph', '--format=%s', 'main')).replace(/\s+$/gm, ''), "*   Merge branch 'orchestra/bagas-ship-it'\n|\\\n| * feat: ship it\n|/\n* first")
       const body = String(git(repo, 'log', '-1', '--format=%B', 'main'))
@@ -1916,6 +1928,14 @@ test('Approve & merge runs the checks on the merge in a temporary worktree, land
       assert.equal(after.steps.length, 7)
       assert.equal(after.cleanupLeft, false)
       assert.match(after.cleanup ?? '', /Removed the worktree and deleted the branch orchestra\/bagas-ship-it/)
+      // The cleanup part by part, for the Cleanup step.
+      const result = after.cleanupResult
+      assert.deepEqual(result?.sessions, { closed: 2, moved: 0, kept: [], error: null })
+      assert.deepEqual([result?.worktree.state, result?.branch.state], ['done', 'done'])
+      assert.deepEqual(
+        cleanupLines(result as CleanupResult).map((line) => [line.label, line.state]),
+        [['Sessions', 'done'], ['Worktree', 'done'], ['Branch', 'done']]
+      )
     },
     { git: true, agents: [TRIS], workers: [retained('task_1'), retained('task_2')], board: { checks: [{ name: 'The merge has the change', command: readmeHas('shipped 3') }] } }
   ).finally(() => rmSync(wt, { recursive: true, force: true }))
@@ -2141,7 +2161,12 @@ test('a conflict merges nothing and goes to the resolver in the task worktree; a
       const second = await mergeEnd(worker, before)
       assert.equal(second.phase, 'conflict')
       assert.deepEqual(second.conflicts, ['README.md'])
-      assert.match(second.steps.find((entry) => entry.kind === 'merge')?.detail ?? '', /conflicts with main/)
+      const trial = second.steps.find((entry) => entry.kind === 'trial')
+      assert.deepEqual([trial?.name, trial?.state], ['Conflicts with main', 'failed'])
+      assert.match(trial?.detail ?? '', /conflicts with main/)
+      assert.ok(!second.steps.some((entry) => entry.kind === 'land'), 'no merge step')
+      const checks = mergeGroups(second.steps).find((group) => group.id === 'checks')
+      assert.deepEqual([checks?.state, checks?.open, checks?.failed], ['failed', true, 0], 'the Checks group is open with its conflict marked')
       assert.equal(String(git(repo, 'log', '--merges', '--format=%s', 'main')), '', 'nothing was merged')
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
@@ -2192,6 +2217,63 @@ test('Closed closes the sessions of the card and keeps its worktree and branch',
   ).finally(() => rmSync(wt, { recursive: true, force: true }))
 })
 
+test('a card merged before the steps had kinds of their own shows its saved steps grouped by kind and its cleanup sentence; the side panel links to its Cleanup step', () => {
+  const merged = `${SHIP.trimEnd()}\n\n## Review\nMerged — 2026-11-09 10:00 UTC (merged by Orchestra Board: orchestra/bagas-ship-it is in main at abc1234).\n`
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  const old = (kind: string, name: string, detail: string, command: string | null = null) => ({ kind, name, command, state: 'passed', detail, output: '', ms: command ? 4000 : null, worker: kind !== 'merge' })
+  const sentence = 'Closed 1 session of the task. Orca kept open: ctx_old (busy). Kept the worktree and the branch orchestra/bagas-ship-it: a session of the task may still be open in it.'
+  const landing = {
+    key: 'spec:bagas-ship-it',
+    phase: 'merged',
+    base: 'main',
+    branch: 'orchestra/bagas-ship-it',
+    commit: { hash: 'f'.repeat(40), subject: 'feat: ship it', body: '', count: 1 },
+    totals: { files: 1, added: 1, removed: 1 },
+    steps: [
+      old('shape', 'One commit of its own', '1 commit: fffffff.'),
+      old('merge', 'Merge into main', 'Merged cleanly into a temporary worktree of main at 1234567.'),
+      old('check', 'test', '', 'bun run test'),
+      old('merge', 'Merge --no-ff into main', 'Merge commit abc1234.')
+    ],
+    conflicts: [],
+    message: null,
+    merge: { hash: 'abc1234'.padEnd(40, '0'), at: '2026-11-09T10:00:00.000Z' },
+    cleanup: sentence,
+    cleanupLeft: true,
+    resolver: null,
+    updatedAt: '2026-11-09T10:00:00.000Z'
+  }
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': merged },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipWorktree(repo, fake)
+      fake.tasks.push(task)
+      boardSees(bin, [task])
+      mkdirSync(join(dir, 'state', 'history'), { recursive: true })
+      writeFileSync(join(dir, 'state', 'history', 'bagas-ship-it.json'), JSON.stringify({ version: 1, savedAt: landing.updatedAt, rounds: [], branch: landing.branch, landing }))
+      await worker.request('board.load', { force: true })
+      const view = ((await worker.request('task.mergeStatus', { key: 'spec:bagas-ship-it' })) as { view: MergeView }).view
+      assert.deepEqual(view.steps.map((entry) => entry.name), ['One commit of its own', 'Merge into main', 'test', 'Merge --no-ff into main'], 'the saved names stay')
+      assert.deepEqual(
+        mergeGroups(view.steps).map((group) => [group.id, group.steps.map((entry) => entry.name), group.passed, group.ms]),
+        [
+          ['ready', ['One commit of its own'], 1, null],
+          ['checks', ['Merge into main', 'test'], 2, 4000],
+          ['merge', ['Merge --no-ff into main'], 1, null]
+        ]
+      )
+      assert.equal(view.cleanupResult, undefined)
+      assert.equal(view.cleanup, sentence, 'the saved sentence shows')
+      // It has a Merge section, so the side panel's "Left over" links to its Cleanup step.
+      const detail = (await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }
+      assert.deepEqual(detail.item.cleanup, { sessions: 1, worktree: wt, branch: null, inMergeSection: true })
+    },
+    { git: true, workers: [retained('task_1')] }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
 test('a Merged card that still holds sessions or its worktree offers Clean up, which runs the same steps; a refresh never cleans up', () => {
   const merged = `${SHIP.trimEnd()}\n\n## Review\nMerged — 2026-11-09 10:00 UTC (user via Orchestra Board).\n`
   const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
@@ -2205,7 +2287,8 @@ test('a Merged card that still holds sessions or its worktree offers Clean up, w
       boardSees(bin, [task])
       const left = async () => ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item.cleanup ?? null
       await worker.request('board.load', { force: true })
-      assert.deepEqual(await left(), { sessions: 1, worktree: wt, branch: null })
+      // Merged outside Approve & merge: no Merge section, so the side panel keeps its own Clean up.
+      assert.deepEqual(await left(), { sessions: 1, worktree: wt, branch: null, inMergeSection: false })
       await worker.request('board.load', { force: true })
       assert.deepEqual(cleanupCalls(fake), [], 'neither a refresh nor the details clean up')
       assert.equal(workerState(fake).task_1, 'retained')
@@ -2214,7 +2297,7 @@ test('a Merged card that still holds sessions or its worktree offers Clean up, w
       // Merged on the board, but the branch never reached main: the sessions close, the worktree stays.
       const first = (await worker.request('task.cleanup', { key: 'spec:bagas-ship-it' })) as { message: string }
       assert.equal(first.message, "Closed 1 session of the task. Kept the worktree and the branch orchestra/bagas-ship-it: it is not merged into main (README.md differs in main's checkout).")
-      assert.deepEqual(await left(), { sessions: 0, worktree: wt, branch: null })
+      assert.deepEqual(await left(), { sessions: 0, worktree: wt, branch: null, inMergeSection: false })
 
       git(repo, 'merge', '-q', '--no-edit', 'orchestra/bagas-ship-it')
       await worker.request('board.load', { force: true })
@@ -2252,7 +2335,8 @@ test("a Merged card left with sessions that moved to a later round shows only it
       boardSees(bin, tasks)
       const left = async () => ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item.cleanup ?? null
       await worker.request('board.load', { force: true })
-      assert.deepEqual(await left(), { sessions: 0, worktree: wt, branch: null })
+      // Merged outside the board: no Merge section, so the side panel keeps Clean up.
+      assert.deepEqual(await left(), { sessions: 0, worktree: wt, branch: null, inMergeSection: false })
       const tip = String(git(repo, 'rev-parse', '--short', 'orchestra/bagas-ship-it')).trim()
       const done = (await worker.request('task.cleanup', { key: 'spec:bagas-ship-it' })) as { message: string }
       assert.equal(done.message, `No session of the task was open. Removed the worktree and deleted the branch orchestra/bagas-ship-it, was ${tip} (merged into main).`)

@@ -263,9 +263,29 @@ export type ItemAttention = {
 
 /**
  * Open sessions of a card's tasks (work and reviews, every round), the path of its own worktree (Merged only), if any,
- * and its own branch when no worktree of it is left (Merged only).
+ * and its own branch when no worktree of it is left (Merged only). `inMergeSection`: the card has a Merge section
+ * (Approve & merge landed it), whose Cleanup step holds Clean up, so the side panel links there instead.
  */
-export type CleanupLeft = { sessions: number; worktree: string | null; branch: string | null }
+export type CleanupLeft = { sessions: number; worktree: string | null; branch: string | null; inMergeSection?: boolean }
+
+/**
+ * One part of what a cleanup did: `done` (removed, deleted), `kept` with its reason, or `none` (nothing to clean).
+ * `reason` is short and names no dispatch ID, for the Cleanup step's line; `detail` is the whole account, IDs
+ * included, for its tooltip.
+ */
+export type CleanupPart = { state: 'done' | 'kept' | 'none'; reason: string; detail: string }
+
+/**
+ * What a cleanup did, part by part, next to its sentence (cleanUpTaskResult). `sessions`: how many it closed, how
+ * many had moved to a later round (their terminal belongs to a later Dispatch now), the ones Orca kept or that would
+ * not close, each with its reason, and `error` when Orca's worker list could not be read (nothing was closed).
+ * `worktree` and `branch` are `none` on a cleanup that does not remove them (Closed).
+ */
+export type CleanupResult = {
+  sessions: { closed: number; moved: number; kept: { dispatchId: string; reason: string }[]; error: string | null }
+  worktree: CleanupPart
+  branch: CleanupPart
+}
 
 export type Agent = {
   id: string
@@ -325,12 +345,14 @@ export type BoardPolicy = {
 export type MergeCheckConfig = { name: string; command: string }
 
 /**
- * One step of Approve & merge, in the order it runs: the landing-shape checks (`shape`, no agent), the merge of the
- * branch into a temporary worktree of the base (`merge`), then the project's checks there (`check`). `detail` says
- * what a step found; `output` is the end of a check command's output.
+ * One step of Approve & merge, in the order it runs: the landing-shape checks (`shape`, no agent), the trial merge of
+ * the branch into a temporary worktree of the base (`trial`), the project's checks there (`check`), then the merge
+ * into the team's checkout (`land`). `merge` is how a card merged before the trial and the merge were told apart saved
+ * both: the first such step is the trial, a later one the merge (mergeGroups). `detail` says what a step found;
+ * `output` is the end of a check command's output.
  */
 export type MergeStep = {
-  kind: 'shape' | 'merge' | 'check'
+  kind: 'shape' | 'trial' | 'check' | 'land' | 'merge'
   name: string
   command: string | null
   state: 'pending' | 'running' | 'passed' | 'failed' | 'skipped'
@@ -372,6 +394,8 @@ export type MergeView = {
   /** What the cleanup after the merge said; `cleanupLeft`: it kept something, so Clean up is offered. */
   cleanup: string | null
   cleanupLeft: boolean
+  /** What that cleanup did, part by part, for the Cleanup step. Left out on a card merged before it was kept: the sentence shows. */
+  cleanupResult?: CleanupResult | null
   /** `ended`: the resolver stopped without a report (Orca says its worker exited), so it no longer holds the card. */
   resolver: { agent: string; name: string; taskId: string; dispatchId?: string; startedAt: string; report: string | null; ended?: boolean } | null
   updatedAt: string

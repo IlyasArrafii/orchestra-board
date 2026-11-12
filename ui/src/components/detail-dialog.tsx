@@ -55,6 +55,7 @@ import { CardTabs, ReviewDetail, Time, VerdictBadge } from './card-history'
 import { AgentAvatar, ColumnDot, PriorityIcon, StatusIcon } from './icons'
 import { LinkedWorkTasks } from './linked-work-tasks'
 import { Markdown } from './markdown'
+import { cleanupStepId } from './merge-section'
 
 const UNASSIGNED = '__unassigned'
 const VERDICT_TITLE: Record<Verdict, string> = { Merged: 'Merged', Approved: 'Approved (PR open)', Closed: 'Closed' }
@@ -386,7 +387,22 @@ export function DetailDialog({
       const lead = triage ? personaName(triage.persona, agents) : ''
       const verdict = triage ? triageVerdict(item, detail?.triageTasks, lead) : null
       return verdict ? { lead, ...verdict } : null
-    })()
+    })(),
+    left: Boolean(cleanup),
+    onCleaned: () => onChanged()
+  }
+  // Go to Cleanup, on a card with a Merge section: the Report tab opens and scrolls to its Cleanup step, which holds Clean up.
+  const showCleanup = () => {
+    setOpenReviewKey(null)
+    setTab('report')
+    // The tab and the section render, and the section reads its view, before the step is there to scroll to.
+    let tries = 0
+    const scroll = () => {
+      const step = document.getElementById(cleanupStepId(item.key))
+      if (step) step.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      else if (++tries < 40) window.setTimeout(scroll, 50)
+    }
+    window.setTimeout(scroll, 0)
   }
   // A follow-up a lead's triage wrote: who wrote it, of which task, and that only Start starts it.
   const followUpNote = followUpLabel(item)
@@ -561,6 +577,12 @@ export function DetailDialog({
             {busy === 'cleanup' ? <Loader2 className="animate-spin" /> : <Trash2 />} Clean up
           </TipButton>
         )
+      case 'go-to-cleanup':
+        return (
+          <TipButton key="go-to-cleanup" {...common} tip="Open the Report tab at the Merge section's Cleanup step, which has Clean up" onClick={showCleanup}>
+            Go to Cleanup <ChevronRight />
+          </TipButton>
+        )
       case 'review':
         return null
     }
@@ -703,7 +725,7 @@ export function DetailDialog({
                     <span className="block truncate text-xs text-muted-foreground" title={cleanupText(cleanup)}>
                       {cleanupText(cleanup)}
                     </span>
-                    <ButtonGroup>{actionButton({ kind: 'cleanup' }, false)}</ButtonGroup>
+                    <ButtonGroup>{actionButton({ kind: cleanup.inMergeSection ? 'go-to-cleanup' : 'cleanup' }, false)}</ButtonGroup>
                   </div>
                 </Row>
               )}
