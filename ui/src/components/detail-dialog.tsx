@@ -1,11 +1,14 @@
-import { useRef, useState, type ReactNode } from 'react'
-import { Check, ChevronRight, CircleDot, Copy, ExternalLink, Eye, Loader2, Play, RotateCcw, Sparkles, StepForward } from 'lucide-react'
+import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react'
+import { Check, CheckCircle2, ChevronDown, ChevronRight, CircleDot, Copy, ExternalLink, Eye, GitMerge, Loader2, Play, RotateCcw, Sparkles, StepForward, Trash2, Undo2 } from 'lucide-react'
 import { toast } from 'sonner'
-import type { BoardItem, BoardSnapshot, Column, ItemState, Priority } from '@protocol'
+import type { BoardItem, BoardSnapshot, Column, Priority, Verdict } from '@protocol'
 import {
   COLUMNS,
   approveWithChanges,
+  boardReviewerPick,
   briefBody,
+  briefSection,
+  cleanupText,
   currentTriage,
   followUpLabel,
   triageVerdict,
@@ -15,36 +18,71 @@ import {
   formatDuration,
   linkedCards,
   linkedSpecFile,
+  markNeedsYou,
   mergeBlocker,
+  nextStep,
   parseUtc,
-  jevActsAlone,
   jevNobodyFits,
+  jevActsAlone,
   jevNote,
   jevWhyNot,
   personaName,
   planMove,
   rankedFits,
   reviewHandbackNote,
+  reviewVerdict,
   roundsOf,
-  suggestedReviewer
+  suggestedReviewerPick,
+  suggestionFrom,
+  type NextAction,
+  type NextStep
 } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { ButtonGroup } from '@/components/ui/button-group'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { messageOf, request } from '@/lib/orca'
 import { cn } from '@/lib/utils'
 import { FitPill, NeedsYouBadge, StateBadge, identOf } from './board-card'
-import { CardTabs, ReviewDetail, Time } from './card-history'
+import { CardTabs, ReviewDetail, Time, VerdictBadge } from './card-history'
 import { AgentAvatar, ColumnDot, PriorityIcon, StatusIcon } from './icons'
 import { LinkedWorkTasks } from './linked-work-tasks'
 import { Markdown } from './markdown'
 
 const UNASSIGNED = '__unassigned'
-/** States where the card is on its way to starting, so Start shows but cannot be pressed. */
-const WAITING: ReadonlySet<ItemState> = new Set(['waiting', 'queued-deps', 'queued-ready'])
+const VERDICT_TITLE: Record<Verdict, string> = { Merged: 'Merged', Approved: 'Approved (PR open)', Closed: 'Closed' }
+
+/**
+ * A short-labelled button with its full wording on hover. A disabled one stays focusable (aria-disabled) so its
+ * tooltip, which then says why it waits, still shows.
+ */
+function TipButton({ tip, disabled, onClick, className, ...props }: ComponentProps<typeof Button> & { tip: ReactNode }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          {...props}
+          aria-disabled={disabled || undefined}
+          className={cn(disabled && 'cursor-not-allowed opacity-50', className)}
+          onClick={(event) => (disabled ? event.preventDefault() : onClick?.(event))}
+        />
+      </TooltipTrigger>
+      <TooltipContent className="max-w-xs">{tip}</TooltipContent>
+    </Tooltip>
+  )
+}
+
+/** Who Next step says the card waits for. */
+function waiterText(step: NextStep, agents: BoardSnapshot['agents']): string {
+  if (step.waiter === 'board') return 'the board'
+  if (step.waiter === 'you') return 'you'
+  if (step.waiter === 'nobody') return 'nobody'
+  return step.agent ? personaName(step.agent, agents) : 'an agent'
+}
 
 /** A field that cannot change now, with the reason on hover. The trigger ignores the pointer so the wrapper gets it. */
 function Locked({ reason, children }: { reason: string | null; children: ReactNode }) {
@@ -137,34 +175,6 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-/**
- * Starts a card that has not started, through the same confirm as dragging it to In Progress.
- * A waiting card gets the button disabled with planMove's reason; any other card gets none.
- */
-function StartButton({ item, agents, onMove }: { item: BoardItem; agents: BoardSnapshot['agents']; onMove: (item: BoardItem, to: Column) => void }) {
-  if (!item.specFile) return null
-  const plan = planMove(item, 'In Progress')
-  if (plan.action === 'start') {
-    return (
-      <Button size="sm" onClick={() => onMove(item, 'In Progress')}>
-        <Play /> {item.persona === '-' ? 'Start…' : `Start ${personaName(item.persona, agents)}`}
-      </Button>
-    )
-  }
-  if (plan.action !== 'refuse' || !WAITING.has(item.state)) return null
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        {/* aria-disabled rather than disabled: a disabled button gets no focus or hover, so its tooltip could never show. */}
-        <Button size="sm" aria-disabled="true" className="cursor-not-allowed opacity-50" onClick={(event) => event.preventDefault()}>
-          <Play /> Start
-        </Button>
-      </TooltipTrigger>
-      <TooltipContent className="max-w-xs">{plan.reason}</TooltipContent>
-    </Tooltip>
-  )
-}
-
 function LinkCard({ item, onOpen }: { item: BoardItem; onOpen: (key: string) => void }) {
   return (
     <button type="button" className="flex w-full items-center gap-2 rounded-md border px-2 py-1.5 text-left text-xs hover:bg-accent" onClick={() => onOpen(item.key)} title={item.title}>
@@ -180,6 +190,7 @@ export function DetailDialog({
   detail,
   detailError,
   snapshot,
+  jevConfigured,
   now,
   onClose,
   onOpen,
@@ -193,10 +204,12 @@ export function DetailDialog({
   /** Why `detail` could not load; the description and tabs show it instead of Loading. */
   detailError: string | null
   snapshot: BoardSnapshot
+  /** Jev has a TypeSafe key (JevStatus.configured), so a card waiting on Jev's pick gets one. */
+  jevConfigured: boolean
   now: number
   onClose: () => void
   onOpen: (key: string) => void
-  onMove: (item: BoardItem, to: Column, note?: string) => void
+  onMove: (item: BoardItem, to: Column, note?: string, verdict?: Verdict) => void
   onChanged: (nextKey?: string) => void
 }) {
   const [busy, setBusy] = useState<string | null>(null)
@@ -206,6 +219,23 @@ export function DetailDialog({
   const [openReviewKey, setOpenReviewKey] = useState<string | null>(reviewKey)
   /** The open tab lives here, so Back from an opened review returns to the Reviewer tab. */
   const [tab, setTab] = useState(reviewKey ? 'reviewer' : 'report')
+  /** Once the card has a report, the brief folds to its Goal so the tabs stay in sight; this shows all of it. */
+  const [fullBrief, setFullBrief] = useState(false)
+  const leftRef = useRef<HTMLDivElement>(null)
+  /** Go to merge was asked: scroll once the Report tab shows the Merge section (the details may still be loading). */
+  const [mergeScroll, setMergeScroll] = useState(false)
+  const loaded = Boolean(detail)
+  useEffect(() => {
+    if (!mergeScroll) return
+    const section = leftRef.current?.querySelector('[data-merge-section]')
+    if (section) {
+      section.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      setMergeScroll(false)
+    } else if (loaded) {
+      setMergeScroll(false)
+      toast.error('The Report tab shows no Merge section for this card.')
+    }
+  }, [mergeScroll, loaded, tab, openReviewKey])
   if (!item) return null
   const agents = snapshot.agents
   const decision = snapshot.decisions[item.key]
@@ -235,22 +265,20 @@ export function DetailDialog({
   const reviewCard = item.reviewer ? snapshot.items.find((entry) => entry.key === item.reviewer?.key) : undefined
   const reviewers = workers.filter((entry) => entry.id !== item.persona)
   const jevReviewer = decision?.reviewer && decision.reviewer.agent !== item.persona && !jevNobodyFits(decision.reviewer) ? decision.reviewer.agent : null
-  // The suggestion (the lead's **Reviewer:** line, else Jev) only prefills; the review starts with whoever you pick.
-  const suggestedBy = suggestedReviewer(item, agents, decision, snapshot.renamed)
+  // The suggestion (the lead's **Reviewer:** line, else Jev, else the best fit) only prefills; the review starts with whoever you pick.
+  const suggestedPick = suggestedReviewerPick(item, agents, decision, snapshot.renamed)
+  const suggestedBy = suggestedPick?.agent ?? null
+  const suggestedFrom = suggestedPick ? suggestionFrom(suggestedPick.how) : null
   const canReview = !isReview && Boolean(item.specFile) && item.column === 'Under Review'
   // Jev's Noul saying nobody can review leaves the choice to you: nothing is prefilled.
   const nobodyReviews = jevNobodyFits(decision?.reviewer)
   const chosenReviewer = reviewerChoice ?? suggestedBy ?? (nobodyReviews ? undefined : reviewers[0]?.id)
-  // Why the review waits for your click, under the picker: Jev's pick with its probability and the reason it did not start.
-  const reviewWaitNote = decision?.reviewer && !isReview && suggestedBy === jevReviewer
-    ? nobodyReviews
-      ? `${jevWhyNot(decision.reviewer, 'reviewer')}: pick who should review it`
-      : jevReviewer
-        ? jevNote(decision.reviewer, 'reviewer', jevActsAlone(snapshot.board, 'reviewer'))
-        : null
-    : null
-  // A finished review can go back to the implementer as the note of a Changes requested round.
-  const reviewDone = !isReview && item.column === 'Under Review' && item.persona !== '-' && item.reviewer?.status === 'completed'
+  // The reviewer the board starts by itself when the work is reported, when the team's rules name a clear one.
+  const autoReviewer = !isReview && item.specFile ? boardReviewerPick(item, snapshot.items, snapshot.board, agents, decision, snapshot.renamed) : null
+  const step = nextStep({ item, board: snapshot.board, agents, decision, renamed: snapshot.renamed, items: snapshot.items, review: reviewCard, reviewFailed: snapshot.reviewFailed.includes(item.key), jevConfigured, cleanup })
+  // The round's review, read once: its verdict for the Reviewer row.
+  const verdict = item.reviewer?.status === 'completed' ? reviewVerdict(reviewCard?.report?.subject) : null
+  // A finished review goes back to the implementer (Next step's Send back) as the note of a Changes requested round.
   // The same note the board writes when it sends a review back by itself, from the review in full (the details' copy):
   // until the details load, the button waits.
   const fullReview = item.reviewer ? detail?.reviewTasks?.find((entry) => entry.key === item.reviewer?.key) : undefined
@@ -268,7 +296,7 @@ export function DetailDialog({
         : 'Loading the review…'
       : 'The details have no copy of this review yet. Refresh the board to load it.'
   const reviewerState = (reviewer: { status: string | null; workerEnded?: boolean }) =>
-    reviewer.status === 'completed' ? 'reported' : countsAsFailed(reviewer) ? 'stopped' : reviewer.status ? 'reviewing' : 'not started'
+    reviewer.status === 'completed' ? 'no verdict' : countsAsFailed(reviewer) ? 'stopped' : reviewer.status ? 'reviewing' : 'not started'
   // The review of the current round opens inside these details (a review is never a card of its own), as soon as the details have it.
   const showReviewer = (key: string) => {
     setOpenReviewKey(key)
@@ -310,11 +338,175 @@ export function DetailDialog({
     }
   }
 
+  const hasReport = Boolean(item.report || card.rounds?.some((round) => round.report))
+  // The Goal stands for the brief once there is a report; a brief without one shows its first paragraph.
+  const goalSection = briefSection(brief, 'Goal')
+  const goal = goalSection ? `## Goal\n\n${goalSection}` : brief.split(/\n\s*\n/)[0]?.trim() || ''
+  const foldBrief = hasReport && !fullBrief && Boolean(goal) && goal !== brief.trim()
+
+  const worker = personaName(item.persona, agents)
+  const reviewerName = item.reviewer ? personaName(item.reviewer.persona, agents) : null
+  const reviewRound = item.reviewer?.round ?? (item.taskId ? item.olderTaskIds.length + 1 : 1)
+
+  /** Opens the Report tab and brings its Merge section (Approve & merge) into view. */
+  const goToMerge = () => {
+    setOpenReviewKey(null)
+    setTab('report')
+    setMergeScroll(true)
+  }
+
+  const startReview = () => run('review', () => request('task.review', { key: item.key, reviewer: chosenReviewer }), (result) => result.message ?? 'Review started.')
+
+  /** The reviewer picker and Review, joined. Jev's pick carries ✦ and its probability; the suggestion says where it comes from. */
+  const reviewerGroup = (primary: boolean) => {
+    if (reviewers.length === 0) return <p className="text-xs text-muted-foreground">No other active agent can review it.</p>
+    const jevMark = (id: string) =>
+      id === jevReviewer && decision?.reviewer ? (
+        <span className="flex shrink-0 items-center gap-0.5 text-status-progress" aria-label={`Jev's pick, ${Math.round(decision.reviewer.probability * 100)}%`}>
+          <Sparkles className="size-3" />
+          {Math.round(decision.reviewer.probability * 100)}%
+        </span>
+      ) : null
+    const chosenName = chosenReviewer ? personaName(chosenReviewer, agents) : null
+    const pickerTip = [
+      suggestedBy ? `Suggested: ${personaName(suggestedBy, agents)} (${suggestedFrom})` : nobodyReviews && decision?.reviewer ? `${jevWhyNot(decision.reviewer, 'reviewer')}: pick who should review it` : 'Pick who reviews it',
+      jevReviewer && decision?.reviewer && jevReviewer !== suggestedBy ? jevNote(decision.reviewer, 'reviewer', jevActsAlone(snapshot.board, 'reviewer')) : ''
+    ]
+      .filter(Boolean)
+      .join('. ')
+    return (
+      <ButtonGroup className="w-full min-w-0">
+        <Select value={chosenReviewer} onValueChange={setReviewerChoice} disabled={busy !== null}>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <SelectTrigger size="sm" className="h-7 min-w-0 flex-1 text-xs" aria-label="Reviewer">
+                <SelectValue placeholder="Reviewer">
+                  {chosenReviewer && (
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <AgentAvatar persona={chosenReviewer} agents={agents} className="size-4 text-[9px]" />
+                      <span className="truncate">{chosenName}</span>
+                      {jevMark(chosenReviewer)}
+                    </span>
+                  )}
+                </SelectValue>
+              </SelectTrigger>
+            </TooltipTrigger>
+            <TooltipContent className="max-w-xs">{pickerTip}</TooltipContent>
+          </Tooltip>
+          <SelectContent>
+            {reviewers.map((entry) => (
+              <SelectItem key={entry.id} value={entry.id}>
+                <AgentAvatar persona={entry.id} agents={agents} className="size-4 text-[9px]" /> {entry.name}
+                {jevMark(entry.id)}
+                {entry.id === suggestedBy && suggestedPick?.how.by !== 'jev' && <span className="text-muted-foreground">· {suggestedFrom}</span>}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <TipButton
+          variant={primary ? 'default' : 'outline'}
+          size="sm"
+          className="h-7 text-xs"
+          tip={`Start ${chosenName ?? 'the chosen agent'}'s review of round ${reviewRound}${item.reviewer ? ': the review spec it already has, else a new one' : ''}`}
+          disabled={busy !== null || !chosenReviewer}
+          onClick={startReview}>
+          {busy === 'review' ? <Loader2 className="animate-spin" /> : <Eye />}
+          Review
+        </TipButton>
+      </ButtonGroup>
+    )
+  }
+
+  /** One of Next step's actions; the case's expected one is filled, its alternatives are outlined. */
+  const actionButton = (action: NextAction, primary: boolean) => {
+    const variant = primary ? 'default' : 'outline'
+    const common = { size: 'sm' as const, className: 'h-7 text-xs', variant: variant as 'default' | 'outline' }
+    switch (action.kind) {
+      case 'start':
+        return (
+          <TipButton key="start" {...common} tip={item.persona === '-' ? 'Pick who does it, then start them in Orca on this spec' : `Start ${worker} in Orca on this spec`} onClick={() => onMove(item, 'In Progress')}>
+            <Play /> Start
+          </TipButton>
+        )
+      case 'retry':
+        return (
+          <TipButton
+            key="retry"
+            {...common}
+            disabled={busy !== null}
+            tip={action.stop ? `Stops ${item.attention?.agent}'s dispatch, then starts ${item.attention?.agent} again on the same task, spec and branch` : `Starts ${item.attention?.agent} again on the same task, spec and branch`}
+            onClick={() => run('retry', () => request('task.retry', { key: item.key }), (result) => result.message ?? 'Started again.')}>
+            {busy === 'retry' ? <Loader2 className="animate-spin" /> : <RotateCcw />} Retry
+          </TipButton>
+        )
+      case 'send-back':
+        return (
+          <TipButton
+            key="send-back"
+            {...common}
+            disabled={busy !== null || !reviewNote}
+            tip={reviewNoteMissing ?? `Send back to ${worker} with ${reviewerName ?? 'the reviewer'}'s review of round ${reviewRound}`}
+            onClick={() => reviewNote && onMove(item, 'In Progress', reviewNote)}>
+            <Undo2 /> Send back
+          </TipButton>
+        )
+      case 'done':
+        return (
+          <DropdownMenu key="done">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DropdownMenuTrigger asChild>
+                  <Button {...common} disabled={busy !== null}>
+                    <CheckCircle2 /> Done <ChevronDown />
+                  </Button>
+                </DropdownMenuTrigger>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-xs">Decide it is Done: {action.options.map((option) => VERDICT_TITLE[option]).join(', ')}</TooltipContent>
+            </Tooltip>
+            <DropdownMenuContent align="end">
+              {action.options.map((option) => (
+                <DropdownMenuItem key={option} onSelect={() => onMove(item, 'Done', undefined, option)}>
+                  {VERDICT_TITLE[option]}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )
+      case 'merge':
+        return (
+          <TipButton key="merge" {...common} tip="Open the Report tab at its Merge section: Approve & merge, or View changes" onClick={goToMerge}>
+            <GitMerge /> Go to merge
+          </TipButton>
+        )
+      case 'open-review':
+        return (
+          <TipButton key="open-review" {...common} tip={`Open ${reviewerName ?? 'the reviewer'}'s review of round ${reviewRound}`} onClick={() => item.reviewer && showReviewer(item.reviewer.key)}>
+            <Eye /> Open review
+          </TipButton>
+        )
+      case 'cleanup':
+        return (
+          <TipButton
+            key="cleanup"
+            {...common}
+            disabled={busy !== null}
+            tip={item.state === 'merged' ? 'Closes the open sessions; removes the worktree and its branch once the branch has landed' : 'Closes the open sessions'}
+            onClick={() => run('cleanup', () => request('task.cleanup', { key: item.key }), (result) => result.message ?? 'Cleaned up.')}>
+            {busy === 'cleanup' ? <Loader2 className="animate-spin" /> : <Trash2 />} Clean up
+          </TipButton>
+        )
+      case 'review':
+        return null
+    }
+  }
+
+  const waited = links.blockedBy.filter((link) => link.waited)
+
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent
         showCloseButton={false}
-        // Open spec keeps the opening focus it had before Start sat left of it; a focused Start on a waiting card would pop its tooltip.
+        // Open spec takes the opening focus: a focused button of Next step would pop its tooltip.
         onOpenAutoFocus={(event) => {
           if (!openSpecRef.current) return
           event.preventDefault()
@@ -328,7 +520,6 @@ export function DetailDialog({
             {identOf(item)}
           </Badge>
           <span className="flex-1" />
-          <StartButton item={item} agents={agents} onMove={onMove} />
           {item.specFile && (
             <Button ref={openSpecRef} variant="outline" size="sm" onClick={() => request('board.openSpec', { specFile: item.specFile as string }).catch((error) => toast.error(messageOf(error)))}>
               <ExternalLink /> Open spec
@@ -339,7 +530,7 @@ export function DetailDialog({
           </Button>
         </header>
         <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[minmax(0,1fr)_320px]">
-          <div className="min-h-0 overflow-y-auto px-6 pt-5 pb-8">
+          <div ref={leftRef} className="min-h-0 overflow-y-auto px-6 pt-5 pb-8">
             {openReview ? (
               <ReviewDetail
                 review={openReview}
@@ -353,7 +544,15 @@ export function DetailDialog({
               <>
                 <DialogTitle className="mb-3 text-lg leading-snug font-semibold [overflow-wrap:anywhere]">{item.title}</DialogTitle>
                 {brief ? (
-                  <Markdown source={brief} />
+                  <>
+                    <Markdown source={foldBrief ? goal : brief} />
+                    {hasReport && goal && goal !== brief.trim() && (
+                      <button type="button" className="mt-2 flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground" aria-expanded={!foldBrief} onClick={() => setFullBrief(!fullBrief)}>
+                        <ChevronRight className={cn('size-3.5 transition-transform', !foldBrief && 'rotate-90')} />
+                        {foldBrief ? 'Show the full brief' : 'Show only the goal'}
+                      </button>
+                    )}
+                  </>
                 ) : (
                   <p className="text-sm text-muted-foreground">{detail ? 'No brief.' : detailError ? 'The details could not load.' : 'Loading…'}</p>
                 )}
@@ -375,6 +574,29 @@ export function DetailDialog({
           </div>
 
           <aside className="min-h-0 overflow-x-hidden overflow-y-auto border-t bg-muted/20 px-4 py-4 md:border-t-0 md:border-l" aria-label="Properties">
+            {step && (
+              <section aria-label="Next step" className="mb-3 space-y-2 rounded-md border bg-background px-3 py-2.5">
+                <p className="text-xs text-muted-foreground">
+                  Next step · waits for <span className={cn('font-medium', step.waiter === 'you' ? 'text-foreground' : 'text-muted-foreground')}>{waiterText(step, agents)}</span>
+                </p>
+                <p className={cn('text-[13px] leading-snug [overflow-wrap:anywhere]', step.case === 'needs-you' && 'text-destructive')}>
+                  {step.text}
+                  {step.case === 'working' && (step.since != null ? <> (since <Time ms={step.since} now={now} />).</> : '.')}
+                </p>
+                {step.case === 'waits-for-tasks' && waited.length > 0 && (
+                  <div className="space-y-1">
+                    {waited.map((link) => (
+                      <LinkCard key={link.item.key} item={link.item} onOpen={onOpen} />
+                    ))}
+                  </div>
+                )}
+                {step.actions.some((action) => action.kind === 'review') ? (
+                  reviewerGroup(step.waiter === 'you')
+                ) : step.actions.length > 0 ? (
+                  <ButtonGroup>{step.actions.map((action, index) => actionButton(action, index === 0))}</ButtonGroup>
+                ) : null}
+              </section>
+            )}
             <div className="space-y-1">
               {item.attention?.kind === 'paused' && (
                 <Row label="Paused">
@@ -400,26 +622,22 @@ export function DetailDialog({
                   </div>
                 </Row>
               )}
-              {item.attention && item.attention.kind !== 'paused' && (
+              {/* A card with no Next step of its own (a review shown as a card, an inline task) keeps these rows. */}
+              {!step && item.attention && markNeedsYou(item.attention) && (
                 <Row label="Needs you">
                   <div className="space-y-1">
-                    <p className="text-xs leading-snug text-destructive">
-                      {item.attention.kind === 'escalation' ? `${item.attention.agent}: ${item.attention.text}` : item.attention.text}
-                    </p>
-                    {item.attention.kind !== 'escalation' && (
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        disabled={busy !== null}
-                        title={
-                          item.attention.kind === 'silent'
-                            ? `Stops ${item.attention.agent}'s dispatch, then starts ${item.attention.agent} again on the same task, spec and branch`
-                            : `Starts ${item.attention.agent} again on the same task, spec and branch`
-                        }
-                        onClick={() => run('retry', () => request('task.retry', { key: item.key }), (result) => result.message ?? 'Started again.')}>
-                        {busy === 'retry' ? <Loader2 className="animate-spin" /> : <RotateCcw />} {item.attention.kind === 'silent' ? 'Stop and retry' : 'Retry'}
-                      </Button>
-                    )}
+                    <p className="text-xs leading-snug text-destructive">{item.attention.kind === 'escalation' ? `${item.attention.agent}: ${item.attention.text}` : item.attention.text}</p>
+                    {item.attention.kind !== 'escalation' && <ButtonGroup>{actionButton({ kind: 'retry', stop: item.attention.kind === 'silent' }, false)}</ButtonGroup>}
+                  </div>
+                </Row>
+              )}
+              {!step && cleanup && (cleanup.sessions > 0 || cleanup.worktree || cleanup.branch) && (
+                <Row label="Left over">
+                  <div className="space-y-1">
+                    <span className="block truncate text-xs text-muted-foreground" title={cleanupText(cleanup)}>
+                      {cleanupText(cleanup)}
+                    </span>
+                    <ButtonGroup>{actionButton({ kind: 'cleanup' }, false)}</ButtonGroup>
                   </div>
                 </Row>
               )}
@@ -509,66 +727,43 @@ export function DetailDialog({
                 <Row label="Reviewer">
                   <div className="space-y-1.5">
                     {item.reviewer ? (
-                      <button type="button" className="flex max-w-full items-center gap-1.5 text-xs hover:underline" onClick={() => showReviewer(item.reviewer?.key as string)}>
+                      <button
+                        type="button"
+                        className="flex max-w-full min-w-0 items-center gap-1.5 text-xs hover:underline"
+                        title={`Open ${reviewerName}'s review of round ${item.reviewer.round}`}
+                        onClick={() => showReviewer(item.reviewer?.key as string)}>
                         <AgentAvatar persona={item.reviewer.persona} agents={agents} className="size-4 text-[9px]" />
-                        <span className="truncate">{personaName(item.reviewer.persona, agents)}</span>
-                        <span className="shrink-0 text-muted-foreground">
-                          · {reviewerState(item.reviewer)}
-                          {item.reviewer.round > 1 ? ` · round ${item.reviewer.round}` : ''}
-                        </span>
+                        <span className="min-w-12 truncate">{reviewerName}</span>
+                        {verdict ? <VerdictBadge verdict={verdict} short /> : <span className="shrink-0 text-muted-foreground">· {reviewerState(item.reviewer)}</span>}
+                        <span className="shrink-0 font-mono text-[11px] text-muted-foreground">R{item.reviewer.round}</span>
                       </button>
-                    ) : canReview && reviewers.length > 0 ? null : jevReviewer ? (
-                      <span className="flex min-w-0 items-center gap-1.5 text-xs">
-                        <AgentAvatar persona={jevReviewer} agents={agents} className="size-4 text-[9px]" />
-                        <span className="truncate">{personaName(jevReviewer, agents)}</span>
-                        <span className="min-w-0 truncate text-muted-foreground">· {decision?.reviewer ? jevNote(decision.reviewer, 'reviewer', jevActsAlone(snapshot.board, 'reviewer')) : "Jev's pick"}</span>
-                      </span>
+                    ) : (autoReviewer ?? suggestedPick) ? (
+                      // Before a review: the prefilled reviewer, where it comes from, and whether the board starts it by itself.
+                      (() => {
+                        const shown = (autoReviewer ?? suggestedPick) as NonNullable<typeof suggestedPick>
+                        const from = suggestionFrom(shown.how)
+                        const starts = Boolean(autoReviewer) && !snapshot.reviewFailed.includes(item.key)
+                        const when = starts ? 'the board starts them' : item.column === 'Under Review' ? 'waits for you' : 'the board asks you'
+                        const full = `${personaName(shown.agent, agents)}: ${from}; ${starts ? 'the board starts them by itself' : 'the board waits for you to start a review'}${item.column === 'Under Review' ? '' : ' when the work is reported'}`
+                        return (
+                          <span className="block min-w-0 text-xs" title={full}>
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <AgentAvatar persona={shown.agent} agents={agents} className="size-4 text-[9px]" />
+                              <span className="min-w-12 truncate">{personaName(shown.agent, agents)}</span>
+                              <span className={cn('shrink-0', starts ? 'text-muted-foreground' : 'text-foreground')}>· {when}</span>
+                            </span>
+                            {/* Where the suggestion comes from: on its own line unless the picker line follows (its list and tooltip say it). */}
+                            {!canReview && <span className="mt-0.5 block truncate pl-[22px] text-muted-foreground">{from}</span>}
+                          </span>
+                        )
+                      })()
                     ) : decision?.reviewer && jevNobodyFits(decision.reviewer) ? (
                       <span className="text-xs text-muted-foreground">{jevWhyNot(decision.reviewer, 'reviewer')}: the board asks you when the work is reported</span>
                     ) : (
                       <span className="text-xs text-muted-foreground">{snapshot.board.reviews === 'auto' ? 'Starts when the work is reported, or the board asks you' : 'The board asks you when the work is reported'}</span>
                     )}
-                    {canReview && reviewers.length > 0 && (
-                      <div className="flex items-center gap-1.5">
-                        <Select value={chosenReviewer} onValueChange={setReviewerChoice} disabled={busy !== null}>
-                          <SelectTrigger size="sm" className="h-7 min-w-0 flex-1 text-xs" aria-label="Reviewer">
-                            <SelectValue placeholder="Reviewer" />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {reviewers.map((entry) => (
-                              <SelectItem key={entry.id} value={entry.id}>
-                                <AgentAvatar persona={entry.id} agents={agents} className="size-4 text-[9px]" /> {entry.name}
-                                {entry.id === jevReviewer && <Sparkles className="size-3 text-status-progress" aria-label="Jev's pick" />}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          className="h-7"
-                          title={item.reviewer ? "Start this agent's review of this round: the review spec it already has, else a new one" : 'Start the review now'}
-                          disabled={busy !== null || !chosenReviewer}
-                          onClick={() =>
-                            run(
-                              'review',
-                              () => request('task.review', { key: item.key, reviewer: chosenReviewer }),
-                              (result) => result.message ?? 'Review started.'
-                            )
-                          }
-                        >
-                          {busy === 'review' ? <Loader2 className="animate-spin" /> : <Eye />}
-                          Review
-                        </Button>
-                      </div>
-                    )}
-                    {canReview && reviewers.length > 0 && reviewWaitNote && <p className="text-xs text-muted-foreground">{reviewWaitNote}</p>}
-                    {reviewDone && (
-                      <Button variant="outline" size="xs" className="h-auto min-h-7 w-full justify-start py-1 text-left leading-snug whitespace-normal" title={reviewNoteMissing ?? undefined} disabled={busy !== null || !reviewNote} onClick={() => reviewNote && onMove(item, 'In Progress', reviewNote)}>
-                        Send back to {personaName(item.persona, agents)} with the review
-                      </Button>
-                    )}
-                    {reviewDone && reviewNoteMissing && <p className="text-xs text-muted-foreground">{reviewNoteMissing}</p>}
+                    {/* Next step holds the picker when starting a review is the step; here it stays for another reviewer. */}
+                    {canReview && !step?.actions.some((action) => action.kind === 'review') && reviewerGroup(false)}
                   </div>
                 </Row>
               )}
@@ -586,31 +781,6 @@ export function DetailDialog({
                       {item.branch === 'new' || (!item.branch && snapshot.board.branch === 'new') ? 'new branch at start' : 'current checkout'}
                     </span>
                   )}
-                </Row>
-              )}
-              {cleanup && (
-                <Row label="Left over">
-                  <div className="space-y-1">
-                    <span className="block truncate text-xs text-muted-foreground" title={cleanup.worktree ?? cleanup.branch ?? undefined}>
-                      {[
-                        cleanup.sessions ? `${cleanup.sessions} open ${cleanup.sessions === 1 ? 'session' : 'sessions'}` : '',
-                        cleanup.worktree ? 'its worktree' : '',
-                        cleanup.branch ? 'its branch' : ''
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </span>
-                    <Button
-                      variant="outline"
-                      size="xs"
-                      disabled={busy !== null}
-                      title={
-                        item.state === 'merged' ? 'Closes the open sessions; removes the worktree and its branch once the branch has landed' : 'Closes the open sessions'
-                      }
-                      onClick={() => run('cleanup', () => request('task.cleanup', { key: item.key }), (result) => result.message ?? 'Cleaned up.')}>
-                      {busy === 'cleanup' && <Loader2 className="animate-spin" />} Clean up
-                    </Button>
-                  </div>
                 </Row>
               )}
             </div>
