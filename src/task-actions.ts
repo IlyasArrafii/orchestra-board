@@ -649,8 +649,8 @@ export async function startWorker(env: NodeJS.ProcessEnv, input: { agent: Agent;
  */
 export type InboxMessage = { id: string; type: string; from?: string; subject?: string; body?: string; payload?: unknown }
 
-/** The task and dispatch a message is about, from its payload. */
-export function messagePayload(message: InboxMessage): { taskId?: string; dispatchId?: string; outcome?: string } {
+/** The task and dispatch a message is about, from its payload; a report's file when the payload names one. */
+export function messagePayload(message: InboxMessage): { taskId?: string; dispatchId?: string; outcome?: string; reportPath?: string } {
   let payload = message.payload
   if (typeof payload === 'string') {
     try {
@@ -664,7 +664,8 @@ export function messagePayload(message: InboxMessage): { taskId?: string; dispat
     const value = (payload as Record<string, unknown>)[name]
     return typeof value === 'string' && value ? value : undefined
   }
-  return { taskId: read('taskId'), dispatchId: read('dispatchId'), outcome: read('outcome') }
+  const reportPath = read('reportPath')
+  return { taskId: read('taskId'), dispatchId: read('dispatchId'), outcome: read('outcome'), ...(reportPath ? { reportPath } : {}) }
 }
 
 /** Replies to a worker's question on the board's Run with `body`. */
@@ -875,7 +876,34 @@ export type ReviewTarget = {
   report: { subject: string | null; body: string; filesModified: string[] } | null
   /** The card's consults through the board, every round, oldest first: the review sees what was settled in them. */
   consults?: CardConsult[]
+  /**
+   * The task's branch and the branch it left, so the review names `git diff <base>...<branch>`; null or left out
+   * when the board cannot tell (a task in the team's checkout, or Orca names no worktree of the branch).
+   */
+  diff?: { base: string | null; branch: string | null }
 }
+
+/** What a review reads: the task's committed change against its base, and any uncommitted change. */
+export function reviewChangeLine(diff: ReviewTarget['diff']): string {
+  const uncommitted = 'plus any uncommitted change (`git status`, `git diff HEAD`, and the new files `git status` lists)'
+  if (diff?.base && diff.branch) return `- The change: \`git diff ${diff.base}...${diff.branch}\` (the commits of the task's branch since it left \`${diff.base}\`), ${uncommitted}.`
+  return `- The change: the task's commits on the branch you start on, against the branch it left (\`git merge-base\` finds where), ${uncommitted}. Read the commits from \`git log\`, not from the report.`
+}
+
+/**
+ * How every review checks a change, whatever the reviewer's prompt says: two axes, kept apart (after the code-review
+ * idea of mattpocock/skills, in the board's words). Generic: no team or agent is named.
+ */
+export const REVIEW_AXES = [
+  'Review the change on two axes, and keep them apart:',
+  '',
+  '- **Spec:** does the change do what the task spec asks? Look for requirements that are missing or only partly done, behaviour nobody asked for, and requirements that look done but are wrong. Quote the acceptance criterion each finding is about.',
+  '- **Standards:** does the change follow the rules this repository documents? Look for them in CLAUDE.md, AGENTS.md, CONTRIBUTING.md, CODING_STANDARDS.md and docs/, at the root and near the changed files. Then check a short baseline of code smells, as judgement calls: unclear names, duplicated logic, speculative generality (code for needs nobody has), and scattered edits for one change. A rule the repository documents always wins over this baseline.'
+]
+
+/** How each finding of a review is written, after the verdict. */
+export const REVIEW_FINDINGS =
+  'A verdict first (approve, approve with changes, or request changes), then the findings, most severe first. Each finding is tagged `[spec]` or `[standards]` and has a severity (high, medium or low), a file, a line and a concrete scenario where it goes wrong, for example: `[spec] high · src/x.ts:42 · <scenario>`.'
 
 const REPORT_EXCERPT = 4000
 
@@ -915,20 +943,25 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
     report?.subject ? `- The worker's report: **${report.subject}**` : '- The worker left no report subject.',
     ...(body ? ['', ...body.replace(/^---\s*$/gm, '***').split('\n').map((line) => `> ${line}`), ''] : []),
     ...(report?.filesModified.length ? [`- Files changed: ${report.filesModified.map((file) => `\`${file}\``).join(', ')}`] : []),
+    reviewChangeLine(target.diff),
     ...(consults.length
       ? ['', '## Consults', `${implementer?.name ?? 'The implementer'} consulted teammates during the task. Each consult, who answered and how the board picked them:`, '', ...consults.flatMap(consultItem)]
       : []),
+    '',
+    '## How to review',
+    ...REVIEW_AXES,
     '',
     '## Scope',
     '- **Read-only:** do not edit files, run commands that change anything, commit or push. Reading, diffs and read-only commands are fine.',
     ...(consults.length ? [`- ${SETTLED_RULE}`] : []),
     '',
     '## Deliverables',
-    '- A verdict first (approve, approve with changes, or request changes), then findings sorted by severity, each with a file, a line and a concrete failure scenario.',
+    `- ${REVIEW_FINDINGS}`,
     '',
     '## Acceptance criteria',
-    '- [ ] Every acceptance criterion in the task spec is checked against the actual change, not against the report.',
-    '- [ ] Each finding names a file and line.',
+    '- [ ] Every acceptance criterion in the task spec is checked against the actual change, not against the report, and each `[spec]` finding quotes its criterion.',
+    "- [ ] The repository's documented standards are looked for and applied; a baseline smell is a judgement call and never outranks a documented rule.",
+    '- [ ] Each finding has its tag, a severity, a file and a line.',
     '',
     '## Evidence & reporting',
     `- ${FOREGROUND_RULE}`,

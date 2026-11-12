@@ -14,6 +14,7 @@ import { setClock, setPauseTiming } from './notify'
 import type { Agent, BoardItem, BoardResult, MergeView, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { historySteps, reviewHandbackNote, roundsOf } from './shared/model'
+import type { CardHistory } from './card-detail'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
 const HEAD = '# Bagas\nYou build.\n\n---\n\n'
@@ -2213,12 +2214,16 @@ const SHIPPED = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** tris\
 const reviewSpec = (round: number) => `# Tris\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/bagas-ship-it.md (round ${round})\n\n## Goal\nReview it.\n`
 const shippedTask = (id: string, at: string): OrcaTaskRow => ({ id, spec: SHIPPED, status: 'completed', task_title: 'Ship it', created_at: at })
 const reviewStarted = (worker: { posts: readonly { event: string; payload?: unknown }[] }) => notices(worker).filter((message) => message.startsWith('Review started'))
-/** The reviews the plugin's storage keeps waiting for the team folder, without the time each start began (checked to be there). */
+/**
+ * The reviews the plugin's storage keeps waiting for the team folder, without the time each start began (checked to
+ * be there) and how the reviewer was picked (checked when there, for the card's history).
+ */
 const waitingReviews = (host: ReturnType<typeof boardHost>, dir: string) => {
-  const stored = (host.data().storage.reviewWait as Record<string, Record<string, { round: number; reviewer: string; since?: string }>> | undefined)?.[dir] ?? {}
+  const stored = (host.data().storage.reviewWait as Record<string, Record<string, { round: number; reviewer: string; since?: string; picked?: { by: string } }>> | undefined)?.[dir] ?? {}
   return Object.fromEntries(
-    Object.entries(stored).map(([key, { since, ...review }]) => {
+    Object.entries(stored).map(([key, { since, picked, ...review }]) => {
       assert.ok(since && Number.isFinite(Date.parse(since)), `${key} keeps when its start began`)
+      assert.ok(picked === undefined || typeof picked.by === 'string', `${key} keeps how its reviewer was picked`)
       return [key, review]
     })
   )
@@ -3953,4 +3958,157 @@ test('a usage limit with "resets 6:40pm" shows Paused with its reset, notifies o
       assert.equal((await shipItCard(worker))?.attention ?? null, null)
       await assert.rejects(() => worker.request('task.continue', { key: 'spec:bagas-ship-it' }), /has no paused worker to continue/)
     })
+  ))
+
+/** The card's history file (state/history/<spec>.json), or undefined while there is none. */
+const historyOf = (dir: string, name: string): CardHistory | undefined => {
+  const file = join(dir, 'state', 'history', `${name}.json`)
+  return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as CardHistory) : undefined
+}
+
+test("a report file is kept whole in the card's history, so Full report reads it after the agent's folder is cleaned; a gone one is noted, and the review's pick is kept", () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED },
+    async ({ dir, bin, fake, worker }) => {
+      const scratch = mkdtempSync(join(tmpdir(), 'orchestra-agent-'))
+      try {
+        const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+        fake.tasks.push(round1)
+        boardSees(bin, [round1])
+        await shipItCard(worker)
+        // The worker reports with a report file in its own temporary folder.
+        const file = join(scratch, 'report-ship-it.md')
+        const text = '# Ship it\n\n| Finding | Where |\n|---|---|\n| Ports checked | src/api.ts:12 |\n\nÜnïcödé stays.\n'
+        writeFileSync(file, text)
+        Object.assign(round1, {
+          status: 'completed',
+          completed_at: '2026-11-09 09:00:00',
+          result: JSON.stringify({ outcome: 'succeeded', subject: 'Shipped it', body: 'Short.', filesModified: [], reportPath: file })
+        })
+        boardSees(bin, [round1])
+        sendMail(bin, { type: 'worker_done', subject: 'Shipped it', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1', outcome: 'succeeded' } })
+        const kept = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_1' && round.report), 20_000)
+        assert.deepEqual([kept.round, kept.report?.text, kept.report?.missing, kept.report?.path], [1, text, false, file])
+        assert.equal(readFileSync(file, 'utf8'), text, "the agent's file is only read")
+
+        // The review starts with the spec's Reviewer line, and its pick is kept under round 1.
+        await waitFor(() => (reviewStarted(worker).length ? true : undefined), 20_000)
+        const review = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.linked?.find((entry) => entry.kind === 'review'), 20_000)
+        assert.deepEqual([review.key, review.round, review.picked?.agent, review.picked?.how], ['spec:tris-review-ship-it', 1, 'tris', { by: 'line', line: 'Reviewer' }])
+
+        // The agent's folder is cleaned: Full report still reads the copy.
+        rmSync(file)
+        const full = (await worker.request('task.fullReport', { key: 'spec:bagas-ship-it', taskId: 'task_1' })) as { text: string | null; info: { missing: boolean } }
+        assert.deepEqual([full.text, full.info.missing], [text, false])
+
+        // The reviewer reports with a report file that is already gone: the history notes it.
+        const reviewTask = fake.tasks.find((task) => task.id === review.taskId) as OrcaTaskRow
+        Object.assign(reviewTask, {
+          status: 'completed',
+          completed_at: '2026-11-09 10:00:00',
+          result: JSON.stringify({ outcome: 'succeeded', subject: 'Approve: ship it', body: 'Fine.', filesModified: [], reportPath: join(scratch, 'review-ship-it.md') })
+        })
+        boardSees(bin, fake.tasks)
+        sendMail(bin, { type: 'worker_done', subject: 'Approve: ship it', payload: { taskId: reviewTask.id, dispatchId: `ctx_${reviewTask.id}`, outcome: 'succeeded' } })
+        const gone = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.linked?.find((entry) => entry.kind === 'review' && entry.report)?.report, 20_000)
+        assert.deepEqual([gone.missing, gone.text], [true, null])
+        assert.ok(worker.logs.some((line) => line.includes('was gone when the agent reported')))
+        // The review's own card reads its report through the card it belongs to.
+        const reviewFull = (await worker.request('task.fullReport', { key: 'spec:tris-review-ship-it', taskId: reviewTask.id })) as { text: string | null; info: { missing: boolean } }
+        assert.deepEqual([reviewFull.text, reviewFull.info.missing], [null, true])
+
+        // The details carry what the history keeps, without the text; History says how the reviewer was picked.
+        const detail = ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item
+        const info = detail.rounds?.[0].fullReport
+        assert.deepEqual(info && { ...info, savedAt: '' }, { path: file, savedAt: '', missing: false, cut: false })
+        assert.equal(detail.reviewTasks?.[0].rounds?.at(-1)?.fullReport?.missing, true)
+        const steps = historySteps(detail, [{ id: 'bagas', name: 'Bagas' }, TRIS] as Agent[])
+        assert.equal(steps.find((step) => step.title.startsWith('Review started'))?.by, 'Tris · Reviewer line')
+      } finally {
+        rmSync(scratch, { recursive: true, force: true })
+      }
+    },
+    { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
+  ))
+
+test("a report the mail did not save is saved by the next pass, a later round is the card's assignee, and a relative report path is read in the task's worktree", () => {
+  const started = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
+  return withBoard(
+    { 'bagas-ship-it.md': started },
+    async ({ dir, bin, fake, worker }) => {
+      const scratch = mkdtempSync(join(tmpdir(), 'orchestra-agent-'))
+      try {
+        // Round 1 reports with a report file, but no mail reaches the board (an Orca restart in between): the pass
+        // after the next load saves it.
+        const file = join(scratch, 'report.md')
+        writeFileSync(file, '# Round 1\n')
+        const round1: OrcaTaskRow = Object.assign(shippedTask('task_1', '2026-11-09 08:00:00'), {
+          spec: started,
+          completed_at: '2026-11-09 09:00:00',
+          result: JSON.stringify({ outcome: 'succeeded', subject: 'Shipped it', body: 'Short.', filesModified: [], reportPath: file })
+        })
+        fake.tasks.push(round1)
+        boardSees(bin, [round1])
+        await worker.request('board.load', { force: true })
+        const kept = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_1' && round.report)?.report, 20_000)
+        assert.deepEqual([kept.text, kept.missing], ['# Round 1\n', false])
+
+        // The rework starts the card's assignee again: Jev or the lead was not asked for round 2.
+        await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'In Progress', note: 'Fix it.' })
+        const round2 = historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_2')
+        assert.deepEqual(round2?.picked?.how, { by: 'assignee' })
+
+        // Round 2 names its report file by a path relative to its worktree, as the agent typed it.
+        const worktree = join(scratch, 'wt')
+        mkdirSync(join(worktree, 'notes'), { recursive: true })
+        writeFileSync(join(worktree, 'notes', 'report.md'), '# Round 2\n')
+        fake.worktrees.push({ id: `repo1::${worktree}`, repoId: 'repo1', path: worktree, branch: 'refs/heads/orchestra/bagas-ship-it' })
+        const task2 = fake.tasks.find((task) => task.id === 'task_2') as OrcaTaskRow
+        Object.assign(task2, {
+          status: 'completed',
+          completed_at: '2026-11-09 11:00:00',
+          result: JSON.stringify({ outcome: 'succeeded', subject: 'Fixed it', body: 'Short.', filesModified: [], reportPath: 'notes/report.md' })
+        })
+        boardSees(bin, fake.tasks)
+        sendMail(bin, { type: 'worker_done', subject: 'Fixed it', payload: { taskId: 'task_2', dispatchId: 'ctx_task_2', outcome: 'succeeded' } })
+        const second = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_2' && round.report)?.report, 20_000)
+        assert.deepEqual([second.text, second.path, second.missing], ['# Round 2\n', join(worktree, 'notes', 'report.md'), false])
+
+        const detail = ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item
+        const steps = historySteps(detail, [{ id: 'bagas', name: 'Bagas' }] as Agent[])
+        assert.equal(steps.find((step) => step.title === 'Started (round 2)')?.by, "Bagas · the card's assignee")
+      } finally {
+        rmSync(scratch, { recursive: true, force: true })
+      }
+    },
+    { board: { branch: 'new' } }
+  )
+})
+
+test("each start keeps how its worker was picked: your assign follows the spec's rename, and the lead's Assignee line", () =>
+  withBoard(
+    {
+      'unassigned-write-docs.md': '---\n\n# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n',
+      'unassigned-plan-it.md': '---\n\n# Task: Plan it\n\n**Priority:** P2\n**Assignee:** tris\n\nPlan.\n'
+    },
+    async ({ dir, bin, fake, worker }) => {
+      // You assign before the start: the pick waits in the history, which follows the spec to its new name.
+      await worker.request('task.assign', { key: 'spec:unassigned-write-docs', agent: 'tris' })
+      assert.equal(historyOf(dir, 'unassigned-write-docs'), undefined)
+      const assigned = historyOf(dir, 'tris-write-docs')?.assigned
+      assert.deepEqual(assigned && { ...assigned, at: '' }, { agent: 'tris', how: { by: 'person' }, at: '' })
+      await worker.request('task.move', { key: 'spec:tris-write-docs', to: 'In Progress' })
+      const docs = historyOf(dir, 'tris-write-docs')?.rounds[0]
+      assert.deepEqual([docs?.round, docs?.taskId, docs?.picked?.agent, docs?.picked?.how], [1, 'task_1', 'tris', { by: 'person' }])
+
+      // The lead picks through the spec's Assignee line.
+      await worker.request('task.move', { key: 'spec:unassigned-plan-it', to: 'In Progress' })
+      const plan = historyOf(dir, 'tris-plan-it')?.rounds[0]
+      assert.deepEqual([plan?.taskId, plan?.picked?.how], ['task_2', { by: 'line', line: 'Assignee' }])
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      const detail = ((await worker.request('board.item', { key: 'spec:tris-plan-it' })) as { item: BoardItem }).item
+      assert.deepEqual(detail.rounds?.map((round) => round.picked?.how), [{ by: 'line', line: 'Assignee' }])
+    },
+    { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
   ))

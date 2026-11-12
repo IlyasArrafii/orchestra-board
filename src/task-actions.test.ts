@@ -42,6 +42,8 @@ import {
   removeSpecLine,
   reviewLink,
   reviewsRound,
+  REVIEW_AXES,
+  REVIEW_FINDINGS,
   setOrcaRunner,
   setPriority,
   setSpecBranch,
@@ -196,6 +198,19 @@ test('a review spec carries the reviewer prompts, links back to the card and quo
     const again = await createReviewSpec(dir, config, target, 'rizki')
     assert.notEqual(again.key, spec.key, 'a second review of the same round gets its own file')
     await assert.rejects(() => createReviewSpec(dir, config, target, 'ghost'), /no agent/)
+
+    // Every review checks two axes, whatever the reviewer's prompt says.
+    assert.ok(body.includes(`## How to review\n${REVIEW_AXES.join('\n')}\n`))
+    assert.match(body, /- \*\*Spec:\*\* .*missing or only partly done, behaviour nobody asked for, and requirements that look done but are wrong\. Quote the acceptance criterion each finding is about\./)
+    assert.match(body, /- \*\*Standards:\*\* .*CLAUDE\.md, AGENTS\.md, CONTRIBUTING\.md, CODING_STANDARDS\.md and docs\/.*unclear names, duplicated logic, speculative generality .*scattered edits for one change\. A rule the repository documents always wins over this baseline\./)
+    assert.match(body, /## Deliverables\n- A verdict first .*tagged `\[spec\]` or `\[standards\]` and has a severity .*a file, a line and a concrete scenario/)
+    assert.ok(body.includes('the branch it left (`git merge-base` finds where), plus any uncommitted change'), 'no base known: the reviewer finds it')
+    const named = readFileSync((await createReviewSpec(dir, config, { ...target, diff: { base: 'main', branch: 'orchestra/bagas-add-login' } }, 'rizki')).specPath, 'utf8')
+    assert.ok(named.includes('- The change: `git diff main...orchestra/bagas-add-login` (the commits of the task\'s branch since it left `main`), plus any uncommitted change'))
+    // The board's own review text names no agent and no team: only the spec's data does.
+    for (const name of config.agents.flatMap((agent) => [agent.id, agent.name])) {
+      assert.ok(![...REVIEW_AXES, REVIEW_FINDINGS].some((line) => line.toLowerCase().includes(name.toLowerCase())), name)
+    }
   }))
 
 test('launch flags come from team.json, and the lead is never started', () => {

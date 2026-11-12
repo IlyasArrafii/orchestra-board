@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CatalogModel, CardProblem, Column, DiffFile, Decision, FitScore, ItemState, JevPick, TaskRound, Verdict } from '../protocol'
+import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CatalogModel, CardProblem, Column, DiffFile, Decision, FitScore, ItemState, JevPick, PickHow, RoundPick, TaskRound, Verdict } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -83,18 +83,25 @@ export function linkedSpecFile(file: string, has: (file: string) => boolean, ren
  * The task a review or a consult belongs to, when that task is on the board: the card whose spec its `**Reviews:**`
  * (or `**Consults:**`) line names (or that spec after its agent was renamed, through `renamed`), as board.ps1 and
  * the details link them. Null for a task, and for one whose task is gone (its spec was removed), which stays a card
- * of its own. A failed one also stays a card until it is resolved, so its red "Failed: needs a look" shows on the board.
+ * of its own. A failed one also stays a card until it is resolved, so its red "Failed: needs a look" shows on the board;
+ * `evenFailed` links it anyway, for what belongs to its task whatever its state (the card's history).
  */
-export function ownerOf(item: BoardItem, items: BoardItem[], renamed: RenameMap = {}, bySpec: Map<string, BoardItem> = tasksBySpec(items)): BoardItem | null {
+export function ownerOf(
+  item: BoardItem,
+  items: BoardItem[],
+  renamed: RenameMap = {},
+  options: { bySpec?: Map<string, BoardItem>; evenFailed?: boolean } = {}
+): BoardItem | null {
   const link = item.reviews ?? item.consults
-  if (!link || link === item.specFile || item.state === 'failed') return null
+  if (!link || link === item.specFile || (item.state === 'failed' && !options.evenFailed)) return null
+  const bySpec = options.bySpec ?? tasksBySpec(items)
   return bySpec.get(linkedSpecFile(link, (file) => bySpec.has(file), renamed) ?? '') ?? null
 }
 
 /** The cards the board counts: every item but the reviews that live inside their task. */
 export function taskItems(items: BoardItem[], renamed: RenameMap = {}): BoardItem[] {
   const bySpec = tasksBySpec(items)
-  return items.filter((item) => !ownerOf(item, items, renamed, bySpec))
+  return items.filter((item) => !ownerOf(item, items, renamed, { bySpec }))
 }
 
 /** Whether review `a` is of a later round than `b` (the newer one when the rounds are equal or unknown). */
@@ -112,12 +119,12 @@ export type BoardCards = { cards: BoardItem[]; foundBy: Record<string, string> }
 export function boardCards(items: BoardItem[], filters: Filters, renamed: RenameMap = {}): BoardCards {
   const query = filters.query.trim().toLowerCase()
   const bySpec = tasksBySpec(items)
-  const tasks = items.filter((item) => !ownerOf(item, items, renamed, bySpec))
+  const tasks = items.filter((item) => !ownerOf(item, items, renamed, { bySpec }))
   const foundBy: Record<string, string> = {}
   const byKey = new Map(items.map((item) => [item.key, item]))
   if (query) {
     for (const item of items) {
-      const owner = ownerOf(item, items, renamed, bySpec)
+      const owner = ownerOf(item, items, renamed, { bySpec })
       if (!owner || matchesQuery(owner, query) || !matchesQuery(item, query)) continue
       // Several rounds can match (they share the task's title): the latest one opens.
       const found = byKey.get(foundBy[owner.key])
@@ -767,15 +774,39 @@ export function jevNote(pick: JevPick, role: JevRole, bar = true): string {
  * `me`), the lead named nobody, or nobody fits. The board then asks you.
  */
 export function automaticReviewer(item: BoardItem, board: Pick<BoardPolicy, 'picker' | 'reviews'>, agents: Agent[], decision: Decision | undefined, renamed: RenameMap = {}): string | null {
+  return automaticReviewerPick(item, board, agents, decision, renamed)?.agent ?? null
+}
+
+/** A reviewer the board picked, and how, as the card's history keeps it. */
+export type ReviewerChoice = { agent: string; how: PickHow }
+
+/** Jev's pick as the card's history keeps it: the Choice's probability and the companion Noul's that anyone fits. */
+export const jevHow = (jev: { probability: number; anyFits: number }): PickHow => ({ by: 'jev', probability: jev.probability, anyFits: jev.anyFits })
+
+/** The best fit as the card's history keeps it, with its level when Jev rated the agent. */
+const fitHow = (decision: Decision | undefined, agent: string): PickHow => {
+  const level = decision?.fits?.[agent]?.level
+  return { by: 'fallback', why: level ? `the best fit (${level})` : 'the best fit' }
+}
+
+/** automaticReviewer's reviewer with how it was picked: the `**Reviewer:**` line, Jev's reviewer, or the best fit. */
+export function automaticReviewerPick(
+  item: BoardItem,
+  board: Pick<BoardPolicy, 'picker' | 'reviews'>,
+  agents: Agent[],
+  decision: Decision | undefined,
+  renamed: RenameMap = {}
+): ReviewerChoice | null {
   if (board.reviews !== 'auto' || board.picker === 'me') return null
   const named = resolveAgentRef(item.proposedReviewer, agents, renamed)
-  if (named) return named.id !== item.persona ? named.id : null
+  if (named) return named.id !== item.persona ? { agent: named.id, how: { by: 'line', line: 'Reviewer' } } : null
   if (board.picker !== 'jev') return null
   const startableOther = (id: string | null | undefined) => Boolean(id && id !== item.persona && agents.some((agent) => agent.id === id && startable(agent)))
   const jev = decision?.reviewer
-  if (jev && startableOther(jev.agent) && jevVerdict(jev, 'reviewer').act) return jev.agent
+  if (jev && startableOther(jev.agent) && jevVerdict(jev, 'reviewer').act) return { agent: jev.agent, how: jevHow(jev) }
   if (jevNobodyFits(jev)) return null
-  return rankedFits(decision).find((fit) => fit.score >= CLEAR_FIT_SCORE && startableOther(fit.agent))?.agent ?? null
+  const fit = rankedFits(decision).find((entry) => entry.score >= CLEAR_FIT_SCORE && startableOther(entry.agent))?.agent
+  return fit ? { agent: fit, how: fitHow(decision, fit) } : null
 }
 
 /** Cards with no assignee yet, which only a person (or the picker) can give one. */
@@ -826,12 +857,18 @@ export function cardsNeedingYou(snapshot: Pick<BoardSnapshot, 'items' | 'board' 
 
 /** Who should review a card, as the team's picker suggests: the lead's `**Reviewer:**`, else Jev's pick, else the best other fit. */
 export function suggestedReviewer(item: BoardItem, agents: Agent[], decision: Decision | undefined, renamed: RenameMap = {}): string | null {
+  return suggestedReviewerPick(item, agents, decision, renamed)?.agent ?? null
+}
+
+/** suggestedReviewer's reviewer with how it was picked, for the card's history. */
+export function suggestedReviewerPick(item: BoardItem, agents: Agent[], decision: Decision | undefined, renamed: RenameMap = {}): ReviewerChoice | null {
   const named = resolveAgentRef(item.proposedReviewer, agents, renamed)
-  if (named && named.id !== item.persona) return named.id
+  if (named && named.id !== item.persona) return { agent: named.id, how: { by: 'line', line: 'Reviewer' } }
   if (jevNobodyFits(decision?.reviewer)) return null
-  const jev = decision?.reviewer?.agent
-  if (jev && jev !== item.persona && agents.some((agent) => agent.id === jev && agent.active && agent.agent)) return jev
-  return rankedFits(decision).find((fit) => fit.agent !== item.persona)?.agent ?? null
+  const jev = decision?.reviewer
+  if (jev && jev.agent !== item.persona && agents.some((agent) => agent.id === jev.agent && agent.active && agent.agent)) return { agent: jev.agent, how: jevHow(jev) }
+  const fit = rankedFits(decision).find((entry) => entry.agent !== item.persona)?.agent
+  return fit ? { agent: fit, how: fitHow(decision, fit) } : null
 }
 
 /** Who should do a card that has no assignee: the lead's `**Assignee:**`, else Jev's pick, else the best fit. */
@@ -845,7 +882,7 @@ export function suggestedAssignee(item: BoardItem, agents: Agent[], decision: De
 }
 
 /** How the board picked a consult's teammate: Jev's clear pick, the worker's suggestion, the card's reviewer, or the best fit. */
-export type ConsultPick = { agent: string; how: 'jev' | 'suggested' | 'reviewer' | 'fit'; probability?: number }
+export type ConsultPick = { agent: string; how: 'jev' | 'suggested' | 'reviewer' | 'fit'; probability?: number; anyFits?: number }
 
 /** What the board answers a consult no teammate clearly fits. */
 export const NO_CONSULTANT = 'No teammate clearly fits; decide from the spec.'
@@ -865,7 +902,7 @@ export function pickConsultant(input: {
 }): ConsultPick | null {
   const { candidates, jev } = input
   const ok = (id: string | null | undefined): id is string => Boolean(id && candidates.includes(id))
-  if (jev && ok(jev.agent) && jevVerdict(jev, 'reviewer').act) return { agent: jev.agent, how: 'jev', probability: jev.probability }
+  if (jev && ok(jev.agent) && jevVerdict(jev, 'reviewer').act) return { agent: jev.agent, how: 'jev', probability: jev.probability, anyFits: jev.anyFits }
   if (jevNobodyFits(jev)) return null
   if (ok(input.suggestion)) return { agent: input.suggestion, how: 'suggested' }
   if (ok(input.reviewer)) return { agent: input.reviewer, how: 'reviewer' }
@@ -879,6 +916,24 @@ export function consultPickLabel(pick: Pick<ConsultPick, 'how' | 'probability'>)
   if (pick.how === 'suggested') return 'suggested by the worker'
   if (pick.how === 'reviewer') return "the card's reviewer"
   return 'the best fit'
+}
+
+/** A consult's pick as the card's history keeps it: Jev with its numbers, else a fallback saying which. */
+export function consultPickHow(pick: ConsultPick): PickHow {
+  if (pick.how === 'jev') return jevHow({ probability: pick.probability ?? 0, anyFits: pick.anyFits ?? 0 })
+  return { by: 'fallback', why: consultPickLabel(pick) }
+}
+
+/**
+ * How a pick reads in History: "Jev 0.91, anyone fits 0.95" (the Choice's probability, then the companion Noul's),
+ * "Assignee line", "chosen by you", "the card's assignee" (a later start of the agent), or the fallback's reason.
+ */
+export function pickLabel(how: PickHow): string {
+  if (how.by === 'jev') return `Jev ${how.probability.toFixed(2)}, anyone fits ${how.anyFits.toFixed(2)}`
+  if (how.by === 'line') return `${how.line} line`
+  if (how.by === 'person') return 'chosen by you'
+  if (how.by === 'assignee') return "the card's assignee"
+  return how.why
 }
 
 /**
@@ -1151,6 +1206,9 @@ function consultWho(text: string): string {
 
 type Keyed = Step & { key: number }
 
+/** Who did a step, and how the board picked them when the card's history says: "Agent A · Jev 0.91, anyone fits 0.95". */
+const withPick = (who: string, picked: RoundPick | undefined) => (picked ? `${who} · ${pickLabel(picked.how)}` : who)
+
 /**
  * The Merged line the board writes for a merge it found made with git outside it (recordOutsideMerge in
  * task-actions.ts), or for its own Approve & merge (recordBoardMerge).
@@ -1198,7 +1256,7 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     const label = several || round.round > 1 ? ` (round ${round.round})` : ''
     const started = starts[index]
     const finished = parseUtc(round.completedAt)
-    if (started !== null) timed.push({ key: started, title: `Started${label}`, aside: '', when: started, date: null, by: name(round.persona), detail: '', tone: 'progress' })
+    if (started !== null) timed.push({ key: started, title: `Started${label}`, aside: '', when: started, date: null, by: withPick(name(round.persona), round.picked), detail: '', tone: 'progress' })
     if (finished === null) return
     const failed = countsAsFailed(round) || round.report?.outcome === 'failed'
     timed.push({
@@ -1216,7 +1274,8 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     const label = review.reviewRound ? ` (round ${review.reviewRound})` : ''
     const started = parseUtc(review.createdAt)
     const finished = parseUtc(review.completedAt)
-    if (started !== null) timed.push({ key: started, title: `Review started${label}`, aside: '', when: started, date: null, by: name(review.persona), detail: '', tone: 'review' })
+    const picked = review.rounds?.find((round) => round.picked)?.picked
+    if (started !== null) timed.push({ key: started, title: `Review started${label}`, aside: '', when: started, date: null, by: withPick(name(review.persona), picked), detail: '', tone: 'review' })
     if (finished === null) continue
     const verdict = reviewVerdict(review.report?.subject)
     const stopped = countsAsFailed(review)
@@ -1244,8 +1303,10 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     const detail = [question && `**Question:** ${question}`, answer?.subject && `**Answer:** ${answer.subject}`, settled && 'The decision is settled.'].filter(Boolean).join('\n\n')
     const failed = consult.status === 'failed'
     const state = failed ? 'stopped' : finished === null ? 'answering' : verdict ? `${VERDICT_LABEL[verdict]}${settled ? ' · settled' : ''}` : ''
-    // `**Picked:**` says how the board picked the teammate; a consult started before the board wrote it has none.
-    const picked = briefField(consult.brief, 'Picked')
+    // How the board picked the teammate: the card's history, else the consult spec's `**Picked:**` line (a consult
+    // started before the board kept either has none).
+    const kept = consult.rounds?.find((round) => round.picked)?.picked
+    const picked = kept ? pickLabel(kept.how) : briefField(consult.brief, 'Picked')
     const title = `Consulted ${name(consult.persona)} · ${picked ? `${picked} · ` : ''}round ${consult.consultRound ?? 1}`
     const tone: StepTone = failed ? 'danger' : verdict ? VERDICT_TONE[verdict] : 'note'
     timed.push({ key: asked, title, aside: state, when: asked, date: null, by: name(roundAt(rounds, asked)?.persona), detail, tone, consult: consult.key })

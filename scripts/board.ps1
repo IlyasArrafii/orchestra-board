@@ -310,6 +310,8 @@ function Get-Report($Result) {
     subject       = $Result.subject
     body          = $body
     filesModified = @($Result.filesModified | Where-Object { $_ })
+    # The agent's full report file: the plugin copies its text into the card's history when the agent reports.
+    reportPath    = if ("$($Result.reportPath)".Trim()) { "$($Result.reportPath)".Trim() } else { $null }
   }
 }
 

@@ -5,7 +5,7 @@
 // reload or an Orca restart in between does not lose them.
 
 import { existsSync } from 'node:fs'
-import type { BoardItem } from './protocol'
+import type { BoardItem, PickHow } from './protocol'
 import { specPathOf } from './task-actions'
 
 type Storage = { get(key: string): Promise<unknown>; set(key: string, value: never): Promise<void> }
@@ -144,9 +144,10 @@ function message(error: unknown): string {
 
 /**
  * A review the board is to start: the card's round, the reviewer picked for it, and when its start began (ISO; none
- * in an entry saved before it was kept). A task of the reviewer's spec made since then is that start.
+ * in an entry saved before it was kept). A task of the reviewer's spec made since then is that start. `picked`: how
+ * the reviewer was picked, for the card's history when a later pass finishes the start.
  */
-export type PendingReview = { round: number; reviewer: string; since?: string }
+export type PendingReview = { round: number; reviewer: string; since?: string; picked?: PickHow }
 
 /** The round a card is in: each Orca task of it is one (a rework adds one). */
 export const roundOf = (item: Pick<BoardItem, 'taskId' | 'olderTaskIds'>) => (item.taskId ? item.olderTaskIds.length + 1 : 1)
@@ -240,7 +241,12 @@ function parseReviews(stored: unknown): Record<string, Record<string, PendingRev
     for (const [key, value] of Object.entries(entries as Record<string, unknown>)) {
       const review = value as Partial<PendingReview> | null
       if (review && Number.isInteger(review.round) && typeof review.reviewer === 'string') {
-        valid[key] = { round: review.round as number, reviewer: review.reviewer, ...(typeof review.since === 'string' ? { since: review.since } : {}) }
+        valid[key] = {
+          round: review.round as number,
+          reviewer: review.reviewer,
+          ...(typeof review.since === 'string' ? { since: review.since } : {}),
+          ...(review.picked && typeof review.picked === 'object' && typeof review.picked.by === 'string' ? { picked: review.picked } : {})
+        }
       }
     }
     if (Object.keys(valid).length) result[folder] = valid

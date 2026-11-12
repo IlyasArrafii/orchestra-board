@@ -15,12 +15,16 @@ import {
   consultChains,
   consultDisagreement,
   type ConsultLink,
+  consultPickHow,
   consultPickLabel,
   historySteps,
   NO_CONSULTANT,
   ownerOf,
   pickConsultant,
+  pickLabel,
   reportConsults,
+  automaticReviewerPick,
+  suggestedReviewerPick,
   requestChangesInARow,
   settlesDecision,
   taskItems
@@ -161,8 +165,8 @@ test("the board picks a consult's teammate: Jev's clear pick, else the suggestio
   const candidates = ['tris', 'cody', 'ana']
   const jev = (agent: string, probability: number, anyFits: number) => ({ agent, probability, anyFits })
   const pick = (patch: Partial<Parameters<typeof pickConsultant>[0]>) => pickConsultant({ candidates, jev: null, suggestion: null, reviewer: null, decision: undefined, ...patch })
-  assert.deepEqual(pick({ jev: jev('cody', 0.82, 0.9), suggestion: 'tris', reviewer: 'ana' }), { agent: 'cody', how: 'jev', probability: 0.82 })
-  assert.deepEqual(pick({ jev: jev('cody', 0.5, 0.7) }), { agent: 'cody', how: 'jev', probability: 0.5 }, "the reviewer's bar: a consult only reads")
+  assert.deepEqual(pick({ jev: jev('cody', 0.82, 0.9), suggestion: 'tris', reviewer: 'ana' }), { agent: 'cody', how: 'jev', probability: 0.82, anyFits: 0.9 })
+  assert.deepEqual(pick({ jev: jev('cody', 0.5, 0.7) }), { agent: 'cody', how: 'jev', probability: 0.5, anyFits: 0.7 }, "the reviewer's bar: a consult only reads")
   assert.deepEqual(pick({ jev: jev('cody', 0.49, 0.9), suggestion: 'tris', reviewer: 'ana' }), { agent: 'tris', how: 'suggested' }, 'under the bar')
   assert.deepEqual(pick({ jev: jev('cody', 0.9, 0.5), suggestion: 'tris' }), { agent: 'tris', how: 'suggested' }, 'Jev is unsure anyone fits')
   assert.deepEqual(pick({ jev: jev('bagas', 0.9, 0.9), suggestion: 'tris' }), { agent: 'tris', how: 'suggested' }, 'never the asker or anyone outside the candidates')
@@ -173,6 +177,47 @@ test("the board picks a consult's teammate: Jev's clear pick, else the suggestio
   assert.equal(pickConsultant({ candidates: [], jev: null, suggestion: 'tris', reviewer: 'tris', decision: undefined }), null)
   assert.equal(NO_CONSULTANT, 'No teammate clearly fits; decide from the spec.')
   assert.deepEqual(['jev', 'suggested', 'reviewer', 'fit'].map((how) => consultPickLabel({ how: how as 'jev', probability: 0.8249 })), ['Jev 0.82', 'suggested by the worker', "the card's reviewer", 'the best fit'])
+  // The card's history keeps Jev's numbers, or the fallback's reason.
+  assert.deepEqual(consultPickHow({ agent: 'cody', how: 'jev', probability: 0.82, anyFits: 0.9 }), { by: 'jev', probability: 0.82, anyFits: 0.9 })
+  assert.deepEqual(consultPickHow({ agent: 'tris', how: 'suggested' }), { by: 'fallback', why: 'suggested by the worker' })
+})
+
+test("History says how each pick was made: Jev's two numbers, a spec line, you, or the fallback's reason", () => {
+  assert.equal(pickLabel({ by: 'jev', probability: 0.912, anyFits: 0.95 }), 'Jev 0.91, anyone fits 0.95')
+  assert.equal(pickLabel({ by: 'line', line: 'Assignee' }), 'Assignee line')
+  assert.equal(pickLabel({ by: 'line', line: 'Reviewer' }), 'Reviewer line')
+  assert.equal(pickLabel({ by: 'person' }), 'chosen by you')
+  assert.equal(pickLabel({ by: 'assignee' }), "the card's assignee")
+  assert.equal(pickLabel({ by: 'fallback', why: 'the best fit (Good fit)' }), 'the best fit (Good fit)')
+
+  // The board's own reviewer comes with how it was picked, from the decision the pick used: the Reviewer line, Jev's
+  // reviewer with its numbers when the board acts on it, else the best fit.
+  const board = { picker: 'jev' as const, reviews: 'auto' as const }
+  const card = { ...item({ key: 'spec:bagas-x' }), proposedReviewer: 'tris' }
+  const unnamed = { ...card, proposedReviewer: null }
+  const withJev = (probability: number, anyFits: number) => ({ ...decision({ tris: 2.5 }), reviewer: { agent: 'tris', probability, anyFits } })
+  assert.deepEqual(automaticReviewerPick(card, board, agents, withJev(0.7, 0.8)), { agent: 'tris', how: { by: 'line', line: 'Reviewer' } })
+  assert.deepEqual(automaticReviewerPick(unnamed, board, agents, withJev(0.7, 0.8)), { agent: 'tris', how: { by: 'jev', probability: 0.7, anyFits: 0.8 } })
+  // Jev's reviewer under the bar, or unsure anyone fits, is not Jev's pick even when the best fit is the same agent.
+  assert.deepEqual(automaticReviewerPick(unnamed, board, agents, withJev(0.45, 0.8)), { agent: 'tris', how: { by: 'fallback', why: 'the best fit (Good fit)' } })
+  assert.deepEqual(automaticReviewerPick(unnamed, board, agents, withJev(0.7, 0.5)), { agent: 'tris', how: { by: 'fallback', why: 'the best fit (Good fit)' } })
+  assert.equal(automaticReviewerPick(unnamed, board, agents, withJev(0.7, 0.2)), null, 'nobody fits')
+  // The side panel's suggestion (Review in the details) takes Jev's reviewer at any probability, and says so.
+  assert.deepEqual(suggestedReviewerPick(unnamed, agents, withJev(0.45, 0.5)), { agent: 'tris', how: { by: 'jev', probability: 0.45, anyFits: 0.5 } })
+  assert.deepEqual(suggestedReviewerPick(unnamed, agents, decision({ tris: 1 })), { agent: 'tris', how: { by: 'fallback', why: 'the best fit (Good fit)' } })
+  assert.equal(suggestedReviewerPick(unnamed, agents, undefined), null)
+
+  // History: the consult's pick from the card's history comes before its spec's Picked line.
+  const consult = {
+    ...item({ key: 'spec:tris-consult-x-r1-1', persona: 'tris' }),
+    consults: 'tasks/bagas-x.md',
+    consultRound: 1,
+    createdAt: '2026-11-09T09:00:00Z',
+    brief: '**Picked:** suggested by the worker\n\n## Question\nWhich port?\n',
+    rounds: [{ round: 1, taskId: 'c1', title: null, status: 'dispatched', createdAt: '2026-11-09T09:00:00Z', completedAt: null, report: null, picked: { agent: 'tris', how: { by: 'person' as const }, at: '' } }]
+  }
+  const steps = historySteps({ ...item({ key: 'spec:bagas-x' }), consultTasks: [consult] }, agents)
+  assert.equal(steps.find((step) => step.consult === consult.key)?.title, 'Consulted Tris · chosen by you · round 1')
 })
 
 test("the card's reviewer for a consult: its Reviewer line, else Jev's clear reviewer, never the implementer", () => {
