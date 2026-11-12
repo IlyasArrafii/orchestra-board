@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { MessagesSquare, Plus, RefreshCw, Search, Settings, SquareKanban } from 'lucide-react'
 import { toast } from 'sonner'
-import type { BoardItem, Column, JevStatus } from '@protocol'
+import type { BoardItem, Column, JevStatus, Verdict } from '@protocol'
 import { boardCards, isEmptyTeam, ownerOf, personaName, personasOf, planMove, relativeTime, taskItems, type Point } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -111,13 +111,13 @@ export function App() {
   const openFound = (key: string) => openCard(foundBy[key] ?? key)
   const closeCard = () => showCard(null)
 
-  const requestMove = (item: BoardItem, to: Column, note?: string) => {
+  const requestMove = (item: BoardItem, to: Column, note?: string, verdict?: Verdict) => {
     const plan = planMove(item, to)
     if (plan.action === 'refuse') {
       toast.error(plan.reason)
       return
     }
-    setPending({ item, to, plan, note })
+    setPending({ item, to, plan, note, verdict })
   }
 
   const confirmMove = async ({ verdict, note, agent }: { verdict?: 'Merged' | 'Approved' | 'Closed'; note: string; agent?: string }) => {
@@ -256,6 +256,7 @@ export function App() {
           detail={detail?.key === selected.key ? detail : null}
           detailError={detailError?.key === selected.key ? detailError.message : null}
           snapshot={snapshot}
+          jevConfigured={Boolean(jev?.configured)}
           now={now}
           onClose={closeCard}
           onOpen={openCard}

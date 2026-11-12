@@ -445,7 +445,12 @@ export function ReportTab({ card, loaded, error, agents, now, merge }: { card: B
           changes={!linkOf(card)}
           onViewChanges={diffable && index === 0 ? () => setViewing(true) : undefined}
           merge={
-            index === 0 && merge?.shown ? <MergeSection card={card} now={now} merge={merge} onViewChanges={diffable ? () => setViewing(true) : undefined} /> : undefined
+            index === 0 && merge?.shown ? (
+              // Next step's Go to merge scrolls here.
+              <div data-merge-section>
+                <MergeSection card={card} now={now} merge={merge} onViewChanges={diffable ? () => setViewing(true) : undefined} />
+              </div>
+            ) : undefined
           }
         />
       ))}
@@ -454,10 +459,13 @@ export function ReportTab({ card, loaded, error, agents, now, merge }: { card: B
   )
 }
 
-function VerdictBadge({ verdict }: { verdict: ReviewVerdict }) {
+/** The verdict's short form, for a narrow row (the details' Reviewer row); the full verdict is its title. */
+const VERDICT_SHORT: Record<ReviewVerdict, string> = { approve: 'Approve', 'approve-with-changes': 'With changes', 'request-changes': 'Changes' }
+
+export function VerdictBadge({ verdict, short = false }: { verdict: ReviewVerdict; short?: boolean }) {
   return (
-    <Badge variant="outline" className={cn('h-5 rounded-full px-2 text-[11px] font-normal', VERDICT_CLASS[verdict])}>
-      {VERDICT_LABEL[verdict]}
+    <Badge variant="outline" className={cn('h-5 rounded-full px-2 text-[11px] font-normal', VERDICT_CLASS[verdict])} title={short ? VERDICT_LABEL[verdict] : undefined}>
+      {short ? VERDICT_SHORT[verdict] : VERDICT_LABEL[verdict]}
     </Badge>
   )
 }

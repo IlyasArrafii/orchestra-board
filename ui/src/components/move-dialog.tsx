@@ -10,8 +10,8 @@ import { cn } from '@/lib/utils'
 import { AgentSelect, noSuggestion, suggestionSource } from './agent-select'
 import { ColumnDot } from './icons'
 
-/** `note` prefills the note, as "Send back with the review" does. */
-export type PendingMove = { item: BoardItem; to: Column; plan: Exclude<MovePlan, { action: 'refuse' }>; note?: string }
+/** `note` prefills the note, as "Send back with the review" does; `verdict` preselects a Done verdict (Next step's Done menu). */
+export type PendingMove = { item: BoardItem; to: Column; plan: Exclude<MovePlan, { action: 'refuse' }>; note?: string; verdict?: Verdict }
 
 const VERDICT_TEXT: Record<Verdict, { title: string; detail: string }> = {
   Merged: { title: 'Merged', detail: 'The work is merged into the branch.' },
@@ -45,7 +45,7 @@ export function MoveDialog({
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    setVerdict(pending?.plan.action === 'verdict' ? pending.plan.options[0] : undefined)
+    setVerdict(pending?.plan.action === 'verdict' ? (pending.verdict && pending.plan.options.includes(pending.verdict) ? pending.verdict : pending.plan.options[0]) : undefined)
     setNote(pending?.note ?? '')
     setAgent(pending && pending.item.persona === '-' ? suggestedAssignee(pending.item, agents, decision, renamed) ?? '' : '')
     setBusy(false)

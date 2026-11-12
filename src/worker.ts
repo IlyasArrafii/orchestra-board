@@ -64,7 +64,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { automaticReviewerPick, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer } from './shared/model'
+import { assigneeChoice, automaticReviewerPick, boardReviewerPick, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -2439,35 +2439,14 @@ ${section}` }
   }
 
   /**
-   * Jev's worker for a card: its pick when jevVerdict acts on it, else, unless Jev says no agent fits, the best fit
-   * when Good or Strong; else why not.
-   * `ask` false takes only the decision Jev has for the card as it is now, and does not wait for Jev.
-   */
-  async function jevWorker(key: string, agents: Agent[], ask: boolean): Promise<WorkerChoice> {
-    const { decision, error } = ask ? await engine.decide(key, AbortSignal.timeout(JEV_PICK_TIMEOUT_MS)) : { decision: engine.current()[key] ?? null, error: 'no current decision' }
-    if (!decision) return { agent: null, why: `Jev could not decide: ${error ?? 'no decision'}` }
-    const pick = decision.suggested
-    if (jevVerdict(pick, 'assignee').act) return { agent: pick.agent, why: 'Jev picked it', how: { by: 'jev', probability: pick.probability, anyFits: pick.anyFits } }
-    const whyNot = jevWhyNot(pick, 'assignee') as string
-    if (jevNobodyFits(pick)) return { agent: null, why: whyNot }
-    const best = rankedFits(decision)[0]
-    if (best && best.score >= 1.5) return { agent: best.agent, why: `the best fit (${best.level})`, how: { by: 'fallback', why: `the best fit (${best.level})` } }
-    return { agent: null, why: `${whyNot}, and no agent is a Good or Strong fit; Jev suggests ${agents.find((agent) => agent.id === pick.agent)?.name ?? pick.agent}` }
-  }
-
-  /**
-   * Who does a card that has no assignee, by the team's picker (Settings → Decisions): Jev's clear pick, the
-   * lead agent's `**Assignee:**` line, or nobody when you pick. Null with the reason: the board asks you.
-   * `ask` false: Jev's current decision only (see jevWorker).
+   * Who does a card that has no assignee, by the team's picker (Settings → Decisions; see assigneeChoice). When Jev
+   * picks, `ask` waits for Jev's decision on the card; `ask` false takes only the decision Jev has for it now.
    */
   async function chooseWorker(item: BoardItem, config: TeamConfig, ask = true): Promise<WorkerChoice> {
-    if (config.board.picker === 'lead') {
-      const named = resolveAgentRef(item.proposedAssignee, config.agents, config.renamed)
-      if (named) return { agent: named.id, why: 'the lead picked them', how: { by: 'line', line: 'Assignee' } }
-      return { agent: null, why: item.proposedAssignee ? `the lead named "${item.proposedAssignee}", who is not an active agent with a CLI` : 'the lead named no assignee' }
-    }
-    if (config.board.picker === 'me') return { agent: null, why: 'you pick the assignees (Settings → Decisions)' }
-    return jevWorker(item.key, config.agents, ask)
+    if (config.board.picker !== 'jev') return assigneeChoice(item, config.board, config.agents, undefined, config.renamed)
+    const { decision, error } = ask ? await engine.decide(item.key, AbortSignal.timeout(JEV_PICK_TIMEOUT_MS)) : { decision: engine.current()[item.key] ?? null, error: 'no current decision' }
+    if (!decision) return { agent: null, why: `Jev could not decide: ${error ?? 'no decision'}` }
+    return assigneeChoice(item, config.board, config.agents, decision, config.renamed)
   }
 
   /**
@@ -2907,11 +2886,7 @@ ${section}` }
    * automaticReviewerPick).
    */
   function boardReviewer(item: BoardItem, config: TeamConfig, decided: Record<string, Decision>): ReviewerChoice | null {
-    // The reviewer of the round before, by its review card's agent id: the line's name is only for reading.
-    const asked = item.taskId && lastRoundAutomatic(item.review?.lines ?? []) ? roundReviewerId(item, fullItems.values(), item.olderTaskIds.length) : null
-    const again = asked ? findAgent(asked, config.agents, config.renamed) : null
-    if (again && again.id !== item.persona) return { agent: again.id, how: { by: 'fallback', why: 'reviewed the round it sent back' } }
-    return automaticReviewerPick(item, config.board, config.agents, decided[item.key], config.renamed)
+    return boardReviewerPick(item, fullItems.values(), config.board, config.agents, decided[item.key], config.renamed)
   }
 
   /** Card rounds (`<key>#<round>`) the board tried to send back by itself: tried again after the board's timer or a person's refresh. */

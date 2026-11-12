@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CatalogModel, CardProblem, Column, DiffFile, Decision, FitScore, ItemState, JevPick, PickHow, RoundPick, TaskRound, Verdict } from '../protocol'
+import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, Column, DiffFile, Decision, FitScore, ItemState, JevPick, PickHow, RoundPick, TaskRound, Verdict } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -1107,6 +1107,26 @@ export function automaticReviewerPick(
   return fit ? { agent: fit, how: fitHow(decision, fit) } : null
 }
 
+/**
+ * The reviewer the board starts by itself for a reported card, and how: after a round the board sent back by itself,
+ * the reviewer who asked for it (the agent of that round's review card in `items`), whatever the setting; else by the
+ * team's rules and Jev's decision (automaticReviewerPick). The worker starts reviews with it; the details show it.
+ */
+export function boardReviewerPick(
+  item: BoardItem,
+  items: Iterable<BoardItem>,
+  board: Pick<BoardPolicy, 'picker' | 'reviews'>,
+  agents: Agent[],
+  decision: Decision | undefined,
+  renamed: RenameMap = {}
+): ReviewerChoice | null {
+  // The reviewer of the round before, by its review card's agent id: the line's name is only for reading.
+  const asked = item.taskId && lastRoundAutomatic(item.review?.lines ?? []) ? roundReviewerId(item, items, item.olderTaskIds.length) : null
+  const again = asked ? findAgent(asked, agents, renamed) : null
+  if (again && again.id !== item.persona) return { agent: again.id, how: { by: 'fallback', why: 'reviewed the round it sent back' } }
+  return automaticReviewerPick(item, board, agents, decision, renamed)
+}
+
 /** Cards with no assignee yet, which only a person (or the picker) can give one. */
 export function unassignedCards(items: BoardItem[]): BoardItem[] {
   return items.filter((item) => isTaskCard(item) && item.persona === '-' && (item.state === 'not-started' || item.state === 'waiting'))
@@ -1171,12 +1191,290 @@ export function suggestedReviewerPick(item: BoardItem, agents: Agent[], decision
 
 /** Who should do a card that has no assignee: the lead's `**Assignee:**`, else Jev's pick, else the best fit. */
 export function suggestedAssignee(item: BoardItem, agents: Agent[], decision: Decision | undefined, renamed: RenameMap = {}): string | null {
+  return suggestedAssigneePick(item, agents, decision, renamed)?.agent ?? null
+}
+
+/** suggestedAssignee's agent with how it was picked. */
+export function suggestedAssigneePick(item: BoardItem, agents: Agent[], decision: Decision | undefined, renamed: RenameMap = {}): ReviewerChoice | null {
   const named = resolveAgentRef(item.proposedAssignee, agents, renamed)
-  if (named) return named.id
+  if (named) return { agent: named.id, how: { by: 'line', line: 'Assignee' } }
   if (jevNobodyFits(decision?.suggested)) return null
-  const jev = decision?.suggested.agent
-  if (jev && agents.some((agent) => agent.id === jev && agent.active && agent.agent)) return jev
-  return rankedFits(decision)[0]?.agent ?? null
+  const jev = decision?.suggested
+  if (jev && agents.some((agent) => agent.id === jev.agent && agent.active && agent.agent)) return { agent: jev.agent, how: jevHow(jev) }
+  const fit = rankedFits(decision)[0]?.agent
+  return fit ? { agent: fit, how: fitHow(decision, fit) } : null
+}
+
+/**
+ * Who does a card that has no assignee, by the team's picker (Settings → Decisions), from Jev's decision as given:
+ * the lead's `**Assignee:**` line (picker `lead`); nobody when you pick (`me`); with Jev, its pick when jevVerdict acts
+ * on it, else, unless Jev says no agent fits, the best fit when Good or Strong. Null with why: the board asks you.
+ */
+export function assigneeChoice(
+  item: BoardItem,
+  board: Pick<BoardPolicy, 'picker'>,
+  agents: Agent[],
+  decision: Decision | undefined,
+  renamed: RenameMap = {}
+): { agent: string; why: string; how: PickHow } | { agent: null; why: string } {
+  if (board.picker === 'lead') {
+    const named = resolveAgentRef(item.proposedAssignee, agents, renamed)
+    if (named) return { agent: named.id, why: 'the lead picked them', how: { by: 'line', line: 'Assignee' } }
+    return { agent: null, why: item.proposedAssignee ? `the lead named "${item.proposedAssignee}", who is not an active agent with a CLI` : 'the lead named no assignee' }
+  }
+  if (board.picker === 'me') return { agent: null, why: 'you pick the assignees (Settings → Decisions)' }
+  if (!decision) return { agent: null, why: 'Jev has not assessed the card yet' }
+  const pick = decision.suggested
+  if (jevVerdict(pick, 'assignee').act) return { agent: pick.agent, why: 'Jev picked it', how: jevHow(pick) }
+  const whyNot = jevWhyNot(pick, 'assignee') as string
+  if (jevNobodyFits(pick)) return { agent: null, why: whyNot }
+  const best = rankedFits(decision)[0]
+  if (best && best.score >= CLEAR_FIT_SCORE) return { agent: best.agent, why: `the best fit (${best.level})`, how: { by: 'fallback', why: `the best fit (${best.level})` } }
+  return { agent: null, why: `${whyNot}, and no agent is a Good or Strong fit; Jev suggests ${agents.find((agent) => agent.id === pick.agent)?.name ?? pick.agent}` }
+}
+
+/** Where a suggested reviewer or assignee comes from, as the panel says it: "the task's Reviewer line", "Jev's pick, 82%", "the best fit". */
+export function suggestionFrom(how: PickHow): string {
+  if (how.by === 'jev') return `Jev's pick, ${percent(how.probability)}`
+  if (how.by === 'line') return `the task's ${how.line} line`
+  if (how.by === 'person') return 'chosen by you'
+  if (how.by === 'assignee') return "the card's assignee"
+  return how.why
+}
+
+/**
+ * Why the board does not start a reported card's review by itself, by the rule automaticReviewerPick applies: the
+ * start failed, the settings ask you, you are the picker, the lead named nobody (or the worker), or Jev's pick is not
+ * clear enough (jevWhyNot) and no other agent fits clearly. Null when the board starts it.
+ */
+export function reviewerWaitReason(
+  item: BoardItem,
+  board: Pick<BoardPolicy, 'picker' | 'reviews'>,
+  agents: Agent[],
+  decision: Decision | undefined,
+  renamed: RenameMap = {},
+  failed = false
+): string | null {
+  if (failed) return 'the board could not start the review'
+  if (board.reviews !== 'auto') return 'the settings ask you (Decisions → Start reviews)'
+  if (board.picker === 'me') return 'you are the picker (Settings → Decisions)'
+  if (automaticReviewerPick(item, board, agents, decision, renamed)) return null
+  if (resolveAgentRef(item.proposedReviewer, agents, renamed)) return 'the Reviewer line names the worker'
+  if (board.picker === 'lead') return item.proposedReviewer ? `the lead named "${item.proposedReviewer}", who is not an active agent with a CLI` : 'the lead named no reviewer'
+  const jev = decision?.reviewer
+  if (!jev) return 'Jev has not assessed the card yet'
+  const whyNot = jevWhyNot(jev, 'reviewer')
+  if (jevNobodyFits(jev)) return whyNot as string
+  return `${whyNot ?? "Jev's pick cannot review it"}, and no other agent is a Good or Strong fit`
+}
+
+/** Who a card waits for: the board (it acts by itself), an agent (working or reviewing), you, or nobody (Done, nothing left). */
+export type Waiter = 'board' | 'agent' | 'you' | 'nobody'
+
+/**
+ * An action Next step offers, the expected one first: Start (the move dialog, which picks the assignee when there is
+ * none), Retry (`stop`: Stop and retry a silent worker), Review (the reviewer picker), Send back with the review, Done
+ * (`options`: the verdicts planMove allows), Go to merge (the Merge section at the end of the Report tab), Open review
+ * and Clean up.
+ */
+export type NextAction =
+  | { kind: 'start' }
+  | { kind: 'retry'; stop: boolean }
+  | { kind: 'review' }
+  | { kind: 'send-back' }
+  | { kind: 'done'; options: Verdict[] }
+  | { kind: 'merge' }
+  | { kind: 'open-review' }
+  | { kind: 'cleanup' }
+
+export type NextCase =
+  | 'waits-for-tasks'
+  | 'queued'
+  | 'start'
+  | 'pick-assignee'
+  | 'working'
+  | 'failed'
+  | 'needs-you'
+  | 'review-starts'
+  | 'jev-assessing'
+  | 'pick-reviewer'
+  | 'reviewing'
+  | 'review-stopped'
+  | 'sends-back'
+  | 'changes'
+  | 'merge'
+  | 'decide-done'
+  | 'unclear'
+  | 'cleanup'
+  | 'done'
+
+/**
+ * A card's next step: who it waits for, one plain sentence (`text`), and the actions that move it on, the expected one
+ * first. `waitsFor`: the titles of the tasks it waits for. `suggested`: the agent prefilled where you pick (assignee or
+ * reviewer), or the one the board starts, with where it comes from; `why`: why the board does not pick by itself.
+ * `since`: when the round started (the working case adds it to the sentence). `agent`: the agent it waits for.
+ */
+export type NextStep = {
+  case: NextCase
+  waiter: Waiter
+  agent?: string
+  text: string
+  actions: NextAction[]
+  waitsFor?: string[]
+  suggested?: { agent: string; from: string } | null
+  why?: string
+  verdict?: ReviewVerdict | null
+  round?: number
+  since?: number | null
+}
+
+export type NextStepInput = {
+  item: BoardItem
+  board: Pick<BoardPolicy, 'picker' | 'reviews' | 'reviewRounds'>
+  agents: Agent[]
+  decision: Decision | undefined
+  renamed?: RenameMap
+  /** The board's cards, review cards too: after an automatic round the next review goes to that round's reviewer. */
+  items?: Iterable<BoardItem>
+  /** The card of the current round's review (`item.reviewer.key`), which carries its report subject. */
+  review?: BoardItem | null
+  /** The board tried to start the review and it failed (the snapshot's reviewFailed): it waits for you. */
+  reviewFailed?: boolean
+  /**
+   * Jev can answer (a TypeSafe key is set: JevStatus.configured). Without one the board never gets a decision, so a
+   * card whose review waits on Jev's pick waits for you.
+   */
+  jevConfigured?: boolean
+  /** What a Done card still holds (the details' `cleanup`). */
+  cleanup?: CleanupLeft | null
+}
+
+const listed = (parts: string[]) => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`)
+
+/** What a Done card still holds, as Next step says it: "2 open sessions and its worktree are left." */
+export function cleanupText(left: CleanupLeft): string {
+  const parts = [left.sessions ? `${left.sessions} open ${left.sessions === 1 ? 'session' : 'sessions'}` : '', left.worktree ? 'its worktree' : '', left.branch ? 'its branch' : ''].filter(Boolean)
+  const text = listed(parts)
+  const plural = parts.length > 1 || left.sessions > 1
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)} ${plural ? 'are' : 'is'} left.`
+}
+
+/**
+ * The step a card waits for, by the rules the board itself applies (planMove, needsReviewer, automaticReviewerPick,
+ * automaticSendBack, mergeBlocker, the card's attention and waitingFor), so the panel never says the board does
+ * something it does not. Null for a card with no step of its own: a review, a consult, a triage, an inline task.
+ */
+export function nextStep(input: NextStepInput): NextStep | null {
+  const { item, board, agents, decision, renamed = {}, review } = input
+  if (!isTaskCard(item)) return null
+  const name = (id: string) => personaName(id, agents)
+  const worker = name(item.persona)
+  const round = item.taskId ? item.olderTaskIds.length + 1 : 1
+  const done = (): NextAction[] => {
+    const plan = planMove(item, 'Done')
+    return plan.action === 'verdict' ? [{ kind: 'done', options: plan.options }] : []
+  }
+  const from = (pick: { agent: string; how: PickHow } | null) => (pick ? { agent: pick.agent, from: suggestionFrom(pick.how) } : null)
+
+  if (item.column === 'Done') {
+    const verdict = item.review?.verdict || item.label
+    const left = input.cleanup && (input.cleanup.sessions || input.cleanup.worktree || input.cleanup.branch) ? input.cleanup : null
+    if (left) return { case: 'cleanup', waiter: 'you', text: `Done · ${verdict}. ${cleanupText(left)}`, actions: [{ kind: 'cleanup' }] }
+    return { case: 'done', waiter: 'nobody', text: `Done · ${verdict}. Nothing left to do.`, actions: [] }
+  }
+
+  const mark = item.attention
+  if (mark && markNeedsYou(mark)) {
+    const text = mark.kind === 'escalation' ? `${mark.agent}: ${mark.text}` : mark.text
+    return { case: 'needs-you', waiter: 'you', text, actions: mark.kind === 'escalation' ? [] : [{ kind: 'retry', stop: mark.kind === 'silent' }] }
+  }
+
+  if (item.column === 'Backlog') {
+    if (item.state === 'waiting' && item.waitingFor.length) {
+      return { case: 'waits-for-tasks', waiter: 'board', text: `Waits for ${listed(item.waitingFor)} to be Done, then starts by itself.`, actions: [], waitsFor: item.waitingFor }
+    }
+    if (item.state === 'queued-deps' || item.state === 'queued-ready') {
+      return { case: 'queued', waiter: 'board', text: 'Queued in Orca: its Run starts it when its dependencies finish.', actions: [] }
+    }
+    if (planMove(item, 'In Progress').action !== 'start') return null
+    if (item.persona !== '-') return { case: 'start', waiter: 'you', text: `Not started: start it when you want ${worker} on it.`, actions: [{ kind: 'start' }, ...done()] }
+    const choice = assigneeChoice(item, board, agents, decision, renamed)
+    if (choice.agent) {
+      const picked = from(choice)
+      return { case: 'start', waiter: 'you', text: `Not started: start it when you want. The board gives it to ${name(choice.agent)} (${picked?.from}).`, actions: [{ kind: 'start' }, ...done()], suggested: picked }
+    }
+    const suggested = from(suggestedAssigneePick(item, agents, decision, renamed))
+    return {
+      case: 'pick-assignee',
+      waiter: 'you',
+      text: `Waits for you to pick who does it: ${choice.why.replace(/; Jev suggests .*$/, '')}.${suggested ? ` Suggested: ${name(suggested.agent)} (${suggested.from}).` : ''}`,
+      actions: [{ kind: 'start' }, ...done()],
+      suggested,
+      why: choice.why
+    }
+  }
+
+  // A worker that failed without a report (the board shows it in Under Review) and that the board did not mark for Retry.
+  if (countsAsFailed(item) || item.state === 'failed') {
+    return { case: 'failed', waiter: 'you', text: `${worker}'s round ${round} failed without a report.`, actions: done(), round }
+  }
+
+  if (item.column === 'In Progress') return { case: 'working', waiter: 'agent', agent: item.persona, text: `${worker} is working on round ${round}`, actions: [], round, since: parseUtc(item.createdAt) }
+
+  if (needsReviewer(item)) {
+    const auto = input.reviewFailed ? null : boardReviewerPick(item, input.items ?? [], board, agents, decision, renamed)
+    if (auto) return { case: 'review-starts', waiter: 'board', text: `The board starts ${name(auto.agent)}'s review.`, actions: [], suggested: from(auto), round }
+    // With Jev as the picker and no decision yet, the board asks Jev and then starts the review or asks you; with no
+    // TypeSafe key it cannot ask, and the card waits for you.
+    const waitsOnJev = !input.reviewFailed && board.reviews === 'auto' && board.picker === 'jev' && !decision && !resolveAgentRef(item.proposedReviewer, agents, renamed)
+    if (waitsOnJev && input.jevConfigured) {
+      return { case: 'jev-assessing', waiter: 'board', text: "The board asks Jev who reviews it, then starts that review, or asks you when Jev's pick is not clear.", actions: [{ kind: 'review' }], round }
+    }
+    const why = waitsOnJev ? 'Jev has no TypeSafe API key (Settings), so it cannot pick' : (reviewerWaitReason(item, board, agents, decision, renamed, input.reviewFailed) as string)
+    const suggested = from(suggestedReviewerPick(item, agents, decision, renamed))
+    return {
+      case: 'pick-reviewer',
+      waiter: 'you',
+      text: `Waits for you to pick a reviewer: ${why}.${suggested ? ` Suggested: ${name(suggested.agent)} (${suggested.from}).` : ''}`,
+      actions: [{ kind: 'review' }],
+      suggested,
+      why,
+      round
+    }
+  }
+  const current = item.reviewer && item.reviewer.round === round && item.reviewer.status ? item.reviewer : null
+  if (!current) return { case: 'reviewing', waiter: 'agent', agent: item.persona, text: `${worker} has not reported round ${round} yet.`, actions: [], round }
+  const reviewer = name(current.persona)
+  if (countsAsFailed(current)) return { case: 'review-stopped', waiter: 'you', text: `${reviewer}'s review stopped.`, actions: [{ kind: 'review' }], round }
+  if (current.status !== 'completed') return { case: 'reviewing', waiter: 'agent', agent: current.persona, text: `${reviewer} is reviewing round ${round}.`, actions: [], round }
+
+  const verdict = reviewVerdict(review?.report?.subject)
+  if (verdict === 'request-changes' || verdict === 'approve-with-changes') {
+    if (automaticSendBack(item, review, board.reviewRounds, { id: current.persona, name: reviewer })) {
+      return { case: 'sends-back', waiter: 'board', text: `${reviewer}: ${VERDICT_LABEL[verdict]}. The board sends the review back to ${worker} by itself.`, actions: [], verdict, round }
+    }
+    return {
+      case: 'changes',
+      waiter: 'you',
+      text: `${reviewer}: ${VERDICT_LABEL[verdict]}. Send it back to ${worker} with the review, or decide it is Done as it is.`,
+      actions: [{ kind: 'send-back' }, ...done()],
+      verdict,
+      round
+    }
+  }
+  if (verdict === 'approve') {
+    if (mergeBlocker(item, review) === null) return { case: 'merge', waiter: 'you', text: `${reviewer} approved round ${round}. Merge it at the end of the Report tab.`, actions: [{ kind: 'merge' }], verdict, round }
+    return { case: 'decide-done', waiter: 'you', text: `${reviewer} approved round ${round}. Decide whether it is Done.`, actions: done(), verdict, round }
+  }
+  const subject = review?.report?.subject?.trim()
+  return {
+    case: 'unclear',
+    waiter: 'you',
+    text: subject ? `${reviewer} reported: ${subject}` : `${reviewer} reported with no subject.`,
+    actions: [{ kind: 'open-review' }, ...done()],
+    verdict: null,
+    round
+  }
 }
 
 /** How the board picked a consult's teammate: Jev's clear pick, the worker's suggestion, the card's reviewer, or the best fit. */

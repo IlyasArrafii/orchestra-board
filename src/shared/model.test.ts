@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel } from '../protocol'
-import { currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
+import { currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, nextStep, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -1140,4 +1140,180 @@ test('History says first when a triage changed the task worktree', () => {
   assert.equal(step?.aside, 'changed the worktree')
   assert.equal(step?.tone, 'danger')
   assert.match(step?.detail ?? '', /^\*\*The triage changed the task's worktree\*\* \(HEAD moved from aaaaaaa to bbbbbbb\)/)
+})
+
+test('the verdict reads from the start of a review subject, in any case, the longest match first', () => {
+  assert.equal(reviewVerdict('request changes: two findings'), 'request-changes')
+  assert.equal(reviewVerdict('APPROVE WITH CHANGES — a nit'), 'approve-with-changes', 'not read as a plain approve')
+  assert.equal(reviewVerdict('approve with changes'), 'approve-with-changes')
+  assert.equal(reviewVerdict('aPpRoVe: clean'), 'approve')
+  assert.equal(reviewVerdict('Looks fine to me, approve'), null, 'the verdict must come first')
+  assert.equal(reviewVerdict(''), null)
+})
+
+test('Next step says who the card waits for and the action that moves it on, in every case', () => {
+  const team = [agent('worker', 'Worker'), agent('reviewer', 'Reviewer'), agent('other', 'Other')]
+  const auto = { picker: 'jev' as const, reviews: 'auto' as const, reviewRounds: 0 }
+  const fit = (score: number) => ({ level: score >= 1.5 ? ('Good fit' as const) : ('Poor fit' as const), score, confidence: 0.8 })
+  const jev = (reviewer: { probability: number; anyFits: number } | null, fits: Record<string, number> = {}, suggested = { agent: 'worker', probability: 0.9, anyFits: 0.9 }) => ({
+    model: 'm',
+    assessedAt: 0,
+    suggested: { ...suggested, probabilities: {} },
+    fits: Object.fromEntries(Object.entries(fits).map(([id, score]) => [id, fit(score)])),
+    fit: null,
+    reviewer: reviewer ? { agent: 'reviewer', ...reviewer } : null,
+    priority: { suggested: 'P2' as const, score: 0.5, confidence: 0.5 }
+  })
+  const card = (patch: Partial<BoardItem>) => item({ key: 'spec:task', specFile: 'tasks/task.md', persona: 'worker', title: 'Task', ...patch })
+  const step = (patch: Partial<BoardItem>, more: Partial<Parameters<typeof nextStep>[0]> = {}) => {
+    const found = nextStep({ item: card(patch), board: auto, agents: team, decision: undefined, ...more })
+    if (!found) throw new Error('no step')
+    return found
+  }
+  const kinds = (found: { actions: Array<{ kind: string }> }) => found.actions.map((action) => action.kind)
+  const backlog = { column: 'Backlog' as const, state: 'not-started' as const }
+
+  const waits = step({ column: 'Backlog', state: 'waiting', waitingFor: ['First', 'Second'] })
+  assert.equal(waits.case, 'waits-for-tasks')
+  assert.equal(waits.text, 'Waits for First and Second to be Done, then starts by itself.')
+  assert.deepEqual(waits.waitsFor, ['First', 'Second'])
+  assert.deepEqual(kinds(waits), [])
+
+  const start = step(backlog)
+  assert.equal(start.text, 'Not started: start it when you want Worker on it.')
+  assert.deepEqual(kinds(start), ['start', 'done'])
+  assert.equal(start.waiter, 'you')
+
+  const clear = step({ ...backlog, persona: '-' }, { decision: jev(null) })
+  assert.equal(clear.case, 'start', "Jev's clear pick: Start alone gives it to them")
+  assert.equal(clear.text, "Not started: start it when you want. The board gives it to Worker (Jev's pick, 90%).")
+
+  const pick = step({ ...backlog, persona: '-' }, { decision: jev(null, { other: 1 }, { agent: 'other', probability: 0.4, anyFits: 0.9 }) })
+  assert.equal(pick.case, 'pick-assignee')
+  assert.equal(pick.text, "Waits for you to pick who does it: Jev's pick is at 40%, under the 60% bar, and no agent is a Good or Strong fit. Suggested: Other (Jev's pick, 40%).", 'the suggestion is named once')
+  assert.deepEqual(pick.suggested, { agent: 'other', from: "Jev's pick, 40%" })
+  assert.deepEqual(kinds(pick), ['start', 'done'])
+  const mine = step({ ...backlog, persona: '-', proposedAssignee: 'other' }, { board: { ...auto, picker: 'me' } })
+  assert.equal(mine.case, 'pick-assignee')
+  assert.deepEqual(mine.suggested, { agent: 'other', from: "the task's Assignee line" })
+
+  const queued = step({ column: 'Backlog', state: 'queued-ready' })
+  assert.equal(queued.case, 'queued')
+  assert.equal(queued.waiter, 'board')
+  assert.deepEqual(kinds(queued), [])
+
+  const working = step({ column: 'In Progress', state: 'working', status: 'dispatched', taskId: 't2', olderTaskIds: ['t1'], createdAt: '2026-11-12T10:00:00Z' })
+  assert.equal(working.case, 'working')
+  assert.equal(working.text, 'Worker is working on round 2')
+  assert.equal(working.waiter, 'agent')
+  assert.equal(working.since, Date.parse('2026-11-12T10:00:00Z'))
+  assert.deepEqual(kinds(working), [])
+
+  const failed = step({ column: 'Under Review', state: 'failed', status: 'failed', taskId: 't1' })
+  assert.equal(failed.case, 'failed')
+  assert.equal(failed.text, "Worker's round 1 failed without a report.")
+  assert.deepEqual(kinds(failed), ['done'])
+
+  const at = '2026-11-12T10:00:00Z'
+  const stopped = step({ column: 'In Progress', state: 'working', status: 'dispatched', taskId: 't1', attention: { kind: 'stopped', agent: 'Worker', text: 'Worker stopped without a report.', at } })
+  assert.equal(stopped.case, 'needs-you')
+  assert.equal(stopped.text, 'Worker stopped without a report.')
+  assert.deepEqual(stopped.actions, [{ kind: 'retry', stop: false }])
+  const silent = step({ column: 'In Progress', state: 'working', taskId: 't1', attention: { kind: 'silent', agent: 'Worker', text: 'Worker went silent.', at } })
+  assert.deepEqual(silent.actions, [{ kind: 'retry', stop: true }])
+  const question = step({ column: 'In Progress', state: 'working', taskId: 't1', attention: { kind: 'escalation', agent: 'Worker', text: 'Which API?', at } })
+  assert.equal(question.text, 'Worker: Which API?')
+  assert.deepEqual(kinds(question), [])
+  const paused = step({ column: 'In Progress', state: 'working', taskId: 't1', attention: { kind: 'paused', agent: 'Worker', text: 'Idle.', at, reason: 'idle' } })
+  assert.equal(paused.case, 'working', 'a pause needs nobody yet')
+
+  const reported = { column: 'Under Review' as const, state: 'not-reviewed' as const, status: 'completed', taskId: 't1' }
+  const starts = step(reported, { decision: jev({ probability: 0.8, anyFits: 0.9 }) })
+  assert.equal(starts.case, 'review-starts')
+  assert.equal(starts.text, "The board starts Reviewer's review.")
+  assert.equal(starts.waiter, 'board')
+  assert.deepEqual(kinds(starts), [])
+  const failedStart = step(reported, { decision: jev({ probability: 0.8, anyFits: 0.9 }), reviewFailed: true })
+  assert.equal(failedStart.case, 'pick-reviewer', 'a start that failed waits for you')
+  assert.equal(failedStart.why, 'the board could not start the review')
+
+  const unsure = step(reported, { decision: jev({ probability: 0.4, anyFits: 0.9 }) })
+  assert.equal(unsure.case, 'pick-reviewer')
+  assert.equal(unsure.why, "Jev's pick is at 40%, under the 50% bar, and no other agent is a Good or Strong fit")
+  assert.deepEqual(unsure.suggested, { agent: 'reviewer', from: "Jev's pick, 40%" })
+  assert.deepEqual(kinds(unsure), ['review'])
+  assert.equal(step(reported, { board: { ...auto, reviews: 'ask' }, decision: jev({ probability: 0.9, anyFits: 0.9 }) }).why, 'the settings ask you (Decisions → Start reviews)')
+  assert.equal(step(reported, { board: { ...auto, picker: 'me' } }).why, 'you are the picker (Settings → Decisions)')
+  assert.equal(step(reported, { board: { ...auto, picker: 'lead' } }).why, 'the lead named no reviewer')
+  assert.equal(step(reported, { decision: jev({ probability: 0.9, anyFits: 0.2 }) }).why, 'No agent fits (Jev: 20% that one does)')
+  const noKey = step(reported)
+  assert.equal(noKey.case, 'pick-reviewer', 'without a TypeSafe key Jev never answers: the card waits for you')
+  assert.equal(noKey.why, 'Jev has no TypeSafe API key (Settings), so it cannot pick')
+  assert.equal(noKey.waiter, 'you')
+  const assessing = step(reported, { jevConfigured: true })
+  assert.equal(assessing.case, 'jev-assessing', 'Jev picks and has no decision yet: the board asks Jev first')
+  assert.equal(assessing.waiter, 'board')
+  assert.deepEqual(kinds(assessing), ['review'], 'Review stays at hand')
+
+  // After a round the board sent back by itself, the next review goes to that round's reviewer, whatever the setting.
+  const sentBack = { ...reported, taskId: 't2', olderTaskIds: ['t1'], review: { verdict: null, lines: ["Changes requested — 2026-11-12 10:00 UTC (Reviewer via Orchestra Board). Reviewer's review of round 1: fix it"] } }
+  const roundOne = item({ key: 'spec:review-r1', reviews: 'tasks/task.md', reviewRound: 1, persona: 'reviewer', taskId: 'r1' })
+  const again = step(sentBack, { board: { ...auto, reviews: 'ask', reviewRounds: 1 }, items: [roundOne] })
+  assert.equal(again.case, 'review-starts')
+  assert.equal(again.text, "The board starts Reviewer's review.")
+  assert.deepEqual(again.suggested, { agent: 'reviewer', from: 'reviewed the round it sent back' })
+  assert.equal(step(sentBack, { board: { ...auto, reviews: 'ask', reviewRounds: 1 }, items: [] }).case, 'pick-reviewer', "without that round's review card the rules decide")
+
+  const named = step({ ...reported, proposedReviewer: 'reviewer' }, { board: { ...auto, reviews: 'ask' } })
+  assert.deepEqual(named.suggested, { agent: 'reviewer', from: "the task's Reviewer line" })
+
+  const reviewer = (status: string | null) => ({ reviewer: { key: 'spec:review', persona: 'reviewer', round: 1, status } })
+  const notReported = step({ column: 'Under Review', state: 'interim', status: 'dispatched', taskId: 't1' })
+  assert.equal(notReported.text, 'Worker has not reported round 1 yet.')
+  assert.equal(notReported.waiter, 'agent')
+  const reviewing = step({ ...reported, state: 'reviewing', ...reviewer('dispatched') })
+  assert.equal(reviewing.text, 'Reviewer is reviewing round 1.')
+  assert.equal(reviewing.waiter, 'agent')
+  const reviewStopped = step({ ...reported, ...reviewer('failed') })
+  assert.equal(reviewStopped.text, "Reviewer's review stopped.")
+  assert.deepEqual(kinds(reviewStopped), ['review'])
+
+  const review = (subject: string) => item({ key: 'spec:review', column: 'Done', state: 'review-done', persona: 'reviewer', status: 'completed', report: { outcome: 'succeeded', subject, body: '', filesModified: [] } })
+  const done = { ...reported, state: 'reviewed' as const, ...reviewer('completed') }
+  for (const subject of ['Request changes: two findings', 'approve with changes: a nit']) {
+    const changes = step(done, { review: review(subject) })
+    assert.equal(changes.case, 'changes', subject)
+    assert.deepEqual(kinds(changes), ['send-back', 'done'], 'Send back first, then Done')
+    assert.deepEqual(changes.actions[1], { kind: 'done', options: ['Merged', 'Approved', 'Closed'] })
+  }
+  assert.equal(step(done, { review: review('Request changes: two findings') }).text, 'Reviewer: Request changes. Send it back to Worker with the review, or decide it is Done as it is.')
+  const sends = step(done, { review: review('Request changes: two findings'), board: { ...auto, reviewRounds: 1 } })
+  assert.equal(sends.case, 'sends-back', 'automatic review rounds: the board sends it back by itself')
+  assert.equal(sends.waiter, 'board')
+
+  const merge = step({ ...done, branch: 'orchestra/task' }, { review: review('Approve: clean') })
+  assert.equal(merge.case, 'merge')
+  assert.equal(merge.text, 'Reviewer approved round 1. Merge it at the end of the Report tab.')
+  assert.deepEqual(kinds(merge), ['merge'])
+  const checkout = step({ ...done, branch: 'current' }, { review: review('Approve: clean') })
+  assert.equal(checkout.case, 'decide-done')
+  assert.equal(checkout.text, 'Reviewer approved round 1. Decide whether it is Done.')
+  assert.deepEqual(kinds(checkout), ['done'])
+
+  const unclear = step(done, { review: review('Looked at the login flow') })
+  assert.equal(unclear.case, 'unclear')
+  assert.equal(unclear.text, 'Reviewer reported: Looked at the login flow')
+  assert.deepEqual(kinds(unclear), ['open-review', 'done'])
+
+  const cleanup = step({ column: 'Done', state: 'merged', review: { verdict: 'Merged', lines: [] } }, { cleanup: { sessions: 2, worktree: 'w', branch: null } })
+  assert.equal(cleanup.case, 'cleanup')
+  assert.equal(cleanup.text, 'Done · Merged. 2 open sessions and its worktree are left.')
+  assert.deepEqual(kinds(cleanup), ['cleanup'])
+  const clean = step({ column: 'Done', state: 'closed', label: 'Closed', review: { verdict: 'Closed', lines: [] } }, { cleanup: null })
+  assert.equal(clean.text, 'Done · Closed. Nothing left to do.')
+  assert.equal(clean.waiter, 'nobody')
+  assert.deepEqual(kinds(clean), [])
+
+  assert.equal(nextStep({ item: card({ reviews: 'tasks/other.md' }), board: auto, agents: team, decision: undefined }), null, 'a review has no step of its own')
+  assert.equal(nextStep({ item: card({ specFile: null }), board: auto, agents: team, decision: undefined }), null, 'an inline task')
 })
