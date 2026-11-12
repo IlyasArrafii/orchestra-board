@@ -389,6 +389,16 @@ const workerState = async (orca: OrcaCall, dispatchId: string): Promise<string |
 }
 
 /**
+ * Whether a dispatch's worker is settled for good: Orca shows it stopped, failed or abandoned, or says its process
+ * exited. A blocked task alone proves nothing, since Orca also leaves a live worker's task blocked while it waits on
+ * a decision gate.
+ */
+export async function workerEnded(orca: OrcaCall, dispatchId: string): Promise<boolean> {
+  const shown = ((await orca(['orchestration', 'worker-show', '--dispatch', dispatchId])) ?? {}) as WorkerShow
+  return (typeof shown.state === 'string' && STOPPED_WORKER_STATES.has(shown.state)) || shown.liveness === 'exited'
+}
+
+/**
  * After a worker-stop that failed, whether the worker is stopped anyway, so Retry can start it again. A gone
  * terminal always leaves the worker in stop_unknown (Orca finds no process to close), which Orca does not retry
  * from: the board abandons it (`worker-abandon` settles the assignment), as only a proven exit or the person's

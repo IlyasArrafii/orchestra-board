@@ -427,9 +427,27 @@ export type MergeView = {
   cleanupLeft: boolean
   /** What that cleanup did, part by part, for the Cleanup step. Left out on a card merged before it was kept: the sentence shows. */
   cleanupResult?: CleanupResult | null
-  /** `ended`: the resolver stopped without a report (Orca says its worker exited), so it no longer holds the card. */
-  resolver: { agent: string; name: string; taskId: string; dispatchId?: string; startedAt: string; report: string | null; ended?: boolean } | null
+  resolver: MergeResolver | null
   updatedAt: string
+}
+
+/**
+ * The agent that resolves a card's conflict, in the task's worktree. `pausedAt`: it ended a turn without reporting;
+ * `activeAt`: Orca showed it working since; `waiting`: no activity for 15 minutes, so it waits for the person.
+ * `restored`: what the board undid in the task's worktree before the start (a rebase or merge an earlier resolver
+ * left there).
+ */
+export type MergeResolver = {
+  agent: string
+  name: string
+  taskId: string
+  dispatchId?: string
+  startedAt: string
+  report: string | null
+  pausedAt?: string | null
+  activeAt?: string | null
+  waiting?: boolean
+  restored?: string | null
 }
 
 /**
@@ -680,9 +698,17 @@ declare module 'orca' {
      * answer; `merge.changed` brings each step.
      */
     'task.merge': { input: { key: string }; output: { view: MergeView } }
-    /** Starts the conflict resolver (Settings → Board) in the task's worktree with the resolve brief. */
+    /**
+     * Starts the conflict resolver (Settings → Board) in the task's worktree with the resolve brief. A rebase or merge an
+     * earlier resolver that no longer runs left there is aborted first.
+     */
     'task.resolve': { input: { key: string }; output: { message: string; view: MergeView } }
-    /** Stops the conflict resolver that has not reported (it hangs, or died): the card is back at its conflict. */
+    /** Tells a resolver that paused without reporting, on its dispatch, to finish and report. */
+    'task.continueResolve': { input: { key: string }; output: { message: string; view: MergeView } }
+    /**
+     * Stops the conflict resolver that has not reported and, once it no longer runs, aborts the rebase or merge it left
+     * in the task's worktree: the card is back at its conflict.
+     */
     'task.stopResolve': { input: { key: string }; output: { message: string; view: MergeView } }
     /**
      * The full report saved in the card's history for one of its tasks (a work round, a review or a consult): `key` is

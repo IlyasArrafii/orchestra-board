@@ -2,7 +2,7 @@
 // check of Approve & merge as it runs, a conflict with its resolver, and after the merge what landed and what the
 // cleanup did. The worker runs it all (src/merge.ts, task.merge); this only shows it and asks for it.
 import { useEffect, useRef, useState } from 'react'
-import { Check, ChevronRight, CircleAlert, CircleDashed, FileDiff, GitMerge, Loader2, Minus, Wand2, X } from 'lucide-react'
+import { Check, ChevronRight, CircleAlert, CircleDashed, FileDiff, GitMerge, Loader2, Minus, Pause, Play, Wand2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, CleanupPart, MergeStep, MergeView } from '@protocol'
 import { cleanupLines, mergeGroups, shortCommand, type MergeGroup } from '@shared/merge-steps'
@@ -12,6 +12,7 @@ import { messageOf, request } from '@/lib/orca'
 import { cn } from '@/lib/utils'
 
 const fullTime = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+const clockTime = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' })
 
 /** What the section needs from the card's details beyond the card. */
 export type MergeProps = {
@@ -290,6 +291,9 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
   // Send back only for what the worker can fix: a failed check, or the task's own shape (not the team's checkout).
   const failedStep = view?.steps.find((entry) => entry.state === 'failed' && entry.worker)
   const merged = phase === 'merged' && view?.merge
+  const resolver = phase === 'resolving' ? (view?.resolver ?? null) : null
+  // Paused: it ended a turn without reporting and Orca has not shown it working since, or it has been quiet 15 minutes.
+  const pausedSince = resolver?.pausedAt && (!resolver.activeAt || resolver.waiting) ? (resolver.waiting && resolver.activeAt ? resolver.activeAt : resolver.pausedAt) : null
 
   return (
     <section className="mt-1 space-y-2.5 border-t pt-3" aria-label="Merge">
@@ -382,14 +386,19 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
       )}
       {view && <Steps steps={view.steps} conflicts={view.conflicts} />}
       {view?.message && <p className={cn('text-xs [overflow-wrap:anywhere]', phase === 'failed' || phase === 'conflict' ? 'text-destructive' : 'text-muted-foreground')}>{view.message}</p>}
-      {view?.resolver?.ended && phase === 'resolving' && (
-        <p className="text-xs text-status-review [overflow-wrap:anywhere]">
-          {view.resolver.name} stopped without reporting. Approve & merge checks the branch again; stop {view.resolver.name} to resolve the conflicts again.
+      {resolver?.restored && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{resolver.restored}</p>}
+      {resolver && pausedSince && (
+        <p className="flex items-center gap-1.5 text-xs text-status-review [overflow-wrap:anywhere]">
+          <Pause className="size-3.5 shrink-0" />
+          <span>
+            {resolver.name} paused without reporting (since <time dateTime={pausedSince} title={fullTime.format(Date.parse(pausedSince))}>{clockTime.format(Date.parse(pausedSince))}</time>).
+            {resolver.waiting ? ' It has shown no activity since, and waits for you.' : ''}
+          </span>
         </p>
       )}
-      {view?.resolver && !view.resolver.ended && phase === 'resolving' && (
+      {resolver && !pausedSince && (
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <Loader2 className="size-3.5 animate-spin" /> {view.resolver.name} is resolving the conflicts in the task's worktree (started {formatDuration(Math.max(0, now - Date.parse(view.resolver.startedAt)))} ago).
+          <Loader2 className="size-3.5 animate-spin" /> {resolver.name} is resolving the conflicts in the task's worktree (started {formatDuration(Math.max(0, now - Date.parse(resolver.startedAt)))} ago).
         </p>
       )}
       {view?.resolver?.report && phase === 'resolved' && (
@@ -436,9 +445,20 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
             Send back to {merge.workerName} with the review
           </Button>
         )}
-        {phase === 'resolving' && view?.resolver && (
-          <Button variant="outline" size="xs" disabled={busy !== null} title="Stops the resolver that has not reported, so the conflict can be resolved again" onClick={() => act('stop', () => request('task.stopResolve', { key: card.key }))}>
-            {busy === 'stop' && <Loader2 className="animate-spin" />} Stop {view.resolver.name}
+        {resolver && pausedSince && (
+          <Button variant="outline" size="xs" disabled={busy !== null} title={`Tells ${resolver.name}, on its dispatch, to finish resolving and report`} onClick={() => act('continue', () => request('task.continueResolve', { key: card.key }))}>
+            {busy === 'continue' ? <Loader2 className="animate-spin" /> : <Play />} Continue
+          </Button>
+        )}
+        {resolver && (
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={busy !== null}
+            title="Stops the resolver that has not reported, and aborts the rebase it left in the task's worktree, so the conflict can be resolved again"
+            onClick={() => act('stop', () => request('task.stopResolve', { key: card.key }))}
+          >
+            {busy === 'stop' && <Loader2 className="animate-spin" />} Stop {resolver.name}
           </Button>
         )}
         {phase === 'conflict' && (
