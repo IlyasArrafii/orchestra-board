@@ -108,7 +108,7 @@ This is the whole path of one task, from writing it to merging it and cleaning u
 
 ## How the board reads itself
 
-The board builds its columns and cards in Node, in the plugin's own process: the specs in `tasks/` and the board's tasks in Orca, by the column rules below. It follows the same rules as `scripts/board.ps1 -Json` (tests compare the two readers on boards with a card in every column and state), and `board.ps1` stays as the fallback: when a Node read fails, that read uses `board.ps1` instead, the plugin log says `Board read fell back to PowerShell: <reason>`, and **Settings → Board** shows how many reads fell back since the plugin started, with the last reason. Actions and worker reports that arrive while a read runs wait for the next read and share it.
+The board builds its columns and cards in Node, in the plugin's own process: the specs in `tasks/` and the board's tasks in Orca, by the column rules below. It follows the same rules as `scripts/board.ps1 -Json` (tests compare the two readers on boards with a card in every column and state), and `board.ps1` stays as the fallback: when a Node read fails, that read uses `board.ps1` instead, the plugin log says `Board read fell back to PowerShell: <reason>`, and **Settings → Board** shows how many reads fell back since the plugin started, with the last reason. A failure that lasts is logged once every ten minutes for the same reason, with how many more reads fell back since; **Settings → Board** counts every one. Actions and worker reports that arrive while a read runs wait for the next read and share it.
 
 The **Board reader** setting (**Settings → Board**, or the plugin's settings) picks the reader:
 
@@ -116,7 +116,7 @@ The **Board reader** setting (**Settings → Board**, or the plugin's settings) 
 |---|---|
 | Node (default) | Node reads the board; `board.ps1` only when a Node read fails. |
 | PowerShell | `board.ps1` reads the board, as before. |
-| Node, compare with PowerShell | The board shows Node's result; `board.ps1` reads the same folder in the background, and the plugin log names the cards where the two differ and the first field that does, at most once per ten minutes for the same difference. |
+| Node, compare with PowerShell | The board shows Node's result; `board.ps1` reads the same folder in the background, then Node once more, and the plugin log names the cards where `board.ps1` differs from both Node reads and the first field that does, at most once per ten minutes for the same difference. A card that changed between the reads is no difference. |
 
 About once every ten reads, the plugin log notes how long each reader took.
 

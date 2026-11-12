@@ -829,6 +829,11 @@ export function pathOrca(env: NodeJS.ProcessEnv = childEnv(process.env)): OrcaCa
     })
 }
 
+/** The folder as board.ps1 prints it: Resolve-Path writes a drive letter in upper case, path.resolve keeps it as given. */
+export function printedFolder(folder: string): string {
+  return /^[a-z]:/.test(folder) ? folder[0].toUpperCase() + folder.slice(1) : folder
+}
+
 /** The board of a team folder, as board.ps1 -Json builds it. A folder with no team yet is an empty board. */
 export async function readBoard(teamFolder: string, orca: OrcaCall = pathOrca(), now: Date = new Date()): Promise<ScriptSnapshot> {
   if (!isTeamFolder(teamFolder)) return emptySnapshot(teamFolder, now)
@@ -861,12 +866,12 @@ export async function readBoard(teamFolder: string, orca: OrcaCall = pathOrca(),
   waitForDependencies(items, team)
 
   const generatedAt = `${utcKeyOf(now)}Z`
-  return normalizeSnapshot({ generatedAt, teamFolder: folder, columns: [...COLUMNS], items })
+  return normalizeSnapshot({ generatedAt, teamFolder: printedFolder(folder), columns: [...COLUMNS], items })
 }
 
 // ---- Choosing the reader, the fallback and the comparison ----
 
-/** How often the same difference (or the same error) is logged again while it lasts. */
+/** How often the same difference, error or fallback reason is logged again while it lasts. */
 const REPEAT_MS = 10 * 60_000
 /** Every this many reads, the log notes how long each reader took. */
 const TIMING_EVERY = 10
@@ -899,19 +904,27 @@ export type BoardDifference = {
   first: string
 }
 
-/** Where the Node reader's snapshot differs from board.ps1's, apart from `generatedAt`; null when they agree. */
-export function diffSnapshots(script: ScriptSnapshot, node: ScriptSnapshot): BoardDifference | null {
+/**
+ * Where the Node reader's snapshot differs from board.ps1's, apart from `generatedAt`; null when they agree. With `again`,
+ * a second Node read taken after board.ps1's, a card or board field counts only when board.ps1 differs from both Node
+ * reads: one that changed while board.ps1 read matches the second. The fields and values named come from `node`.
+ */
+export function diffSnapshots(script: ScriptSnapshot, node: ScriptSnapshot, again: ScriptSnapshot = node): BoardDifference | null {
   const cards: BoardDifference['cards'] = []
   let first = ''
   for (const field of ['teamFolder', 'columns'] as const) {
-    if (canonical(script[field]) !== canonical(node[field])) {
+    const value = canonical(script[field])
+    if (value !== canonical(node[field]) && value !== canonical(again[field])) {
       cards.push({ key: '(board)', field })
       first ||= `${field}: board.ps1 ${shown(script[field])}, Node ${shown(node[field])}`
     }
   }
   const nodeByKey = new Map(node.items.map((item) => [item.key, item]))
+  const againByKey = new Map(again.items.map((item) => [item.key, item]))
   const scriptKeys = new Set(script.items.map((item) => item.key))
   for (const item of script.items) {
+    const later = againByKey.get(item.key)
+    if (later && canonical(later) === canonical(item)) continue
     const other = nodeByKey.get(item.key)
     if (!other) {
       cards.push({ key: item.key, field: 'only in board.ps1' })
@@ -927,12 +940,15 @@ export function diffSnapshots(script: ScriptSnapshot, node: ScriptSnapshot): Boa
     }
   }
   for (const item of node.items) {
-    if (!scriptKeys.has(item.key)) {
+    if (!scriptKeys.has(item.key) && againByKey.has(item.key)) {
       cards.push({ key: item.key, field: 'only in Node' })
       first ||= `${item.key}: only in Node`
     }
   }
-  if (!cards.length && canonical(script.items.map((item) => item.key)) !== canonical(node.items.map((item) => item.key))) {
+  // Over the cards all three reads have: one added or removed between the reads moves no other card.
+  const everywhere = (key: string) => scriptKeys.has(key) && nodeByKey.has(key) && againByKey.has(key)
+  const order = (snapshot: ScriptSnapshot) => canonical(snapshot.items.map((item) => item.key).filter(everywhere))
+  if (!cards.length && order(script) !== order(node) && order(script) !== order(again)) {
     cards.push({ key: '(board)', field: 'order' })
     first = 'the cards come in another order'
   }
@@ -960,15 +976,16 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 
 /**
  * Reads the board with the reader the setting names. Node falls back to board.ps1 for a read whose Node read fails, and
- * says so in the log. With node-compare, board.ps1 also reads the same folder in the background after each Node read,
- * and the log names the cards where the two differ, never changing or delaying what the board shows. About once every
- * ten reads the log notes how long each reader took.
+ * says so in the log (the same reason once per REPEAT_MS; every fallback counts). With node-compare, board.ps1 also reads
+ * the same folder in the background after each Node read, then Node once more, and the log names the cards where board.ps1
+ * differs from both Node reads, never changing or delaying what the board shows. About once every ten reads the log notes
+ * how long each reader took.
  */
 export class BoardReader {
   private reads = 0
   private comparing = false
   private readonly fallbackState: ReaderFallbacks = { count: 0, lastReason: null, lastAt: null }
-  /** The last time each difference (or error) was logged, and how often it came back since. */
+  /** The last time each difference, error or fallback reason was logged, and how often it came back since. */
   private readonly seen = new Map<string, { at: number; repeats: number }>()
   private readonly clock: () => number
 
@@ -1000,7 +1017,7 @@ export class BoardReader {
       this.fallbackState.count += 1
       this.fallbackState.lastReason = reason
       this.fallbackState.lastAt = this.clock()
-      this.options.log(`Board read fell back to PowerShell: ${reason}`)
+      this.report(`fallback:${reason}`, `Board read fell back to PowerShell: ${reason}`)
       this.options.onFallback?.(this.fallbacks)
       const fallbackStarted = this.clock()
       let fallback: ScriptSnapshot
@@ -1019,8 +1036,9 @@ export class BoardReader {
   }
 
   /**
-   * board.ps1 on the folder Node just read, in the background; logs a difference or its error, rate-limited, and on a
-   * timed read both times. Never rejects. One that starts while the last still runs is skipped, so they never pile up.
+   * board.ps1 on the folder Node just read, in the background, then Node once more (for the comparison only); logs a
+   * difference or an error, rate-limited, and on a timed read both readers' times. Never rejects. One that starts while
+   * the last still runs is skipped, so they never pile up.
    */
   compare(teamFolder: string, node: ScriptSnapshot, nodeMs: number, timedRead: number | null): Promise<void> {
     if (this.comparing) {
@@ -1028,39 +1046,50 @@ export class BoardReader {
       return Promise.resolve()
     }
     this.comparing = true
-    const started = this.clock()
-    const times = (failed: boolean) => {
-      if (timedRead !== null) this.options.log(`Board read ${timedRead}: the Node reader took ${nodeMs} ms, board.ps1 ${this.since(started)} ms${failed ? ' and failed' : ''}.`)
-    }
-    return Promise.resolve()
-      .then(() => this.options.powershell(teamFolder))
-      .then(
-        (script) => {
-          times(false)
-          const difference = diffSnapshots(script, node)
-          if (!difference) return
-          const listed = difference.cards.slice(0, KEYS_LOGGED).map((card) => `${card.key} (${card.field})`)
-          if (difference.cards.length > KEYS_LOGGED) listed.push(`and ${difference.cards.length - KEYS_LOGGED} more`)
-          const signature = `diff:${difference.cards.map((card) => `${card.key}|${card.field}`).join(',')}`
-          this.report(signature, `The Node board reader differs from board.ps1 on ${difference.cards.length === 1 ? '1 card' : `${difference.cards.length} cards`}: ${listed.join(', ')}. First: ${difference.first}.`)
-        },
-        (error: unknown) => {
-          times(true)
-          const message = errorText(error)
-          this.report(`error:${message}`, `board.ps1 failed in the comparison (the board shows the Node reader's result): ${message}`)
-        }
-      )
+    return this.compareOnce(teamFolder, node, nodeMs, timedRead)
       .catch(() => undefined)
       .finally(() => {
         this.comparing = false
       })
   }
 
+  private async compareOnce(teamFolder: string, node: ScriptSnapshot, nodeMs: number, timedRead: number | null): Promise<void> {
+    const started = this.clock()
+    const times = (failed: boolean) => {
+      if (timedRead !== null) this.options.log(`Board read ${timedRead}: the Node reader took ${nodeMs} ms, board.ps1 ${this.since(started)} ms${failed ? ' and failed' : ''}.`)
+    }
+    let script: ScriptSnapshot
+    try {
+      script = await this.options.powershell(teamFolder)
+    } catch (error) {
+      times(true)
+      const message = errorText(error)
+      this.report(`error:${message}`, `board.ps1 failed in the comparison (the board shows the Node reader's result): ${message}`)
+      return
+    }
+    times(false)
+    // A card that changed while board.ps1 read shows its new state here too, so it is no difference.
+    let again: ScriptSnapshot
+    try {
+      again = await this.options.node(teamFolder)
+    } catch (error) {
+      const message = errorText(error)
+      this.report(`again:${message}`, `The second Node read failed in the comparison (the board shows the first Node read's result): ${message}`)
+      return
+    }
+    const difference = diffSnapshots(script, node, again)
+    if (!difference) return
+    const listed = difference.cards.slice(0, KEYS_LOGGED).map((card) => `${card.key} (${card.field})`)
+    if (difference.cards.length > KEYS_LOGGED) listed.push(`and ${difference.cards.length - KEYS_LOGGED} more`)
+    const signature = `diff:${difference.cards.map((card) => `${card.key}|${card.field}`).join(',')}`
+    this.report(signature, `The Node board reader differs from board.ps1 on ${difference.cards.length === 1 ? '1 card' : `${difference.cards.length} cards`}: ${listed.join(', ')}. First: ${difference.first}.`)
+  }
+
   private since(started: number): number {
     return Math.round(this.clock() - started)
   }
 
-  /** Logs `line` unless the same difference was logged less than REPEAT_MS ago. */
+  /** Logs `line` unless the same difference, error or fallback reason was logged less than REPEAT_MS ago. */
   private report(signature: string, line: string): void {
     const now = this.clock()
     for (const [key, entry] of this.seen) if (now - entry.at >= 2 * REPEAT_MS) this.seen.delete(key)

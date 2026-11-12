@@ -205,6 +205,11 @@ function asHostError(error: unknown): Error {
 export default function activate(orca: OrcaWorkerApi): void {
   const pluginRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
   let cache: BoardResult | null = null
+  /**
+   * The Team folder setting the cached board was read with: the marks' key. The snapshot's teamFolder is the reader's
+   * (an upper-case drive letter), which can differ from the setting as written.
+   */
+  let cacheFolder: string | null = null
   let fullItems = new Map<string, BoardItem>()
   let teamState: TeamState | null = null
   let signature = ''
@@ -359,11 +364,11 @@ export default function activate(orca: OrcaWorkerApi): void {
    * The team check runs here, so on each refresh and after each team change (republish): cards that name an agent
    * the board cannot start, a dependency not on the board, or an agent with no prompt. It only reads.
    */
-  function snapshotFrom(base: Pick<BoardSnapshot, 'generatedAt' | 'teamFolder' | 'columns'>, state: TeamState): BoardSnapshot {
+  function snapshotFrom(base: Pick<BoardSnapshot, 'generatedAt' | 'teamFolder' | 'columns'>, state: TeamState, folder: string | null): BoardSnapshot {
     const items = [...fullItems.values()]
     return {
       ...base,
-      items: withAttention(items, attention.current(base.teamFolder)).map(lightItem),
+      items: withAttention(items, attention.current(folder)).map(lightItem),
       agents: state.config.agents,
       teams: state.config.teams,
       board: state.config.board,
@@ -400,7 +405,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Rebuild the snapshot from memory (new decision, team edit) without running board.ps1. */
   async function republish(): Promise<void> {
     if (!cache?.ok || !teamState) return
-    cache = { ok: true, snapshot: snapshotFrom(cache.snapshot, teamState), loadedAt: Date.now() }
+    cache = { ok: true, snapshot: snapshotFrom(cache.snapshot, teamState, cacheFolder), loadedAt: Date.now() }
     // The status bar counts the marks too: it follows them at once, not at the next refresh.
     void updateStatusBar(cache)
     post(cache)
@@ -435,13 +440,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       // The marks of tasks that reported, settled or left the board go (the board's memory, not a card change).
       if (folder) await attention.settle(folder, script.items)
       await engine.setContext(script.items, state.config.agents, state.prompts.agents)
-      result = { ok: true, snapshot: snapshotFrom(script, state), loadedAt: Date.now() }
+      result = { ok: true, snapshot: snapshotFrom(script, state, folder), loadedAt: Date.now() }
       watchFolder(folder)
     } catch (error) {
       result = { ok: false, error: errorMessage(error), teamFolder: folder, loadedAt: Date.now() }
       orca.log(`Board refresh failed: ${result.error}`)
     }
     cache = result
+    cacheFolder = folder
     if (stopped) return result
     void updateStatusBar(result)
     post(result)
