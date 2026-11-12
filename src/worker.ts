@@ -1870,7 +1870,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const failed = view.steps.filter((entry) => entry.state === 'failed')
     if (failed.length) return refuse(`Nothing was merged: ${failed.map((entry) => `${entry.name.toLowerCase()} failed (${entry.detail.replace(/\.$/, '')})`).join('; ')}.`)
 
-    const trial = mergeStep('merge', `Merge into ${base}`)
+    const trial = mergeStep('merge', `Trial merge with ${base}`)
     view.steps.push(trial)
     trial.state = 'running'
     show()
@@ -1928,7 +1928,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const repoRoot = dirname(folder)
     const branch = seen.branch as string
     const base = view.base as string
-    const land = mergeStep('merge', `Merge --no-ff into ${base}`)
+    const land = mergeStep('merge', `Merge into ${base}`)
     view.steps.push(land)
     land.state = 'running'
     publishMerge(folder, view)
@@ -1944,7 +1944,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const keep = (next: MergeView) => writeLanding(folder, item, branch, next).catch((error: unknown) => orca.log(`The Merge section of "${item.title}" was not saved with its history: ${errorMessage(error)}`))
       const squashed = landed.landed !== commit.tip ? ` The ${commit.count} commits landed as one, ${landed.landed.slice(0, 7)}.` : ''
       let short = landed.merge.slice(0, 7)
-      Object.assign(land, { state: 'passed', detail: `Merge commit ${short}.${squashed}` })
+      Object.assign(land, { state: 'passed', detail: `Merge commit ${short} (git merge --no-ff).${squashed}` })
       const merged: MergeView = {
         ...view,
         phase: 'merged',
