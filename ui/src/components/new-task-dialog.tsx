@@ -3,7 +3,7 @@ import { CircleDashed, GitBranch, Loader2, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
 import type { Agent, BoardItem, BoardPolicy } from '@protocol'
 import { DEFAULT_BRIEF, templateBody } from '@shared/brief'
-import { slugify } from '@shared/model'
+import { isTaskCard, slugify } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
@@ -45,7 +45,7 @@ export function NewTaskDialog({
   const [busy, setBusy] = useState(false)
   const workers = agents.filter((agent) => agent.agent && agent.active)
   // Tasks it can wait for: cards with a spec that are not Done yet (review and consult cards excluded).
-  const open_ = items.filter((item) => item.specFile && !item.reviews && !item.consults && item.column !== 'Done')
+  const open_ = items.filter((item) => isTaskCard(item) && item.column !== 'Done')
 
   useEffect(() => {
     if (!open) return

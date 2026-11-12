@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react'
 import { Check, CircleDashed, FileDiff, GitMerge, Loader2, Minus, Wand2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, MergeStep, MergeView } from '@protocol'
-import { formatDuration } from '@shared/model'
+import { formatDuration, type TriageVerdict } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { messageOf, request } from '@/lib/orca'
 import { cn } from '@/lib/utils'
@@ -28,6 +28,11 @@ export type MergeProps = {
    * `note` is null until the card's details hold the review in full; `noteMissing` then says why Send back waits.
    */
   review: { reviewer: string; subject: string; findings: string[]; note: string | null; noteMissing: string | null } | null
+  /**
+   * The lead's triage of the latest round, when one ran: still running, stopped without a report, or its blocking items with the note Send back
+   * with the lead's reasons writes (null when nothing blocks: the card is ready to merge), and what it changed in the worktree. Null without a triage.
+   */
+  triage: (TriageVerdict & { lead: string }) | null
 }
 
 const STEP_ICON: Record<MergeStep['state'], typeof Check> = { pending: CircleDashed, running: Loader2, passed: Check, failed: X, skipped: Minus }
@@ -206,6 +211,36 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
           )}
         </div>
       )}
+      {merge.triage && !merged && (
+        merge.triage.running ? (
+          <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <Loader2 className="size-3.5 animate-spin" /> {merge.triage.lead} is triaging what the task leaves over.
+          </p>
+        ) : merge.triage.blocks.length ? (
+          <div className="rounded-sm border border-destructive/40 bg-destructive/5 px-2 py-1.5 text-xs">
+            <p className="font-medium text-destructive">
+              Not ready to merge: {merge.triage.lead}'s triage says {merge.triage.blocks.length === 1 ? 'an item blocks' : `${merge.triage.blocks.length} items block`} the merge
+            </p>
+            <ul className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
+              {merge.triage.blocks.map((item, index) => (
+                <li key={index} className="[overflow-wrap:anywhere]">
+                  {item.text}
+                  {item.detail && ` — ${item.detail}`}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : merge.triage.stopped ? (
+          <p className="text-xs text-status-review">{merge.triage.lead}'s triage stopped without a report: nothing was triaged, so what the task leaves over is still open.</p>
+        ) : merge.triage.changed ? null : (
+          <p className="text-xs text-status-done">{merge.triage.lead} triaged what the task leaves over: ready to merge.</p>
+        )
+      )}
+      {merge.triage?.changed && !merged && (
+        <p className="rounded-sm border border-destructive/40 bg-destructive/5 px-2 py-1.5 text-xs text-destructive [overflow-wrap:anywhere]">
+          {merge.triage.lead}'s triage changed the task's worktree ({merge.triage.changed}). The review did not see this change: check it before you merge.
+        </p>
+      )}
       {view && <Steps steps={view.steps} />}
       {view?.message && <p className={cn('text-xs [overflow-wrap:anywhere]', phase === 'failed' || phase === 'conflict' ? 'text-destructive' : 'text-muted-foreground')}>{view.message}</p>}
       {phase === 'conflict' && view && view.conflicts.length > 0 && (
@@ -244,6 +279,11 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
         {failedStep && phase === 'failed' && view && (
           <Button variant="outline" size="xs" disabled={busy !== null} onClick={() => merge.onSendBack(failureNote(view))}>
             Send back to {merge.workerName} with this failure
+          </Button>
+        )}
+        {merge.triage?.note && !merged && (
+          <Button variant="outline" size="xs" disabled={busy !== null || running} onClick={() => merge.triage?.note && merge.onSendBack(merge.triage.note)}>
+            Send back to {merge.workerName} with the lead's reasons
           </Button>
         )}
         {merge.review && !merged && (

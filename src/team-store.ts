@@ -139,7 +139,7 @@ export const DEFAULT_REVIEW_ROUNDS = 1
  * Jev picks, every task gets its own branch, reviews start by themselves, consults go through the board, one review
  * round runs by itself, and the repository has the orchestra-board command, until Settings says otherwise.
  */
-export const DEFAULT_BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'board', reviewRounds: DEFAULT_REVIEW_ROUNDS, checks: [], resolver: null }
+export const DEFAULT_BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'board', reviewRounds: DEFAULT_REVIEW_ROUNDS, leadTriage: true, checks: [], resolver: null }
 
 /** At most this many merge checks; a command up to MAX_CHECK_COMMAND characters. */
 const MAX_CHECKS = 20
@@ -179,6 +179,8 @@ export function normalizeBoard(input: unknown): BoardPolicy {
     reviews,
     consults,
     reviewRounds,
+    // On unless switched off: it only acts once the team has a lead.
+    leadTriage: value.leadTriage !== false,
     checks: normalizeChecks(value.checks),
     resolver: nullable(value.resolver, 32)?.toLowerCase() ?? null
   }

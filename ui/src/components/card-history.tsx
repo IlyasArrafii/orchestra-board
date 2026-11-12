@@ -1,14 +1,19 @@
 // The tabs under a card's description: Report (every round of work), Reviewer (every review round) and
 // History (every step). Agent-written text renders through Markdown, as text only.
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowLeft, ChevronRight, ExternalLink, FileDiff, FileText } from 'lucide-react'
+import { ArrowLeft, ChevronRight, ExternalLink, FileDiff, FileText, Loader2, Play } from 'lucide-react'
+import { toast } from 'sonner'
 import type { Agent, BoardItem, RoundCommit, SavedReportInfo, TaskRound } from '@protocol'
 import {
   VERDICT_LABEL,
   briefBody,
   countsAsFailed,
   formatDuration,
+  isTaskCard,
+  latestReportOf,
+  linkOf,
   historySteps,
+  parseTriage,
   parseUtc,
   personaName,
   relativeTime,
@@ -16,6 +21,7 @@ import {
   roundLaunchLabel,
   roundStatus,
   roundsOf,
+  waitsForStart,
   type ReviewVerdict,
   type StepTone
 } from '@shared/model'
@@ -423,7 +429,7 @@ export function ReportTab({ card, loaded, error, agents, now, merge }: { card: B
   if (error) return <Failed message={error} />
   if (!rounds.length) return <Empty>Not started yet. Each round of work shows here once an agent starts it.</Empty>
   // A task card with a branch of its own and at least one commit on it (also one the board saved before deleting the branch).
-  const ownBranch = Boolean(card.specFile && !card.reviews && card.branch && card.branch !== 'new' && card.branch !== 'current')
+  const ownBranch = Boolean(isTaskCard(card) && card.branch && card.branch !== 'new' && card.branch !== 'current')
   const diffable = ownBranch && rounds.some((round) => (round.commits ?? []).length > 0)
   return (
     <div className="space-y-3">
@@ -436,7 +442,7 @@ export function ReportTab({ card, loaded, error, agents, now, merge }: { card: B
           agents={agents}
           now={now}
           loaded={loaded}
-          changes={!card.reviews}
+          changes={!linkOf(card)}
           onViewChanges={diffable && index === 0 ? () => setViewing(true) : undefined}
           merge={
             index === 0 && merge?.shown ? <MergeSection card={card} now={now} merge={merge} onViewChanges={diffable ? () => setViewing(true) : undefined} /> : undefined
@@ -544,8 +550,76 @@ export function ReviewerTab({
   )
 }
 
+/** What a triage's History entry does with the tasks it wrote: open one, start one (the same confirm as Start), or start them all. */
+export type FollowUpActions = { onOpen: (key: string) => void; onStart: (item: BoardItem) => void; onChanged: () => void }
+
+/** Whether Start all can start a follow-up without asking: it waits for Start and has an agent, assigned or suggested. */
+const startsAlone = (item: BoardItem) => waitsForStart(item) && (item.persona !== '-' || Boolean(item.proposedAssignee))
+
+/**
+ * The tasks a finished triage wrote, under its History entry: each by the title its report names, with its status, a
+ * Start while it waits for one, and "not on the board" for a title no card has (inbox/ rejected it, or the lead never
+ * wrote it). Start all starts every one that has an agent.
+ */
+function TriageTasks({ card, triageKey, agents, actions }: { card: BoardItem; triageKey: string; agents: Agent[]; actions: FollowUpActions }) {
+  const [busy, setBusy] = useState(false)
+  const triage = card.triageTasks?.find((entry) => entry.key === triageKey)
+  if (!triage || triage.status !== 'completed') return null
+  const report = latestReportOf(triage)
+  const titles = parseTriage(report?.body).items.flatMap((item) => (item.outcome === 'ready-for-agent' && item.task ? [item.task] : []))
+  if (!titles.length) return null
+  const cards = card.followUps ?? []
+  const rows = titles.map((title) => ({ title, item: cards.find((entry) => entry.title.trim().toLowerCase() === title.trim().toLowerCase()) ?? null }))
+  const ready = rows.flatMap((row) => (row.item && startsAlone(row.item) ? [row.item] : []))
+  const startAll = async () => {
+    setBusy(true)
+    const started: string[] = []
+    try {
+      for (const item of ready) {
+        await request('task.move', { key: item.key, to: 'In Progress', ...(item.persona === '-' && item.proposedAssignee ? { agent: item.proposedAssignee } : {}) })
+        started.push(item.title)
+      }
+      toast.success(`Started ${started.length} follow-up${started.length === 1 ? '' : 's'}.`)
+    } catch (error) {
+      toast.error(`${started.length ? `Started ${started.join(', ')}; then: ` : ''}${messageOf(error)}`)
+    } finally {
+      setBusy(false)
+      actions.onChanged()
+    }
+  }
+  return (
+    <div className="mt-1.5 space-y-1" aria-label="Tasks the triage wrote">
+      {rows.map((row) =>
+        row.item ? (
+          <div key={row.title} className="flex min-w-0 items-center gap-2 text-xs">
+            <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:underline" onClick={() => actions.onOpen((row.item as BoardItem).key)} title={row.item.title}>
+              <AgentAvatar persona={row.item.persona === '-' ? (row.item.proposedAssignee ?? '-') : row.item.persona} agents={agents} className="size-4 shrink-0 text-[9px]" />
+              <span className="truncate">{row.item.title}</span>
+              <span className="shrink-0 text-muted-foreground">· {waitsForStart(row.item) ? 'waits for Start' : row.item.label}</span>
+            </button>
+            {waitsForStart(row.item) && (
+              <Button variant="outline" size="xs" disabled={busy} onClick={() => actions.onStart(row.item as BoardItem)}>
+                <Play /> Start
+              </Button>
+            )}
+          </div>
+        ) : (
+          <p key={row.title} className="truncate text-xs text-muted-foreground" title={row.title}>
+            {row.title} · not on the board
+          </p>
+        )
+      )}
+      {ready.length > 1 && (
+        <Button variant="outline" size="xs" disabled={busy} onClick={() => void startAll()}>
+          {busy ? <Loader2 className="animate-spin" /> : <Play />} Start all ({ready.length})
+        </Button>
+      )}
+    </div>
+  )
+}
+
 /** Every step, oldest first, with its time and who did it; a note shows two lines and opens on click. A consult through the board opens. */
-export function HistoryTab({ card, agents, now, onOpenConsult }: { card: BoardItem; agents: Agent[]; now: number; onOpenConsult?: (consult: BoardItem) => void }) {
+export function HistoryTab({ card, agents, now, onOpenConsult, followUp }: { card: BoardItem; agents: Agent[]; now: number; onOpenConsult?: (consult: BoardItem) => void; followUp?: FollowUpActions }) {
   const steps = historySteps(card, agents)
   if (!steps.length) return <Empty>Nothing yet.</Empty>
   return (
@@ -586,6 +660,15 @@ export function HistoryTab({ card, agents, now, onOpenConsult }: { card: BoardIt
                 </Button>
               ) : null
             })()}
+            {step.triage && followUp && <TriageTasks card={card} triageKey={step.triage} agents={agents} actions={followUp} />}
+            {step.triage && onOpenConsult && (() => {
+              const triage = card.triageTasks?.find((entry) => entry.key === step.triage)
+              return triage ? (
+                <Button variant="link" size="sm" className="h-auto px-0 text-xs" onClick={() => onOpenConsult(triage)}>
+                  <ExternalLink /> Open triage
+                </Button>
+              ) : null
+            })()}
           </div>
         </li>
       ))}
@@ -607,6 +690,7 @@ export function CardTabs({
   onTab,
   onOpenReview,
   onOpenConsult,
+  followUp,
   merge
 }: {
   card: BoardItem
@@ -618,6 +702,8 @@ export function CardTabs({
   onTab?: (tab: string) => void
   onOpenReview?: (review: BoardItem) => void
   onOpenConsult?: (consult: BoardItem) => void
+  /** Open and start the tasks a triage of the card wrote, from its History entry. */
+  followUp?: FollowUpActions
   /** A task card's Merge section (Approve & merge), at the end of its Report tab. */
   merge?: MergeProps
 }) {
@@ -639,7 +725,7 @@ export function CardTabs({
         </TabsContent>
       )}
       <TabsContent value="history">
-        <HistoryTab card={card} agents={agents} now={now} onOpenConsult={onOpenConsult} />
+        <HistoryTab card={card} agents={agents} now={now} onOpenConsult={onOpenConsult} followUp={followUp} />
       </TabsContent>
     </Tabs>
   )

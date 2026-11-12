@@ -3,7 +3,7 @@
 // when; this module keeps the rules, the sent keys and the clock. Node only.
 import type { BoardItem, NotifyKind } from './protocol'
 import type { InboxMessage } from './task-actions'
-import { reviewVerdict, type ReviewVerdict } from './shared/model'
+import { latestReportOf, parseTriage, reviewVerdict, triageSummary, type ReviewVerdict } from './shared/model'
 
 /**
  * One thing the person hears about. `key` names the Orca task (or the card) and the event, so it is told once;
@@ -127,13 +127,38 @@ const VERDICT_TEXT: Record<ReviewVerdict, string> = {
  */
 export function boardEvents(
   items: BoardItem[],
-  ctx: { name: (persona: string) => string; reviewStarts: (item: BoardItem) => boolean; cardOf: (item: BoardItem) => BoardItem | null; waitsForReviewer: (item: BoardItem) => boolean }
+  ctx: {
+    name: (persona: string) => string
+    reviewStarts: (item: BoardItem) => boolean
+    cardOf: (item: BoardItem) => BoardItem | null
+    waitsForReviewer: (item: BoardItem) => boolean
+    /** Whether the team's lead triages what the card's approved round leaves over (the card is not ready to merge yet). */
+    triageFollows?: (card: BoardItem) => boolean
+  }
 ): BoardEvent[] {
   const events: BoardEvent[] = []
   for (const item of items) {
     if (!item.taskId || item.consults) continue
     // A failed task that is Done (cancelled, or a verdict closed it) is over.
     const failed = item.column !== 'Done' && (item.status === 'failed' || (item.status === 'blocked' && item.workerEnded === true))
+    if (item.triages) {
+      // The lead's triage of an approved round: what it made of the leftovers, and whether the card may merge.
+      const title = ctx.cardOf(item)?.title ?? item.title
+      if (failed) {
+        events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: 'Triage stopped', body: `${title}: ${ctx.name(item.persona)}'s triage stopped without a report; the card waits for you.`, tone: 'warning' })
+      } else if (item.status === 'completed') {
+        const { items: triaged } = parseTriage(latestReportOf(item)?.body)
+        const blocks = triaged.filter((entry) => entry.outcome === 'blocks').length
+        events.push({
+          key: `triage:${item.taskId}`,
+          kind: 'results',
+          title: 'Triage finished',
+          body: `${title}: ${ctx.name(item.persona)} triaged · ${triageSummary(triaged)}; ${blocks ? `${blocks === 1 ? 'an item blocks' : `${blocks} items block`} the merge` : 'ready to merge'}`,
+          tone: blocks ? 'warning' : 'success'
+        })
+      }
+      continue
+    }
     if (item.reviews) {
       const card = ctx.cardOf(item)
       const title = card?.title ?? item.title
@@ -141,7 +166,12 @@ export function boardEvents(
         events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: 'Review failed', body: `${title}: ${ctx.name(item.persona)}'s review failed without a report.`, tone: 'warning' })
       } else if (item.status === 'completed') {
         const verdict = reviewVerdict(item.report?.subject)
-        const said = verdict ? VERDICT_TEXT[verdict] : `finished the review${item.report?.subject ? `: ${item.report.subject}` : ''}`
+        const triaged = card && (verdict === 'approve' || verdict === 'approve-with-changes') && ctx.triageFollows?.(card)
+        const said = triaged
+          ? `${verdict === 'approve' ? 'approves' : 'approves with changes'}; the lead triages what it leaves over`
+          : verdict
+            ? VERDICT_TEXT[verdict]
+            : `finished the review${item.report?.subject ? `: ${item.report.subject}` : ''}`
         events.push({ key: `review:${item.taskId}`, kind: 'results', title: 'Review finished', body: `${title}: ${ctx.name(item.persona)} ${said}`, tone: verdict === 'request-changes' ? 'warning' : 'success' })
       }
       continue

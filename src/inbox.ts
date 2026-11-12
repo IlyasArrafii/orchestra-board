@@ -46,13 +46,28 @@ export function parseInboxTask(text: string): InboxTask | { error: string } {
   return { title: title.replace(/\s+/g, ' ').slice(0, 200), priority, from, brief }
 }
 
-/** The brief a spec gets: who proposed it, then the agent's brief. */
+const FOLLOW_UP_LINE = /^\*\*Follow-up of:\*\*.*$/im
+const START_LINE = /^\*\*Start:\*\*\s*manual\b/im
+
+/**
+ * Whether an inbox task waits for the person's Start: it says `**Start:** manual`, or it follows up another task
+ * (`**Follow-up of:**`, a lead's triage), even when its writer left the Start line out.
+ */
+export function startsManually(brief: string): boolean {
+  return START_LINE.test(brief) || FOLLOW_UP_LINE.test(brief)
+}
+
+/**
+ * The brief a spec gets: who proposed it, then the agent's brief. A follow-up without its `**Start:** manual` line
+ * gets one above its `**Follow-up of:**` line, so the card always reads as one only the person starts.
+ */
 export function inboxBrief(task: InboxTask, agents: Agent[]): string {
+  const brief = FOLLOW_UP_LINE.test(task.brief) && !START_LINE.test(task.brief) ? task.brief.replace(FOLLOW_UP_LINE, (line) => `**Start:** manual\n${line}`) : task.brief
   const from = task.from
-  if (!from) return task.brief
+  if (!from) return brief
   const source = agents.find((agent) => agent.id === from.toLowerCase())
   const line = `**From:** ${source ? `${source.name} (${source.id})` : from}, through inbox/\n\n`
-  return `${line}${task.brief}`
+  return `${line}${brief}`
 }
 
 const TEMPLATE_FILE = join('templates', 'task-brief.md')
@@ -119,8 +134,12 @@ Under the **Priority:** line, add the lines that apply:
     **Reviewer:** <agent id>${byLead ? '   (who reviews it)' : '   (optional: a suggestion)'}
     **Depends on:** <exact title of another task>; <another title>
     **Branch:** current | <an existing branch>
+    **Start:** manual
+    **Follow-up of:** <exact title of the task this one follows up>
 
 - **Depends on:** the card waits in Backlog and the board starts it once every task named there is Done. The board reads only these lines, not a Dependencies section.
+- **Start:** manual: the card waits in Backlog until a person presses Start. The import, the picker and a **Depends on:** line never start it, even when the picker is sure; an **Assignee:** line is assigned and preselected, not started.
+- **Follow-up of:** the task this one follows up, by its exact title (a lead's triage writes it). The card is marked as that task's follow-up and links back to it; a follow-up always waits for Start, as if it said **Start:** manual.
 - **Branch:** ${team.board.branch === 'new' ? 'leave it out and the task gets a new branch and worktree of its own; current runs it in the current checkout.' : 'leave it out and the task runs in the current checkout; name a branch to run it there.'}
 ${roster}
 ## Before you write
@@ -247,7 +266,7 @@ Run this and show its output as it is:
 
     ${tasks}
 
-It prints one line per open card: column | assignee (- for none) | label | title | spec file, then "reviewer <id>" on a card that has a reviewer. Done cards, consults and review tasks are left out: a review shows on the card it reviews. With no open card it prints "No open cards."
+It prints one line per open card: column | assignee (- for none) | label | title | spec file, then "reviewer <id>" on a card that has a reviewer. Done cards, consults, triages and review tasks are left out: a review shows on the card it reviews. With no open card it prints "No open cards."
 
 ## assign <task> <agent>
 
@@ -579,7 +598,7 @@ exit 2
 export function tasksScriptText(boardScript: string | null): string {
   const head = `<#
 Lists the Orchestra Board's open cards, one line each: column | assignee | label | title | spec file, then
-"reviewer <id>" on a card that has a reviewer. Done cards, consults and review tasks are left out: a review shows
+"reviewer <id>" on a card that has a reviewer. Done cards, consults, triages and review tasks are left out: a review shows
 on the card it reviews. Written by the Orchestra Board plugin; it rewrites this file.
 
   pwsh .orca-team/tasks.ps1                  every open card
@@ -603,7 +622,7 @@ if ($id -and (Test-Path -LiteralPath $teamFile)) {
   $entry = @($team.agents) | Where-Object { "$($_.id)".ToLower() -eq $id -or "$($_.name)".ToLower() -eq $id } | Select-Object -First 1
   if ($entry) { $id = "$($entry.id)".ToLower() }
 }
-$cards = @($board.items | Where-Object { $_.column -ne 'Done' -and -not $_.consults -and -not $_.reviews })
+$cards = @($board.items | Where-Object { $_.column -ne 'Done' -and -not $_.consults -and -not $_.reviews -and -not $_.triages })
 if ($id) {
   $cards = @($cards | Where-Object { "$($_.persona)".ToLower() -eq $id -or ($_.reviewer -and "$($_.reviewer.persona)".ToLower() -eq $id) })
 }

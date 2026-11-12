@@ -3,7 +3,7 @@ import { assert, test } from 'orca/testing'
 import { childEnv, cleanError, countColumns, emptySnapshot, isTeamFolder, lightItem, parseSnapshot, resolveTeamFolder, statusBarView } from './board-source'
 import type { BoardItem, BoardPolicy, BoardResult } from './protocol'
 
-const BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'board', reviewRounds: 0, checks: [], resolver: null }
+const BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'board', reviewRounds: 0, leadTriage: false, checks: [], resolver: null }
 
 const items = (columns: BoardItem['column'][]) => columns.map((column, index) => ({ key: `k${index}`, column }) as BoardItem)
 

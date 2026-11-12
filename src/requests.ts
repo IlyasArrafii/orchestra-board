@@ -6,6 +6,7 @@ import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/p
 import { join } from 'node:path'
 import { INBOX_QUIET_MS, REQUESTS_DIR } from './inbox'
 import type { BoardItem } from './protocol'
+import { isTaskCard } from './shared/model'
 
 export { REQUESTS_DIR }
 const PROCESSING_DIR = 'processing'
@@ -128,7 +129,7 @@ const specName = (ref: string) => simple(ref).replace(/\\/g, '/').replace(/^(?:.
  * and consult tasks are not cards. Of several cards with one title, the one not Done; still several is an error.
  */
 export function findRequestCard(ref: string, items: BoardItem[]): BoardItem | { error: string } {
-  const cards = items.filter((item) => item.specFile && !item.reviews && !item.consults)
+  const cards = items.filter(isTaskCard)
   const file = specName(ref)
   const byFile = cards.find((item) => specName(item.specFile as string) === file)
   if (byFile) return byFile
