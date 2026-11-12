@@ -5,11 +5,12 @@ import { execFileSync, spawn } from 'node:child_process'
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
+import { test as nodeTest } from 'node:test'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
-import { setWaitSpawner, setWatchTiming, type WatchTiming } from './run-watch'
+import { setWaitSpawner, setWatchTiming, type AttentionEntry, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
 import type { Agent, BoardItem, BoardResult, CleanupResult, MergeView, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
@@ -226,6 +227,10 @@ type BoardOptions = {
   timing?: Partial<WatchTiming>
   /** state/orchestra-runs.json from the start: the starts the board recorded. */
   runs?: RecordedRun[]
+  /** The Team folder setting as written, from the team folder (the setting is the folder itself otherwise). */
+  teamFolderAs?: (dir: string) => string
+  /** The marks on cards the plugin's storage holds from the start, by Orca task ID, under the Team folder setting. */
+  attention?: Record<string, AttentionEntry>
 }
 
 /**
@@ -336,9 +341,10 @@ const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, 
 
 function boardHost(dir: string, options: BoardOptions = {}) {
   return mockHost({
-    settings: { teamFolder: dir, refreshSeconds: 3600, ...options.settings },
+    settings: { teamFolder: options.teamFolderAs?.(dir) ?? dir, refreshSeconds: 3600, ...options.settings },
     secrets: options.secrets,
     storage: {
+      ...(options.attention ? { attention: { [options.teamFolderAs?.(dir) ?? dir]: options.attention } } : {}),
       ...(options.pickWait ? { pickWait: { [dir]: options.pickWait } } : {}),
       ...(options.reviewWait ? { reviewWait: { [dir]: options.reviewWait } } : {})
     },
@@ -3030,6 +3036,28 @@ test('the watch starts a new check after a timeout, a failure, an exit and a che
       assert.equal(waitPids(bin).length, after)
     },
     { timing: { waitMs: 300, keepaliveMs: 1000, backoffMs: 100, maxBackoffMs: 200 } }
+  ))
+
+nodeTest('a Team folder setting with a lower-case drive letter keeps the marks on cards and in the status bar', { skip: process.platform !== 'win32' && 'drive letters are a Windows matter: skipped' }, () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED },
+    async ({ dir, bin, fake, host, worker }) => {
+      const working: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+      fake.tasks.push(working)
+      boardSees(bin, [working])
+      const result = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.ok(result.ok)
+      // The reader prints the folder as board.ps1 does; the marks stay under the setting as written.
+      assert.equal(result.snapshot.teamFolder, `${dir[0].toUpperCase()}${dir.slice(1)}`)
+      const card = result.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')
+      assert.equal(card?.attention?.kind, 'escalation')
+      assert.equal(card?.attention?.text, 'Blocked: the schema is missing')
+      await waitFor(() => (statusText(host) === 'Orchestra · 1 need you' ? true : undefined), 5_000)
+    },
+    {
+      teamFolderAs: (dir) => `${dir[0].toLowerCase()}${dir.slice(1)}`,
+      attention: { task_1: { taskId: 'task_1', dispatchId: 'ctx_task_1', kind: 'escalation', agent: 'Bagas', text: 'Blocked: the schema is missing', at: '2026-11-09T08:05:00Z' } }
+    }
   ))
 
 test('a question gets its reply and a notice; an escalation a notice and a mark until the report; mail sent while the plugin was down is read at its start', () =>

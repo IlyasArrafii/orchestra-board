@@ -8,7 +8,7 @@ import { delimiter, join } from 'node:path'
 import { test as nodeTest } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
-import { BoardReader, diffSnapshots, orcaOnPath, readBoard, readerMode, SharedReads, sortLikePowerShell, type OrcaCall } from './board-read'
+import { BoardReader, diffSnapshots, orcaOnPath, printedFolder, readBoard, readerMode, SharedReads, sortLikePowerShell, type OrcaCall } from './board-read'
 import { childEnv, pwshCandidates, runBoard, type ScriptSnapshot } from './board-source'
 import type { BoardItem } from './protocol'
 
@@ -272,6 +272,15 @@ nodeTest('board.ps1 and the Node reader agree when gate-list or worker-list fail
   })
 )
 
+nodeTest('board.ps1 and the Node reader agree on a team folder given with a lower-case drive letter', { skip: NO_PWSH || (process.platform !== 'win32' && 'drive letters are a Windows matter: skipped') }, () =>
+  withFolder(async ({ team, bin }) => {
+    const lower = `${team[0].toLowerCase()}${team.slice(1)}`
+    assert.match(lower, /^[a-z]:\\/, 'the folder has a drive letter')
+    const snapshot = await assertParity(lower, bin, { replies: { 'run-list': { runs: [] } } })
+    assert.equal(snapshot.teamFolder, `${team[0].toUpperCase()}${team.slice(1)}`)
+  })
+)
+
 test('the Node reader asks Orca only run-list, task-list, gate-list and worker-list, never check, and writes nothing', () =>
   withFolder(async ({ team, bin }) => {
     standInOrca(bin, mainFixture(team))
@@ -355,6 +364,13 @@ function snapshotOf(items: Array<Partial<BoardItem> & { key: string }>): ScriptS
   return { generatedAt: '2026-11-12T10:00:00Z', teamFolder: 'C:\\team', columns: ['Backlog', 'In Progress', 'Under Review', 'Done'], items: items as BoardItem[] }
 }
 
+test('printedFolder writes a drive letter in upper case and leaves every other path as it is', () => {
+  assert.equal(printedFolder('c:\\work\\team'), 'C:\\work\\team')
+  assert.equal(printedFolder('D:\\team'), 'D:\\team')
+  assert.equal(printedFolder('\\\\server\\share\\team'), '\\\\server\\share\\team')
+  assert.equal(printedFolder('/home/team'), '/home/team')
+})
+
 test('diffSnapshots names each card that differs with its first field, and ignores generatedAt', () => {
   const script = snapshotOf([{ key: 'spec:a', state: 'working', label: 'Working' }, { key: 'spec:b', state: 'failed' }, { key: 'spec:c' }])
   assert.equal(diffSnapshots(script, { ...structuredClone(script), generatedAt: 'later' }), null)
@@ -364,6 +380,25 @@ test('diffSnapshots names each card that differs with its first field, and ignor
   assert.equal(difference?.first, 'spec:a state: board.ps1 "working", Node "blocked"')
   const reordered = snapshotOf([{ key: 'spec:b', state: 'failed' }, { key: 'spec:a', state: 'working', label: 'Working' }, { key: 'spec:c' }])
   assert.deepEqual(diffSnapshots(script, reordered)?.cards, [{ key: '(board)', field: 'order' }])
+})
+
+test('diffSnapshots with a second Node read counts only what board.ps1 has against both Node reads', () => {
+  const node = snapshotOf([{ key: 'spec:a', state: 'working' }, { key: 'spec:b', state: 'failed' }, { key: 'spec:gone' }])
+  // spec:a moved and spec:new was added while board.ps1 read, spec:gone was removed: the second Node read shows it too.
+  const script = snapshotOf([{ key: 'spec:a', state: 'blocked' }, { key: 'spec:b', state: 'merged' }, { key: 'spec:new' }])
+  const again = snapshotOf([{ key: 'spec:a', state: 'blocked' }, { key: 'spec:b', state: 'failed' }, { key: 'spec:new' }])
+  const difference = diffSnapshots(script, node, again)
+  assert.deepEqual(difference?.cards, [{ key: 'spec:b', field: 'state' }])
+  assert.equal(difference?.first, 'spec:b state: board.ps1 "merged", Node "failed"')
+  assert.deepEqual(diffSnapshots({ ...script, teamFolder: 'C:\\other' }, node, { ...again, teamFolder: 'C:\\other' })?.cards, [{ key: 'spec:b', field: 'state' }], 'a board field that changed is no difference either')
+  assert.deepEqual(diffSnapshots({ ...script, teamFolder: 'C:\\other' }, node, again)?.cards[0], { key: '(board)', field: 'teamFolder' })
+  assert.equal(diffSnapshots(script, node, script), null)
+  // One card added just before board.ps1's read and one just after: no card moved.
+  const before = snapshotOf([{ key: 'spec:a' }, { key: 'spec:b' }])
+  const during = snapshotOf([{ key: 'spec:a' }, { key: 'spec:x' }, { key: 'spec:b' }])
+  const after = snapshotOf([{ key: 'spec:a' }, { key: 'spec:x' }, { key: 'spec:b' }, { key: 'spec:y' }])
+  assert.equal(diffSnapshots(during, before, after), null)
+  assert.deepEqual(diffSnapshots(snapshotOf([{ key: 'spec:b' }, { key: 'spec:x' }, { key: 'spec:a' }]), before, after)?.cards, [{ key: '(board)', field: 'order' }])
 })
 
 /** A BoardReader with stand-in readers on a clock that moves 250 ms per read; `lines` is the plugin log. */
@@ -414,6 +449,39 @@ test("with Node, the board is the Node reader's; a Node error falls back to boar
   await reader.read('C:\\team', 'node')
   assert.deepEqual(fallbacks, [1, 2])
   assert.equal(reader.fallbacks.lastReason, 'tasks/ could not be read')
+})
+
+test('a lasting Node failure is logged once per ten minutes, while every read still falls back and counts', async () => {
+  const { reader, lines, fallbacks, clock } = readerWith({
+    node: async () => {
+      throw new Error('orca orchestration run-list failed: no host')
+    },
+    powershell: async () => snapshotOf([{ key: 'spec:a', state: 'working', label: 'from PowerShell' }])
+  })
+  const fellBack = (line: string) => line.startsWith('Board read fell back')
+  for (let index = 0; index < 6; index += 1) assert.equal((await reader.read('C:\\team', 'node')).items[0].label, 'from PowerShell')
+  assert.deepEqual(lines.filter(fellBack), ['Board read fell back to PowerShell: orca orchestration run-list failed: no host'])
+  assert.deepEqual(fallbacks, [1, 2, 3, 4, 5, 6])
+  assert.deepEqual([reader.fallbacks.count, reader.fallbacks.lastReason], [6, 'orca orchestration run-list failed: no host'])
+  clock.now += 10 * 60_000
+  assert.equal((await reader.read('C:\\team', 'node-compare')).items[0].label, 'from PowerShell')
+  assert.deepEqual(lines.filter(fellBack).slice(1), ['Board read fell back to PowerShell: orca orchestration run-list failed: no host (Again on 5 more reads since it was last logged.)'])
+  assert.equal(reader.fallbacks.count, 7)
+})
+
+test('a fallback with a new reason is logged at once', async () => {
+  let reason = 'first reason'
+  const { reader, lines } = readerWith({
+    node: async () => {
+      throw new Error(reason)
+    }
+  })
+  await reader.read('C:\\team', 'node')
+  await reader.read('C:\\team', 'node')
+  reason = 'second reason'
+  await reader.read('C:\\team', 'node')
+  assert.deepEqual(lines.filter((line) => line.startsWith('Board read fell back')), ['Board read fell back to PowerShell: first reason', 'Board read fell back to PowerShell: second reason'])
+  assert.equal(reader.fallbacks.count, 3)
 })
 
 test('when the Node reader and board.ps1 both fail, the read fails with both reasons', async () => {
@@ -488,6 +556,48 @@ test('the comparison logs a lasting difference once per ten minutes, an error th
   lines.length = 0
   await compare(failing, 11)
   assert.deepEqual(lines, ['Board read 11: the Node reader took 120 ms, board.ps1 250 ms and failed.'])
+})
+
+test('the comparison does not count a card that changed between the first Node read and board.ps1', async () => {
+  let nodeReads = 0
+  const { reader, lines, used } = readerWith({
+    // The card moves after the first Node read: board.ps1 and the second Node read both see it blocked.
+    node: async () => snapshotOf([{ key: 'spec:a', state: (nodeReads += 1) === 1 ? 'working' : 'blocked' }]),
+    powershell: async () => snapshotOf([{ key: 'spec:a', state: 'blocked' }])
+  })
+  const shown = await reader.read('C:\\team', 'node-compare')
+  for (let index = 0; index < 5; index += 1) await settle()
+  assert.equal(shown.items[0].state, 'working')
+  assert.deepEqual(used, ['node', 'powershell', 'node'])
+  assert.deepEqual(lines, ['Board read 1: the Node reader took 250 ms, board.ps1 250 ms.'])
+})
+
+test('the comparison logs a card where board.ps1 differs from both Node reads, with the value the board showed', async () => {
+  const { reader, lines } = readerWith({ powershell: async () => snapshotOf([{ key: 'spec:a', state: 'blocked' }]) })
+  await reader.compare('C:\\team', snapshotOf([{ key: 'spec:a', state: 'working' }]), 100, null)
+  assert.deepEqual(lines, ['The Node board reader differs from board.ps1 on 1 card: spec:a (state). First: spec:a state: board.ps1 "blocked", Node "working".'])
+})
+
+test("a failed second Node read is logged as the comparison's failure, rate-limited, with no difference and no fallback", async () => {
+  let nodeReads = 0
+  const { reader, lines, fallbacks, used } = readerWith({
+    node: async () => {
+      nodeReads += 1
+      if (nodeReads > 1) throw new Error('orca orchestration task-list failed: no host')
+      return snapshotOf([{ key: 'spec:a', state: 'working' }])
+    },
+    powershell: async () => snapshotOf([{ key: 'spec:a', state: 'blocked' }])
+  })
+  const shown = await reader.read('C:\\team', 'node-compare')
+  for (let index = 0; index < 5; index += 1) await settle()
+  assert.equal(shown.items[0].state, 'working', 'the board shows the first Node read')
+  assert.deepEqual(used, ['node', 'powershell', 'node'])
+  await reader.compare('C:\\team', shown, 100, null)
+  assert.deepEqual(lines, [
+    'Board read 1: the Node reader took 250 ms, board.ps1 250 ms.',
+    "The second Node read failed in the comparison (the board shows the first Node read's result): orca orchestration task-list failed: no host"
+  ])
+  assert.deepEqual([fallbacks, reader.fallbacks.count], [[], 0])
 })
 
 test('the comparison skips board.ps1 while the last one still runs, and never touches the snapshot the board shows', async () => {
