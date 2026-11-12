@@ -4,7 +4,7 @@
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { Agent, BoardPolicy, BranchMode, ConsultMode, Picker, ReviewMode, Team, TeamConfig, TeamExport, TeamState } from './protocol'
+import type { Agent, BoardPolicy, BranchMode, ConsultMode, MergeCheckConfig, Picker, ReviewMode, Team, TeamConfig, TeamExport, TeamState } from './protocol'
 import { idFromName, namesAgent, nextAgentId, renamedFrom, specOwner } from './shared/model'
 import { renameCardHistories } from './card-detail'
 import { readRuns, renameRunRecords } from './task-actions'
@@ -136,7 +136,24 @@ export function followRename(renamed: Record<string, string>, oldId: string, new
  * Jev picks, every task gets its own branch, reviews start by themselves, consults go through the board, and the
  * repository has the orchestra-board command, until Settings says otherwise.
  */
-export const DEFAULT_BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'board' }
+export const DEFAULT_BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'board', checks: [], resolver: null }
+
+/** At most this many merge checks; a command up to MAX_CHECK_COMMAND characters. */
+const MAX_CHECKS = 20
+const MAX_CHECK_COMMAND = 2000
+
+/** The team's merge checks: a name and a command each; a check with no command is dropped, one with no name is named by it. */
+export function normalizeChecks(input: unknown): MergeCheckConfig[] {
+  const rows = Array.isArray(input) ? input : []
+  const checks: MergeCheckConfig[] = []
+  for (const row of rows) {
+    const value = row && typeof row === 'object' ? (row as Partial<MergeCheckConfig>) : {}
+    const command = text(value.command, MAX_CHECK_COMMAND).replace(/[\r\n]+/g, ' ')
+    if (!command) continue
+    checks.push({ name: text(value.name, 80) || command.slice(0, 80), command })
+  }
+  return checks.slice(0, MAX_CHECKS)
+}
 
 export function normalizeBoard(input: unknown): BoardPolicy {
   const value = input && typeof input === 'object' ? (input as Partial<BoardPolicy>) : {}
@@ -145,7 +162,16 @@ export function normalizeBoard(input: unknown): BoardPolicy {
   const reviews: ReviewMode = value.reviews === 'ask' ? 'ask' : 'auto'
   // Before consults went through the board by default, `session` was the default and `separate` the option: both read as the board.
   const consults: ConsultMode = value.consults === 'in-session' ? 'in-session' : 'board'
-  return { picker, lead: nullable(value.lead, 32)?.toLowerCase() ?? null, branch, commands: value.commands !== false, reviews, consults }
+  return {
+    picker,
+    lead: nullable(value.lead, 32)?.toLowerCase() ?? null,
+    branch,
+    commands: value.commands !== false,
+    reviews,
+    consults,
+    checks: normalizeChecks(value.checks),
+    resolver: nullable(value.resolver, 32)?.toLowerCase() ?? null
+  }
 }
 
 export function validateBoard(board: BoardPolicy, config: TeamConfig): string[] {
@@ -153,6 +179,9 @@ export function validateBoard(board: BoardPolicy, config: TeamConfig): string[] 
   const lead = board.lead ? config.agents.find((agent) => agent.id === board.lead) : null
   if (board.lead && !lead) errors.push(`There is no agent "${board.lead}" to be the lead.`)
   if (board.picker === 'lead' && !lead) errors.push('Choose the lead agent who names the assignee and the reviewer.')
+  const resolver = board.resolver ? config.agents.find((agent) => agent.id === board.resolver) : null
+  if (board.resolver && !resolver) errors.push(`There is no agent "${board.resolver}" to resolve merge conflicts.`)
+  else if (resolver && !resolver.agent) errors.push(`${resolver.name} is the lead, with no agent CLI, so it cannot resolve merge conflicts.`)
   return errors
 }
 
@@ -477,6 +506,7 @@ export async function saveAgent(
   const moves = current && movesId ? await planSpecMoves(teamFolder, current, agent.id, [...ids, agent.id]) : new Map<string, string>()
   if (current && movesId) {
     if (config.board.lead === current) config.board = { ...config.board, lead: agent.id }
+    if (config.board.resolver === current) config.board = { ...config.board, resolver: agent.id }
     config.renamed = followRename(config.renamed, current, agent.id)
   }
   const heading = renamed && previous ? headingRename(await readPrompt(teamFolder, 'agents', previous.id), previous.name, agent.name) : null
@@ -505,6 +535,8 @@ export async function deleteAgent(teamFolder: string, id: string): Promise<TeamS
   if (config.board.lead === id && config.board.picker === 'lead') fail([`${id} picks the agents for the board. Choose another picker or lead in Settings → Decisions first.`])
   config.agents = config.agents.filter((agent) => agent.id !== id)
   if (config.board.lead === id) config.board = { ...config.board, lead: null }
+  // Merge conflicts go back to each task's worker.
+  if (config.board.resolver === id) config.board = { ...config.board, resolver: null }
   const file = promptFile(teamFolder, 'agents', id)
   if (existsSync(file)) await moveToTrash(file, id)
   await writeConfig(teamFolder, config)

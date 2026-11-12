@@ -478,8 +478,10 @@ foreach ($file in @(Get-ChildItem -Path $TasksDir -Filter '*.md' -File -ErrorAct
   $items.Add((New-Item-Record $entry $spec))
 }
 
-# Tasks started with an inline --spec have no file, so they carry no Priority and no "## Review".
-foreach ($task in @($tasks | Where-Object { -not $_.Used })) {
+# Tasks started with an inline --spec have no file, so they carry no Priority and no "## Review". A conflict
+# resolver the board started for a card's Approve & merge (its spec has a **Resolves:** line) shows in that card's
+# Merge section, not as a card of its own.
+foreach ($task in @($tasks | Where-Object { -not $_.Used -and "$($_.Task.spec)" -notmatch '(?m)^\*\*Resolves:\*\*' })) {
   $entry = [pscustomobject]@{ Task = $task.Task; RunObjective = $task.RunObjective; Older = @(); Rounds = @($task.Task) }
   $items.Add((New-Item-Record $entry $null))
 }

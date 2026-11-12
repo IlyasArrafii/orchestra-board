@@ -1,0 +1,566 @@
+// Approve & merge: the landing-shape checks, the project's checks on the merged result in a temporary worktree of
+// the base, the --no-ff merge into the team's checkout, and the brief of the agent that resolves a conflict. The
+// worker (src/worker.ts) runs these under the card's lock and keeps what the Merge section shows. Node only.
+import { execFile, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
+import type { MergeCheckConfig, MergeStep, MergeTotals, MergeView } from './protocol'
+import { porcelainPaths, type GitCall } from './task-actions'
+
+/** The folder name every temporary worktree of the checks starts with: the sweep at start removes only these. */
+export const CHECK_PREFIX = 'orchestra-check-'
+
+/** How long one check command may run before it is stopped and counts as failed. */
+export const CHECK_TIMEOUT_MS = 20 * 60_000
+
+/** How much of a failed command's output the Merge section keeps: its end, where the error is. */
+const OUTPUT_TAIL = 6000
+
+/** The commit types a task's commit message starts with (`<type>: <summary>`, Conventional Commits). */
+const COMMIT_TYPES = ['feat', 'fix', 'refactor', 'perf', 'docs', 'test', 'tests', 'build', 'ci', 'chore', 'style', 'revert']
+const COMMIT_SUBJECT = new RegExp(`^(?:${COMMIT_TYPES.join('|')})(?:\\([^()\\s]+\\))?!?: \\S`)
+
+/** Whether a commit subject has the form `<type>: <summary>`, such as "feat: merge from the board". */
+export const conventionalSubject = (subject: string): boolean => COMMIT_SUBJECT.test(subject.trim())
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
+/** A git call that answers by its exit code: true on 0, false on 1, an error otherwise. */
+async function gitAsks(git: GitCall, args: string[], cwd: string): Promise<boolean> {
+  try {
+    await git(args, cwd)
+    return true
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 1) return false
+    throw error
+  }
+}
+
+/** The task's commit as it would land: the branch tip, where it left the base, how many commits, the latest message. */
+export type TaskCommit = { tip: string; fork: string; baseTip: string; count: number; subject: string; body: string; totals: MergeTotals }
+
+/** `git diff --numstat` output summed: files, lines added and removed (a binary file counts as a file only). */
+export function numstatTotals(output: string): MergeTotals {
+  const totals: MergeTotals = { files: 0, added: 0, removed: 0 }
+  for (const line of output.split('\n')) {
+    const match = /^(\d+|-)\t(\d+|-)\t./.exec(line)
+    if (!match) continue
+    totals.files += 1
+    totals.added += match[1] === '-' ? 0 : Number(match[1])
+    totals.removed += match[2] === '-' ? 0 : Number(match[2])
+  }
+  return totals
+}
+
+/**
+ * Reads the task branch against its base from git, as it is now: its tip, the fork point (merge base with the base),
+ * the number of its own commits, the latest commit's message, and the totals of `git diff --numstat <base>...<branch>`.
+ * Throws when git does not know the branch or the base.
+ */
+export async function readTaskCommit(git: GitCall, repoRoot: string, branch: string, base: string): Promise<TaskCommit> {
+  const ref = async (name: string, what: string) => {
+    const hash = (await git(['rev-parse', '--verify', '--quiet', `refs/heads/${name}^{commit}`], repoRoot).catch(() => '')).trim()
+    if (!hash) throw new Error(`git has no ${what} ${name}.`)
+    return hash
+  }
+  const tip = await ref(branch, 'branch')
+  const baseTip = await ref(base, 'base branch')
+  const fork = (await git(['merge-base', baseTip, tip], repoRoot)).trim()
+  const count = Number((await git(['rev-list', '--count', `${fork}..${tip}`], repoRoot)).trim()) || 0
+  const message = (await git(['log', '-1', '--format=%B', tip], repoRoot)).replace(/\r\n/g, '\n').trim()
+  const [subject = '', ...rest] = message.split('\n')
+  const totals = numstatTotals(await git(['diff', '--numstat', '--no-color', '--no-ext-diff', `${baseTip}...${tip}`, '--'], repoRoot))
+  return { tip, fork, baseTip, count, subject: subject.trim(), body: rest.join('\n').trim(), totals }
+}
+
+export const step = (kind: MergeStep['kind'], name: string, command: string | null = null, worker = kind === 'check'): MergeStep => ({
+  kind,
+  name,
+  command,
+  state: 'pending',
+  detail: '',
+  output: '',
+  ms: null,
+  worker
+})
+
+const settle = (target: MergeStep, passed: boolean, detail: string): MergeStep => Object.assign(target, { state: passed ? 'passed' : 'failed', detail })
+
+/**
+ * The landing shape, checked without an agent: the branch holds commits of its own (more than one land as one), the
+ * latest message reads `<type>: <summary>`, the task's worktree has no uncommitted change, and the team's checkout is
+ * clean and on the base branch. `worktree` is the task's worktree (null when it has none); `checkout` reads the
+ * checkout's uncommitted files (the board's own left out) and its branch.
+ */
+export async function shapeSteps(
+  git: GitCall,
+  input: { commit: TaskCommit; base: string; worktree: string | null; checkout: { root: string; uncommitted: () => Promise<string[]> } }
+): Promise<MergeStep[]> {
+  const { commit, base } = input
+  const own = step('shape', 'One commit of its own', null, true)
+  if (commit.count === 0) settle(own, false, `The branch has no commit that ${base} does not have.`)
+  else settle(own, true, commit.count === 1 ? `1 commit: ${commit.tip.slice(0, 7)}.` : `${commit.count} commits: they land as one, with the latest commit's message.`)
+  const message = step('shape', 'Message is <type>: <summary>', null, true)
+  settle(
+    message,
+    conventionalSubject(commit.subject),
+    conventionalSubject(commit.subject) ? `"${commit.subject}"` : `"${commit.subject}" does not start with a type such as feat:, fix: or refactor:.`
+  )
+  const worktree = step('shape', "Task's worktree is clean", null, true)
+  if (!input.worktree) settle(worktree, true, 'The task has no worktree left.')
+  else {
+    try {
+      const files = porcelainPaths(await git(['status', '--porcelain', '-z', '--untracked-files=all'], input.worktree))
+      settle(worktree, !files.length, files.length ? `Uncommitted in ${input.worktree}: ${named(files)}.` : 'Nothing uncommitted.')
+    } catch (error) {
+      settle(worktree, false, `git could not read the task's worktree: ${errorText(error)}`)
+    }
+  }
+  const checkout = step('shape', `Team's checkout is clean and on ${base}`)
+  try {
+    const current = (await git(['symbolic-ref', '--quiet', '--short', 'HEAD'], input.checkout.root).catch(() => '')).trim()
+    const files = await input.checkout.uncommitted()
+    const problems = [
+      current === base ? '' : `it is on ${current || 'a detached HEAD'}, not ${base}`,
+      files.length ? `it has uncommitted changes (${named(files)})` : ''
+    ].filter(Boolean)
+    settle(checkout, !problems.length, problems.length ? `${input.checkout.root}: ${problems.join('; ')}.` : `On ${base}, nothing uncommitted.`)
+  } catch (error) {
+    settle(checkout, false, `git could not read the team's checkout: ${errorText(error)}`)
+  }
+  return [own, message, worktree, checkout]
+}
+
+const named = (files: string[]) => `${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''}`
+
+/** A command the checks run, from `cwd` (relative to the worktree root, '' for the root). */
+/** `worker: false`: a step the task's worker cannot fix (Plugin types), so its failure offers no Send back. */
+export type CheckCommand = { name: string; command: string; cwd: string; worker?: false }
+
+/** The package.json scripts the checks run, in this order. */
+const SCRIPTS = ['typecheck', 'lint', 'build', 'test']
+
+/** The package manager a lockfile names, looked for in the package's folder and then each folder above it up to the root. */
+export function packageManager(root: string, dir: string): string {
+  const locks: Array<[string, string]> = [
+    ['bun.lock', 'bun'],
+    ['bun.lockb', 'bun'],
+    ['pnpm-lock.yaml', 'pnpm'],
+    ['yarn.lock', 'yarn'],
+    ['package-lock.json', 'npm'],
+    ['npm-shrinkwrap.json', 'npm']
+  ]
+  for (let at = dir; ; at = at.includes('/') ? at.slice(0, at.lastIndexOf('/')) : '') {
+    const found = locks.find(([file]) => existsSync(join(root, at, file)))
+    if (found) return found[1]
+    if (!at) return 'npm'
+  }
+}
+
+const quoted = (path: string) => (/[\s"]/.test(path) ? `"${path.replace(/"/g, '\\"')}"` : path)
+
+/**
+ * The project's checks, discovered from the worktree at `root`: each `typecheck`, `lint`, `build` and `test` script of
+ * every package.json git tracks (the root first, node_modules left out), run with the package manager its lockfile
+ * names; `orca plugin test .` when the root holds orca-plugin.json; then the team's own checks (Settings → Board).
+ * A plugin's root first gets `orca plugin types .`: its .orca/types is gitignored, so a fresh worktree has none, and
+ * the typechecks read it.
+ */
+export async function discoverChecks(git: GitCall, root: string, team: MergeCheckConfig[], orcaBin: string): Promise<CheckCommand[]> {
+  const tracked = (await git(['ls-files', '-z', '--', 'package.json', ':(glob)**/package.json'], root))
+    .split('\0')
+    .filter((path) => path && !path.split('/').includes('node_modules'))
+    .sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b))
+  const plugin = existsSync(join(root, 'orca-plugin.json'))
+  const checks: CheckCommand[] = plugin ? [{ name: 'Plugin types', command: `${quoted(orcaBin)} plugin types .`, cwd: '', worker: false }] : []
+  for (const file of tracked) {
+    let scripts: Record<string, unknown> = {}
+    try {
+      const parsed = JSON.parse(await readFile(join(root, file), 'utf8')) as { scripts?: unknown }
+      if (parsed.scripts && typeof parsed.scripts === 'object') scripts = parsed.scripts as Record<string, unknown>
+    } catch {
+      continue
+    }
+    const dir = file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : ''
+    const manager = packageManager(root, dir)
+    for (const script of SCRIPTS) {
+      if (typeof scripts[script] !== 'string') continue
+      checks.push({ name: dir ? `${dir}: ${script}` : script, command: `${manager} run ${script}`, cwd: dir })
+    }
+  }
+  if (plugin) checks.push({ name: 'Plugin tests', command: `${quoted(orcaBin)} plugin test .`, cwd: '' })
+  for (const check of team) checks.push({ name: check.name, command: check.command, cwd: '' })
+  return checks
+}
+
+/** What a check command did: its exit code (null when it did not run or was stopped), and the end of its output. */
+export type CheckResult = { code: number | null; output: string; timedOut: boolean }
+export type CheckRunner = (command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, signal?: AbortSignal) => Promise<CheckResult>
+
+/** Stops a check and everything it started: on Windows the shell's children outlive a plain kill. */
+function stopTree(pid: number | undefined, kill: () => void): void {
+  if (process.platform === 'win32' && pid) execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => undefined)
+  else kill()
+}
+
+/** Runs a check command through the system shell (cmd.exe on Windows), keeping the end of its output. */
+export const runCheck: CheckRunner = (command, cwd, env, timeoutMs, signal) =>
+  new Promise((resolve) => {
+    let output = ''
+    let timedOut = false
+    const add = (chunk: unknown) => {
+      output += String(chunk)
+      if (output.length > OUTPUT_TAIL * 2) output = output.slice(-OUTPUT_TAIL)
+    }
+    const child = spawn(command, { cwd, env, shell: true, windowsHide: true })
+    const stop = () => stopTree(child.pid, () => child.kill('SIGKILL'))
+    const timer = setTimeout(() => {
+      timedOut = true
+      stop()
+    }, timeoutMs)
+    signal?.addEventListener('abort', stop, { once: true })
+    child.stdout?.on('data', add)
+    child.stderr?.on('data', add)
+    const done = (code: number | null, extra = '') => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', stop)
+      resolve({ code, output: (output + extra).slice(-OUTPUT_TAIL), timedOut })
+    }
+    child.on('error', (error) => done(null, `\n${error.message}`))
+    child.on('close', (code) => done(code))
+  })
+
+/** The folders of each package.json git tracks in a worktree (node_modules left out), the root first: where dependencies are linked. */
+async function packageDirs(git: GitCall, path: string): Promise<string[]> {
+  const packages = (await git(['ls-files', '-z', '--', 'package.json', ':(glob)**/package.json'], path))
+    .split('\0')
+    .filter((file) => file && !file.split('/').includes('node_modules'))
+    .map((file) => (file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : ''))
+  return [...new Set(['', ...packages])]
+}
+
+/** A temporary worktree of the base for the checks, and the dependency folders linked into it from the checkout. */
+export type CheckWorktree = { path: string; links: string[] }
+
+/**
+ * A detached worktree of `baseTip`, next to the team's checkout (so tools that look for dependencies in the folders
+ * above find the same ones), named CHECK_PREFIX + the spec. Each package's node_modules the checkout has is linked
+ * into it, so the checks run without an install.
+ */
+export async function openCheckWorktree(git: GitCall, input: { repoRoot: string; specName: string; baseTip: string }): Promise<CheckWorktree> {
+  const parent = dirname(input.repoRoot)
+  const path = await mkdtemp(join(parent, `${CHECK_PREFIX}${input.specName.slice(0, 40)}-`))
+  // git refuses to add a worktree into a folder that exists unless it is empty, which mkdtemp's is.
+  await git(['worktree', 'add', '--detach', path, input.baseTip], input.repoRoot)
+  const links: string[] = []
+  for (const dir of await packageDirs(git, path).catch(() => [''])) {
+    const source = join(input.repoRoot, dir, 'node_modules')
+    const target = join(path, dir, 'node_modules')
+    if (!existsSync(source) || existsSync(target)) continue
+    try {
+      await symlink(source, target, 'junction')
+      links.push(target)
+    } catch {
+      // A check that needs these dependencies says so itself.
+    }
+  }
+  return { path, links }
+}
+
+/** Unlinks the dependency links first, so nothing below removes the checkout's own node_modules through them. */
+async function unlinkAll(links: string[]): Promise<boolean> {
+  let all = true
+  for (const link of links) {
+    try {
+      if ((await lstat(link)).isSymbolicLink()) await unlink(link)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') all = false
+    }
+  }
+  return all
+}
+
+/** Removes a temporary worktree of the checks. Never throws: what it could not remove, it says. */
+export async function closeCheckWorktree(git: GitCall, repoRoot: string, worktree: CheckWorktree): Promise<string | null> {
+  if (!(await unlinkAll(worktree.links))) return `The temporary worktree ${worktree.path} stays: a dependency link in it could not be removed.`
+  try {
+    await git(['worktree', 'remove', '--force', worktree.path], repoRoot)
+  } catch {
+    // git refuses a folder with a file another program holds open; the folder goes, and git forgets it.
+    await rm(worktree.path, { recursive: true, force: true }).catch(() => undefined)
+    await git(['worktree', 'prune'], repoRoot).catch(() => undefined)
+  }
+  return existsSync(worktree.path) ? `The temporary worktree ${worktree.path} could not be removed.` : null
+}
+
+/**
+ * The node_modules links in a worktree of the checks, found where openCheckWorktree makes them: next to each
+ * package.json git tracks there. When git cannot read the worktree, every node_modules link below it.
+ */
+async function linksIn(git: GitCall, path: string): Promise<string[]> {
+  const isLink = async (full: string) => (await lstat(full).catch(() => null))?.isSymbolicLink() ?? false
+  const found: string[] = []
+  const dirs = await packageDirs(git, path).catch(() => null)
+  if (dirs) {
+    for (const dir of dirs) if (await isLink(join(path, dir, 'node_modules'))) found.push(join(path, dir, 'node_modules'))
+    return found
+  }
+  const walk = async (dir: string) => {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+    for (const entry of entries) {
+      const full = join(dir, entry.name)
+      if (entry.isSymbolicLink()) {
+        if (entry.name === 'node_modules') found.push(full)
+      } else if (entry.isDirectory() && entry.name !== '.git' && entry.name !== 'node_modules') await walk(full)
+    }
+  }
+  await walk(path)
+  return found
+}
+
+/**
+ * Removes the temporary worktrees of checks that a stopped board left (named CHECK_PREFIX…, next to the checkout),
+ * except `keep` (checks running now). Returns the paths removed.
+ */
+export async function sweepCheckWorktrees(git: GitCall, repoRoot: string, keep: ReadonlySet<string> = new Set()): Promise<string[]> {
+  const listed = await git(['worktree', 'list', '--porcelain'], repoRoot)
+  // git prints forward slashes on Windows too.
+  const norm = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const running = new Set([...keep].map(norm))
+  const paths = listed
+    .split('\n')
+    .filter((line) => line.startsWith('worktree '))
+    .map((line) => line.slice('worktree '.length).trim())
+    .filter((path) => basename(path).startsWith(CHECK_PREFIX) && !running.has(norm(path)))
+  const removed: string[] = []
+  for (const path of paths) {
+    const left = await closeCheckWorktree(git, repoRoot, { path, links: await linksIn(git, path) })
+    if (!left) removed.push(path)
+  }
+  await git(['worktree', 'prune'], repoRoot).catch(() => undefined)
+  return removed
+}
+
+/** git as the board for a merge in a temporary worktree: it commits nothing, but git asks for a name all the same. */
+const BOARD_IDENTITY = ['-c', 'user.name=Orchestra Board', '-c', 'user.email=orchestra-board@localhost']
+
+/**
+ * Merges `tip` into the temporary worktree with --no-ff --no-commit: the files conflicting with the base, empty when
+ * it merged cleanly (the merged result is then in that worktree, uncommitted, for the checks).
+ */
+export async function trialMerge(git: GitCall, path: string, tip: string): Promise<{ conflicts: string[] }> {
+  try {
+    await git([...BOARD_IDENTITY, 'merge', '--no-ff', '--no-commit', tip], path)
+    return { conflicts: [] }
+  } catch (error) {
+    if (typeof (error as { code?: unknown }).code !== 'number') throw error
+    const conflicts = (await git(['diff', '--name-only', '-z', '--diff-filter=U'], path)).split('\0').filter(Boolean)
+    if (conflicts.length) return { conflicts }
+    throw error
+  }
+}
+
+/** The report and review a merge commit's body quotes. */
+export type MergeReason = {
+  title: string
+  report: { subject: string | null; body: string } | null
+  review: { verdict: string; reviewer: string; subject: string | null } | null
+}
+
+/** How many lines of the worker's report the merge commit keeps. */
+const REPORT_LINES = 8
+
+/**
+ * The merge commit's message: `Merge branch '<branch>'`, then the task's title, the first lines of the latest worker
+ * report (what changed and why) and the review's verdict, so git keeps the reason where the team folder is not.
+ */
+export function mergeMessage(branch: string, reason: MergeReason): string {
+  const report = [reason.report?.subject ?? '', ...(reason.report?.body ?? '').replace(/\r\n/g, '\n').split('\n')]
+    .map((line) => line.replace(/^#+\s*/, '').trimEnd())
+    .filter((line) => line.trim())
+    .slice(0, REPORT_LINES)
+  const review = reason.review ? `Review: ${reason.review.verdict} by ${reason.review.reviewer}${reason.review.subject ? `: ${reason.review.subject}` : ''}` : ''
+  return [`Merge branch '${branch}'`, '', `Task: ${reason.title}`, ...(report.length ? ['', ...report] : []), ...(review ? ['', review] : [])].join('\n') + '\n'
+}
+
+/**
+ * The merge into the team's checkout, once every check passed: refuses unless the checkout is on `base` at
+ * `baseTip` and the branch is still at `tip` (the checks ran on those). A branch with more than one commit of its own
+ * first becomes one commit with the same tree and the latest message (`commit-tree`, then `update-ref` with the old
+ * value checked; no file changes, so the task's worktree stays clean). Then `git merge --no-ff`. Never pushes.
+ * Returns the merge commit and the commit that landed.
+ */
+export async function landBranch(
+  git: GitCall,
+  input: { repoRoot: string; scratchDir: string; branch: string; base: string; commit: TaskCommit; message: string }
+): Promise<{ merge: string; landed: string }> {
+  const { repoRoot, branch, base, commit } = input
+  const current = (await git(['symbolic-ref', '--quiet', '--short', 'HEAD'], repoRoot).catch(() => '')).trim()
+  if (current !== base) throw new Error(`The team's checkout is on ${current || 'a detached HEAD'}, not ${base}, so nothing was merged.`)
+  const head = (await git(['rev-parse', 'HEAD'], repoRoot)).trim()
+  if (head !== commit.baseTip) throw new Error(`${base} moved while the checks ran (now ${head.slice(0, 7)}), so nothing was merged. Approve & merge checks the new ${base}.`)
+  const tip = (await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], repoRoot).catch(() => '')).trim()
+  if (tip !== commit.tip) throw new Error(`${branch} moved while the checks ran, so nothing was merged. Approve & merge checks it again.`)
+  await mkdir(input.scratchDir, { recursive: true })
+  const dir = await mkdtemp(join(input.scratchDir, 'merge-'))
+  try {
+    let landed = commit.tip
+    if (commit.count > 1) {
+      const latest = join(dir, 'commit.txt')
+      await writeFile(latest, await git(['log', '-1', '--format=%B', commit.tip], repoRoot), 'utf8')
+      // The one commit keeps the author of the latest one; the checkout's identity only commits it.
+      const [name, email, date] = (await git(['log', '-1', '--format=%an%x00%ae%x00%aI', commit.tip], repoRoot)).trim().split('\0')
+      const author = { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_AUTHOR_DATE: date }
+      landed = (await git(['commit-tree', `${commit.tip}^{tree}`, '-p', commit.fork, '-F', latest], repoRoot, author)).trim()
+      await git(['update-ref', '-m', 'Orchestra Board: one commit for the merge', `refs/heads/${branch}`, landed, commit.tip], repoRoot)
+    }
+    const file = join(dir, 'merge.txt')
+    await writeFile(file, input.message, 'utf8')
+    try {
+      await git(['merge', '--no-ff', '--no-edit', '-F', file, `refs/heads/${branch}`], repoRoot)
+    } catch (error) {
+      // The checks merged it cleanly, so this is something else (a hook, a lock): the checkout goes back as it was.
+      await git(['merge', '--abort'], repoRoot).catch(() => undefined)
+      throw new Error(`git merge failed in the team's checkout, and was aborted: ${errorText(error)}`)
+    }
+    return { merge: (await git(['rev-parse', 'HEAD'], repoRoot)).trim(), landed }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+/** Whether `git merge-base --is-ancestor`: the branch is in the base (for a test of the landing). */
+export const isAncestor = (git: GitCall, repoRoot: string, commit: string, base: string) => gitAsks(git, ['merge-base', '--is-ancestor', commit, base], repoRoot)
+
+/** The resolve brief's line that ties it to its card; board.ps1 shows no card for a task with it (src/worker.ts starts it). */
+export const RESOLVES_LINE = '**Resolves:**'
+
+/**
+ * The brief of the agent that resolves a conflict, in the task's worktree. It embeds the procedure, since other
+ * people and other agent CLIs do not have the skill it comes from. Its heading is not `# Task:`, so board.ps1 never
+ * takes it for a round of the card.
+ */
+export function resolveBrief(input: {
+  title: string
+  specFile: string
+  specPath: string
+  branch: string
+  base: string
+  conflicts: string[]
+  checks: CheckCommand[]
+  reviewSpecs: string[]
+  checkout: string
+}): string {
+  const checks = input.checks.length
+    ? input.checks.map((check) => `   - ${check.name}: \`${check.command}\`${check.cwd ? ` (from ${check.cwd}/)` : ''}`)
+    : ['   - The board found no checks in this repository.']
+  return [
+    `# Resolve merge conflicts: ${input.title}`,
+    '',
+    `${RESOLVES_LINE} ${input.specFile}`,
+    `**Branch:** ${input.branch}`,
+    `**Base:** ${input.base}`,
+    '',
+    '## Goal',
+    `Approve & merge found that ${input.branch} conflicts with ${input.base}. Rebase the task onto ${input.base} in this worktree and resolve the conflicts, so the board can merge it.`,
+    '',
+    '## Context',
+    `- Work only in the current folder, this task's worktree. Do not edit the team's checkout (${input.checkout}).`,
+    `- The task spec, read-only: \`${input.specPath}\`.`,
+    ...input.reviewSpecs.map((path) => `- A review of the task, read-only: \`${path}\`.`),
+    `- Files that conflict: ${input.conflicts.map((file) => `\`${file}\``).join(', ')}.`,
+    '',
+    '## Procedure',
+    `1. Rebase the task branch onto ${input.base} (\`git rebase ${input.base}\`). See the state: \`git status\`, the history of both sides and the conflicting files.`,
+    `2. For each conflict, find the primary sources: the commit messages of both sides (\`git log ${input.base} -- <file>\`), the task specs and reviews of both sides. Understand why each change was made.`,
+    '3. Resolve each hunk, preserving both intents where possible. Where they are incompatible, keep the one that matches the task and note the trade-off. Never invent new behaviour, and never abort.',
+    '4. Run the same checks the board runs, and fix anything the rebase broke:',
+    ...checks,
+    '5. Finish the rebase. The task stays one commit (amend if the rebase left more), with no commit about the conflict.',
+    '',
+    '## Report',
+    '- Finish with worker_done, outcome succeeded, with the new commit hash and what you resolved (each file, and any trade-off). Do not push and do not merge: the person merges from the board.',
+    `- If you cannot resolve it, finish with outcome failed and say why. Do not leave the rebase half done: \`git rebase --abort\` only then.`,
+    ''
+  ].join('\n')
+}
+
+type Storage = { get(key: string): Promise<unknown>; set(key: string, value: never): Promise<void> }
+
+const VIEWS_KEY = 'mergeViews'
+
+/**
+ * Each card's last Approve & merge (steps, conflict, resolver), by team folder and card key, in the plugin's storage
+ * so a reload keeps it. A run the board stopped in the middle reads as failed: its temporary worktree is swept at start.
+ */
+export class MergeViews {
+  private byFolder: Record<string, Record<string, MergeView>> = {}
+  private readonly loaded: Promise<void>
+  private saving: Promise<void> = Promise.resolve()
+
+  constructor(
+    private readonly storage: Storage,
+    private readonly log: (message: string) => void
+  ) {
+    this.loaded = storage.get(VIEWS_KEY).then(
+      (stored) => {
+        if (stored && typeof stored === 'object') this.byFolder = interrupted(stored as Record<string, Record<string, MergeView>>)
+      },
+      (error: unknown) => log(`The cards' merge checks could not be read: ${errorText(error)}`)
+    )
+  }
+
+  async get(folder: string, key: string): Promise<MergeView | null> {
+    await this.loaded
+    return this.byFolder[folder]?.[key] ?? null
+  }
+
+  async all(folder: string): Promise<MergeView[]> {
+    await this.loaded
+    return Object.values(this.byFolder[folder] ?? {})
+  }
+
+  async set(folder: string, view: MergeView): Promise<void> {
+    await this.loaded
+    this.byFolder = { ...this.byFolder, [folder]: { ...(this.byFolder[folder] ?? {}), [view.key]: view } }
+    await this.save()
+  }
+
+  async delete(folder: string, key: string): Promise<void> {
+    await this.loaded
+    if (!this.byFolder[folder]?.[key]) return
+    const next = { ...this.byFolder[folder] }
+    delete next[key]
+    this.byFolder = { ...this.byFolder, [folder]: next }
+    await this.save()
+  }
+
+  private save(): Promise<void> {
+    const snapshot = this.byFolder
+    this.saving = this.saving.then(() => this.storage.set(VIEWS_KEY, snapshot as never)).catch((error: unknown) => this.log(`The cards' merge checks were not kept: ${errorText(error)}`))
+    return this.saving
+  }
+}
+
+/** Views saved while their checks ran: the board stopped, so those checks ended with it. */
+export function interrupted(stored: Record<string, Record<string, MergeView>>): Record<string, Record<string, MergeView>> {
+  const next: Record<string, Record<string, MergeView>> = {}
+  for (const [folder, views] of Object.entries(stored)) {
+    if (!views || typeof views !== 'object') continue
+    next[folder] = {}
+    for (const [key, view] of Object.entries(views)) {
+      if (!view || typeof view !== 'object' || !Array.isArray(view.steps)) continue
+      next[folder][key] =
+        view.phase === 'checking'
+          ? {
+              ...view,
+              phase: 'failed',
+              message: 'The board stopped while the checks ran, so nothing was merged. Approve & merge runs them again.',
+              steps: view.steps.map((entry) => (entry.state === 'running' || entry.state === 'pending' ? { ...entry, state: 'skipped' } : entry))
+            }
+          : view
+    }
+  }
+  return next
+}

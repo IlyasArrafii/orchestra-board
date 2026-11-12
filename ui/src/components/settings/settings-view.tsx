@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { AlertTriangle, Bot, Gauge, Loader2, Plus, Sparkles, Users } from 'lucide-react'
 import { toast } from 'sonner'
-import { NOTIFY_SETTINGS, type Agent, type BoardPolicy, type DetectedAgent, type JevStatus, type NotifyKind, type Team, type TeamState, type WatchStatus } from '@protocol'
+import { NOTIFY_SETTINGS, type Agent, type BoardPolicy, type DetectedAgent, type JevStatus, type MergeCheckConfig, type NotifyKind, type Team, type TeamState, type WatchStatus } from '@protocol'
 import { nameFromId, relativeTime, renamedFrom } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -113,6 +113,81 @@ function CommandsSection({ state, folder, policy }: { state: TeamState; folder: 
       <p className="text-[11px] text-muted-foreground">
         Type these in Claude Code started in this repository. In another CLI, start with @{team}/ORCHESTRA.md (or ask it to read that file), then the command. Agents are found by name or ID.
       </p>
+    </div>
+  )
+}
+
+const WORKER = '__worker'
+
+/**
+ * Approve & merge: the checks a team adds to the ones the board finds (board.checks, run from the repository root in
+ * order), and who resolves a conflict (board.resolver: an agent, or each task's own worker).
+ */
+function MergeSettings({ state, policy }: { state: TeamState; policy: ReturnType<typeof useBoardPolicy> }) {
+  const saved = state.config.board.checks
+  const [rows, setRows] = useState<MergeCheckConfig[]>(saved)
+  useEffect(() => setRows(saved), [saved])
+  const changed = JSON.stringify(rows) !== JSON.stringify(saved)
+  const set = (index: number, patch: Partial<MergeCheckConfig>) => setRows(rows.map((row, at) => (at === index ? { ...row, ...patch } : row)))
+  const resolvers = state.config.agents.filter((agent) => agent.agent && (agent.active || agent.id === state.config.board.resolver))
+  return (
+    <div className="grid gap-5">
+      <div className="grid gap-2">
+        <Label id="checks-label">Merge checks</Label>
+        <p className="text-[11px] text-muted-foreground">
+          Approve & merge always runs the typecheck, lint, build and test scripts of each package.json (with the package manager its lockfile names) and orca plugin test for a plugin, on the
+          merge with the base in a temporary worktree. Add the checks this repository needs as well: each runs from the repository root, in this order, after those. ORCHESTRA_CHECKOUT names
+          the team's checkout, for files git does not track.
+        </p>
+        <ul className="grid gap-2" aria-labelledby="checks-label">
+          {rows.map((row, index) => (
+            <li key={index} className="grid gap-2 sm:grid-cols-[minmax(0,180px)_minmax(0,1fr)_auto]">
+              <Input aria-label="Check name" placeholder="Name" value={row.name} onChange={(event) => set(index, { name: event.target.value })} />
+              <Input aria-label="Command" placeholder="Command, run from the repository root" className="font-mono text-xs" value={row.command} onChange={(event) => set(index, { command: event.target.value })} />
+              <Button variant="ghost" size="sm" onClick={() => setRows(rows.filter((_, at) => at !== index))}>
+                Remove
+              </Button>
+            </li>
+          ))}
+        </ul>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" size="sm" onClick={() => setRows([...rows, { name: '', command: '' }])}>
+            <Plus /> Add a check
+          </Button>
+          {changed && (
+            <>
+              <Button size="sm" disabled={policy.busy} onClick={() => void policy.save({ checks: rows.filter((row) => row.command.trim()) })}>
+                Save checks
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => setRows(saved)}>
+                Cancel
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+      <div className="grid gap-1.5">
+        <Label id="resolver-label">Merge conflicts are resolved by</Label>
+        <Select
+          value={state.config.board.resolver ?? WORKER}
+          disabled={policy.busy}
+          onValueChange={(value) => void policy.save({ resolver: value === WORKER ? null : value })}
+        >
+          <SelectTrigger className="w-full sm:w-80" aria-labelledby="resolver-label">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={WORKER}>The task's worker</SelectItem>
+            {resolvers.map((agent) => (
+              <SelectItem key={agent.id} value={agent.id}>
+                <AgentAvatar persona={agent.id} agents={state.config.agents} className="size-4 text-[9px]" /> {agent.name}
+                <span className="text-muted-foreground">· {flagsOf(agent)}</span>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <p className="text-[11px] text-muted-foreground">When Approve & merge finds a conflict, Resolve conflicts starts this agent in the task's worktree to rebase it onto the base and resolve it.</p>
+      </div>
     </div>
   )
 }
@@ -726,6 +801,7 @@ function BoardPanel({ folder, state, onState, onFolderChanged, onResetLayout }: 
             <p className="text-[11px] text-muted-foreground">A task can still pick its own with a **Branch:** line (current, or a branch name).</p>
           </div>
         )}
+        {state && <MergeSettings state={state} policy={policy} />}
         {state && <CommandsSection state={state} folder={folder} policy={policy} />}
         <div className="grid gap-1.5">
           <Label>How cards move</Label>
@@ -734,7 +810,7 @@ function BoardPanel({ folder, state, onState, onFolderChanged, onResetLayout }: 
             <li>Backlog → In Progress starts the assignee in Orca. With no assignee, you pick one, with a suggestion.</li>
             <li>A task with **Depends on:** waits in Backlog and starts by itself once what it waits for is Done.</li>
             <li>When the agent reports, the card goes to Under Review and its review starts with the picker's reviewer (or the board asks you who reviews it: Decisions → Start reviews), never the implementer.</li>
-            <li>You decide Done (merged, PR open or closed), or send it back to In Progress with changes or with the review.</li>
+            <li>Once the review approves, Approve &amp; merge at the end of the Report tab runs the checks on the merge with the base and merges it (or Done → Approved or Closed); or send it back to In Progress with changes or with the review.</li>
           </ul>
         </div>
         <div>

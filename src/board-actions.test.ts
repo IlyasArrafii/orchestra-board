@@ -11,7 +11,7 @@ import { tasksOfSpec } from './start-guard'
 import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
 import { setWaitSpawner, setWatchTiming, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
-import type { Agent, BoardItem, BoardResult, TeamState, WatchStatus } from './protocol'
+import type { Agent, BoardItem, BoardResult, MergeView, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { historySteps } from './shared/model'
 
@@ -1537,6 +1537,311 @@ test('a --no-ff merge made outside the board moves the Under Review card to Done
   ).finally(() => rmSync(wt, { recursive: true, force: true }))
 })
 
+const SHIP_REVIEW_R1 = '# Tris\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/bagas-ship-it.md (round 1)\n\nReview it.\n'
+const SHIP_KEY = 'spec:bagas-ship-it'
+
+/** Round 1 of Ship it reported, and its review approves (or says `verdict`). */
+const approvedShip = (verdict = 'Approve: looks good'): OrcaTaskRow[] => [
+  {
+    id: 'task_1',
+    spec: SHIP,
+    status: 'completed',
+    task_title: 'Bagas: Ship it',
+    created_at: '2026-11-09 08:00:00',
+    result: JSON.stringify({ outcome: 'succeeded', subject: 'Shipped it', body: 'Ships the thing, because it was asked.', filesModified: ['README.md'] })
+  } as OrcaTaskRow,
+  {
+    id: 'task_2',
+    spec: SHIP_REVIEW_R1,
+    status: 'completed',
+    task_title: 'Tris: Review — Ship it',
+    created_at: '2026-11-09 10:00:00',
+    result: JSON.stringify({ outcome: 'succeeded', subject: verdict, body: 'Read it all.' })
+  } as OrcaTaskRow
+]
+
+/** The worktree of orchestra/bagas-ship-it next to the checkout, with `count` commits changing README.md; the last is `feat: ship it`. */
+function shipCommits(repo: string, fake: FakeOrca, count: number): string {
+  const wt = `${repo}-ship-it`
+  git(repo, 'worktree', 'add', '-q', '-b', 'orchestra/bagas-ship-it', wt)
+  for (let n = 1; n <= count; n += 1) {
+    writeFileSync(join(wt, 'README.md'), `# Repo, shipped ${n}\n`)
+    git(wt, 'commit', '-q', '-am', n === count ? 'feat: ship it' : `wip ${n}`)
+  }
+  fake.worktrees.push({ id: `repo1::${wt}`, repoId: 'repo1', path: wt, branch: 'refs/heads/orchestra/bagas-ship-it', baseRef: 'main' })
+  return wt
+}
+
+/** Every Merge section the worker showed, oldest first. */
+const mergePosts = (worker: { posts: readonly { event: string; payload?: unknown }[] }) => worker.posts.filter((entry) => entry.event === 'merge.changed').map((entry) => entry.payload as MergeView)
+/** Waits for Approve & merge to end, and returns where it ended. */
+const mergeEnd = (worker: { posts: readonly { event: string; payload?: unknown }[] }, after = 0) =>
+  waitFor(() => mergePosts(worker).slice(after).find((view) => ['merged', 'failed', 'conflict'].includes(view.phase)), 90_000)
+const checkWorktreesOf = (repo: string) => String(git(repo, 'worktree', 'list')).split('\n').filter((line) => line.includes('orchestra-check-'))
+/** A check that passes only when the merged README.md holds `text`; it runs from the temporary worktree's root. */
+const readmeHas = (text: string) => `node -e "process.exit(require('fs').readFileSync('README.md','utf8').includes('${text}')?0:1)"`
+
+test('Approve & merge runs the checks on the merge in a temporary worktree, lands the task as one commit with --no-ff, marks it Merged, cleans up and tells Done once', () => {
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker, host }) => {
+      const repo = dirname(dir)
+      wt = shipCommits(repo, fake, 3)
+      const tasks = approvedShip()
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      const board = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.equal(board.ok && board.snapshot.items.find((item) => item.key === SHIP_KEY)?.state, 'reviewed')
+      const ready = ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
+      assert.deepEqual([ready.phase, ready.base, ready.commit?.subject, ready.commit?.count, ready.totals], ['ready', 'main', 'feat: ship it', 3, { files: 1, added: 1, removed: 1 }])
+
+      const started = (await worker.request('task.merge', { key: SHIP_KEY })) as { view: MergeView }
+      assert.equal(started.view.phase, 'checking', 'the request answers once the run started')
+      const done = await mergeEnd(worker)
+      assert.equal(done.phase, 'merged', `${done.message} ${JSON.stringify(done.steps)}`)
+      assert.deepEqual(
+        done.steps.map((entry) => `${entry.name}: ${entry.state}`),
+        [
+          'One commit of its own: passed',
+          'Message is <type>: <summary>: passed',
+          "Task's worktree is clean: passed",
+          "Team's checkout is clean and on main: passed",
+          'Merge into main: passed',
+          'The merge has the change: passed',
+          'Merge --no-ff into main: passed'
+        ]
+      )
+      assert.match(done.steps[0].detail, /3 commits: they land as one/)
+      // One commit and its merge commit on main; the branch, its worktree and the checks' worktree are gone.
+      assert.equal(String(git(repo, 'log', '--graph', '--format=%s', 'main')).replace(/\s+$/gm, ''), "*   Merge branch 'orchestra/bagas-ship-it'\n|\\\n| * feat: ship it\n|/\n* first")
+      const body = String(git(repo, 'log', '-1', '--format=%B', 'main'))
+      for (const part of ['Task: Ship it', 'Shipped it', 'Ships the thing, because it was asked.', 'Review: Approve by Tris: Approve: looks good']) assert.ok(body.includes(part), body)
+      assert.ok(!hasShipBranch(repo), 'the cleanup deleted the branch')
+      assert.ok(!existsSync(wt), "the task's worktree is removed")
+      assert.deepEqual(checkWorktreesOf(repo), [], 'no temporary worktree of the checks is left')
+      assert.deepEqual(fake.worktrees.map((row) => row.path), [repo])
+      assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released' }, 'every session of the card is closed')
+      assert.ok(!fake.calls.some((call) => call.includes('push')), 'nothing is pushed')
+      const merge = String(git(repo, 'rev-parse', '--short', 'HEAD')).trim()
+      const review = readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8').split('\n## Review\n')[1] ?? ''
+      assert.ok(review.startsWith('Merged — ') && review.endsWith(` UTC (merged by Orchestra Board: orchestra/bagas-ship-it is in main at ${merge}).\n`), review)
+      // The notice comes after the section's last post (the board first drops the stored section), so wait for it.
+      const told = `"Ship it" is Done · Merged into main (${merge}). Closed 2 sessions of the task. Removed the worktree and deleted the branch`
+      await waitFor(() => notices(worker).find((text) => text.startsWith(told)), 20_000)
+      const doneShown = () => shown(host).filter((entry) => entry.title.startsWith('Done'))
+      await waitFor(() => (doneShown().length ? true : undefined), 15_000)
+
+      // After the cleanup the Report tab and the Merge section read the card's history.
+      await worker.request('board.load', { force: true })
+      await worker.request('board.load', { force: true })
+      await sleep(1000)
+      // One Done notification: the merge's own; a refresh that finds the merged card (as a merge made outside the
+      // board, or a Done card) tells nothing again.
+      assert.deepEqual(doneShown().map((entry) => [entry.title, entry.body.startsWith(told)]), [['Done · Merged', true]])
+      assert.equal(notices(worker).filter((text) => text.includes('is Done')).length, 1, 'one toast')
+      const detail = (await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }
+      assert.deepEqual([detail.item.column, detail.item.state], ['Done', 'merged'])
+      assert.deepEqual((detail.item.rounds ?? []).flatMap((round) => (round.commits ?? []).map((commit) => commit.subject)), ['feat: ship it'], 'the task as its one commit')
+      const after = ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
+      assert.equal(after.phase, 'merged')
+      assert.equal(after.merge?.hash.slice(0, merge.length), merge)
+      assert.deepEqual(after.totals, { files: 1, added: 1, removed: 1 })
+      assert.equal(after.steps.length, 7)
+      assert.equal(after.cleanupLeft, false)
+      assert.match(after.cleanup ?? '', /Removed the worktree and deleted the branch orchestra\/bagas-ship-it/)
+    },
+    { git: true, agents: [TRIS], workers: [retained('task_1'), retained('task_2')], board: { checks: [{ name: 'The merge has the change', command: readmeHas('shipped 3') }] } }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test("a task with a commit in each of two rounds lands as one commit, and after the cleanup round 1 still shows its own commit", () => {
+  const review = '# Tris\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/bagas-ship-it.md (round 2)\n\nReview it.\n'
+  const report = (subject: string) => JSON.stringify({ outcome: 'succeeded', subject, body: `${subject}, because it was asked.`, filesModified: ['README.md'] })
+  const tasks: OrcaTaskRow[] = [
+    { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00', result: report('Shipped it') } as OrcaTaskRow,
+    { id: 'task_2', spec: SHIP_REWORKED, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 09:00:00', result: report('Fixed it') } as OrcaTaskRow,
+    { id: 'task_3', spec: review, status: 'completed', task_title: 'Tris: Review — Ship it', created_at: '2026-11-09 10:00:00', result: JSON.stringify({ outcome: 'succeeded', subject: 'Approve: looks good', body: 'Read it all.' }) } as OrcaTaskRow
+  ]
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP_REWORKED, 'tris-review-ship-it.md': review },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = `${repo}-ship-it`
+      git(repo, 'worktree', 'add', '-q', '-b', 'orchestra/bagas-ship-it', wt)
+      // A CLI that did not amend: one commit while round 1 ran, another while round 2 ran.
+      const commitAt = (text: string, subject: string, at: string) => {
+        writeFileSync(join(wt, 'README.md'), text)
+        execFileSync('git', ['-C', wt, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-am', subject], { stdio: 'pipe', env: { ...process.env, GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at } })
+      }
+      commitAt('# Repo, round 1\n', 'feat: ship it', '2026-11-09T08:30:00Z')
+      commitAt('# Repo, round 2\n', 'feat: ship it, fixed', '2026-11-09T09:30:00Z')
+      fake.worktrees.push({ id: `repo1::${wt}`, repoId: 'repo1', path: wt, branch: 'refs/heads/orchestra/bagas-ship-it', baseRef: 'main' })
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      await worker.request('board.load', { force: true })
+      const ready = ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
+      assert.deepEqual([ready.phase, ready.commit?.count], ['ready', 2])
+
+      await worker.request('task.merge', { key: SHIP_KEY })
+      const done = await mergeEnd(worker)
+      assert.equal(done.phase, 'merged', `${done.message} ${JSON.stringify(done.steps)}`)
+      assert.equal(String(git(repo, 'log', '--graph', '--format=%s', 'main')).replace(/\s+$/gm, ''), "*   Merge branch 'orchestra/bagas-ship-it'\n|\\\n| * feat: ship it, fixed\n|/\n* first")
+      assert.ok(!hasShipBranch(repo), 'the cleanup deleted the branch')
+
+      await worker.request('board.load', { force: true })
+      const detail = (await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }
+      assert.deepEqual([detail.item.column, detail.item.state], ['Done', 'merged'])
+      assert.deepEqual(
+        (detail.item.rounds ?? []).map((round) => [round.round, (round.commits ?? []).map((commit) => commit.subject)]),
+        [
+          [1, ['feat: ship it']],
+          [2, ['feat: ship it, fixed']]
+        ],
+        "round 1 keeps its own commit; round 2 shows the one commit that landed"
+      )
+      const landed = String(git(repo, 'rev-parse', 'main^2')).trim()
+      assert.equal(detail.item.rounds?.[1].commits?.[0].hash, landed)
+    },
+    { git: true, agents: [TRIS], workers: [retained('task_1'), retained('task_2'), retained('task_3')] }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test('Approve & merge merges nothing when a check fails, the checkout is dirty or on another branch, or the review asks for changes', () => {
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipCommits(repo, fake, 1)
+      const tasks = approvedShip()
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      await worker.request('board.load', { force: true })
+      const unmerged = () => {
+        assert.equal(String(git(repo, 'log', '--merges', '--format=%s', 'main')), '', 'nothing was merged')
+        assert.ok(hasShipBranch(repo) && existsSync(wt), 'the branch and its worktree stay')
+        assert.deepEqual(checkWorktreesOf(repo), [], 'no temporary worktree of the checks is left')
+      }
+
+      // A failing check: its command and the end of its output.
+      await worker.request('task.merge', { key: SHIP_KEY })
+      const failed = await mergeEnd(worker)
+      assert.equal(failed.phase, 'failed')
+      const step = failed.steps.find((entry) => entry.state === 'failed')
+      assert.deepEqual([step?.name, step?.detail], ['Worker typecheck', 'Exit code 2.'])
+      assert.match(step?.output ?? '', /src\/worker\.ts\(1,1\): error TS2304/)
+      assert.match(failed.message ?? '', /^Worker typecheck failed \(`node -e .*`\), so nothing was merged\.$/)
+      unmerged()
+
+      // A dirty checkout: the landing shape says which, before any check runs.
+      writeFileSync(join(repo, 'scratch.txt'), 'x')
+      const before = mergePosts(worker).length
+      await worker.request('task.merge', { key: SHIP_KEY })
+      const dirty = await mergeEnd(worker, before)
+      assert.equal(dirty.phase, 'failed')
+      assert.deepEqual(dirty.steps.map((entry) => entry.state), ['passed', 'passed', 'passed', 'failed'])
+      assert.match(dirty.message ?? '', /team's checkout is clean and on main failed \(.*it has uncommitted changes \(scratch\.txt\)\)/)
+      unmerged()
+      rmSync(join(repo, 'scratch.txt'))
+
+      // The checkout on another branch.
+      git(repo, 'checkout', '-q', '-b', 'other')
+      const again = mergePosts(worker).length
+      await worker.request('task.merge', { key: SHIP_KEY })
+      const elsewhere = await mergeEnd(worker, again)
+      assert.match(elsewhere.message ?? '', /it is on other, not main/)
+      git(repo, 'checkout', '-q', 'main')
+      unmerged()
+
+      // A review that asks for changes: no Merge section, and Approve & merge is refused.
+      const changes = approvedShip('Request changes: the typecheck fails')
+      fake.tasks.splice(0, fake.tasks.length, ...changes)
+      boardSees(bin, changes)
+      await worker.request('board.load', { force: true })
+      assert.equal(((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView | null }).view, null)
+      await assert.rejects(() => worker.request('task.merge', { key: SHIP_KEY }), /is not ready to merge\. The review of round 1 asks for changes\./)
+      unmerged()
+    },
+    {
+      git: true,
+      agents: [TRIS],
+      workers: [retained('task_1')],
+      board: { checks: [{ name: 'Worker typecheck', command: `node -e "console.error('src/worker.ts(1,1): error TS2304'); process.exit(2)"` }] }
+    }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test('a conflict merges nothing and goes to the resolver in the task worktree; after its report a new click checks the moved base again', () => {
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipCommits(repo, fake, 1)
+      writeFileSync(join(repo, 'README.md'), '# Repo, elsewhere\n')
+      git(repo, 'commit', '-q', '-am', 'feat: elsewhere')
+      const tasks = approvedShip()
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      await worker.request('board.load', { force: true })
+
+      await worker.request('task.merge', { key: SHIP_KEY })
+      const conflict = await mergeEnd(worker)
+      assert.equal(conflict.phase, 'conflict')
+      assert.deepEqual(conflict.conflicts, ['README.md'])
+      assert.equal(String(git(repo, 'log', '--merges', '--format=%s', 'main')), '', 'nothing was merged')
+      assert.deepEqual(checkWorktreesOf(repo), [])
+
+      // Resolve conflicts starts the resolver Settings names (Tris) in the task's worktree, with the procedure.
+      const resolve = (await worker.request('task.resolve', { key: SHIP_KEY })) as { message: string; view: MergeView }
+      assert.equal(resolve.view.phase, 'resolving')
+      assert.match(resolve.message, /^Tris is resolving the conflicts of "Ship it" in its worktree \(Orca task task_3\)\.$/)
+      const args = fake.starts.at(-1) as string[]
+      assert.equal(args[args.indexOf('--worktree') + 1], 'branch:orchestra/bagas-ship-it')
+      assert.equal(args[args.indexOf('--task-title') + 1], 'Tris: Resolve conflicts — Ship it')
+      const spec = readFileSync(args[args.indexOf('--spec-file') + 1], 'utf8')
+      assert.ok(args[args.indexOf('--spec-file') + 1].startsWith(join(dir, 'state', 'resolve')), 'its spec is no card of tasks/')
+      for (const part of ['**Resolves:** tasks/bagas-ship-it.md', 'git rebase main', '`README.md`', 'never abort', 'The task stays one commit']) assert.ok(spec.includes(part), part)
+      assert.equal((await readRuns(dir)).at(-1)?.kind, 'resolve')
+      assert.equal((await readRuns(dir)).at(-1)?.key, SHIP_KEY)
+      // Orca lists the resolver's task; the board shows no card for it.
+      boardSees(bin, fake.tasks)
+      const board = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.ok(board.ok && !board.snapshot.items.some((item) => item.key === 'task:task_3'))
+      const status = async () => ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
+      assert.equal((await status()).resolver?.ended, undefined, 'a resolver Orca does not say exited is still resolving')
+      // Orca says the resolver's worker exited before it reported: the section shows it stopped, with no spinner.
+      fake.shows = { ctx_task_3: { runId: 'run_board', taskId: 'task_3', terminal: 'term_gone', liveness: 'exited', state: 'ready' } }
+      const stopped = await status()
+      assert.equal(stopped.phase, 'resolving')
+      assert.equal(stopped.resolver?.ended, true)
+      fake.shows = {}
+
+      // The resolver rebases and reports: the card is ready to merge again.
+      git(wt, 'reset', '-q', '--hard', 'main')
+      writeFileSync(join(wt, 'README.md'), '# Repo, elsewhere and shipped\n')
+      git(wt, 'commit', '-q', '-am', 'feat: ship it')
+      sendMail(bin, { type: 'worker_done', subject: 'Resolved README.md, now abc1234', payload: { taskId: 'task_3', dispatchId: 'ctx_task_3', outcome: 'succeeded' } })
+      const resolved = await waitFor(() => mergePosts(worker).find((view) => view.phase === 'resolved'), 30_000)
+      assert.equal(resolved.resolver?.report, 'Resolved README.md, now abc1234')
+
+      // main moves again before the click: the click checks the base as it is now, and finds the new conflict.
+      writeFileSync(join(repo, 'README.md'), '# Repo, moved again\n')
+      git(repo, 'commit', '-q', '-am', 'feat: moved again')
+      const before = mergePosts(worker).length
+      await worker.request('task.merge', { key: SHIP_KEY })
+      const second = await mergeEnd(worker, before)
+      assert.equal(second.phase, 'conflict')
+      assert.deepEqual(second.conflicts, ['README.md'])
+      assert.match(second.steps.find((entry) => entry.kind === 'merge')?.detail ?? '', /conflicts with main/)
+      assert.equal(String(git(repo, 'log', '--merges', '--format=%s', 'main')), '', 'nothing was merged')
+    },
+    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
 test('a card In Progress whose branch is merged is not marked Merged; a refresh only reads', () => {
   const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'running', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
   let wt = ''
@@ -1715,7 +2020,7 @@ test('with reviews ask, a report waits for you; switching to automatically start
       assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-ship-it.md'])
       assert.equal((await shipItCard(worker))?.state, 'not-reviewed')
 
-      const state = (await worker.request('team.saveBoard', { board: { picker: 'lead', lead: 'bagas', branch: 'current', commands: true, reviews: 'auto', consults: 'board' } })) as TeamState
+      const state = (await worker.request('team.saveBoard', { board: { picker: 'lead', lead: 'bagas', branch: 'current', commands: true, reviews: 'auto', consults: 'board', checks: [], resolver: null } })) as TeamState
       assert.equal(state.config.board.reviews, 'auto')
       await refreshUntil(worker, () => (reviewStarted(worker).length ? true : undefined))
       assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])

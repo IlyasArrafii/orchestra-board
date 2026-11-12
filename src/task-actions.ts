@@ -699,7 +699,8 @@ export async function listRunTasks(env: NodeJS.ProcessEnv, runId: string): Promi
 export type RecordedRun = StartedWorker & {
   key: string
   agent: string
-  kind: 'work' | 'review' | 'consult'
+  /** `resolve`: the agent Approve & merge started to resolve a conflict, recorded under the card's key. */
+  kind: 'work' | 'review' | 'consult' | 'resolve'
   worktree?: string
   /** A consult: the question message it answers (replied to with the consultant's report) and the asking task. */
   question?: string
@@ -1310,21 +1311,27 @@ export function openSessions(rows: WorkerRow[], taskIds: Iterable<string>): Work
   })
 }
 
-/** git on a folder, run from a neutral folder (see uncommittedFiles). A failure carries git's exit code in `code`. */
-export type GitCall = (args: string[], cwd: string) => Promise<string>
+/**
+ * git on a folder, run from a neutral folder (see uncommittedFiles). A failure carries git's exit code in `code`.
+ * `env` adds variables to git's environment (the author of a commit Approve & merge makes).
+ */
+export type GitCall = (args: string[], cwd: string, env?: NodeJS.ProcessEnv) => Promise<string>
 
-export const gitCall: GitCall = (args, cwd) =>
+/** gitCall with its own time limit: a worktree checkout or a merge in a large repository can take longer than a minute. */
+export const gitCallWithin = (timeoutMs: number): GitCall => (args, cwd, env) =>
   new Promise((resolve, reject) => {
     execFile(
       'git',
       ['--no-optional-locks', '-C', cwd, '-c', 'core.quotepath=off', ...args],
-      { cwd: tmpdir(), env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, timeout: 60_000, windowsHide: true, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8' },
+      { cwd: tmpdir(), env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GIT_MERGE_AUTOEDIT: 'no' }, timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8' },
       (error, stdout, stderr) => {
         if (!error) return resolve(String(stdout))
-        reject(Object.assign(new Error(String(stderr).trim() || error.message), { code: (error as NodeJS.ErrnoException).code }))
+        reject(Object.assign(new Error(String(stderr).trim() || String(stdout).trim() || error.message), { code: (error as NodeJS.ErrnoException).code }))
       }
     )
   })
+
+export const gitCall: GitCall = gitCallWithin(60_000)
 
 /** A git question answered by the exit code: 0 is yes, 1 is no, anything else is an error. */
 async function gitAsks(git: GitCall, args: string[], cwd: string): Promise<boolean> {
@@ -1708,6 +1715,14 @@ export async function outsideMerge(
  */
 export function recordOutsideMerge(teamFolder: string, key: string, found: OutsideMerge, now = new Date()): Promise<string> {
   return appendReview(teamFolder, key, 'Merged', '', now, `detected by Orchestra Board: ${found.branch} is in ${found.base} at ${found.merge}`)
+}
+
+/**
+ * Records the board's own Approve & merge under `## Review`, as recordOutsideMerge does a merge made outside it:
+ * `Merged — <date> UTC (merged by Orchestra Board: <branch> is in <base> at <merge>).`
+ */
+export function recordBoardMerge(teamFolder: string, key: string, found: OutsideMerge, now = new Date()): Promise<string> {
+  return appendReview(teamFolder, key, 'Merged', '', now, `merged by Orchestra Board: ${found.branch} is in ${found.base} at ${found.merge}`)
 }
 
 /**

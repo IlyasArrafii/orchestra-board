@@ -259,6 +259,45 @@ export function reviewVerdict(subject: string | null | undefined): ReviewVerdict
   return null
 }
 
+/** A branch the board made for a task (orchestra/<spec>), the only kind Approve & merge lands. */
+export const isTaskBranch = (branch: string | null | undefined): boolean => /^orchestra\/[a-z0-9][a-z0-9-]*$/.test(branch ?? '')
+
+/**
+ * Why a card is not ready for Approve & merge, or null when it is: an Under Review task in its own branch whose
+ * latest round reported and whose review of that round approves (with or without changes). `review` is the card of
+ * that review (`item.reviewer.key`), which carries its report. While a review asks for changes or still runs, the
+ * card is not final. Lead triage and automatic rounds do not exist yet; once they do, what they block goes here too.
+ */
+export function mergeBlocker(item: BoardItem, review: Pick<BoardItem, 'report'> | null | undefined): string | null {
+  if (item.column !== 'Under Review' || !item.specFile || item.reviews) return 'Only a task card in Under Review is merged.'
+  if (!isTaskBranch(item.branch)) return 'The task did not run in a branch of its own (orchestra/…), so the board does not merge it.'
+  if (item.status !== 'completed') return 'The latest round has not reported.'
+  const round = item.taskId ? item.olderTaskIds.length + 1 : 1
+  if (!item.reviewer || item.reviewer.round !== round || !item.reviewer.status) return `Round ${round} has no review yet.`
+  if (item.reviewer.status !== 'completed') return `The review of round ${round} has not finished.`
+  const verdict = reviewVerdict(review?.report?.subject)
+  if (verdict === 'request-changes') return `The review of round ${round} asks for changes.`
+  if (!verdict) return `The review of round ${round} gave no verdict.`
+  return null
+}
+
+/**
+ * What the Merge section shows of an "Approve with changes" review: its subject and the first lines of its findings,
+ * or null for any other verdict. The snapshot's review card has no report body (lightItem), so the body comes from
+ * the card's details (`board.item`'s reviewTasks), where it sits on the report or, once moved there, its latest round.
+ */
+export function approveWithChanges(review: Pick<BoardItem, 'key' | 'report'> | null | undefined, detailReviews: BoardItem[] | undefined, lines = 4): { subject: string; findings: string[] } | null {
+  if (!review || reviewVerdict(review.report?.subject) !== 'approve-with-changes') return null
+  const full = detailReviews?.find((entry) => entry.key === review.key)
+  const body = full?.report?.body || full?.rounds?.at(-1)?.report?.body || review.report?.body || ''
+  const findings = body
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, lines)
+  return { subject: review.report?.subject ?? '', findings }
+}
+
 export const VERDICT_LABEL: Record<ReviewVerdict, string> = {
   approve: 'Approve',
   'approve-with-changes': 'Approve with changes',
@@ -999,24 +1038,27 @@ function consultWho(text: string): string {
 
 type Keyed = Step & { key: number }
 
-/** The Merged line the board writes for a merge made with git outside it (recordOutsideMerge in task-actions.ts). */
-const OUTSIDE_MERGE = /^detected by Orchestra Board: (\S+) is in (\S+) at ([0-9a-f]+)$/
+/**
+ * The Merged line the board writes for a merge it found made with git outside it (recordOutsideMerge in
+ * task-actions.ts), or for its own Approve & merge (recordBoardMerge).
+ */
+const BOARD_MERGE = /^(detected|merged) by Orchestra Board: (\S+) is in (\S+) at ([0-9a-f]+)$/
 
-/** The merge commit a Merged verdict names (one the board detected outside it), the latest first; null when none does. */
+/** The merge commit a Merged verdict names (one the board detected or made), the latest first; null when none does. */
 export function recordedMerge(lines: string[]): string | null {
   for (const entry of reviewEntries(lines).reverse()) {
-    const found = entry.head === 'Merged' ? OUTSIDE_MERGE.exec(entry.by ?? '') : null
-    if (found) return found[3]
+    const found = entry.head === 'Merged' ? BOARD_MERGE.exec(entry.by ?? '') : null
+    if (found) return found[4]
   }
   return null
 }
 
 /** "Merged outside the board · <merge commit>", by the board, for that line; nothing for any other line. */
 function outsideMergeStep(entry: ReviewEntry): Partial<Step> {
-  const found = entry.head === 'Merged' ? OUTSIDE_MERGE.exec(entry.by ?? '') : null
+  const found = entry.head === 'Merged' ? BOARD_MERGE.exec(entry.by ?? '') : null
   if (!found) return {}
-  const [, branch, base, merge] = found
-  return { title: 'Merged outside the board', aside: merge, by: 'Orchestra Board', detail: entry.note || `${branch} is in ${base} at ${merge}.` }
+  const [, how, branch, base, merge] = found
+  return { title: how === 'merged' ? 'Merged from the board' : 'Merged outside the board', aside: merge, by: 'Orchestra Board', detail: entry.note || `${branch} is in ${base} at ${merge}.` }
 }
 
 /**

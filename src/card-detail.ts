@@ -2,7 +2,7 @@
 // round on the task's branch, and the card's review tasks in full. Node only.
 import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { Agent, BoardItem, RoundCommit, TaskRound } from './protocol'
+import type { Agent, BoardItem, MergeView, RoundCommit, TaskRound } from './protocol'
 import { briefField, briefSection, linkedSpecFile, personaName, type RenameMap } from './shared/model'
 import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
 import type { CardConsult, CardReport, RecordedRun } from './task-actions'
@@ -134,7 +134,15 @@ function withoutDuplicateReport(item: BoardItem): BoardItem {
 
 /** What state/history/<spec>.json keeps of a card: each round's commits, saved before the board deletes its branch. */
 /** `merge`: the merge commit that landed the branch in the team checkout's HEAD, when there was one (View changes). */
-export type CardHistory = { version: 1; branch: string; savedAt: string; merge?: string; rounds: Array<{ round: number; taskId: string; commits: RoundCommit[] }> }
+/** `landing`: the Merge section as Approve & merge left it (writeLanding), so it shows the same once the branch is gone. */
+export type CardHistory = {
+  version: 1
+  branch: string
+  savedAt: string
+  merge?: string
+  landing?: MergeView
+  rounds: Array<{ round: number; taskId: string; commits: RoundCommit[] }>
+}
 
 const SPEC_NAME = /^spec:([a-z0-9][a-z0-9-]*)$/
 
@@ -161,13 +169,31 @@ export async function saveCardHistory(teamFolder: string, item: BoardItem, input
     return { round: round.round, taskId: round.taskId, commits: now.length ? now : (before.get(round.taskId) ?? []) }
   })
   const merge = await landedIn(input.repoRoot, input.branch, input.git ?? runGit)
-  const history: CardHistory = { version: 1, branch: input.branch, savedAt: new Date().toISOString(), ...(merge ? { merge } : {}), rounds }
+  // The Merge section written by Approve & merge before the cleanup stays with the commits.
+  const landing = (await readCardHistory(teamFolder, item.key))?.landing
+  const history: CardHistory = { version: 1, branch: input.branch, savedAt: new Date().toISOString(), ...(merge ? { merge } : {}), ...(landing ? { landing } : {}), rounds }
+  await writeHistory(teamFolder, file, history)
+  return file
+}
+
+/** Written whole, then renamed: a cut-off write never leaves half a file in its place. */
+async function writeHistory(teamFolder: string, file: string, history: CardHistory): Promise<void> {
   await mkdir(join(teamFolder, 'state', 'history'), { recursive: true })
-  // Written whole, then renamed: a cut-off write never leaves half a file in its place.
   const temp = `${file}.${process.pid}.tmp`
   await writeFile(temp, `${JSON.stringify(history, null, 2)}\n`, 'utf8')
   await rename(temp, file)
-  return file
+}
+
+/**
+ * Keeps the card's Merge section (Approve & merge's result) in state/history/<spec>.json, next to the commits the
+ * cleanup saves there. Written right after the merge, before the cleanup may delete the branch, and again with what
+ * the cleanup said.
+ */
+export async function writeLanding(teamFolder: string, item: Pick<BoardItem, 'key' | 'title'>, branch: string, landing: MergeView): Promise<void> {
+  const file = historyFile(teamFolder, item.key)
+  if (!file) throw new Error(`"${item.title}" is not a spec card, so it has no history file.`)
+  const history = (await readCardHistory(teamFolder, item.key)) ?? { version: 1, branch, savedAt: new Date().toISOString(), rounds: [] }
+  await writeHistory(teamFolder, file, { ...history, landing })
 }
 
 /** The merge commit that landed `branch` in HEAD, so its diff still shows once the branch is deleted; null when none. */
