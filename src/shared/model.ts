@@ -1318,8 +1318,8 @@ export type Waiter = 'board' | 'agent' | 'you' | 'nobody'
 /**
  * An action Next step offers, the expected one first: Start (the move dialog, which picks the assignee when there is
  * none), Retry (`stop`: Stop and retry a silent worker), Review (the reviewer picker), Send back with the review, Done
- * (`options`: the verdicts planMove allows), Go to merge (the Merge section at the end of the Report tab), Open review
- * and Clean up.
+ * (`options`: the verdicts planMove allows), Go to merge (the Merge section at the end of the Report tab), Open review,
+ * Clean up, and Go to Cleanup (the Merge section's Cleanup step, which holds a merged card's one Clean up).
  */
 export type NextAction =
   | { kind: 'start' }
@@ -1330,6 +1330,7 @@ export type NextAction =
   | { kind: 'merge' }
   | { kind: 'open-review' }
   | { kind: 'cleanup' }
+  | { kind: 'go-to-cleanup' }
 
 export type NextCase =
   | 'waits-for-tasks'
@@ -1423,7 +1424,8 @@ export function nextStep(input: NextStepInput): NextStep | null {
   if (item.column === 'Done') {
     const verdict = item.review?.verdict || item.label
     const left = input.cleanup && (input.cleanup.sessions || input.cleanup.worktree || input.cleanup.branch) ? input.cleanup : null
-    if (left) return { case: 'cleanup', waiter: 'you', text: `Done · ${verdict}. ${cleanupText(left)}`, actions: [{ kind: 'cleanup' }] }
+    // A card with a Merge section has its one Clean up on the section's Cleanup step: the step links there.
+    if (left) return { case: 'cleanup', waiter: 'you', text: `Done · ${verdict}. ${cleanupText(left)}`, actions: [{ kind: left.inMergeSection ? 'go-to-cleanup' : 'cleanup' }] }
     return { case: 'done', waiter: 'nobody', text: `Done · ${verdict}. Nothing left to do.`, actions: [] }
   }
 

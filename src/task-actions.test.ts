@@ -5,6 +5,7 @@ import { basename, join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { TeamConfig } from './protocol'
 import { DEFAULT_BRIEF, templateBody } from './shared/brief'
+import { cleanupLines } from './shared/merge-steps'
 import {
   appendReview,
   applyErrorPaths,
@@ -12,7 +13,7 @@ import {
   BOARD_TERMINAL_TITLE,
   branchLanding,
   briefTemplate,
-  cleanUpTask,
+  cleanUpTaskResult,
   checksOutsideMerge,
   cleanupLeft,
   createReviewSpec,
@@ -858,6 +859,9 @@ function fakeCleanup(options: {
   return { deps, orcaCalls, timeouts, gitCalls }
 }
 
+/** The cleanup's sentence; the part-by-part result has tests of its own. */
+const cleanUpTask = async (deps: CleanupDeps, input: Parameters<typeof cleanUpTaskResult>[1]) => (await cleanUpTaskResult(deps, input)).message
+
 const CHECKOUT = 'C:/repo'
 /** The team folder whose state/ holds the landing check's patch; only a check with a patch writes to it. */
 const TEAM = join(tmpdir(), 'orchestra-cleanup-team')
@@ -986,10 +990,14 @@ test('when every row on a terminal reads retained, worker-release tells them apa
   assert.deepEqual(removes(kept.orcaCalls), [])
 
   const closed = fakeCleanup({ workers, worktrees: TASK_WORKTREES, git: gone, release: { ctx_task_r1: { state: 'retained', reason: 'ownership_transferred' } } })
+  const result = await cleanUpTaskResult(closed.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: tasks, branch: 'orchestra/bagas-ship', merged: true })
   assert.equal(
-    await cleanUpTask(closed.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: tasks, branch: 'orchestra/bagas-ship', merged: true }),
+    result.message,
     'Closed 1 session of the task. 1 session had moved to a later round. Removed the worktree and deleted the branch orchestra/bagas-ship, was abc1234 (merged into fix/0.5.0).'
   )
+  // The Cleanup step shows the moved session next to the closed one.
+  assert.deepEqual(result.result.sessions, { closed: 1, moved: 1, kept: [], error: null })
+  assert.deepEqual(cleanupLines(result.result)[0], { label: 'Sessions', state: 'done', text: 'closed 1, 1 moved to a later round', title: '' })
 })
 
 test('a retained session whose terminal no other Dispatch owns stays open and keeps the worktree', async () => {
@@ -1001,6 +1009,70 @@ test('a retained session whose terminal no other Dispatch owns stays open and ke
     'Orca kept open: ctx_task_r1 (retained, external_terminal). Kept the worktree and the branch orchestra/bagas-ship: a session of the task may still be open in it.'
   )
   assert.deepEqual(removes(orcaCalls), [])
+})
+
+test('the cleanup returns what it did part by part next to its sentence: sessions closed and kept with reasons, the worktree and the branch', async () => {
+  const removed = await cleanUpTaskResult(fakeCleanup({ workers: CARD_WORKERS, worktrees: TASK_WORKTREES, git: gone }).deps, {
+    ...TEAM_INPUT,
+    repoRoot: CHECKOUT,
+    taskIds: CARD_TASKS,
+    branch: 'orchestra/bagas-ship',
+    merged: true
+  })
+  assert.equal(removed.message, 'Closed 3 sessions of the task. Removed the worktree and deleted the branch orchestra/bagas-ship, was abc1234 (merged into fix/0.5.0).')
+  assert.deepEqual(removed.result.sessions, { closed: 3, moved: 0, kept: [], error: null })
+  assert.deepEqual([removed.result.worktree.state, removed.result.branch.state, removed.result.branch.reason], ['done', 'done', 'was abc1234, merged into fix/0.5.0'])
+
+  const kept = await cleanUpTaskResult(
+    fakeCleanup({ workers: CARD_WORKERS, worktrees: TASK_WORKTREES, git: gone, release: { ctx_task_review: { state: 'retained', reason: 'identity_unproven' } }, failRelease: 'ctx_task_2' }).deps,
+    { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: true }
+  )
+  assert.deepEqual(kept.result.sessions, {
+    closed: 1,
+    moved: 0,
+    kept: [
+      { dispatchId: 'ctx_task_review', reason: 'retained, identity_unproven' },
+      { dispatchId: 'ctx_task_2', reason: 'the worker has not settled' }
+    ],
+    error: null
+  })
+  assert.deepEqual(kept.result.worktree, { state: 'kept', reason: 'a session of the task may still be open in it', detail: kept.message.slice(kept.message.indexOf('Kept the worktree')) })
+  assert.equal(kept.result.branch.state, 'kept')
+  // The Cleanup step's lines name no dispatch ID; each line's tooltip has them.
+  const lines = cleanupLines(kept.result)
+  assert.deepEqual(lines.map((line) => [line.label, line.state, line.text]), [
+    ['Sessions', 'kept', 'closed 1, 2 kept open (retained, identity_unproven; the worker has not settled)'],
+    ['Worktree', 'kept', 'kept: a session of the task may still be open in it'],
+    ['Branch', 'kept', 'kept: a session of the task may still be open in it']
+  ])
+  assert.ok(lines.every((line) => !/ctx_/.test(line.text)))
+  assert.match(lines[0].title, /ctx_task_review: retained, identity_unproven\nctx_task_2: the worker has not settled/)
+
+  // Another card's session in the worktree: its ID is in the tooltip only.
+  const inShip = (row: WorkerRow): WorkerRow => ({ ...row, workspace: 'r::C:/wt/ship' })
+  const busy = await cleanUpTaskResult(fakeCleanup({ workers: [inShip(workerRow('task_other', 'retained'))], worktrees: TASK_WORKTREES, git: gone }).deps, {
+    ...TEAM_INPUT,
+    repoRoot: CHECKOUT,
+    taskIds: [],
+    branch: 'orchestra/bagas-ship',
+    merged: true
+  })
+  assert.equal(busy.result.worktree.reason, "a session that is not this card's is open in it")
+  assert.match(busy.result.worktree.detail, /ctx_task_other/)
+
+  // Orca's list could not be read; Closed leaves the worktree and the branch alone.
+  const unread = fakeCleanup({ workers: CARD_WORKERS })
+  unread.deps.orca = async () => {
+    throw new Error('orca is not running')
+  }
+  const closed = await cleanUpTaskResult(unread.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: false })
+  assert.deepEqual(closed.result, { sessions: { closed: 0, moved: 0, kept: [], error: 'orca is not running' }, worktree: { state: 'none', reason: '', detail: '' }, branch: { state: 'none', reason: '', detail: '' } })
+  assert.deepEqual(cleanupLines(closed.result).map((line) => [line.state, line.text]), [['kept', "kept open: Orca's worker list could not be read"], ['none', 'none'], ['none', 'none']])
+
+  // No worktree left, and the branch is gone too.
+  const nothing = await cleanUpTaskResult(fakeCleanup({ worktrees: [TASK_WORKTREES[0]], git: gone }).deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true })
+  assert.deepEqual([nothing.result.worktree.state, nothing.result.branch.state], ['none', 'none'])
+  assert.deepEqual(cleanupLines(nothing.result).map((line) => line.text), ['none was open', 'none was left', 'none was left'])
 })
 
 test('a worktree with uncommitted changes is never removed, even when its branch is merged', async () => {
