@@ -491,7 +491,7 @@ async function withBoard(
     setWaitSpawner(null)
     setWatchTiming(null)
     // The watcher's last check process ends with the worker; wait for it before removing its folder.
-    const end = Date.now() + 10_000
+    const end = Date.now() + WAIT_MS
     while (waitPids(bin).some(alive) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 100))
     process.env.PATH = savedPath
     await removeDir(repo)
@@ -519,30 +519,46 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve }
 }
 
-async function waitFor<T>(read: () => T | undefined, ms = 45_000): Promise<T> {
+/**
+ * How long a wait for the board may take before the test fails. Generous on purpose: a loaded machine (a merge check
+ * and two workers' suites at once) is slow, and a wait returns as soon as its value is there.
+ */
+const WAIT_MS = 120_000
+
+/** Reads until `read` has a value (it may read a file), at most `ms`; one last read when the time is up. */
+async function waitFor<T>(read: () => T | undefined | Promise<T | undefined>, ms = WAIT_MS): Promise<T> {
   const end = Date.now() + ms
-  while (Date.now() < end) {
-    const value = read()
+  for (;;) {
+    const value = await read()
     if (value) return value
+    if (Date.now() > end) throw new Error(`Timed out waiting for the worker after ${ms / 1000} seconds`)
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
-  throw new Error('Timed out waiting for the worker')
 }
 
 /**
  * Refreshes the board until `read` has a value. An inbox card whose pick a pass tried waits for a pass that a later
  * refresh starts (in Orca, the board's timer).
  */
-async function refreshUntil<T>(worker: Awaited<ReturnType<typeof mountWorker>>, read: () => T | undefined, ms = 45_000): Promise<T> {
+async function refreshUntil<T>(worker: Awaited<ReturnType<typeof mountWorker>>, read: () => T | undefined | Promise<T | undefined>, ms = WAIT_MS): Promise<T> {
   const end = Date.now() + ms
   for (;;) {
-    const value = read()
+    const value = await read()
     if (value) return value
-    if (Date.now() > end) throw new Error('Timed out waiting for the worker')
+    if (Date.now() > end) throw new Error(`Timed out waiting for the worker after ${ms / 1000} seconds`)
     await worker.request('board.load', { force: true })
     await new Promise((resolve) => setTimeout(resolve, 500))
   }
 }
+
+/**
+ * The run the board records for a start (state/orchestra-runs.json). recordRun writes it just after worker-start
+ * returns, so a test that saw the start in the stand-in waits for the record before it reads it or acts on it.
+ */
+const recordedRun = (dir: string, match: (run: RecordedRun) => boolean) => waitFor(async () => (await readRuns(dir)).find(match))
+
+/** Waits until the board recorded its start of Orca task `taskId` (with the note and pick it sends and keeps first). */
+const startRecorded = (dir: string, taskId: string) => recordedRun(dir, (run) => run.taskId === taskId)
 
 /** The reader sees these tasks on the board's Run from its next refresh on (through the stand-in orca in `bin`). */
 function boardSees(bin: string, tasks: OrcaTaskRow[]): void {
@@ -651,7 +667,7 @@ test('while the board starts a ready card: a Start answers at once, the agent ca
       await waitFor(() => worker.logs.find((line) => line === `"${title(other)}" changed while this request waited (started or renamed). Refresh the board.`))
       // The next pass sees the card as it is now: ready, with no assignee.
       await waitFor(() => notices(worker).find((message) => message.startsWith(`"${title(other)}" is ready (its dependencies are Done) but has no assignee`)))
-      assert.ok(notices(worker).includes(`Dependencies done. Started "${title(first)}" by Bagas.`))
+      await waitFor(() => notices(worker).includes(`Dependencies done. Started "${title(first)}" by Bagas.`) || undefined)
       assert.deepEqual(notices(worker).filter((message) => /ENOENT|did not start/.test(message)), [])
       assert.equal(fake.starts.length, 1)
       assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), [`bagas-build-${first}.md`, 'design-schema.md', `unassigned-build-${other}.md`].sort())
@@ -989,6 +1005,7 @@ test('with automatic review rounds at 0, a review that requests changes waits fo
       boardSees(bin, fake.tasks)
       // Waits for the task Orca made, not the start: the stand-in counts a start before it makes its task.
       await refreshUntil(worker, () => fake.tasks.length === 2 || undefined)
+      await startRecorded(dir, fake.tasks[1].id)
       finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.')
       boardSees(bin, fake.tasks)
       for (let pass = 0; pass < 3; pass += 1) {
@@ -1021,6 +1038,7 @@ test('with automatic review rounds at 2, requested changes go back to the worker
       finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.\n2. Add a test.')
       boardSees(bin, fake.tasks)
       await refreshUntil(worker, () => fake.tasks.length === 3 || undefined)
+      await startRecorded(dir, fake.tasks[2].id)
       assert.equal(specArg(fake.starts[1]), 'agent-a-ship-it.md')
       assert.equal(flagOf(fake.starts[1], '--terminal'), 'term_agent_a')
       assert.match(
@@ -1034,6 +1052,7 @@ test('with automatic review rounds at 2, requested changes go back to the worker
       finish(fake.tasks[2])
       boardSees(bin, fake.tasks)
       await refreshUntil(worker, () => fake.tasks.length === 4 || undefined)
+      await startRecorded(dir, fake.tasks[3].id)
       assert.equal(flagOf(fake.starts[2], '--terminal'), 'term_agent_b')
       assert.match(fake.tasks[3].spec ?? '', /\*\*Reviews:\*\* tasks\/agent-a-ship-it\.md \(round 2\)/)
       boardSees(bin, fake.tasks)
@@ -1044,10 +1063,12 @@ test('with automatic review rounds at 2, requested changes go back to the worker
       finish(fake.tasks[3], 'Approve with changes: one nit', 'Rename the helper.')
       boardSees(bin, fake.tasks)
       await refreshUntil(worker, () => fake.tasks.length === 5 || undefined)
+      await startRecorded(dir, fake.tasks[4].id)
       assert.equal(specArg(fake.starts[3]), 'agent-a-ship-it.md')
       finish(fake.tasks[4])
       boardSees(bin, fake.tasks)
       await refreshUntil(worker, () => fake.tasks.length === 6 || undefined)
+      await startRecorded(dir, fake.tasks[5].id)
       assert.match(fake.tasks[5].spec ?? '', /\(round 3\)/)
 
       // Round 3's review asks for changes again, and the two rounds are used up: the card waits for the person.
@@ -1094,6 +1115,7 @@ test('an automatic round whose start Orca could not make is tried again with no 
 
       // A later refresh starts Agent A only: the lines are there already, and they do not use up the one round.
       await refreshUntil(worker, () => fake.tasks.length === 3 || undefined)
+      await startRecorded(dir, fake.tasks[2].id)
       assert.equal(specArg(fake.starts[1]), 'agent-a-ship-it.md')
       assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 1)
       assert.equal((spec().match(/^Rework — /gm) ?? []).length, 1)
@@ -1136,6 +1158,7 @@ test("the person's Send back with the review whose start Orca could not make is 
       assert.equal((spec().match(/^Changes requested — .*\(user via Orchestra Board\)/gm) ?? []).length, 1)
 
       await refreshUntil(worker, () => fake.tasks.length === 3 || undefined)
+      await startRecorded(dir, fake.tasks[2].id)
       assert.equal(specArg(fake.starts[1]), 'agent-a-ship-it.md')
       assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 1)
       assert.equal((spec().match(/^Rework — /gm) ?? []).length, 1)
@@ -1378,7 +1401,7 @@ function clearJev(pick: string): { asked: () => number; restore: () => void } {
 /** Once Jev was asked and has nothing left to assess: a refresh, and time for the pass it runs. */
 async function afterJev(worker: Awaited<ReturnType<typeof mountWorker>>, asked: () => number): Promise<void> {
   await waitFor(() => asked() > 0 || undefined)
-  const end = Date.now() + 45_000
+  const end = Date.now() + WAIT_MS
   while (((await worker.request('jev.status')) as { pending: number }).pending > 0) {
     if (Date.now() > end) throw new Error('Jev did not finish')
     await new Promise((resolve) => setTimeout(resolve, 100))
@@ -1563,7 +1586,7 @@ test('a Jev answer that leaves the waiting inbox card without a clear choice run
         const before = count(fake, 'orchestration check')
         await worker.request('jev.setToken', { token: 'test-token' })
         await waitFor(() => asked >= 6 || undefined)
-        const end = Date.now() + 45_000
+        const end = Date.now() + WAIT_MS
         while (((await worker.request('jev.status')) as { pending: number }).pending > 0 && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 100))
         await new Promise((resolve) => setTimeout(resolve, 1500))
         // Each pass reads the board Run's messages (orca orchestration check) first.
@@ -1644,6 +1667,8 @@ test('an inbox card the picker assigned whose start failed stays assigned and li
       const tries = fake.starts.length
       await refreshUntil(worker, () => fake.starts.length > tries || undefined)
       await refreshUntil(worker, () => fake.starts.length > tries + 1 || undefined)
+      // The board says a failed start after worker-start failed; then a second for nothing said twice.
+      await waitFor(() => notices(worker).length > 1 || undefined)
       await new Promise((resolve) => setTimeout(resolve, 1000))
       assert.deepEqual(notices(worker).slice(1), ['"Write docs" is assigned to Bagas but did not start: The worktree could not be made. The board starts it again with its next refresh.'])
       assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:bagas-write-docs'] })
@@ -1863,8 +1888,13 @@ function shipCommits(repo: string, fake: FakeOrca, count: number): string {
 const mergePosts = (worker: { posts: readonly { event: string; payload?: unknown }[] }) => worker.posts.filter((entry) => entry.event === 'merge.changed').map((entry) => entry.payload as MergeView)
 /** Waits for Approve & merge to end, and returns where it ended. */
 const mergeEnd = (worker: { posts: readonly { event: string; payload?: unknown }[] }, after = 0) =>
-  waitFor(() => mergePosts(worker).slice(after).find((view) => ['merged', 'failed', 'conflict'].includes(view.phase)), 90_000)
+  waitFor(() => mergePosts(worker).slice(after).find((view) => ['merged', 'failed', 'conflict'].includes(view.phase)))
 const checkWorktreesOf = (repo: string) => String(git(repo, 'worktree', 'list')).split('\n').filter((line) => line.includes('orchestra-check-'))
+/**
+ * Waits until the temporary worktree of the checks is gone. The board removes it after it posts a failed or conflict
+ * phase (the finally around the checks), so a test that saw that phase waits for the removal.
+ */
+const checksCleanedUp = (repo: string) => waitFor(() => checkWorktreesOf(repo).length === 0 || undefined)
 /** A check that passes only when the merged README.md holds `text`; it runs from the temporary worktree's root. */
 const readmeHas = (text: string) => `node -e "process.exit(require('fs').readFileSync('README.md','utf8').includes('${text}')?0:1)"`
 
@@ -1928,9 +1958,9 @@ test('Approve & merge runs the checks on the merge in a temporary worktree, land
       assert.ok(review.startsWith('Merged — ') && review.endsWith(` UTC (merged by Orchestra Board: orchestra/bagas-ship-it is in main at ${merge}).\n`), review)
       // The notice comes after the section's last post (the board first drops the stored section), so wait for it.
       const told = `"Ship it" is Done · Merged into main (${merge}). Closed 2 sessions of the task. Removed the worktree and deleted the branch`
-      await waitFor(() => notices(worker).find((text) => text.startsWith(told)), 20_000)
+      await waitFor(() => notices(worker).find((text) => text.startsWith(told)))
       const doneShown = () => shown(host).filter((entry) => entry.title.startsWith('Done'))
-      await waitFor(() => (doneShown().length ? true : undefined), 15_000)
+      await waitFor(() => (doneShown().length ? true : undefined))
 
       // After the cleanup the Report tab and the Merge section read the card's history.
       await worker.request('board.load', { force: true })
@@ -1992,7 +2022,7 @@ test("Approve & merge removes the worktree and the branch when round 1's session
       assert.equal(done.phase, 'merged', `${done.message} ${JSON.stringify(done.steps)}`)
       assert.ok(!hasShipBranch(repo), 'the cleanup deleted the branch')
       assert.ok(!existsSync(wt), "the task's worktree is removed")
-      const told = await waitFor(() => notices(worker).find((text) => text.includes('is Done · Merged')), 20_000)
+      const told = await waitFor(() => notices(worker).find((text) => text.includes('is Done · Merged')))
       assert.match(told, /Removed the worktree and deleted the branch orchestra\/bagas-ship-it/)
       assert.ok(!told.includes('kept open'), told)
       await worker.request('board.load', { force: true })
@@ -2067,9 +2097,10 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       fake.tasks.push(...tasks)
       boardSees(bin, tasks)
       await worker.request('board.load', { force: true })
-      const unmerged = () => {
+      const unmerged = async () => {
         assert.equal(String(git(repo, 'log', '--merges', '--format=%s', 'main')), '', 'nothing was merged')
         assert.ok(hasShipBranch(repo) && existsSync(wt), 'the branch and its worktree stay')
+        await checksCleanedUp(repo)
         assert.deepEqual(checkWorktreesOf(repo), [], 'no temporary worktree of the checks is left')
       }
 
@@ -2081,7 +2112,7 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       assert.deepEqual([step?.name, step?.detail], ['Worker typecheck', 'Exit code 2.'])
       assert.match(step?.output ?? '', /src\/worker\.ts\(1,1\): error TS2304/)
       assert.match(failed.message ?? '', /^Worker typecheck failed \(`node -e .*`\), so nothing was merged\.$/)
-      unmerged()
+      await unmerged()
 
       // A dirty checkout: the landing shape says which, before any check runs.
       writeFileSync(join(repo, 'scratch.txt'), 'x')
@@ -2091,7 +2122,7 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       assert.equal(dirty.phase, 'failed')
       assert.deepEqual(dirty.steps.map((entry) => entry.state), ['passed', 'passed', 'passed', 'failed'])
       assert.match(dirty.message ?? '', /team's checkout is clean and on main failed \(.*it has uncommitted changes \(scratch\.txt\)\)/)
-      unmerged()
+      await unmerged()
       rmSync(join(repo, 'scratch.txt'))
 
       // The checkout on another branch.
@@ -2101,7 +2132,7 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       const elsewhere = await mergeEnd(worker, again)
       assert.match(elsewhere.message ?? '', /it is on other, not main/)
       git(repo, 'checkout', '-q', 'main')
-      unmerged()
+      await unmerged()
 
       // A review that asks for changes: no Merge section, and Approve & merge is refused.
       const changes = approvedShip('Request changes: the typecheck fails')
@@ -2110,7 +2141,7 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       await worker.request('board.load', { force: true })
       assert.equal(((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView | null }).view, null)
       await assert.rejects(() => worker.request('task.merge', { key: SHIP_KEY }), /is not ready to merge\. The review of round 1 asks for changes\./)
-      unmerged()
+      await unmerged()
     },
     {
       git: true,
@@ -2119,6 +2150,61 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       board: { checks: [{ name: 'Worker typecheck', command: `node -e "console.error('src/worker.ts(1,1): error TS2304'); process.exit(2)"` }] }
     }
   ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+/** The end of `orca plugin test .` with one failing test, as the node test runner prints it on Windows. */
+const ONE_FAILING_TEST = [
+  '✔ adds one and one (0.5917ms)',
+  '✖ a triage keeps the commit (1.0646ms)',
+  'ℹ tests 2',
+  'ℹ fail 1',
+  '',
+  '✖ failing tests:',
+  '',
+  'test at src\\a.test.ts:5:1',
+  '✖ a triage keeps the commit (1.0646ms)',
+  '  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:',
+  '  + actual - expected',
+  '  ',
+  '  + undefined',
+  "  - 'abc1234'",
+  '  ',
+  '      at TestContext.<anonymous> (C:\\work\\plugin\\src\\a.test.ts:7:10)',
+  '      at Test.runInAsyncScope (node:async_hooks:228:14) {',
+  "    code: 'ERR_ASSERTION'",
+  '  }',
+  'Plugin tests failed (node exited with 1).',
+  ''
+].join('\n')
+
+test("a failed check whose output holds the failing-tests block names the test in the step's detail and keeps the block apart from the tail", () => {
+  let wt = ''
+  const scripts = mkdtempSync(join(tmpdir(), 'orchestra-failing-'))
+  const script = join(scripts, 'plugin-tests.cjs')
+  writeFileSync(script, `process.stdout.write(${JSON.stringify(ONE_FAILING_TEST)}); process.exit(1)\n`)
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      wt = shipCommits(dirname(dir), fake, 1)
+      const tasks = approvedShip()
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      await worker.request('board.load', { force: true })
+      await worker.request('task.merge', { key: SHIP_KEY })
+      const failed = await mergeEnd(worker)
+      assert.equal(failed.phase, 'failed')
+      const step = failed.steps.find((entry) => entry.state === 'failed')
+      assert.deepEqual([step?.name, step?.detail], ['Plugin tests', '1 failing test: src/a.test.ts:5 a triage keeps the commit'])
+      assert.equal(step?.failing, "src/a.test.ts:5 a triage keeps the commit\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  + actual - expected\n\n  + undefined\n  - 'abc1234'")
+      assert.match(step?.output ?? '', /✔ adds one and one[\s\S]*Plugin tests failed \(node exited with 1\)\.\s*$/, 'the tail stays as it was')
+      const saved = ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
+      assert.equal(saved.steps.find((entry) => entry.state === 'failed')?.failing, step?.failing, 'kept with the Merge section')
+    },
+    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { checks: [{ name: 'Plugin tests', command: `node "${script}"` }] } }
+  ).finally(() => {
+    rmSync(wt, { recursive: true, force: true })
+    rmSync(scripts, { recursive: true, force: true })
+  })
 })
 
 test('a conflict merges nothing and goes to the resolver in the task worktree; after its report a new click checks the moved base again', () => {
@@ -2140,6 +2226,7 @@ test('a conflict merges nothing and goes to the resolver in the task worktree; a
       assert.equal(conflict.phase, 'conflict')
       assert.deepEqual(conflict.conflicts, ['README.md'])
       assert.equal(String(git(repo, 'log', '--merges', '--format=%s', 'main')), '', 'nothing was merged')
+      await checksCleanedUp(repo)
       assert.deepEqual(checkWorktreesOf(repo), [])
 
       // Resolve conflicts starts the resolver Settings names (Tris) in the task's worktree, with the procedure.
@@ -2172,7 +2259,7 @@ test('a conflict merges nothing and goes to the resolver in the task worktree; a
       writeFileSync(join(wt, 'README.md'), '# Repo, elsewhere and shipped\n')
       git(wt, 'commit', '-q', '-am', 'feat: ship it')
       sendMail(bin, { type: 'worker_done', subject: 'Resolved README.md, now abc1234', payload: { taskId: 'task_3', dispatchId: 'ctx_task_3', outcome: 'succeeded' } })
-      const resolved = await waitFor(() => mergePosts(worker).find((view) => view.phase === 'resolved'), 30_000)
+      const resolved = await waitFor(() => mergePosts(worker).find((view) => view.phase === 'resolved'))
       assert.equal(resolved.resolver?.report, 'Resolved README.md, now abc1234')
 
       // main moves again before the click: the click checks the base as it is now, and finds the new conflict.
@@ -2790,6 +2877,7 @@ test("after a rename, a review spec the board wrote but never started is started
       fake.failStart = undefined
       await worker.request('board.load', { force: true })
       await waitFor(() => fake.tasks.find((task) => task.id === 'task_2'))
+      await startRecorded(dir, 'task_2')
       for (let pass = 0; pass < 2; pass += 1) {
         await new Promise((resolve) => setTimeout(resolve, 1500))
         await worker.request('board.load', { force: true })
@@ -2946,7 +3034,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const argOf = (args: string[], name: string) => args[args.indexOf(name) + 1]
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-async function watchState(worker: Awaited<ReturnType<typeof mountWorker>>, state: WatchStatus['state'], ms = 10_000): Promise<WatchStatus> {
+async function watchState(worker: Awaited<ReturnType<typeof mountWorker>>, state: WatchStatus['state'], ms = WAIT_MS): Promise<WatchStatus> {
   const end = Date.now() + ms
   for (;;) {
     const status = (await worker.request('watch.status')) as WatchStatus
@@ -2965,7 +3053,7 @@ test("a worker's report moves its card and starts its review within seconds, wit
       boardSees(bin, [round1])
       assert.equal((await shipItCard(worker))?.state, 'working')
       // The watch waits on the board's Run as its terminal, at most 10 minutes a call.
-      const first = await waitFor(() => waitCalls(bin)[0], 10_000)
+      const first = await waitFor(() => waitCalls(bin)[0])
       assert.deepEqual(first.slice(0, 9), ['orchestration', 'check', '--wait', '--run', 'run_board', '--terminal', 'term_board', '--timeout-ms', '600000'])
       assert.match(argOf(first, '--retry-request'), UUID, 'each check has its own request ID')
       assert.equal((await watchState(worker, 'watching')).runId, 'run_board')
@@ -2975,13 +3063,14 @@ test("a worker's report moves its card and starts its review within seconds, wit
       boardSees(bin, [round1])
       const reported = Date.now()
       sendMail(bin, { type: 'worker_done', subject: 'Shipped it', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
-      assert.deepEqual(await waitFor(() => (reviewStarted(worker).length ? reviewStarted(worker) : undefined), 20_000), ['Review started: Tris reviews "Ship it".'])
-      assert.ok(Date.now() - reported < 15_000, `the review started ${Date.now() - reported} ms after the report`)
+      assert.deepEqual(await waitFor(() => (reviewStarted(worker).length ? reviewStarted(worker) : undefined)), ['Review started: Tris reviews "Ship it".'])
+      // No refresh runs in the test (refreshSeconds 3600): a minute still tells the watcher's start from the timer's on a loaded machine.
+      assert.ok(Date.now() - reported < 60_000, `the review started ${Date.now() - reported} ms after the report`)
       assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
       const status = (await worker.request('watch.status')) as WatchStatus
       assert.ok(status.lastMessageAt && status.lastMessageAt >= reported)
       // The next check started right after the answer, and the board's own refresh read no mail.
-      await waitFor(() => (waitCalls(bin).length >= 2 ? true : undefined), 10_000)
+      await waitFor(() => (waitCalls(bin).length >= 2 ? true : undefined))
       assert.ok(!fake.calls.includes('orchestration check'))
 
       boardSees(bin, fake.tasks)
@@ -2997,7 +3086,7 @@ test('the watch starts a new check after a timeout, a failure, an exit and a che
     {},
     async ({ bin, worker }) => {
       // A check that ends with no message starts the next one at once, and logs nothing.
-      await waitFor(() => (waitPids(bin).length >= 4 ? true : undefined), 15_000)
+      await waitFor(() => (waitPids(bin).length >= 4 ? true : undefined))
       assert.equal((await watchState(worker, 'watching')).lastError, null)
       assert.ok(waitCalls(bin).every((args) => argOf(args, '--timeout-ms') === '300'))
       assert.deepEqual(
@@ -3008,7 +3097,7 @@ test('the watch starts a new check after a timeout, a failure, an exit and a che
       // A failed check: a short back-off, then a new one. The error is logged once and shown in Settings.
       writeFileSync(join(bin, 'wait-mode.txt'), 'fail')
       let count = waitPids(bin).length
-      await waitFor(() => (waitPids(bin).length >= count + 3 ? true : undefined), 15_000)
+      await waitFor(() => (waitPids(bin).length >= count + 3 ? true : undefined))
       const failing = await watchState(worker, 'error')
       assert.match(failing.lastError ?? '', /Orca is not answering/)
       assert.equal(worker.logs.filter((line) => line.includes('Orca is not answering')).length, 1)
@@ -3016,25 +3105,25 @@ test('the watch starts a new check after a timeout, a failure, an exit and a che
       // A check that exits without an answer.
       writeFileSync(join(bin, 'wait-mode.txt'), 'crash')
       count = waitPids(bin).length
-      await waitFor(() => (waitPids(bin).length >= count + 2 ? true : undefined), 15_000)
+      await waitFor(() => (waitPids(bin).length >= count + 2 ? true : undefined))
       assert.ok(worker.logs.some((line) => /not watched.*exited 3/.test(line)))
 
       // A check that sends no keepalive for keepaliveMs is killed, and a new one starts.
       writeFileSync(join(bin, 'wait-mode.txt'), 'silent')
       await sleep(400)
       count = waitPids(bin).length
-      await waitFor(() => (waitPids(bin).length >= count + 2 ? true : undefined), 15_000)
+      await waitFor(() => (waitPids(bin).length >= count + 2 ? true : undefined))
       const silent = waitPids(bin)[count]
-      await waitFor(() => (!alive(silent) ? true : undefined), 10_000)
+      await waitFor(() => (!alive(silent) ? true : undefined))
       assert.ok(worker.logs.some((line) => line.includes('no keepalive for 1 s')))
 
       // Back to normal: watching again.
       rmSync(join(bin, 'wait-mode.txt'))
-      await watchState(worker, 'watching', 15_000)
+      await watchState(worker, 'watching')
 
       // Deactivate: the check that waits is ended, and none starts after it.
       await worker.deactivate()
-      await waitFor(() => (waitPids(bin).every((pid) => !alive(pid)) ? true : undefined), 10_000)
+      await waitFor(() => (waitPids(bin).every((pid) => !alive(pid)) ? true : undefined))
       const after = waitPids(bin).length
       await sleep(1500)
       assert.equal(waitPids(bin).length, after)
@@ -3056,7 +3145,7 @@ nodeTest('a Team folder setting with a lower-case drive letter keeps the marks o
       const card = result.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')
       assert.equal(card?.attention?.kind, 'escalation')
       assert.equal(card?.attention?.text, 'Blocked: the schema is missing')
-      await waitFor(() => (statusText(host) === 'Orchestra · 1 need you' ? true : undefined), 5_000)
+      await waitFor(() => (statusText(host) === 'Orchestra · 1 need you' ? true : undefined))
     },
     {
       teamFolderAs: (dir) => `${dir[0].toLowerCase()}${dir.slice(1)}`,
@@ -3072,7 +3161,7 @@ test('a question gets its reply and a notice; an escalation a notice and a mark 
     await shipItCard(worker)
 
     const asked = sendMail(bin, { type: 'question', subject: 'Port', body: 'Which port should the API listen on?', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
-    assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Bagas asked:')), 15_000), 'Bagas asked: Which port should the API listen on?')
+    assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Bagas asked:'))), 'Bagas asked: Which port should the API listen on?')
     assert.equal(fake.replies.length, 1)
     const reply = fake.replies[0]
     assert.equal(argOf(reply, '--id'), asked)
@@ -3081,7 +3170,7 @@ test('a question gets its reply and a notice; an escalation a notice and a mark 
     assert.equal(argOf(reply, '--from'), 'term_board')
 
     sendMail(bin, { type: 'escalation', subject: 'Blocked: the schema is missing', body: 'I need the schema file.', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
-    await waitFor(() => notices(worker).find((message) => message === 'Bagas needs you on "Ship it": Blocked: the schema is missing'), 15_000)
+    await waitFor(() => notices(worker).find((message) => message === 'Bagas needs you on "Ship it": Blocked: the schema is missing'))
     const marked = await shipItCard(worker)
     assert.equal(marked?.attention?.kind, 'escalation')
     assert.equal(marked?.attention?.agent, 'Bagas')
@@ -3092,7 +3181,7 @@ test('a question gets its reply and a notice; an escalation a notice and a mark 
     round1.status = 'completed'
     boardSees(bin, [round1])
     sendMail(bin, { type: 'worker_done', subject: 'Shipped it', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
-    const end = Date.now() + 15_000
+    const end = Date.now() + WAIT_MS
     let card = await shipItCard(worker)
     while (card?.attention && Date.now() < end) {
       await sleep(250)
@@ -3104,11 +3193,11 @@ test('a question gets its reply and a notice; an escalation a notice and a mark 
     // While the plugin is down, a question waits on the Run; the reloaded worker's first check reads it.
     await worker.deactivate()
     // Every check the worker spawned, also one it started just before deactivate, is gone before the mail is sent.
-    await waitFor(() => (spawnedPids(bin).every((pid) => !alive(pid)) ? true : undefined), 10_000)
+    await waitFor(() => (spawnedPids(bin).every((pid) => !alive(pid)) ? true : undefined))
     sendMail(bin, { type: 'question', body: 'Is main the base branch?', payload: { taskId: 'task_1' } })
     const reloaded = await mountWorker(workerModule, { host: boardHost(dir) })
     try {
-      assert.equal(await waitFor(() => notices(reloaded).find((message) => message.startsWith('Bagas asked:')), 15_000), 'Bagas asked: Is main the base branch?')
+      assert.equal(await waitFor(() => notices(reloaded).find((message) => message.startsWith('Bagas asked:'))), 'Bagas asked: Is main the base branch?')
       assert.equal(fake.replies.length, 2)
     } finally {
       await reloaded.request('board.load', { force: true }).catch(() => undefined)
@@ -3162,9 +3251,9 @@ test('a dispatch Orca says exited, with no report, is stopped and shown as Worke
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
 
-      const stoppedNotice = await waitFor(() => notices(worker).find((message) => message.startsWith('Worker stopped:')), 20_000)
+      const stoppedNotice = await waitFor(() => notices(worker).find((message) => message.startsWith('Worker stopped:')))
       assert.equal(stoppedNotice, 'Worker stopped: Bagas left no report on "Build it". Retry in its details starts Bagas again.')
-      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker not answering:')), 20_000), 'Worker not answering: Bagas on "Fix it". Its details have Stop and retry.')
+      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker not answering:'))), 'Worker not answering: Bagas on "Fix it". Its details have Stop and retry.')
       assert.deepEqual(fake.stops, ['ctx_task_1'])
       boardSees(bin, fake.tasks)
       const stopped = await cardIn(worker, 'spec:bagas-build-it')
@@ -3241,9 +3330,9 @@ test('a stop Orca cannot confirm (stop_unknown, a gone terminal) is settled with
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
 
-      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker stopped:')), 20_000), 'Worker stopped: Bagas left no report on "Build it". Retry in its details starts Bagas again.')
-      assert.equal(await waitFor(() => notices(worker).find((message) => message.includes('"Deploy it"')), 20_000), 'The worker of "Deploy it" has exited without a report, but the board could not stop it: The recorded worker process is missing; no terminal was closed.')
-      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker not answering:')), 20_000), 'Worker not answering: Bagas on "Fix it". Its details have Stop and retry.')
+      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker stopped:'))), 'Worker stopped: Bagas left no report on "Build it". Retry in its details starts Bagas again.')
+      assert.equal(await waitFor(() => notices(worker).find((message) => message.includes('"Deploy it"'))), 'The worker of "Deploy it" has exited without a report, but the board could not stop it: The recorded worker process is missing; no terminal was closed.')
+      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker not answering:'))), 'Worker not answering: Bagas on "Fix it". Its details have Stop and retry.')
       assert.deepEqual(fake.stops, [], 'every worker-stop answered stop_unknown')
       assert.deepEqual(fake.abandons, ['ctx_task_1'], 'only a proven exit is abandoned by itself')
       assert.equal(fake.shows.ctx_task_4.state, 'ready', 'the silent worker is not stopped')
@@ -3289,33 +3378,33 @@ test('a batch Orca handed a check the board killed is not lost: the next check a
       /** The next check takes the mail and hangs; resolves with its arguments once it runs. */
       const hangNext = async () => {
         writeFileSync(modeFile, 'hang-once')
-        await waitFor(() => (existsSync(modeFile) ? undefined : true), 10_000)
+        await waitFor(() => (existsSync(modeFile) ? undefined : true))
         return waitCalls(bin).at(-1) as string[]
       }
 
       // No keepalive after it took the mail: the board kills it, and the next check replays its request.
       const hung = await hangNext()
       sendMail(bin, { type: 'question', body: 'Which port?', payload: { taskId: 'task_1' } })
-      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Bagas asked:')), 15_000), 'Bagas asked: Which port?')
+      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Bagas asked:'))), 'Bagas asked: Which port?')
       assert.ok(worker.logs.some((line) => line.includes('no keepalive for 1 s')), 'the hung check was killed')
       const calls = waitCalls(bin)
       const replay = calls[calls.findIndex((args) => args === hung || JSON.stringify(args) === JSON.stringify(hung)) + 1]
       assert.equal(argOf(replay, '--retry-request'), argOf(hung, '--retry-request'))
       assert.equal(fake.replies.length, 1)
       // Then a new request.
-      await waitFor(() => (waitCalls(bin).length > calls.indexOf(replay) + 1 ? true : undefined), 10_000)
+      await waitFor(() => (waitCalls(bin).length > calls.indexOf(replay) + 1 ? true : undefined))
       assert.notEqual(argOf(waitCalls(bin).at(-1) as string[], '--retry-request'), argOf(hung, '--retry-request'))
 
       // Deactivate kills a check that just took the mail; the next activation replays it.
       const taken = await hangNext()
       sendMail(bin, { type: 'question', body: 'Is main the base branch?', payload: { taskId: 'task_1' } })
-      await waitFor(() => (existsSync(join(bin, 'requests', `${argOf(taken, '--retry-request')}.json`)) ? true : undefined), 10_000)
+      await waitFor(() => (existsSync(join(bin, 'requests', `${argOf(taken, '--retry-request')}.json`)) ? true : undefined))
       await worker.deactivate()
       assert.deepEqual(host.data().storage.watchKilledCheck, { requestId: argOf(taken, '--retry-request'), home: { runId: 'run_board', terminal: 'term_board' } })
       assert.ok(!notices(worker).some((message) => message.includes('base branch')))
       const reloaded = await mountWorker(workerModule, { host })
       try {
-        assert.equal(await waitFor(() => notices(reloaded).find((message) => message.includes('base branch')), 15_000), 'Bagas asked: Is main the base branch?')
+        assert.equal(await waitFor(() => notices(reloaded).find((message) => message.includes('base branch'))), 'Bagas asked: Is main the base branch?')
         const after = waitCalls(bin)
         assert.equal(argOf(after[after.findIndex((args) => JSON.stringify(args) === JSON.stringify(taken)) + 1], '--retry-request'), argOf(taken, '--retry-request'))
         assert.equal(fake.replies.length, 2)
@@ -3474,7 +3563,7 @@ for (const [how, liveness] of [['exits', 'exited'], ['stops answering', 'unknown
       fake.terminalErrors = { term_gone: 'terminal_handle_stale' }
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
-      const told = await waitFor(() => notices(worker).find((message) => message.startsWith('Consult stopped:')), 20_000)
+      const told = await waitFor(() => notices(worker).find((message) => message.startsWith('Consult stopped:')))
       assert.ok(!notices(worker).some((message) => message.startsWith('Worker not answering:')), 'no Stop and retry is offered')
       assert.equal(told, 'Consult stopped: Tris left no answer on "Ship it", so the board stopped it and told the worker who asked to go on without it.')
       assert.ok(!notices(worker).some((message) => message.startsWith('Worker stopped:')), 'no Retry is offered')
@@ -3533,8 +3622,13 @@ test("a brokered consult starts the teammate the board picks, read-only in the a
       const replyTo = (id: string) => fake.replies.find((args) => argOf(args, '--id') === id)
       const question = (body: string) => sendMail(bin, { type: 'question', body, payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
       const consultSpec = (n: number) => readFileSync(join(dir, 'tasks', `tris-consult-ship-it-r1-${n}.md`), 'utf8')
-      const started = (n: number) => waitFor(() => fake.made.find((args) => specArg(args) === `tris-consult-ship-it-r1-${n}.md`), 20_000)
       const taskOf = (n: number) => fake.tasks.find((task) => task.spec === consultSpec(n)) as OrcaTaskRow
+      // The answer is matched to its consult by the run the board records, so a consult counts as started once it is.
+      const started = async (n: number) => {
+        const args = await waitFor(() => fake.made.find((entry) => specArg(entry) === `tris-consult-ship-it-r1-${n}.md`))
+        await startRecorded(dir, taskOf(n).id)
+        return args
+      }
       const answer = async (n: number, subject: string, body = '') => {
         const task = answered(taskOf(n), subject, body)
         boardSees(bin, fake.tasks)
@@ -3555,15 +3649,14 @@ test("a brokered consult starts the teammate the board picks, read-only in the a
       assert.match(spec, /\*\*Read-only:\*\* do not edit files/)
       assert.match(spec, /Answer with the verdict first, in the review's words:/)
       assert.equal(replyTo(first), undefined, 'the asker waits for the answer')
-      let run: RecordedRun | undefined
-      for (const end = Date.now() + 10_000; !run && Date.now() < end; await sleep(100)) run = (await readRuns(dir)).find((entry) => entry.kind === 'consult')
-      assert.deepEqual([run?.agent, run?.question, run?.asker], ['tris', first, 'task_1'])
+      const run = await recordedRun(dir, (entry) => entry.kind === 'consult')
+      assert.deepEqual([run.agent, run.question, run.asker], ['tris', first, 'task_1'])
       assert.deepEqual([status(), tip(), branches()], before, 'the consult leaves the branch and the worktree as they were')
 
       // The consultant reports: the asker gets the whole report as the answer, and History shows the pick and the verdict.
       const long = `The gateway already proxies 8080. ${'Because. '.repeat(1200)}`
       await answer(1, 'Approve: use 8080', long)
-      const reply = argOf(await waitFor(() => replyTo(first), 20_000), '--body')
+      const reply = argOf(await waitFor(() => replyTo(first)), '--body')
       assert.match(reply, /^Tris answers your consult/)
       assert.match(reply, /\*\*Approve: use 8080\*\*/)
       assert.ok(reply.endsWith(long.trim()), 'the whole answer')
@@ -3586,7 +3679,7 @@ test("a brokered consult starts the teammate the board picks, read-only in the a
       await started(3)
       assert.match(consultSpec(3), /^\*\*Picked:\*\* the card's reviewer$/m)
       await answer(3, 'Request changes: 30 seconds, as the gateway')
-      await waitFor(() => fake.replies.length >= 3 || undefined, 20_000)
+      await waitFor(() => fake.replies.length >= 3 || undefined)
       assert.ok(!notices(worker).some((message) => message.includes('disagree')), 'two in a row is no disagreement yet')
       // Another decision in between does not break the timeout's chain. Its reply is too long for the command line,
       // so the board keeps the answer and wakes the worker with a short reply that names the file.
@@ -3595,7 +3688,7 @@ test("a brokered consult starts the teammate the board picks, read-only in the a
       await started(4)
       const logAnswer = `Info is right. ${'Because. '.repeat(400)}`
       await answer(4, 'Approve: info', logAnswer)
-      const short = argOf(await waitFor(() => replyTo(other), 20_000), '--body')
+      const short = argOf(await waitFor(() => replyTo(other)), '--body')
       const kept = join(dir, 'state', 'consult-answers', 'tris-consult-ship-it-r1-4.md')
       assert.equal(short, `Tris answers your consult (read-only; nothing was committed):\n\n**Approve: info**\n\nThe whole answer is in \`${kept}\`: read it.`)
       assert.ok(readFileSync(kept, 'utf8').includes(logAnswer.trim()), 'the whole answer is kept')
@@ -3604,7 +3697,7 @@ test("a brokered consult starts the teammate the board picks, read-only in the a
       question('consult: revised: The timeout: 10 seconds still? The gateway retries.')
       await started(5)
       await answer(5, 'Request changes: 30 seconds')
-      const told = await waitFor(() => notices(worker).find((message) => message.includes('disagree')), 20_000)
+      const told = await waitFor(() => notices(worker).find((message) => message.includes('disagree')))
       assert.equal(told, 'Bagas and Tris disagree on: Is the timeout right?')
       assert.equal(notices(worker).filter((message) => message.includes('disagree')).length, 1, 'told once')
       assert.equal(fake.made.filter((args) => specArg(args).includes('-consult-')).length, 5, 'five consults in one round')
@@ -3624,7 +3717,7 @@ test('a consult no teammate fits is refused at once with the reason', () =>
       boardSees(bin, [round1])
       await shipItCard(worker)
       const id = sendMail(bin, { type: 'question', body: 'consult: Which colour?\nsuggest: Dewi', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
-      const reply = await waitFor(() => fake.replies.find((args) => argOf(args, '--id') === id), 20_000)
+      const reply = await waitFor(() => fake.replies.find((args) => argOf(args, '--id') === id))
       assert.equal(argOf(reply, '--body'), 'The board did not start this consult: No teammate clearly fits; decide from the spec.')
       assert.equal(fake.made.length, 0)
     },
@@ -3650,16 +3743,16 @@ test("Jev picks a consult's teammate among the active agents other than the aske
         boardSees(bin, [round1])
         await shipItCard(worker)
         sendMail(bin, { type: 'question', body: 'consult: Retry the upload or fail fast? I lean to retry.\nsuggest: tris', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
-        const start = await waitFor(() => fake.made.find((args) => specArg(args) === 'cody-consult-ship-it-r1-1.md'), 20_000)
+        const start = await waitFor(() => fake.made.find((args) => specArg(args) === 'cody-consult-ship-it-r1-1.md'))
         assert.equal(argOf(start, '--worktree'), 'branch:orchestra/bagas-ship-it')
         assert.match(readFileSync(join(dir, 'tasks', 'cody-consult-ship-it-r1-1.md'), 'utf8'), /^\*\*Picked:\*\* Jev 0\.82$/m, "Jev's clear pick over the suggestion")
         const request = asked.find((entry) => entry.question.startsWith('Retry the upload'))
         assert.deepEqual([request?.agents, request?.reviewer], [['tris', 'cody'], 'tris'], 'never the asker or an inactive agent; the card reviewer is in the state')
-        await waitFor(() => notices(worker).includes('Bagas consults Cody (Jev 0.82) on "Ship it".') || undefined, 20_000)
+        await waitFor(() => notices(worker).includes('Bagas consults Cody (Jev 0.82) on "Ship it".') || undefined)
 
         anyFits = 0.2
         const id = sendMail(bin, { type: 'question', body: 'consult: Which font?', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
-        const reply = await waitFor(() => fake.replies.find((args) => argOf(args, '--id') === id), 20_000)
+        const reply = await waitFor(() => fake.replies.find((args) => argOf(args, '--id') === id))
         assert.equal(argOf(reply, '--body'), 'The board did not start this consult: No teammate clearly fits; decide from the spec.', "Jev's no skips the suggestion and the reviewer")
         assert.equal(fake.made.filter((args) => specArg(args).includes('-consult-')).length, 1)
       },
@@ -3709,7 +3802,9 @@ function writeRequest(dir: string, name: string, request: Record<string, unknown
 /** The outcome the worker writes to requests/done/<name>, refreshing the board until it is there. */
 async function requestOutcome(worker: Awaited<ReturnType<typeof mountWorker>>, dir: string, name: string): Promise<{ ok: boolean; message: string }> {
   const file = join(dir, 'requests', 'done', name)
-  return refreshUntil(worker, () => (existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as { ok: boolean; message: string }) : undefined))
+  // The board writes the outcome, then lets go of its claim in processing/: both are done once the claim is gone.
+  const claim = join(dir, 'requests', 'processing', name)
+  return refreshUntil(worker, () => (existsSync(file) && !existsSync(claim) ? (JSON.parse(readFileSync(file, 'utf8')) as { ok: boolean; message: string }) : undefined))
 }
 
 test('assign and start through request files do what the buttons do and say what happened; an unknown task or agent is refused with the reason', () =>
@@ -3741,7 +3836,8 @@ test('assign and start through request files do what the buttons do and say what
       assert.deepEqual(await requestOutcome(worker, dir, 'bad.json'), { ok: false, message: 'review needs an agent: orchestra-board review <task> <agent>.' })
       assert.equal(fake.starts.length, 1, 'nothing else started')
       assert.deepEqual(readdirSync(join(dir, 'requests', 'processing')), [])
-      assert.ok(notices(worker).includes('orchestra-board start "tasks/bagas-write-docs.md": "Write docs": Bagas started on it (Orca task task_1).'), 'the board says what a request did')
+      // The notice follows the outcome file.
+      await waitFor(() => notices(worker).includes('orchestra-board start "tasks/bagas-write-docs.md": "Write docs": Bagas started on it (Orca task task_1).') || undefined)
     },
     { agents: [TRIS] }
   ))
@@ -3800,7 +3896,7 @@ const shown = (host: ReturnType<typeof boardHost>) => host.callsOf('notification
 const shownBodies = (host: ReturnType<typeof boardHost>) => shown(host).map((entry) => entry.body)
 /** The board recorded what it shows as told: from now on a change is news. */
 const seeded = (host: ReturnType<typeof boardHost>, dir: string) =>
-  waitFor(() => ((host.data().storage.notified as Record<string, { seeded?: boolean }> | undefined)?.[dir]?.seeded ? true : undefined), 15_000)
+  waitFor(() => ((host.data().storage.notified as Record<string, { seeded?: boolean }> | undefined)?.[dir]?.seeded ? true : undefined))
 const withResult = (task: OrcaTaskRow, subject: string): OrcaTaskRow => Object.assign(task, { status: 'completed', result: JSON.stringify({ outcome: 'succeeded', subject, body: '', filesModified: [] }) })
 
 test('a report, a verdict, a card that waits for you and a Done card each give one desktop notification, with the toast; none comes again on a refresh or after a reload', () =>
@@ -3816,7 +3912,7 @@ test('a report, a verdict, a card that waits for you and a Done card each give o
 
       // The inbox card the lead named no assignee for waits for the person.
       const waits = 'Write docs: no clear assignee (the lead named no assignee); pick one.'
-      await waitFor(() => shownBodies(host).find((body) => body === waits), 15_000)
+      await waitFor(() => shownBodies(host).find((body) => body === waits))
       assert.equal(shown(host).find((entry) => entry.body === waits)?.title, 'Waits for you')
 
       // Both workers report: Ship it's review starts (its spec names the reviewer), Build it waits for a reviewer.
@@ -3826,21 +3922,22 @@ test('a report, a verdict, a card that waits for you and a Done card each give o
       await worker.request('board.load', { force: true })
       const starts = 'Ship it: Bagas finished round 1; the review starts'
       const waitsReviewer = 'Build it: Bagas finished round 1; waits for a reviewer'
-      await waitFor(() => (shownBodies(host).includes(starts) && shownBodies(host).includes(waitsReviewer) ? true : undefined), 15_000)
+      await waitFor(() => (shownBodies(host).includes(starts) && shownBodies(host).includes(waitsReviewer) ? true : undefined))
       assert.ok(notices(worker).includes(starts), 'the toast says it too')
       assert.equal(shown(host).find((entry) => entry.body === starts)?.title, 'Work finished')
       assert.ok(!shownBodies(host).includes('Build it: Bagas finished; pick a reviewer.'), 'the report was the wait for a reviewer')
 
       // The reviewer approves.
-      const review = await waitFor(() => fake.tasks.find((task) => task.id === 'task_3'), 15_000)
+      const review = await waitFor(() => fake.tasks.find((task) => task.id === 'task_3'))
+      await startRecorded(dir, 'task_3')
       withResult(review, 'Approve: every criterion is met')
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
-      await waitFor(() => shownBodies(host).find((body) => body === 'Ship it: Tris approves; ready to merge'), 15_000)
+      await waitFor(() => shownBodies(host).find((body) => body === 'Ship it: Tris approves; ready to merge'))
 
       // The person merges it: Done, with what the cleanup did.
       await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'Done', verdict: 'Merged' })
-      const done = await waitFor(() => shown(host).find((entry) => entry.body.startsWith('"Ship it" is Done · Merged.')), 15_000)
+      const done = await waitFor(() => shown(host).find((entry) => entry.body.startsWith('"Ship it" is Done · Merged.')))
       assert.equal(done.title, 'Done · Merged')
 
       // Refreshes tell nothing again.
@@ -3881,10 +3978,10 @@ test('a kind switched off in Settings shows no desktop notification while its to
       build.status = 'completed'
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
-      await waitFor(() => notices(worker).find((message) => message === 'Build it: Bagas finished round 1; waits for a reviewer'), 15_000)
+      await waitFor(() => notices(worker).find((message) => message === 'Build it: Bagas finished round 1; waits for a reviewer'))
       assert.deepEqual(shown(host), [])
       sendMail(bin, { type: 'escalation', subject: 'Blocked: the schema is missing', payload: { taskId: 'task_9' } })
-      await waitFor(() => shownBodies(host).find((body) => body === 'A worker needs you: Blocked: the schema is missing'), 15_000)
+      await waitFor(() => shownBodies(host).find((body) => body === 'A worker needs you: Blocked: the schema is missing'))
     },
     { settings: { notifyResults: false } }
   ))
@@ -3916,7 +4013,7 @@ async function withPauseClock(start: string, run: (clock: { set: (iso: string) =
 }
 
 /** Ship it's card, read again until `ok` holds. */
-async function waitForCard(worker: Awaited<ReturnType<typeof mountWorker>>, ok: (item: BoardItem) => boolean, ms = 15_000): Promise<BoardItem> {
+async function waitForCard(worker: Awaited<ReturnType<typeof mountWorker>>, ok: (item: BoardItem) => boolean, ms = WAIT_MS): Promise<BoardItem> {
   const end = Date.now() + ms
   for (;;) {
     const card = await shipItCard(worker)
@@ -3956,10 +4053,10 @@ test('an idle turn shows Paused with its last output and no notification, turns 
       clock.set('2026-11-11T10:16:00Z')
       const needs = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
       assert.match(needs.attention?.text ?? '', /^Bagas ended its turn without reporting and has shown no activity for 15 minutes\. Last output: The test run is still going/)
-      await waitFor(() => (shown(host).length === 1 ? true : undefined), 5_000)
+      await waitFor(() => (shown(host).length === 1 ? true : undefined))
       assert.equal(shown(host)[0].title, 'Bagas needs you')
       // The status bar counts it at once, with no refresh of the board.
-      await waitFor(() => (statusText(host) === 'Orchestra · 1 need you' ? true : undefined), 5_000)
+      await waitFor(() => (statusText(host) === 'Orchestra · 1 need you' ? true : undefined))
       await sleep(800)
       assert.equal(shown(host).length, 1)
 
@@ -3967,7 +4064,7 @@ test('an idle turn shows Paused with its last output and no notification, turns 
       fake.shows.ctx_task_1 = { ...fake.shows.ctx_task_1, activity: 'working' }
       clock.set('2026-11-11T10:18:00Z')
       await waitForCard(worker, (item) => !item.attention)
-      await waitFor(() => (statusText(host) !== 'Orchestra · 1 need you' ? true : undefined), 5_000)
+      await waitFor(() => (statusText(host) !== 'Orchestra · 1 need you' ? true : undefined))
 
       // It goes quiet again with no report, and Orca sends no new escalation: Needs you 15 minutes after the work was last seen.
       fake.shows.ctx_task_1 = { ...fake.shows.ctx_task_1, activity: 'idle' }
@@ -3977,7 +4074,7 @@ test('an idle turn shows Paused with its last output and no notification, turns 
       clock.set('2026-11-11T10:34:00Z')
       const again = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
       assert.match(again.attention?.text ?? '', /^Bagas worked again after an idle turn, then has shown no activity for 15 minutes\.$/)
-      await waitFor(() => (shown(host).length === 2 ? true : undefined), 5_000)
+      await waitFor(() => (shown(host).length === 2 ? true : undefined))
       await sleep(800)
       assert.equal(shown(host).length, 2)
     })
@@ -4013,7 +4110,7 @@ test('after a pause clears because the worker works again, a later idle turn wit
       clock.set('2026-11-11T10:18:00Z')
       const needs = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
       assert.match(needs.attention?.text ?? '', /^Bagas worked again after an idle turn, then has shown no activity for 15 minutes\.$/)
-      await waitFor(() => (shown(host).length === 1 ? true : undefined), 5_000)
+      await waitFor(() => (shown(host).length === 1 ? true : undefined))
       assert.equal(shown(host)[0].title, 'Bagas needs you')
       await sleep(800)
       assert.equal(shown(host).length, 1)
@@ -4091,7 +4188,7 @@ test("a worker that waits for its brokered consult is not idle: the watch starts
         clock.set('2026-11-11T10:34:00Z')
         const needs = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
         assert.match(needs.attention?.text ?? '', /^Bagas worked again after an idle turn, then has shown no activity for 15 minutes\.$/)
-        await waitFor(() => (needsYou().length === 1 ? true : undefined), 5_000)
+        await waitFor(() => (needsYou().length === 1 ? true : undefined))
       },
       {
         agents: [ANA],
@@ -4129,7 +4226,7 @@ test('a usage limit with "resets 6:40pm" shows Paused with its reset, notifies o
       const paused = await waitForCard(worker, (item) => item.attention?.kind === 'paused')
       assert.equal(paused.label, 'Paused: usage limit, resets 6:40pm (Asia/Jakarta)')
       assert.equal(paused.attention?.resetAt, '2026-11-11T11:40:00.000Z')
-      await waitFor(() => (shown(host).length ? true : undefined), 5_000)
+      await waitFor(() => (shown(host).length ? true : undefined))
       await sleep(800)
       assert.deepEqual(
         shown(host).map((entry) => entry.title),
@@ -4142,7 +4239,7 @@ test('a usage limit with "resets 6:40pm" shows Paused with its reset, notifies o
       await sleep(800)
       assert.deepEqual(continues(fake), [])
       clock.set('2026-11-11T11:41:01Z')
-      await waitFor(() => (continues(fake).length ? true : undefined), 5_000)
+      await waitFor(() => (continues(fake).length ? true : undefined))
       await sleep(800)
       assert.equal(continues(fake).length, 1, 'one continue message')
       const sent = continues(fake)[0]
@@ -4200,13 +4297,13 @@ test("a report file is kept whole in the card's history, so Full report reads it
         })
         boardSees(bin, [round1])
         sendMail(bin, { type: 'worker_done', subject: 'Shipped it', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1', outcome: 'succeeded' } })
-        const kept = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_1' && round.report), 20_000)
+        const kept = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_1' && round.report))
         assert.deepEqual([kept.round, kept.report?.text, kept.report?.missing, kept.report?.path], [1, text, false, file])
         assert.equal(readFileSync(file, 'utf8'), text, "the agent's file is only read")
 
         // The review starts with the spec's Reviewer line, and its pick is kept under round 1.
-        await waitFor(() => (reviewStarted(worker).length ? true : undefined), 20_000)
-        const review = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.linked?.find((entry) => entry.kind === 'review'), 20_000)
+        await waitFor(() => (reviewStarted(worker).length ? true : undefined))
+        const review = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.linked?.find((entry) => entry.kind === 'review'))
         assert.deepEqual([review.key, review.round, review.picked?.agent, review.picked?.how], ['spec:tris-review-ship-it', 1, 'tris', { by: 'line', line: 'Reviewer' }])
 
         // The agent's folder is cleaned: Full report still reads the copy.
@@ -4223,7 +4320,7 @@ test("a report file is kept whole in the card's history, so Full report reads it
         })
         boardSees(bin, fake.tasks)
         sendMail(bin, { type: 'worker_done', subject: 'Approve: ship it', payload: { taskId: reviewTask.id, dispatchId: `ctx_${reviewTask.id}`, outcome: 'succeeded' } })
-        const gone = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.linked?.find((entry) => entry.kind === 'review' && entry.report)?.report, 20_000)
+        const gone = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.linked?.find((entry) => entry.kind === 'review' && entry.report)?.report)
         assert.deepEqual([gone.missing, gone.text], [true, null])
         assert.ok(worker.logs.some((line) => line.includes('was gone when the agent reported')))
         // The review's own card reads its report through the card it belongs to.
@@ -4263,7 +4360,7 @@ test("a report the mail did not save is saved by the next pass, a later round is
         fake.tasks.push(round1)
         boardSees(bin, [round1])
         await worker.request('board.load', { force: true })
-        const kept = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_1' && round.report)?.report, 20_000)
+        const kept = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_1' && round.report)?.report)
         assert.deepEqual([kept.text, kept.missing], ['# Round 1\n', false])
 
         // The rework starts the card's assignee again: Jev or the lead was not asked for round 2.
@@ -4284,7 +4381,7 @@ test("a report the mail did not save is saved by the next pass, a later round is
         })
         boardSees(bin, fake.tasks)
         sendMail(bin, { type: 'worker_done', subject: 'Fixed it', payload: { taskId: 'task_2', dispatchId: 'ctx_task_2', outcome: 'succeeded' } })
-        const second = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_2' && round.report)?.report, 20_000)
+        const second = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_2' && round.report)?.report)
         assert.deepEqual([second.text, second.path, second.missing], ['# Round 2\n', join(worktree, 'notes', 'report.md'), false])
 
         const detail = ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item
@@ -4361,6 +4458,7 @@ function oneTriage(board: Record<string, unknown>): Promise<void> {
       const { dir, bin, fake, worker } = ctx
       await approvedRound(ctx, TWO_FOLLOW_UPS)
       const start = await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+      await startRecorded(dir, fake.tasks[2].id)
       assert.equal(specArg(start), TRIAGE_SPEC)
       assert.equal(flagOf(start, '--worktree'), 'branch:orchestra/agent-a-ship-it', "the task's own worktree, never a new one")
       await waitFor(() => notices(worker).find((message) => message === 'Triage started: Agent C triages "Ship it" (2 items).'))
@@ -4436,10 +4534,12 @@ test("a blocking item goes back to the worker with the lead's reasons within the
         const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
         await approvedRound(ctx, TWO_FOLLOW_UPS)
         await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+        await startRecorded(dir, fake.tasks[2].id)
         finish(fake.tasks[2], 'Triaged: 1 blocker, 1 task', '- [blocks] Retry on timeout — bug: the upload hangs, AC 3 fails\n- [ready-for-agent] Cache the list — task: Cache the agent list')
         boardSees(bin, fake.tasks)
         if (rounds) {
           await refreshUntil(worker, () => fake.tasks.length === 4 || undefined)
+          await startRecorded(dir, fake.tasks[3].id)
           assert.equal(specArg(fake.starts.at(-1) as string[]), 'agent-a-ship-it.md')
           assert.match(spec(), /\nChanges requested — .+ \(Agent C via Orchestra Board\)\. Agent C's triage of round 1: these items block the merge\.\n {2}1\. Retry on timeout — bug: the upload hangs, AC 3 fails\nRework — .+ \(Agent C via Orchestra Board\)\. Agent A continues/)
           await waitFor(() => notices(worker).find((message) => message.startsWith("Sent back for what the lead's triage says blocks the merge")))
@@ -4522,8 +4622,8 @@ test('a triage leaves the task branch at the same commit and its worktree as git
       boardSees(bin, fake.tasks)
       const start = await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
       assert.equal(flagOf(start, '--worktree'), 'branch:orchestra/bagas-ship-it')
-      const run = (await readRuns(dir)).find((entry) => entry.kind === 'triage')
-      assert.deepEqual(run?.before, before, 'the board keeps HEAD and git status as the lead found them')
+      const run = await recordedRun(dir, (entry) => entry.kind === 'triage')
+      assert.deepEqual(run.before, before, 'the board keeps HEAD and git status as the lead found them')
       assert.match(readFileSync(join(dir, 'tasks', 'agent-c-triage-ship-it-r1.md'), 'utf8'), new RegExp(`You start in the task's worktree, \`${wt.replace(/[\\.]/g, '\\$&')}\`, on \`orchestra/bagas-ship-it\`, made from \`main\``))
       finish(fake.tasks[2], 'Triaged: 1 task', '- [ready-for-agent] Retry — task: Retry the upload')
       boardSees(bin, fake.tasks)
@@ -4549,6 +4649,7 @@ test('a report whose body is three sentences, with its Follow-ups in the saved f
       writeFileSync(join(dir, 'state', 'history', 'agent-a-ship-it.json'), JSON.stringify({ version: 1, savedAt: new Date().toISOString(), rounds: [{ round: 1, taskId: 'task_1', commits: [], report }] }))
       await approvedRound(ctx, 'I shipped it. The upload is slow. What is left: a retry.')
       const start = await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+      await startRecorded(dir, fake.tasks[2].id)
       assert.equal(specArg(start), TRIAGE_SPEC)
       assert.match(readFileSync(join(dir, 'tasks', TRIAGE_SPEC), 'utf8'), /\n1\. \(from Agent A's report, follow-up\) Retry the upload on a timeout\n/)
     },
@@ -4570,6 +4671,7 @@ test("a triage that changes the task's worktree is caught when it ends, though n
       finish(fake.tasks[1], 'Approve: clean', NO_FOLLOW_UPS)
       boardSees(bin, fake.tasks)
       await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+      await startRecorded(dir, fake.tasks[2].id)
       // The lead ignores "read-only" and tidies the commit.
       writeFileSync(join(wt, 'README.md'), '# Repo, tidied by the lead\n')
       git(wt, 'commit', '-q', '--amend', '-am', 'ship it, tidied')
@@ -4599,7 +4701,7 @@ const taskAWorking = (fake: FakeOrca, bin: string) => {
   boardSees(bin, fake.tasks)
 }
 /** Agent A's card, read again until `ok` holds. */
-async function waitForTaskA(worker: Awaited<ReturnType<typeof mountWorker>>, ok: (item: BoardItem) => boolean, ms = 15_000): Promise<BoardItem> {
+async function waitForTaskA(worker: Awaited<ReturnType<typeof mountWorker>>, ok: (item: BoardItem) => boolean, ms = WAIT_MS): Promise<BoardItem> {
   const end = Date.now() + ms
   for (;;) {
     const card = await taskACard(worker)

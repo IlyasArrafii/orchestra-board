@@ -358,6 +358,8 @@ export type MergeStep = {
   state: 'pending' | 'running' | 'passed' | 'failed' | 'skipped'
   detail: string
   output: string
+  /** A failed check's failing tests (the test runner's block, cut down), shown above `output`; absent on older saves. */
+  failing?: string
   ms: number | null
   /** Whether the task's worker can fix this step when it fails (a check, or the task's own shape), so Send back is offered. */
   worker: boolean

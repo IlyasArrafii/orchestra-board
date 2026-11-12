@@ -194,8 +194,125 @@ export async function discoverChecks(git: GitCall, root: string, team: MergeChec
   return checks
 }
 
-/** What a check command did: its exit code (null when it did not run or was stopped), and the end of its output. */
-export type CheckResult = { code: number | null; output: string; timedOut: boolean }
+/** One test the node test runner's "failing tests" block names: where test() is called (file '' when it names none), and its name. */
+export type FailingTest = { file: string; line: number; name: string }
+
+/** The failing-tests block of a check's output: its tests, and the block cut down to what the Merge section shows. */
+export type FailingTests = { tests: FailingTest[]; block: string }
+
+/** How much of the output runCheck reads for the failing-tests block, which can start long before the tail. */
+const PARSE_WINDOW = 200_000
+
+/** The longest failing-tests block kept: it is saved with the step on every publish and in the card's history. */
+const FAILING_LIMIT = OUTPUT_TAIL
+
+const FAILING_HEADER = /^\s*✖ failing tests:\s*$/
+const TEST_AT = /^test at (?:file:\/\/\/?)?(.+?):(\d+)(?::\d+)?\s*$/
+const TEST_NAME = /^✖ (.+?)(?: \([\d.]+m?s\))?\s*$/
+const STACK_FRAME = /^\s+at /
+
+/**
+ * The node test runner's "failing tests" block (its spec reporter, which prints it last), or null when the output
+ * has none (another reporter, or no test failed). Each test keeps its `test at` line (the path with forward slashes,
+ * no column), its name and its error lines up to the first stack frame. The block ends at the first line with no
+ * indent that is no `test at` or `✖ <name>` line (Orca's "Plugin tests failed" line), and stops at a test boundary
+ * once it would pass FAILING_LIMIT, saying how many tests it leaves out. A test whose own lines pass the limit (a long
+ * assertion message) keeps its first lines up to it, the first test too.
+ */
+export function failingTests(output: string): FailingTests | null {
+  const lines = output.replace(/\r\n?/g, '\n').split('\n')
+  let start = -1
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (FAILING_HEADER.test(lines[index])) {
+      start = index
+      break
+    }
+  }
+  if (start < 0) return null
+  const entries: Array<FailingTest & { lines: string[] }> = []
+  let current: (FailingTest & { lines: string[]; inStack: boolean }) | null = null
+  for (const line of lines.slice(start + 1)) {
+    const at = TEST_AT.exec(line)
+    if (at) {
+      current = { file: at[1].replace(/\\/g, '/'), line: Number(at[2]), name: '', lines: [], inStack: false }
+      entries.push(current)
+      continue
+    }
+    const named = TEST_NAME.exec(line)
+    if (named) {
+      if (current && !current.name) current.name = named[1]
+      else {
+        // A failure the runner names without a `test at` line before it: it counts all the same.
+        current = { file: '', line: 0, name: named[1], lines: [], inStack: false }
+        entries.push(current)
+      }
+      continue
+    }
+    // A blank line inside an error keeps its place (the assertion diff has one under "+ actual - expected").
+    if (!line.trim()) {
+      if (current?.name && !current.inStack && current.lines.length) current.lines.push('')
+      continue
+    }
+    if (!/^\s/.test(line)) break
+    if (!current || current.inStack) continue
+    if (STACK_FRAME.test(line)) current.inStack = true
+    else current.lines.push(line.replace(/^ {2}/, ''))
+  }
+  const tests = entries.filter((entry) => entry.name)
+  if (!tests.length) return null
+  const parts: string[] = []
+  let size = 0
+  for (const [index, entry] of tests.entries()) {
+    const lines = [...entry.lines]
+    while (lines.at(-1) === '') lines.pop()
+    const part = cappedPart(testLabel(entry), lines)
+    if (parts.length && size + part.length > FAILING_LIMIT) {
+      parts.push(`and ${tests.length - index} more`)
+      break
+    }
+    parts.push(part)
+    size += part.length + 2
+  }
+  return { tests: tests.map(({ file, line, name }) => ({ file, line, name })), block: parts.join('\n\n') }
+}
+
+/** A failing test as the Merge section names it: "src/a.test.ts:5 <name>", or the name alone when no file is known. */
+const testLabel = (entry: FailingTest) => (entry.file ? `${entry.file}:${entry.line} ${entry.name}` : entry.name)
+
+/** One test's part of the block: its label and error lines up to FAILING_LIMIT, then how many lines are left out. */
+function cappedPart(label: string, lines: string[]): string {
+  const kept = [label.slice(0, FAILING_LIMIT / 2)]
+  let size = kept[0].length
+  // Room kept for the closing "… N more lines".
+  const limit = FAILING_LIMIT - 40
+  for (const [index, line] of lines.entries()) {
+    const text = line ? `  ${line}` : ''
+    if (size + text.length + 1 > limit) {
+      // One line longer than the room left (a long assertion message) keeps its start.
+      const room = limit - size - 2
+      if (room > 80) kept.push(`${text.slice(0, room)}…`)
+      kept.push(`  … ${lines.length - index} more line${lines.length - index === 1 ? '' : 's'}`)
+      break
+    }
+    kept.push(text)
+    size += text.length + 1
+  }
+  return kept.join('\n')
+}
+
+/** A step's detail for its failing tests: "1 failing test: src/a.test.ts:5 <name>", the first three, then how many more. */
+export function failingDetail(failing: FailingTests): string {
+  const { tests } = failing
+  const named = tests.slice(0, 3).map(testLabel)
+  const more = tests.length > 3 ? ` and ${tests.length - 3} more` : ''
+  return `${tests.length} failing test${tests.length === 1 ? '' : 's'}: ${named.join('; ')}${more}`
+}
+
+/**
+ * What a check command did: its exit code (null when it did not run or was stopped), the end of its output, and the
+ * failing-tests block read from more of the output than the tail (null when it failed otherwise, or passed).
+ */
+export type CheckResult = { code: number | null; output: string; timedOut: boolean; failing: FailingTests | null }
 export type CheckRunner = (command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, signal?: AbortSignal) => Promise<CheckResult>
 
 /** Stops a check and everything it started: on Windows the shell's children outlive a plain kill. */
@@ -207,13 +324,17 @@ function stopTree(pid: number | undefined, kill: () => void): void {
 /** Runs a check command through the system shell (cmd.exe on Windows), keeping the end of its output. */
 export const runCheck: CheckRunner = (command, cwd, env, timeoutMs, signal) =>
   new Promise((resolve) => {
+    // A window larger than the tail, so a failing-tests block that starts before the tail is read whole.
     let output = ''
     let timedOut = false
     const add = (chunk: unknown) => {
       output += String(chunk)
-      if (output.length > OUTPUT_TAIL * 2) output = output.slice(-OUTPUT_TAIL)
+      if (output.length > PARSE_WINDOW * 2) output = output.slice(-PARSE_WINDOW)
     }
     const child = spawn(command, { cwd, env, shell: true, windowsHide: true })
+    // Decoded as a stream: a chunk can end inside a multi-byte character such as the runner's ✖.
+    child.stdout?.setEncoding('utf8')
+    child.stderr?.setEncoding('utf8')
     const stop = () => stopTree(child.pid, () => child.kill('SIGKILL'))
     const timer = setTimeout(() => {
       timedOut = true
@@ -225,7 +346,8 @@ export const runCheck: CheckRunner = (command, cwd, env, timeoutMs, signal) =>
     const done = (code: number | null, extra = '') => {
       clearTimeout(timer)
       signal?.removeEventListener('abort', stop)
-      resolve({ code, output: (output + extra).slice(-OUTPUT_TAIL), timedOut })
+      const all = output + extra
+      resolve({ code, output: all.slice(-OUTPUT_TAIL), timedOut, failing: code === 0 ? null : failingTests(all.slice(-PARSE_WINDOW)) })
     }
     child.on('error', (error) => done(null, `\n${error.message}`))
     child.on('close', (code) => done(code))

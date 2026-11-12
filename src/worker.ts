@@ -34,6 +34,7 @@ import {
   CHECK_TIMEOUT_MS,
   closeCheckWorktree,
   discoverChecks,
+  failingDetail,
   landBranch,
   mergeMessage,
   MergeViews,
@@ -1993,8 +1994,14 @@ export default function activate(orca: OrcaWorkerApi): void {
           entry.state = 'passed'
           continue
         }
-        const why = result.timedOut ? `Stopped after ${CHECK_TIMEOUT_MS / 60_000} minutes.` : result.code === null ? 'It did not run.' : `Exit code ${result.code}.`
-        Object.assign(entry, { state: 'failed', detail: why, output: result.output })
+        const why = result.timedOut
+          ? `Stopped after ${CHECK_TIMEOUT_MS / 60_000} minutes.`
+          : result.failing
+            ? failingDetail(result.failing)
+            : result.code === null
+              ? 'It did not run.'
+              : `Exit code ${result.code}.`
+        Object.assign(entry, { state: 'failed', detail: why, output: result.output, ...(result.failing && !result.timedOut ? { failing: result.failing.block } : {}) })
         for (const rest of steps.slice(index + 1)) rest.state = 'skipped'
         return refuse(`${check.name} failed (\`${check.command}\`), so nothing was merged.`)
       }
