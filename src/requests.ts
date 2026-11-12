@@ -1,4 +1,4 @@
-// Board actions from any CLI. `orchestra-board assign|start|review` (ORCHESTRA.md, through request.ps1) writes one
+// Board actions from any CLI. `orchestra-board assign|start|review|steer` (ORCHESTRA.md, through request.ps1) writes one
 // JSON file per request in <team folder>/requests; the worker claims it (requests/processing/), runs it through the
 // card queue like the board's own button, and writes the outcome to requests/done/<same name>. Node only.
 import { existsSync } from 'node:fs'
@@ -11,16 +11,20 @@ import { isTaskCard } from './shared/model'
 export { REQUESTS_DIR }
 const PROCESSING_DIR = 'processing'
 const DONE_DIR = 'done'
-export const REQUEST_ACTIONS = ['assign', 'start', 'review'] as const
+export const REQUEST_ACTIONS = ['assign', 'start', 'review', 'steer'] as const
 
 export type RequestAction = (typeof REQUEST_ACTIONS)[number]
-export type BoardRequest = { action: RequestAction; task: string; agent: string | null }
+/** `update`: a steer's update to the task; its `agent`, when given, signs the Steer line. */
+export type BoardRequest = { action: RequestAction; task: string; agent: string | null; update?: string }
 export type RequestOutcome = { ok: boolean; message: string }
 
 export const INTERRUPTED_MESSAGE =
   'The board restarted while it ran this request, so it was not run again. Check the card with `orchestra-board tasks`, and send the request again if it did not happen.'
 
-/** One request file: `{ "action": "assign" | "start" | "review", "task": "<title or spec file>", "agent": "<name or id>" }`. */
+/**
+ * One request file: `{ "action": "assign" | "start" | "review" | "steer", "task": "<title or spec file>", "agent": "<name or id>" }`,
+ * and for steer `"update": "<the update>"` (its agent is optional: who signs the line).
+ */
 export function parseRequest(text: string): BoardRequest | { error: string } {
   let value: unknown
   try {
@@ -29,13 +33,17 @@ export function parseRequest(text: string): BoardRequest | { error: string } {
     return { error: 'The request is not JSON.' }
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return { error: 'The request is not a JSON object.' }
-  const { action, task, agent } = value as Record<string, unknown>
+  const { action, task, agent, update } = value as Record<string, unknown>
   if (typeof action !== 'string' || !(REQUEST_ACTIONS as readonly string[]).includes(action)) {
     return { error: `"action" must be one of ${REQUEST_ACTIONS.join(', ')}.` }
   }
   if (typeof task !== 'string' || !task.trim()) return { error: '"task" must name a card by its title or spec file.' }
   if (agent !== undefined && agent !== null && typeof agent !== 'string') return { error: '"agent" must be an agent name or ID.' }
   const named = typeof agent === 'string' && agent.trim() ? agent.trim() : null
+  if (action === 'steer') {
+    if (typeof update !== 'string' || !update.trim()) return { error: 'steer needs the update: orchestra-board steer <task> "<update>".' }
+    return { action, task: task.trim(), agent: named, update: update.trim() }
+  }
   if (!named && action !== 'start') return { error: `${action} needs an agent: orchestra-board ${action} <task> <agent>.` }
   return { action: action as RequestAction, task: task.trim(), agent: named }
 }

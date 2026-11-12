@@ -8,7 +8,7 @@ import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
-import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, OrcaError, readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
+import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
 import { setWaitSpawner, setWatchTiming, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
 import type { Agent, BoardItem, BoardResult, MergeView, TeamState, WatchStatus } from './protocol'
@@ -39,6 +39,8 @@ type FakeOrca = {
   workers: WorkerRow[]
   /** What worker-release answers for a dispatch instead of releasing it (`retained` with Orca's reason). */
   releases: Record<string, { state: string; reason?: string }>
+  /** `orchestration send` fails with this message, as when Orca is not reachable, or throws this error (a timeout). */
+  failSend?: string | Error
   /** Every `orchestration send` (a message on a worker's dispatch), as its arguments. */
   sent: string[][]
   /** Every `orca agent launch` (Start session), as it arrived. */
@@ -92,6 +94,7 @@ function fakeOrca(fake: FakeOrca): OrcaRunner {
     if (command === 'orchestration task-list') return { tasks: fake.tasks.map((task) => ({ ...task })) }
     if (command === 'orchestration check') return { messages: [] }
     if (command === 'orchestration send') {
+      if (fake.failSend) throw typeof fake.failSend === 'string' ? new Error(fake.failSend) : fake.failSend
       fake.sent.push(args)
       return { message: { id: `msg_${fake.sent.length}` } }
     }
@@ -3568,7 +3571,7 @@ test("Closed closes a brokered consultant's session with the card's others", () 
   ))
 
 /** A request as request.ps1 writes it (`orchestra-board assign|start|review`). */
-function writeRequest(dir: string, name: string, request: { action: string; task: string; agent?: string | null }): void {
+function writeRequest(dir: string, name: string, request: Record<string, unknown>): void {
   mkdirSync(join(dir, 'requests'), { recursive: true })
   writeFileSync(join(dir, 'requests', `${name}.tmp`), JSON.stringify(request))
   renameSync(join(dir, 'requests', `${name}.tmp`), join(dir, 'requests', name))
@@ -4454,3 +4457,213 @@ test("a triage that changes the task's worktree is caught when it ends, though n
     { git: true, agents: [AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 } }
   ).finally(() => rmSync(wt, { recursive: true, force: true }))
 })
+
+// Steer: an update to a running worker's task, on its dispatch, recorded as a Steer line; never a round.
+const steerNotes = (fake: FakeOrca) => fake.sent.filter((args) => argOf(args, '--subject') === 'Update to your task')
+const taskASpec = (dir: string) => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+const STEER_LINE = /\n## Review\nSteer — \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \(user via Orchestra Board\)\. Also log the version\.\n {2}Keep the old flag working\.\n$/
+const STEER_UPDATE = 'Also log the version.\nKeep the old flag working.'
+const STEER_TEAM = { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a' }, runs: [ROUND_1_RUN] }
+/** Agent A's Ship it in progress: round 1 is dispatched, as the board started it. */
+const taskAWorking = (fake: FakeOrca, bin: string) => {
+  fake.tasks.push({ ...taskA('task_1'), status: 'dispatched' })
+  boardSees(bin, fake.tasks)
+}
+/** Agent A's card, read again until `ok` holds. */
+async function waitForTaskA(worker: Awaited<ReturnType<typeof mountWorker>>, ok: (item: BoardItem) => boolean, ms = 15_000): Promise<BoardItem> {
+  const end = Date.now() + ms
+  for (;;) {
+    const card = await taskACard(worker)
+    if (card && ok(card)) return card
+    if (Date.now() > end) throw new Error(`Ship it's card stayed ${card?.label} (${JSON.stringify(card?.attention ?? null)})`)
+    await sleep(200)
+  }
+}
+const taskAIdle = {
+  type: 'escalation',
+  subject: 'Worker stopped without reporting',
+  body: 'Worker structworker_1 ended its turn without sending worker_done for task "Agent A: Ship it" (task_1).\nThe Dispatch is still open.\nLast output:\nThe tests are still running.\nFull output: orchestration worker-read --dispatch ctx_task_1',
+  payload: { taskId: 'task_1', dispatchId: 'ctx_task_1', stopReason: 'finished' }
+}
+
+test("Steer on a working card writes one Steer line, sends the update on the worker's dispatch from the board's terminal, and changes neither the column nor the round", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      taskAWorking(fake, bin)
+      const before = await taskACard(worker)
+      assert.equal(before?.state, 'working')
+      const reply = (await worker.request('task.steer', { key: TASK_A_KEY, update: STEER_UPDATE })) as { message: string }
+      assert.equal(reply.message, 'Agent A got the update on "Ship it" in its session (dispatch ctx_task_1). It is recorded in the spec as a Steer line.')
+      const sent = steerNotes(fake)
+      assert.equal(sent.length, 1)
+      assert.deepEqual(
+        ['--to', '--type', '--run', '--from'].map((flag) => argOf(sent[0], flag)),
+        ['dispatch:ctx_task_1', 'dispatch', 'run_board', 'term_board'],
+        "on the worker's current dispatch, from the board's terminal and Run"
+      )
+      assert.equal(argOf(sent[0], '--body'), `${steerOpening('the user')}\n\n${STEER_UPDATE}`)
+      assert.equal(steerOpening('the user'), 'An update to your task from the user: apply it in this round, keep the task as one commit, and say in your report how you applied it.')
+      const text = taskASpec(dir)
+      assert.ok(text.startsWith(TASK_A), 'the spec above the review stays as Orca copied it')
+      assert.match(text, STEER_LINE)
+
+      const after = await taskACard(worker)
+      assert.deepEqual([after?.column, after?.state, after?.taskId, after?.olderTaskIds], [before?.column, before?.state, before?.taskId, before?.olderTaskIds], 'no round, no move')
+      assert.equal(fake.starts.length, 0, 'nothing started or restarted')
+      const detail = ((await worker.request('board.item', { key: TASK_A_KEY })) as { item: BoardItem }).item
+      const step = historySteps(detail).find((entry) => entry.title.startsWith('Steered'))
+      assert.equal(step?.title, 'Steered · You: Also log the version.')
+      assert.equal(step?.detail, 'Keep the old flag working.', 'the rest opens on click')
+    },
+    STEER_TEAM
+  ))
+
+test('Steer is refused, with the way instead, on a card not started, under review or done, and leaves its spec as it was', () =>
+  withBoard(
+    {
+      'agent-a-ship-it.md': TASK_A,
+      'agent-a-write-docs.md': '# Agent A\nYou build.\n\n---\n\n# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n',
+      'agent-a-old-work.md': '# Agent A\nYou build.\n\n---\n\n# Task: Old work\n\n**Priority:** P2\n\nOld.\n\n## Review\nMerged — 2026-11-01 10:00 UTC (user via Orchestra Board).\n'
+    },
+    async ({ dir, bin, fake, worker }) => {
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      assert.equal((await taskACard(worker))?.column, 'Under Review')
+      const specs = () => ['agent-a-ship-it.md', 'agent-a-write-docs.md', 'agent-a-old-work.md'].map((name) => readFileSync(join(dir, 'tasks', name), 'utf8'))
+      const kept = specs()
+      const refusal = (key: string) => worker.request('task.steer', { key, update: 'Change it.' }).then(() => null, (failure: unknown) => (failure as Error).message)
+      assert.equal(await refusal('spec:agent-a-write-docs'), '"Write docs" has not started: edit its spec instead.')
+      assert.equal(await refusal(TASK_A_KEY), '"Ship it" is under review: its worker has reported. Send it back with a note instead.')
+      assert.equal(await refusal('spec:agent-a-old-work'), '"Old work" is done: there is nothing to steer.')
+      assert.deepEqual(specs(), kept, 'no spec changed')
+      assert.deepEqual(steerNotes(fake), [])
+    },
+    STEER_TEAM
+  ))
+
+test('when the update cannot be sent, the spec has no Steer line and the board says the steer did not reach the worker', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      taskAWorking(fake, bin)
+      await taskACard(worker)
+      fake.failSend = 'Orca is not running.'
+      await assert.rejects(
+        () => worker.request('task.steer', { key: TASK_A_KEY, update: 'Also log the version.' }),
+        /The steer did not reach Agent A: Orca is not running\. Nothing was recorded in the spec; send it again once Orca answers\./
+      )
+      assert.equal(taskASpec(dir), TASK_A, 'the line was taken back')
+    },
+    STEER_TEAM
+  ))
+
+test('when Orca does not answer the update in time, the Steer line stays, as the note may have gone, and the board says so', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      taskAWorking(fake, bin)
+      await taskACard(worker)
+      fake.failSend = new OrcaError('orca was stopped', { timedOut: true })
+      await assert.rejects(
+        () => worker.request('task.steer', { key: TASK_A_KEY, update: STEER_UPDATE }),
+        /Orca did not answer in time, so the board cannot tell whether Agent A got the update on "Ship it"\. It stays recorded in the spec as a Steer line: check Agent A's session before you send it again\./
+      )
+      assert.match(taskASpec(dir), STEER_LINE, 'the line is kept')
+    },
+    STEER_TEAM
+  ))
+
+test('an update too long for the command line is kept as a file in the state folder, and the note names it', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      taskAWorking(fake, bin)
+      await taskACard(worker)
+      const update = `Rename every flag.\n${'x'.repeat(STEER_NOTE_LIMIT + 10)}`
+      const reply = (await worker.request('task.steer', { key: TASK_A_KEY, update })) as { message: string }
+      const folder = join(dir, 'state', 'steers')
+      const [file] = readdirSync(folder)
+      assert.match(file, /^agent-a-ship-it-\d{8}T\d{6}Z\.md$/)
+      assert.ok(readFileSync(join(folder, file), 'utf8').includes(update), 'kept whole')
+      const body = argOf(steerNotes(fake)[0], '--body')
+      assert.ok(body.length < 1000, 'the note itself is short')
+      assert.ok(body.startsWith(steerOpening('the user')))
+      assert.ok(body.includes(join(folder, file)), 'the note names the file')
+      assert.ok(reply.message.includes(join(folder, file)))
+      assert.match(taskASpec(dir), /\nSteer — .+\. Rename every flag\.\n {2}x+\n$/)
+    },
+    STEER_TEAM
+  ))
+
+test('a paused worker (an idle turn) gets the update, and the card no longer reads paused once the worker is active again', () =>
+  withPauseClock('2026-11-11T10:00:00Z', (clock) =>
+    withBoard(
+      { 'agent-a-ship-it.md': TASK_A },
+      async ({ dir, bin, fake, worker, host }) => {
+        fake.shows.ctx_task_1 = { runId: 'run_board', taskId: 'task_1', liveness: 'live', state: 'ready', activity: 'idle' }
+        taskAWorking(fake, bin)
+        await taskACard(worker)
+        await seeded(host, dir)
+        sendMail(bin, taskAIdle)
+        await waitForTaskA(worker, (item) => item.attention?.kind === 'paused')
+        const reply = (await worker.request('task.steer', { key: TASK_A_KEY, update: STEER_UPDATE })) as { message: string }
+        assert.match(reply.message, /^Agent A got the update on "Ship it" in its session \(dispatch ctx_task_1\)/)
+        assert.equal(argOf(steerNotes(fake)[0], '--to'), 'dispatch:ctx_task_1')
+        assert.match(taskASpec(dir), STEER_LINE)
+        // The update wakes the worker: once Orca shows it working, the pause leaves the card.
+        fake.shows.ctx_task_1 = { ...fake.shows.ctx_task_1, activity: 'working' }
+        clock.set('2026-11-11T10:03:00Z')
+        const active = await waitForTaskA(worker, (item) => !item.attention)
+        assert.deepEqual([active.column, active.state], ['In Progress', 'working'])
+      },
+      STEER_TEAM
+    )
+  ))
+
+test("a Steer line is never a verdict or a round: the round's review starts as before, and its spec lists the round's steer", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      taskAWorking(fake, bin)
+      await taskACard(worker)
+      await worker.request('task.steer', { key: TASK_A_KEY, update: STEER_UPDATE })
+      withResult(fake.tasks[0], 'Shipped it')
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      assert.deepEqual(await waitFor(() => (reviewStarted(worker).length ? reviewStarted(worker) : undefined)), ['Review started: Agent B reviews "Ship it".'])
+      const card = await taskACard(worker)
+      assert.deepEqual([card?.column, card?.taskId, card?.olderTaskIds, card?.reviewer?.round], ['Under Review', 'task_1', [], 1], 'round 1, reviewed as round 1')
+      const review = readFileSync(join(dir, 'tasks', 'agent-b-review-ship-it.md'), 'utf8')
+      assert.ok(review.includes(`${STEERS_HEADING}\n`), 'the review spec has the steers section')
+      assert.match(review, /\n- \*\*You\*\* \(\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\): Also log the version\.\n {2}Keep the old flag working\.\n/)
+    },
+    STEER_TEAM
+  ))
+
+test('orchestra-board steer through a request file steers as the button does, signs with the agent it names, and refuses what the button refuses', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A, 'agent-a-write-docs.md': '# Agent A\nYou build.\n\n---\n\n# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n' },
+    async ({ dir, bin, fake, worker }) => {
+      taskAWorking(fake, bin)
+      await taskACard(worker)
+      const steer = (name: string, request: Record<string, unknown>) => writeRequest(dir, name, { action: 'steer', task: 'Ship it', ...request })
+      steer('steer.json', { agent: 'Agent B', update: 'Also log the version.' })
+      assert.deepEqual(await requestOutcome(worker, dir, 'steer.json'), { ok: true, message: '"Ship it": Agent A got the update on "Ship it" in its session (dispatch ctx_task_1). It is recorded in the spec as a Steer line.' })
+      assert.match(taskASpec(dir), /\n## Review\nSteer — .+ UTC \(agent-b via Orchestra Board\)\. Also log the version\.\n$/, "signed with the agent's ID")
+      assert.equal(argOf(steerNotes(fake)[0], '--body'), `${steerOpening('Agent B')}\n\nAlso log the version.`)
+      const detail = ((await worker.request('board.item', { key: TASK_A_KEY })) as { item: BoardItem }).item
+      assert.ok(historySteps(detail, [AGENT_B as unknown as Agent]).some((entry) => entry.title === 'Steered · Agent B: Also log the version.'))
+
+      steer('not-started.json', { task: 'Write docs', agent: null, update: 'Change it.' })
+      assert.deepEqual(await requestOutcome(worker, dir, 'not-started.json'), { ok: false, message: '"Write docs" has not started: edit its spec instead.' })
+      steer('nobody.json', { agent: 'nobody', update: 'Change it.' })
+      const nobody = await requestOutcome(worker, dir, 'nobody.json')
+      assert.equal(nobody.ok, false)
+      assert.match(nobody.message, /^"nobody" is no agent of the team\. The agents are: .*Agent A \(agent-a\), Agent B \(agent-b\)\.$/)
+      steer('empty.json', {})
+      assert.deepEqual(await requestOutcome(worker, dir, 'empty.json'), { ok: false, message: 'steer needs the update: orchestra-board steer <task> "<update>".' })
+      assert.equal(steerNotes(fake).length, 1, 'only the first steer went out')
+    },
+    STEER_TEAM
+  ))

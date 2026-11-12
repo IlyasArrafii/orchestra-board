@@ -213,6 +213,7 @@ Show this list, as it is:
     orchestra-board assign <task> <agent>        put an agent on a card that has not started
     orchestra-board start <task> [agent]         start a card, as Start on the board does
     orchestra-board review <task> <agent>        start a review of an Under Review card by that agent
+    orchestra-board steer <task> "<update>"      send a running card's worker an update to its task
     orchestra-board help                         this list
 
 A <task> is a card's title or its spec file (tasks/<name>.md).
@@ -244,7 +245,7 @@ Open with the agent's own work: run this with the agent's ID and list the lines 
 
 Say which need the agent now: those labeled "Not started" or "Changes requested", and those it reviews labeled "Review not started". A card in progress runs in a worker session of its own: list it, do not work on it here. When it prints "No open cards.", say "No open cards for <name>." Then start on the topic if there is one; otherwise ask what we are working on.
 
-Before the session ends (the person says goodbye, or the work agreed here is done), run the same command again and say which of the agent's cards are still open, so no work is missed. Start, assign and review only with the commands below, never with \`orca orchestration\`.
+Before the session ends (the person says goodbye, or the work agreed here is done), run the same command again and say which of the agent's cards are still open, so no work is missed. Start, assign, review and steer only with the commands below, never with \`orca orchestration\`.
 
 This session keeps the CLI, model and effort it already runs on, not the ones set for the agent in Settings → Agents. To run on the agent's own CLI, model and effort, use \`agent <name> [topic] --new\` instead.
 
@@ -286,9 +287,17 @@ Run exactly this one command:
 
     ${request('review "<task>" "<agent>"')}
 
-### How assign, start and review run
+## steer <task> "<update>"
 
-The command writes one request file to ${join(teamFolder, REQUESTS_DIR)}, \`{ "action": "assign" | "start" | "review", "task": "<title or spec file>", "agent": "<name or id>" }\`, and waits up to ${REQUEST_WAIT_SECONDS} seconds for the board's outcome in requests/done/. The board runs it exactly as its own button (Assign or Start in a card's details, or Review on an Under Review card) and refuses what the button refuses. Show the line the command prints, as it is. Exit code 0: done. 1: the board refused, and the line says why. 2: no outcome within ${REQUEST_WAIT_SECONDS} seconds, and the line says which case it is: the board is not running in Orca, so the command withdrew the request and nothing changed (send it again once the board runs); or the board is still working on it (check with \`tasks\`, and do not send it again).
+Run exactly this one command, with the update as the person gave it (leave out any " \` $ % in it). When this session is an agent of the team (\`agent <name>\`), put that agent's ID last, so the Steer line names it; otherwise leave out "<your id>", and the line is the person's:
+
+    ${request('steer "<task>" "<update>" "<your id>"')}
+
+Steer a card whose worker runs (In Progress, working or paused) when its task is right but needs an update: the worker gets the update at once in its own session and applies it in the same round, and the board records it in the spec as a \`Steer\` line under \`## Review\`, which the review checks too. A running task you wrote that only needs an update is steered, never replaced or removed. The board refuses a card that has not started (edit its spec instead), one under review (send it back with a note instead) and one that is done (there is nothing to steer).
+
+### How assign, start, review and steer run
+
+The command writes one request file to ${join(teamFolder, REQUESTS_DIR)}, \`{ "action": "assign" | "start" | "review" | "steer", "task": "<title or spec file>", "agent": "<name or id>" }\` (a steer adds \`"update"\`, and its agent is the one who signs it), and waits up to ${REQUEST_WAIT_SECONDS} seconds for the board's outcome in requests/done/. The board runs it exactly as its own button (Assign or Start in a card's details, Review on an Under Review card, or Steer on a running card) and refuses what the button refuses. Show the line the command prints, as it is. Exit code 0: done. 1: the board refused, and the line says why. 2: no outcome within ${REQUEST_WAIT_SECONDS} seconds, and the line says which case it is: the board is not running in Orca, so the command withdrew the request and nothing changed (send it again once the board runs); or the board is still working on it (check with \`tasks\`, and do not send it again).
 
 ## task <title>
 
@@ -411,7 +420,7 @@ export function sessionPrompt(input: SessionAgent & { topic: string }): string {
 
 export const SESSIONS_DIR = 'sessions'
 export const SESSION_SCRIPT = 'session.ps1'
-/** Where `orchestra-board assign|start|review` leaves its requests for the worker (requests.ts). */
+/** Where `orchestra-board assign|start|review|steer` leaves its requests for the worker (requests.ts). */
 export const REQUESTS_DIR = 'requests'
 export const REQUEST_SCRIPT = 'request.ps1'
 /** `orchestra-board tasks`: the open cards, one short line each, from board.ps1 -Json (about 1 MB on a real board). */
@@ -528,32 +537,49 @@ if ($PrintOnly) {
 `
 
 /**
- * request.ps1: `orchestra-board assign|start|review` for any CLI. It writes one request to requests/ (whole, by a
+ * request.ps1: `orchestra-board assign|start|review|steer` for any CLI. It writes one request to requests/ (whole, by a
  * rename, with ConvertTo-Json so any title is valid JSON), waits for requests/done/<same name>, prints its message
  * and removes it. Exit 0 when the board did it, 1 when the board refused, 2 when no outcome came in time.
  */
 export const REQUEST_SCRIPT_TEXT = `<#
-Asks the Orchestra Board to assign, start or review a card, as its buttons do, and prints what the board did.
+Asks the Orchestra Board to assign, start, review or steer a card, as its buttons do, and prints what the board did.
 Written by the Orchestra Board plugin; it rewrites this file. The board must be running in Orca.
 
   pwsh .orca-team/request.ps1 assign "Add the login endpoint" agent-a
   pwsh .orca-team/request.ps1 start "Add the login endpoint"              its assignee, or the team's picker
   pwsh .orca-team/request.ps1 start tasks/agent-a-add-the-login-endpoint.md agent-a
   pwsh .orca-team/request.ps1 review "Add the login endpoint" agent-b
+  pwsh .orca-team/request.ps1 steer "Add the login endpoint" "Accept an email as the login name too"
+  pwsh .orca-team/request.ps1 steer "Add the login endpoint" "Accept an email too" agent-c    signed by agent-c
 
+For steer, the value after the task is the update, and the one after it (optional) the agent who signs it; the
+other actions take nothing after the agent.
 Exit code 0: done. 1: the board refused (the message says why). 2: no outcome within -TimeoutSeconds; a request
 the board has not picked up by then is withdrawn, so it never runs later, unasked.
-Inside a CLI agent, \`orchestra-board assign|start|review\` runs this for you (ORCHESTRA.md).
+Inside a CLI agent, \`orchestra-board assign|start|review|steer\` runs this for you (ORCHESTRA.md).
 #>
 param(
-  [Parameter(Mandatory, Position = 0)][ValidateSet('assign', 'start', 'review')][string]$Action,
+  [Parameter(Mandatory, Position = 0)][ValidateSet('assign', 'start', 'review', 'steer')][string]$Action,
   [Parameter(Mandatory, Position = 1)][string]$Task,
   [Parameter(Position = 2)][string]$Agent = '',
+  [Parameter(Position = 3)][string]$By = '',
   [int]$TimeoutSeconds = ${REQUEST_WAIT_SECONDS}
 )
 $ErrorActionPreference = 'Stop'
-if ($Action -ne 'start' -and -not $Agent.Trim()) {
+$update = $null
+if ($Action -eq 'steer') {
+  # steer <task> "<update>" [agent]: the update comes where the other actions take their agent.
+  $update = $Agent.Trim()
+  $Agent = $By
+  if (-not $update) {
+    Write-Output 'steer needs the update: orchestra-board steer <task> "<update>".'
+    exit 1
+  }
+} elseif ($Action -ne 'start' -and -not $Agent.Trim()) {
   Write-Output "$Action needs an agent: orchestra-board $Action <task> <agent>."
+  exit 1
+} elseif ($By.Trim()) {
+  Write-Output "$Action takes a task and an agent, nothing after them: orchestra-board $Action <task> <agent>."
   exit 1
 }
 $dir = Join-Path $PSScriptRoot '${REQUESTS_DIR}'
@@ -561,7 +587,9 @@ New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfff')
 $name = "$stamp-$Action-$([guid]::NewGuid().ToString('N').Substring(0, 8)).json"
 $agentValue = if ($Agent.Trim()) { $Agent.Trim() } else { $null }
-$body = [ordered]@{ action = $Action; task = $Task.Trim(); agent = $agentValue } | ConvertTo-Json -Compress
+$fields = [ordered]@{ action = $Action; task = $Task.Trim(); agent = $agentValue }
+if ($null -ne $update) { $fields.update = $update }
+$body = $fields | ConvertTo-Json -Compress
 $temp = Join-Path $dir "$name.tmp"
 [System.IO.File]::WriteAllText($temp, $body, [System.Text.UTF8Encoding]::new($false))
 Move-Item -LiteralPath $temp -Destination (Join-Path $dir $name)

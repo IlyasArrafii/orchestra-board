@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react'
-import { Check, CheckCircle2, ChevronDown, ChevronRight, CircleDot, Copy, ExternalLink, Eye, GitMerge, Loader2, Play, RotateCcw, Sparkles, StepForward, Trash2, Undo2 } from 'lucide-react'
+import { Check, CheckCircle2, ChevronDown, ChevronRight, CircleDot, Copy, ExternalLink, Eye, GitMerge, Loader2, MessageSquarePlus, Play, RotateCcw, Send, Sparkles, StepForward, Trash2, Undo2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, BoardSnapshot, Column, Priority, Verdict } from '@protocol'
 import {
@@ -32,6 +32,8 @@ import {
   reviewHandbackNote,
   reviewVerdict,
   roundsOf,
+  isTaskCard,
+  steerRefusal,
   suggestedReviewerPick,
   suggestionFrom,
   type NextAction,
@@ -44,6 +46,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/compone
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
+import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { messageOf, request } from '@/lib/orca'
 import { cn } from '@/lib/utils'
@@ -172,6 +175,69 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
       <span className="text-xs text-muted-foreground">{label}</span>
       <div className="min-w-0 text-[13px]">{children}</div>
     </div>
+  )
+}
+
+/**
+ * Steer: an update to the task, sent to the card's running worker in its own session and recorded in the spec as a
+ * Steer line. While steering does not apply, the row gives the reason and the way instead (steerRefusal).
+ */
+function SteerRow({ item, agents, disabled, onChanged }: { item: BoardItem; agents: BoardSnapshot['agents']; disabled: boolean; onChanged: () => void }) {
+  const [open, setOpen] = useState(false)
+  const [update, setUpdate] = useState('')
+  const [sending, setSending] = useState(false)
+  const refusal = steerRefusal(item)
+  const worker = personaName(item.persona, agents)
+  if (refusal) {
+    return (
+      <Row label="Steer">
+        <p className="text-xs leading-snug text-muted-foreground">{refusal}</p>
+      </Row>
+    )
+  }
+  const send = async () => {
+    setSending(true)
+    try {
+      const result = await request('task.steer', { key: item.key, update })
+      toast.success(result.message)
+      setUpdate('')
+      setOpen(false)
+      onChanged()
+    } catch (error) {
+      toast.error(messageOf(error))
+    } finally {
+      setSending(false)
+    }
+  }
+  return (
+    <Row label="Steer">
+      {open ? (
+        <div className="space-y-1.5">
+          <Textarea
+            aria-label={`Update for ${worker}`}
+            value={update}
+            autoFocus
+            disabled={sending}
+            onChange={(event) => setUpdate(event.target.value)}
+            placeholder={`What ${worker} should change or add in this round`}
+            className="min-h-20 text-xs md:text-xs"
+          />
+          <p className="text-[11px] leading-snug text-muted-foreground">{worker} gets it at once in its session and applies it in this round. It is recorded in the spec as a Steer line, so the review checks it too.</p>
+          <div className="flex items-center gap-1.5">
+            <Button size="xs" disabled={sending || disabled || !update.trim()} onClick={() => void send()}>
+              {sending ? <Loader2 className="animate-spin" /> : <Send />} Send
+            </Button>
+            <Button variant="ghost" size="xs" disabled={sending} onClick={() => setOpen(false)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <Button variant="outline" size="xs" disabled={disabled} title={`Send ${worker} an update to its task, without stopping or restarting it`} onClick={() => setOpen(true)}>
+          <MessageSquarePlus /> Steer
+        </Button>
+      )}
+    </Row>
   )
 }
 
@@ -641,6 +707,7 @@ export function DetailDialog({
                   </div>
                 </Row>
               )}
+              {!isReview && isTaskCard(item) && <SteerRow key={item.key} item={item} agents={agents} disabled={busy !== null} onChanged={() => onChanged()} />}
               {followUpNote && (
                 <Row label="Follow-up">
                   <p className="text-xs leading-snug text-muted-foreground">

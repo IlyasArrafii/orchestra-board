@@ -218,12 +218,14 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     assert.ok(manual.includes("use `agent <name> [topic] --new` instead"), "--new runs on the agent's own")
     assert.ok(manual.includes(`pwsh -NoLogo -NoProfile -File "${join(team, 'session.ps1')}" <id> "<topic>" -NewTab`))
     assert.ok(manual.includes(`-File "${on.boardScript}" -TeamFolder "${team}"`), 'board shows the columns with the plugin\'s own board.ps1')
-    for (const line of ['orchestra-board tasks ', 'orchestra-board assign <task> <agent> ', 'orchestra-board start <task> [agent] ', 'orchestra-board review <task> <agent> ']) {
+    for (const line of ['orchestra-board tasks ', 'orchestra-board assign <task> <agent> ', 'orchestra-board start <task> [agent] ', 'orchestra-board review <task> <agent> ', 'orchestra-board steer <task> "<update>" ']) {
       assert.ok(manual.includes(`    ${line}`), `help lists ${line.trim()}`)
     }
-    for (const action of ['assign "<task>" "<agent>"', 'start "<task>" "<agent>"', 'review "<task>" "<agent>"']) {
+    for (const action of ['assign "<task>" "<agent>"', 'start "<task>" "<agent>"', 'review "<task>" "<agent>"', 'steer "<task>" "<update>" "<your id>"']) {
       assert.ok(manual.includes(`pwsh -NoLogo -NoProfile -File "${join(team, REQUEST_SCRIPT)}" ${action}`), `${action.split(' ')[0]} runs request.ps1`)
     }
+    assert.match(manual, /## steer <task> "<update>"[\s\S]*A running task you wrote that only needs an update is steered, never replaced or removed\./, 'agents steer their running tasks instead of replacing them')
+    assert.match(manual, /refuses a card that has not started \(edit its spec instead\), one under review \(send it back with a note instead\) and one that is done/)
     const tasks = `pwsh -NoLogo -NoProfile -File "${join(team, TASKS_SCRIPT)}"`
     assert.ok(manual.includes(`## tasks\n\nRun this and show its output as it is:\n\n    ${tasks}\n`), 'tasks runs tasks.ps1, not the whole board JSON')
     assert.ok(!manual.includes('-Json'), 'no command reads the raw board JSON')
@@ -288,8 +290,18 @@ test('request.ps1 writes one JSON request, prints the outcome, removes it, and e
     const refused = await runRequest(dir, ['review', 'tasks/ana-x.md', 'Ana'], { ok: false, message: 'The implementer cannot review their own work.' })
     assert.deepEqual(refused.request, { action: 'review', task: 'tasks/ana-x.md', agent: 'Ana' })
     assert.deepEqual([refused.code, refused.stdout], [1, 'The implementer cannot review their own work.'])
+    const steered = await runRequest(dir, ['steer', 'Ship it', 'Log the version too', 'agent-c'], { ok: true, message: '"Ship it": Ana got the update.' })
+    assert.deepEqual(steered.request, { action: 'steer', task: 'Ship it', agent: 'agent-c', update: 'Log the version too' }, 'the update, signed by the agent given')
+    assert.deepEqual([steered.code, steered.stdout], [0, '"Ship it": Ana got the update.'])
+    const unsigned = await runRequest(dir, ['steer', 'Ship it', 'Log the version too'], { ok: false, message: '"Ship it" is under review: its worker has reported. Send it back with a note instead.' })
+    assert.deepEqual(unsigned.request, { action: 'steer', task: 'Ship it', agent: null, update: 'Log the version too' }, "no agent: the person's line")
+    assert.deepEqual([unsigned.code, unsigned.stdout], [1, '"Ship it" is under review: its worker has reported. Send it back with a note instead.'])
+    const noUpdate = await runRequest(dir, ['steer', 'Ship it'], null)
+    assert.deepEqual([noUpdate.code, noUpdate.stdout, noUpdate.request], [1, 'steer needs the update: orchestra-board steer <task> "<update>".', null], 'no request without its update')
     const noAgent = await runRequest(dir, ['assign', 'x'], null)
     assert.deepEqual([noAgent.code, noAgent.stdout, noAgent.request], [1, 'assign needs an agent: orchestra-board assign <task> <agent>.', null], 'no request without its agent')
+    const extra = await runRequest(dir, ['assign', 'x', 'Ana', 'more'], null)
+    assert.deepEqual([extra.code, extra.stdout, extra.request], [1, 'assign takes a task and an agent, nothing after them: orchestra-board assign <task> <agent>.', null], 'a stray value is refused, not dropped')
     const working = await runRequest(dir, ['start', 'x', '-TimeoutSeconds', '1'], null)
     assert.deepEqual([working.code, working.stdout], [2, 'The board is still working on it: check with orchestra-board tasks.'], 'a claimed request is left to the board')
     const off = await runRequest(dir, ['start', 'x', '-TimeoutSeconds', '1'], 'unclaimed')

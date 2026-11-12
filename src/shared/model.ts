@@ -372,6 +372,49 @@ export function lastRoundAutomatic(lines: string[]): boolean {
   return Boolean(last && isAutomatic(last))
 }
 
+/**
+ * A `Steer` line under `## Review`: an update to the task sent to its running worker (task.steer). It is neither a
+ * verdict nor a round: board.ps1's Get-Verdict does not read it, and it counts toward no review round.
+ */
+export const STEER_HEAD = 'Steer'
+
+/**
+ * Why a card's worker cannot be steered now, with the right way instead; null when it can. Steer is for a task card
+ * whose worker runs: In Progress and working, or paused (an idle turn or a usage limit). A worker the board stopped,
+ * or one that is not answering, is retried first.
+ */
+export function steerRefusal(item: Pick<BoardItem, 'title' | 'column' | 'state' | 'label' | 'taskId' | 'attention' | 'specFile' | 'reviews' | 'consults' | 'triages'>): string | null {
+  const title = `"${item.title}"`
+  if (!isTaskCard(item)) return `${title} is not a task card: only a task's own worker is steered, never a review, a consult or a triage.`
+  if (item.column === 'Done') return `${title} is done: there is nothing to steer.`
+  if (item.column === 'Under Review') return `${title} is under review: its worker has reported. Send it back with a note instead.`
+  if (!item.taskId) return `${title} has not started: edit its spec instead.`
+  if (item.column === 'Backlog') return `${title} waits in Orca's queue and its worker has not started: steer it once it works.`
+  const mark = item.attention
+  if (mark && (mark.kind === 'stopped' || mark.kind === 'silent')) return `${title}'s worker is not running (${item.label}): retry it first, then steer it.`
+  if (item.state === 'working' || mark?.kind === 'paused') return null
+  if (item.state === 'blocked') return `${title}'s worker waits on a decision gate (${item.label}): resolve the gate first, then steer it, or put the update in the gate's answer.`
+  return `${title}'s worker is not running (${item.label}), so there is nothing to steer.`
+}
+
+/** The card's `Steer` entries in a round: round 1 runs until the first Rework line, and each Rework opens the next. */
+export function roundSteers(lines: string[], round: number): ReviewEntry[] {
+  let current = 1
+  const found: ReviewEntry[] = []
+  for (const entry of reviewEntries(lines)) {
+    if (entry.head === 'Rework') current += 1
+    else if (entry.head === STEER_HEAD && current === round) found.push(entry)
+  }
+  return found
+}
+
+/** Who sent a steer, as History names them: You for the person's line, else the agent who signed it. */
+export function steerAuthor(by: string | null, agents: Agent[] = []): string {
+  const who = (by ?? '').replace(BOARD_AUTHOR, '').trim()
+  if (!who || who.toLowerCase() === PERSON) return 'You'
+  return agents.find((agent) => agent.id === who)?.name ?? who
+}
+
 /** A note as `## Review` keeps it: lines trimmed, runs of spaces as one, blank lines gone. */
 const noteText = (note: string) =>
   note
@@ -389,7 +432,8 @@ const noteText = (note: string) =>
  * the person's: a later pass sees the review as not sent back yet (and with rounds left, sends it back by itself).
  */
 export function sendBackPending(lines: string[], note: string, by: string): 'board' | 'person' | null {
-  const entries = reviewEntries(lines)
+  // A steer sent meanwhile is no part of the hand-back.
+  const entries = reviewEntries(lines).filter((entry) => entry.head !== STEER_HEAD)
   const [asked, rework] = entries.slice(-2)
   if (entries.length < 2 || asked.head !== 'Changes requested' || rework.head !== 'Rework' || noteText(asked.note) !== noteText(note)) return null
   return asked.by === by ? 'board' : asked.by === PERSON_AUTHOR ? 'person' : null
@@ -1850,6 +1894,20 @@ export function recordedMerge(lines: string[]): string | null {
   return null
 }
 
+/** The most of an update's first line a History title shows; the whole update opens on click. */
+const STEER_TITLE_LIMIT = 120
+
+/** "Steered · <who>: <first line>" for a Steer line, with the rest (all of it, when the title is cut) on opening; nothing for any other line. */
+function steerStep(entry: ReviewEntry, agents: Agent[]): Partial<Step> {
+  if (entry.head !== STEER_HEAD) return {}
+  const who = steerAuthor(entry.by, agents)
+  const [first = '', ...rest] = entry.note.split('\n')
+  const cut = first.length > STEER_TITLE_LIMIT
+  const shown = cut ? `${first.slice(0, STEER_TITLE_LIMIT).trimEnd()}…` : first
+  const detail = (cut ? entry.note : rest.join('\n')).trim()
+  return { title: `Steered · ${who}${shown ? `: ${shown}` : ''}`, by: who, detail, tone: 'progress' }
+}
+
 /** "Merged outside the board · <merge commit>", by the board, for that line; nothing for any other line. */
 function outsideMergeStep(entry: ReviewEntry): Partial<Step> {
   const found = entry.head === 'Merged' ? BOARD_MERGE.exec(entry.by ?? '') : null
@@ -2014,7 +2072,7 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     key = Math.max(key, previous)
     previous = key
     const step: Keyed = { key, title: entry.head, aside: '', when: entry.when, date: entry.when === null ? entry.date : null, by: entry.by, detail: entry.note, tone: lineTone(entry.head) }
-    lines.push({ ...step, ...outsideMergeStep(entry) })
+    lines.push({ ...step, ...outsideMergeStep(entry), ...steerStep(entry, agents) })
   }
   // The sort is stable: a line keeps its place after a step of the same moment, and the lines their written order.
   return [...timed, ...lines].sort((a, b) => a.key - b.key).map(({ key: _key, ...step }) => step)
