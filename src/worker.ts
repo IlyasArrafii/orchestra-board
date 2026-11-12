@@ -43,7 +43,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { automaticReviewer, briefSection, cardReviewer, consultDisagreement, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, cardsNaming, mergeBlocker, recordedMerge, VERDICT_LABEL, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewer, teamProblems, cardsNeedingReviewer } from './shared/model'
+import { automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, briefSection, cardReviewer, consultDisagreement, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, cardsNaming, mergeBlocker, recordedMerge, VERDICT_LABEL, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewer, teamProblems, cardsNeedingReviewer } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -103,6 +103,10 @@ import {
   setSpecLine,
   specPathOf,
   startWorker,
+  startsAfresh,
+  dispatchTerminal,
+  lastRun,
+  reworkLine,
   taskBase,
   uncommittedFiles,
   workRulesSection,
@@ -118,7 +122,8 @@ import {
   type ConsultContext,
   type InboxMessage,
   type OrcaTaskRow,
-  type RecordedRun
+  type RecordedRun,
+  type StartedWorker
 } from './task-actions'
 import { agentIdAfterSave, DEFAULT_BOARD, deleteAgent, deleteTeam, exportTeam, importTeam, normalizeAgent, readConfig, readTeamState, saveAgent, saveBoard, saveTeam } from './team-store'
 
@@ -445,6 +450,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           retryTried = false
           pickTried.clear()
           reviewTried.clear()
+          sendBackTried.clear()
         }
         const folder = await teamFolder()
         if (!folder || stopped) return
@@ -454,6 +460,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         await importInbox(folder)
         await retryPicks(folder)
         await startReady(folder)
+        await sendBackReviews(folder)
         await startReviews(folder)
       } while (again && !stopped)
     })()
@@ -2044,7 +2051,7 @@ export default function activate(orca: OrcaWorkerApi): void {
    * takes the `start` label here, once it knows it starts the card. A worker that is stopping changes nothing: the
    * launch would refuse after `prepare`, and the card would be left assigned and not started.
    */
-  async function startCard(folder: string, lock: CardLock, item: BoardItem, agentId: string, kind: 'start' | 'rework', prepare: () => Promise<void>): Promise<{ name: string; taskId: string }> {
+  async function startCard(folder: string, lock: CardLock, item: BoardItem, agentId: string, kind: 'start' | 'rework', prepare: () => Promise<void>): Promise<{ name: string; taskId: string; reused: boolean }> {
     lock.relabel('start')
     const home = await boardHome(folder)
     let tasks: OrcaTaskRow[]
@@ -2057,8 +2064,44 @@ export default function activate(orca: OrcaWorkerApi): void {
     refuseIfStopped(item.title)
     await prepare()
     const note = kind === 'rework' ? await reworkRules(folder, lock.key, agentId, tasks) : undefined
-    return launch(folder, agentId, lock.key, 'work', item.title, { home, start: kind, ...(note ? { note } : {}) })
+    // A rework goes to the session that did the last round when its terminal is still open, so the worker keeps its context.
+    const terminal = kind === 'rework' ? await openSession(folder, 'work', lock.names, agentId) : null
+    return launch(folder, agentId, lock.key, 'work', item.title, { home, start: kind, ...(note ? { note } : {}), ...(terminal ? { terminal } : {}) })
   }
+
+  /** The open terminal of the agent's last start of a kind on these spec names (state/orchestra-runs.json), if any. */
+  async function openSession(folder: string, kind: RecordedRun['kind'], keys: readonly string[], agentId: string): Promise<string | null> {
+    const run = lastRun(await readRuns(folder), kind, keys, agentId)
+    return run ? dispatchTerminal(cleanupDeps().orca, run.dispatchId) : null
+  }
+
+  /**
+   * Sends a card under review back to its worker: a Changes requested line with the note (the person's, or by
+   * `by` for an automatic round, who signs its Rework line too), the Rework line, then the worker, in its open
+   * session when it has one. `pending`: a hand-back (an automatic round, or the person's Send back) whose lines are
+   * written already and whose start did not happen; only the start is left, so no second pair of lines goes in.
+   */
+  async function reworkCard(
+    folder: string,
+    lock: CardLock,
+    item: BoardItem,
+    note: string,
+    automatic?: { by: string; pending: boolean }
+  ): Promise<{ name: string; taskId: string; reused: boolean }> {
+    if (item.persona === '-') throw codedError('invalid_params', 'This card has no agent to send the changes to.')
+    const config = await readConfig(folder)
+    const name = config.agents.find((agent) => agent.id === item.persona)?.name ?? item.persona
+    return startCard(folder, lock, item, item.persona, 'rework', async () => {
+      if (automatic?.pending) return
+      const now = new Date()
+      await appendReview(folder, lock.key, 'Changes requested', note, now, automatic?.by)
+      await appendReview(folder, lock.key, 'Rework', reworkLine(name), now, automatic?.by)
+    })
+  }
+
+  /** What a rework says it did: the same session goes on, or the worker starts again. */
+  const reworkMessage = (started: { name: string; taskId: string; reused: boolean }) =>
+    `${started.name} ${started.reused ? 'continues in the same session' : 'starts again'} (Orca task ${started.taskId}).`
 
   /**
    * At a rework, a spec started before the board wrote the "Consults and commits" section gets it, when writing it
@@ -2114,8 +2157,8 @@ ${section}` }
     key: string,
     kind: RecordedRun['kind'],
     title: string,
-    options: { worktree?: string; home?: BoardHome; start?: 'start' | 'rework'; note?: { subject: string; body: string }; consult?: { question: string; asker: string } } = {}
-  ): Promise<{ name: string; taskId: string }> {
+    options: { worktree?: string; home?: BoardHome; start?: 'start' | 'rework'; note?: { subject: string; body: string }; consult?: { question: string; asker: string }; terminal?: string } = {}
+  ): Promise<{ name: string; taskId: string; reused: boolean }> {
     refuseIfStopped(title)
     const config = await readConfig(folder)
     const agent = findAgent(agentId, config.agents, config.renamed)
@@ -2127,7 +2170,23 @@ ${section}` }
     // it there, and a spec started before the board wrote it gets it at its rework (reworkRules).
     if (kind === 'work' && (options.start ?? 'start') === 'start') await writeWorkRules(folder, key, workRulesFor(folder, agent, config))
     refuseIfStopped(title)
-    const started = await startWorker(childEnv(process.env), { agent, specPath: specPathOf(folder, key).file, title, worktree: where, home })
+    const input = { agent, specPath: specPathOf(folder, key).file, title, worktree: where, home }
+    let started: StartedWorker
+    let reused = false
+    if (options.terminal) {
+      try {
+        started = await startWorker(childEnv(process.env), { ...input, terminal: options.terminal })
+        reused = true
+      } catch (error) {
+        // Orca refused the open session (busy, being released, gone) and made no task: a new agent starts, as without one.
+        if (!startsAfresh(error)) throw error
+        orca.log(`${agent.name}'s open session did not take "${title}", so a new agent starts: ${errorMessage(error)}`)
+        refuseIfStopped(title)
+        started = await startWorker(childEnv(process.env), input)
+      }
+    } else {
+      started = await startWorker(childEnv(process.env), input)
+    }
     if (options.note) {
       // The worker runs already: a note that does not reach it is said, not a failed start. It goes before recordRun,
       // whose write can reload the plugin, and nothing sends it again.
@@ -2137,7 +2196,7 @@ ${section}` }
     }
     const { model, effort } = launchSettings(agent)
     await recordRun(folder, { ...started, key, agent: agent.id, kind, worktree: where, model, effort, ...(options.consult ?? {}) })
-    return { name: agent.name, taskId: started.taskId }
+    return { name: agent.name, taskId: started.taskId, reused }
   }
 
   /**
@@ -2576,8 +2635,12 @@ ${section}` }
         reviewerId
       )
     }
-    // The reviewer reads the work where it was done: the task's own branch, or the team's checkout.
-    const started = await launch(folder, reviewerId, review.key, 'review', review.title, { home, worktree: worktreeSelector(await readSpecBranch(folder, lock.key), dirname(folder)), note })
+    // The reviewer reads the work where it was done: the task's own branch, or the team's checkout. A reviewer who
+    // reviewed an earlier round of the card and whose session is still open reviews this one there.
+    const earlierReviews = [...fullItems.values()].filter((entry) => entry.reviews === item.specFile && entry.key !== review.key).map((entry) => entry.key)
+    const terminal = await openSession(folder, 'review', earlierReviews, reviewerId)
+    const where = worktreeSelector(await readSpecBranch(folder, lock.key), dirname(folder))
+    const started = await launch(folder, reviewerId, review.key, 'review', review.title, { home, worktree: where, note, ...(terminal ? { terminal } : {}) })
     await reviewWait.delete(folder, lock.key)
     return { ...started, reused: Boolean(reuse) }
   }
@@ -2585,9 +2648,62 @@ ${section}` }
   /** Card rounds (`<key>#<round>`) whose automatic review a pass tried: tried again after the board's timer or a person's refresh. */
   const reviewTried = new Set<string>()
 
-  /** The reviewer the board starts by itself for a card (see automaticReviewer), by the team's rules and Jev's current decision. */
+  /**
+   * The reviewer the board starts by itself for a card: after a round the board sent back by itself, the reviewer
+   * who asked for it, whatever the setting; else by the team's rules and Jev's current decision (see automaticReviewer).
+   */
   function boardReviewer(item: BoardItem, config: TeamConfig, decided: Record<string, Decision>): string | null {
+    // The reviewer of the round before, by its review card's agent id: the line's name is only for reading.
+    const asked = item.taskId && lastRoundAutomatic(item.review?.lines ?? []) ? roundReviewerId(item, fullItems.values(), item.olderTaskIds.length) : null
+    const again = asked ? findAgent(asked, config.agents, config.renamed) : null
+    if (again && again.id !== item.persona) return again.id
     return automaticReviewer(item, config.board, config.agents, decided[item.key], config.renamed)
+  }
+
+  /** Card rounds (`<key>#<round>`) the board tried to send back by itself: tried again after the board's timer or a person's refresh. */
+  const sendBackTried = new Set<string>()
+
+  /**
+   * After each refresh, with Settings → Decisions → Automatic review rounds above 0: a card whose review asks for
+   * changes goes back to its worker by itself, as Changes requested does, with the review as the note, until the
+   * card has had that many automatic rounds (see automaticSendBack). The next review then starts by itself with
+   * the same reviewer (boardReviewer). Approve, an unclear verdict and used-up rounds wait for the person.
+   */
+  async function sendBackReviews(folder: string): Promise<void> {
+    const config = await readConfig(folder)
+    const rounds = config.board.reviewRounds
+    if (!rounds) return
+    const reviewerOf = (item: BoardItem) => {
+      const id = item.reviewer?.persona ?? ''
+      return { id, name: config.agents.find((agent) => agent.id === id)?.name ?? id }
+    }
+    const plan = (item: BoardItem) => automaticSendBack(item, item.reviewer ? fullItems.get(item.reviewer.key) : null, rounds, reviewerOf(item))
+    const sent: string[] = []
+    // A send back of the person's whose start failed (PERSON_AUTHOR): the board finishes it, and says it was theirs.
+    const finished: string[] = []
+    for (const seen of [...fullItems.values()]) {
+      if (stopped) break
+      const tried = `${seen.key}#${roundOf(seen)}`
+      if (!plan(seen) || sendBackTried.has(tried) || cards.busy(seen.key, 'start')) continue
+      sendBackTried.add(tried)
+      try {
+        const started = await onCard(seen.key, 'start', seen, async (item, lock) => {
+          // The card as it is now: a person's verdict or Changes requested got there first, and nothing more goes back.
+          const now = plan(item)
+          return now ? { ...(await reworkCard(folder, lock, item, now.note, { by: now.by, pending: now.pending })), person: now.by === PERSON_AUTHOR } : null
+        })
+        if (started) (started.person ? finished : sent).push(`"${seen.title}": ${reworkMessage(started)}`)
+      } catch (error) {
+        if (stopped || (error as { changed?: boolean }).changed) {
+          orca.log(errorMessage(error))
+          continue
+        }
+        notice(`The review of "${seen.title}" did not go back to its worker: ${errorMessage(error)}`, 'warning')
+      }
+    }
+    if (sent.length) notice(`Review sent back by itself: ${sent.join('; ')}`, 'success')
+    if (finished.length) notice(`Your send back started now: ${finished.join('; ')}`, 'success')
+    if (sent.length || finished.length) void load(true)
   }
 
   /**
@@ -3060,14 +3176,7 @@ ${section}` }
         return { message: `Wrote "${line}" in ${item.specFile}.${after ? ` ${after}` : ''}`, started: false }
       }
       if (!note) throw codedError('invalid_params', 'Say what should change; the agent gets your note.')
-      if (item.persona === '-') throw codedError('invalid_params', 'This card has no agent to send the changes to.')
-      const config = await readConfig(folder)
-      const name = config.agents.find((agent) => agent.id === item.persona)?.name ?? item.persona
-      const started = await startCard(folder, lock, item, item.persona, 'rework', async () => {
-        await appendReview(folder, lock.key, 'Changes requested', note)
-        await appendReview(folder, lock.key, 'Rework', `${name} restarted with the changes above.`)
-      })
-      return { message: `${started.name} is reworking it with your note (Orca task ${started.taskId}).`, started: true }
+      return { message: reworkMessage(await reworkCard(folder, lock, item, note)), started: true }
     })
   }
   orca.panels.handle('task.move', (input) => moveAction(input))

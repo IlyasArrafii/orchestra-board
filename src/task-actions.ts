@@ -11,7 +11,7 @@ import { launchFlags, type LaunchSettings } from './launch'
 import type { Agent, BoardItem, CleanupLeft, Priority, TeamConfig } from './protocol'
 import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import type { WorkspaceEntry } from './setup'
-import { briefSection, currentAgentId, findAgent, linkedSpecFile, slugify, specOwner, type ConsultLink, type RenameMap, type ReviewVerdict } from './shared/model'
+import { briefSection, currentAgentId, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwner, type ConsultLink, type RenameMap, type ReviewVerdict } from './shared/model'
 
 export const UNASSIGNED = 'unassigned'
 const SPEC_KEY = /^spec:([a-z0-9][a-z0-9-]*)$/
@@ -122,7 +122,7 @@ export async function setPriority(teamFolder: string, key: string, priority: Exc
  * note over several lines keeps its line breaks: the lines after the first are indented two spaces, which marks
  * them as the note's continuation.
  */
-export async function appendReview(teamFolder: string, key: string, verdict: string, note: string, now = new Date(), by = 'user via Orchestra Board'): Promise<string> {
+export async function appendReview(teamFolder: string, key: string, verdict: string, note: string, now = new Date(), by = PERSON_AUTHOR): Promise<string> {
   const { file } = specPathOf(teamFolder, key)
   const text = (await readFile(file, 'utf8')).replace(/\r\n/g, '\n').trimEnd()
   const [first = '', ...more] = note
@@ -511,11 +511,16 @@ export function worktreePlan(rows: WorktreeRow[], repoRoot: string, specName: st
   return { branch, args }
 }
 
-export function workerStartArgs(input: { agent: Agent; specPath: string; title: string; worktree: string; home: BoardHome }): string[] {
+/**
+ * worker-start for a spec. With `terminal`, the task starts in that agent terminal, an earlier worker's session that
+ * is still open, which keeps its context; Orca takes no agent, model or effort with it, and `worktree` must be that
+ * terminal's. Without it, a new agent starts.
+ */
+export function workerStartArgs(input: { agent: Agent; specPath: string; title: string; worktree: string; home: BoardHome; terminal?: string }): string[] {
   return [
     'orchestration',
     'worker-start',
-    ...launchFlags(input.agent),
+    ...(input.terminal ? ['--terminal', input.terminal] : launchFlags(input.agent)),
     '--worktree',
     input.worktree,
     // Orca closes a finished worker's terminal on its own; the board keeps it until the card is Done (cleanUpTask).
@@ -631,8 +636,8 @@ export async function retryWorker(env: NodeJS.ProcessEnv, input: { agent: Agent;
   return { runId: String(result?.runId ?? input.home.runId), taskId: String(result?.taskId ?? input.taskId), dispatchId: String(result?.dispatchId ?? '') }
 }
 
-/** Starts the agent on a spec in the repo's main workspace; its report sets the task status, which moves the card. */
-export async function startWorker(env: NodeJS.ProcessEnv, input: { agent: Agent; specPath: string; title: string; worktree: string; home: BoardHome }): Promise<StartedWorker> {
+/** Starts the agent on a spec (in `terminal` when given, see workerStartArgs); its report sets the task status, which moves the card. */
+export async function startWorker(env: NodeJS.ProcessEnv, input: { agent: Agent; specPath: string; title: string; worktree: string; home: BoardHome; terminal?: string }): Promise<StartedWorker> {
   const result = (await runOrca(workerStartArgs(input), env, START_TIMEOUT_MS + 10_000)) as Partial<StartedWorker>
   if (!result?.taskId) throw new Error('Orca started no task.')
   return { runId: String(result.runId ?? input.home.runId), taskId: String(result.taskId), dispatchId: String(result.dispatchId ?? '') }
@@ -680,6 +685,42 @@ export function answerQuestion(env: NodeJS.ProcessEnv, home: BoardHome, messageI
 export async function sendDispatchNote(env: NodeJS.ProcessEnv, home: BoardHome, dispatchId: string, note: { subject: string; body: string }): Promise<void> {
   if (!dispatchId) fail('Orca named no dispatch for the worker.')
   await runOrca(['orchestration', 'send', '--to', `dispatch:${dispatchId}`, '--type', 'dispatch', '--subject', note.subject, '--body', note.body, '--run', home.runId, '--from', home.terminal], env)
+}
+
+/** The Rework line under a Changes requested: the same worker goes on, and the task stays one commit. */
+export const reworkLine = (name: string) => `${name} continues with the changes above: amend the task's commit, add no commit.`
+
+/** The last start the board recorded of a kind for a card (any of its spec names `keys`), by `agent` when given. */
+export function lastRun(runs: RecordedRun[], kind: RecordedRun['kind'], keys: readonly string[], agent?: string): RecordedRun | null {
+  return [...runs].reverse().find((run) => run.kind === kind && keys.includes(run.key) && (!agent || run.agent === agent) && Boolean(run.dispatchId)) ?? null
+}
+
+/** The terminal a dispatch's worker still has, from `worker-show`: null when it has none, it was released, or its process exited. */
+export function openTerminal(shown: unknown): string | null {
+  const { terminal, terminalState, liveness } = (shown ?? {}) as { terminal?: unknown; terminalState?: unknown; liveness?: unknown }
+  if (typeof terminal !== 'string' || !terminal) return null
+  if (terminalState === 'released' || terminalState === 'closed' || liveness === 'exited') return null
+  return terminal
+}
+
+/** The open terminal of a dispatch (openTerminal); a dispatch Orca cannot show has none. */
+export async function dispatchTerminal(orca: OrcaCall, dispatchId: string): Promise<string | null> {
+  try {
+    return openTerminal(await orca(['orchestration', 'worker-show', '--dispatch', dispatchId]))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Whether a start in an open terminal that failed may start a new agent instead: Orca refused it (the terminal is
+ * busy, being released, or gone) and made no task. A start the board stopped waiting for, or one that names a task,
+ * may have started, and a second start would run the task twice.
+ */
+export function startsAfresh(error: unknown): boolean {
+  if (!(error instanceof OrcaError) || error.timedOut || error.code === 'outcome_unknown') return false
+  const data = error.data
+  return !(data && typeof data === 'object' && 'taskId' in data && (data as { taskId?: unknown }).taskId)
 }
 
 /** A row of `orca orchestration task-list --full`: `spec` is Orca's copy of the spec as it was at start. */

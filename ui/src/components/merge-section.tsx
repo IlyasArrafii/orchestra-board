@@ -25,8 +25,9 @@ export type MergeProps = {
   /**
    * The review of the latest round when it approves with changes: it may merge, but the section says so, with the
    * review's subject and first findings, and offers Send back with the review (`note`). Null for a plain Approve.
+   * `note` is null until the card's details hold the review in full; `noteMissing` then says why Send back waits.
    */
-  review: { reviewer: string; subject: string; findings: string[]; note: string } | null
+  review: { reviewer: string; subject: string; findings: string[]; note: string | null; noteMissing: string | null } | null
 }
 
 const STEP_ICON: Record<MergeStep['state'], typeof Check> = { pending: CircleDashed, running: Loader2, passed: Check, failed: X, skipped: Minus }
@@ -246,7 +247,13 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
           </Button>
         )}
         {merge.review && !merged && (
-          <Button variant="outline" size="xs" disabled={busy !== null || running} onClick={() => merge.onSendBack(merge.review?.note ?? '')}>
+          <Button
+            variant="outline"
+            size="xs"
+            title={merge.review.noteMissing ?? undefined}
+            disabled={busy !== null || running || !merge.review.note}
+            onClick={() => merge.review?.note && merge.onSendBack(merge.review.note)}
+          >
             Send back to {merge.workerName} with the review
           </Button>
         )}

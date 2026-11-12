@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { Agent } from './protocol'
-import { agentIdAfterSave, deleteAgent, deleteTeam, followRename, idFromName, normalizePrompt, normalizeRenamed, PRESET_ROLES, readConfig, readTeamState, renameAgentLines, renamePromptHeading, saveAgent, saveTeam } from './team-store'
+import { agentIdAfterSave, DEFAULT_BOARD, normalizeBoard, deleteAgent, deleteTeam, followRename, idFromName, normalizePrompt, normalizeRenamed, PRESET_ROLES, readConfig, readTeamState, renameAgentLines, renamePromptHeading, saveAgent, saveTeam } from './team-store'
 
 function folder(): string {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-team-'))
@@ -313,3 +313,15 @@ test('renaming one of two agents with the same name leaves the lines that reache
     assert.equal(readFileSync(join(dir, 'tasks', 'bagas-mine.md'), 'utf8'), own.replace('Dewi\n', 'Dewi New\n'))
     assert.deepEqual(state.config.renamed, { dewi: 'dewi-old', 'dewi-2': 'dewi-new' })
   }))
+
+test('automatic review rounds are a whole number from 0 to 5, 1 by default', () => {
+  assert.equal(DEFAULT_BOARD.reviewRounds, 1)
+  assert.equal(normalizeBoard({}).reviewRounds, 1, 'a team that never set it gets one automatic round')
+  assert.equal(normalizeBoard({ reviewRounds: 0 }).reviewRounds, 0, '0 turns automatic rounds off')
+  assert.equal(normalizeBoard({ reviewRounds: null }).reviewRounds, 1)
+  assert.equal(normalizeBoard({ reviewRounds: 2 }).reviewRounds, 2)
+  assert.equal(normalizeBoard({ reviewRounds: 9 }).reviewRounds, 5)
+  assert.equal(normalizeBoard({ reviewRounds: -1 }).reviewRounds, 0)
+  assert.equal(normalizeBoard({ reviewRounds: 1.5 }).reviewRounds, 1)
+  assert.equal(normalizeBoard({ reviewRounds: '3' }).reviewRounds, 3)
+})

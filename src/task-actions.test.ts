@@ -19,7 +19,12 @@ import {
   FOREGROUND_RULE,
   createSpec,
   createTaskWorktree,
+  dispatchTerminal,
   ensureBoardHome,
+  lastRun,
+  openTerminal,
+  reworkLine,
+  startsAfresh,
   findTaskWorktree,
   gitCall,
   listAllWorkers,
@@ -46,6 +51,7 @@ import {
   taskBranchName,
   type CleanupDeps,
   type OrcaCall,
+  type RecordedRun,
   type TerminalRow,
   type WorkerRow,
   type WorktreeRow,
@@ -69,7 +75,7 @@ const config: TeamConfig = {
     { id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', team: 'core', agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' },
     { id: 'rizki', name: 'Rizki', role: 'Principal', team: null, agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' }
   ],
-  board: { picker: 'jev', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', checks: [], resolver: null },
+  board: { picker: 'jev', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, checks: [], resolver: null },
   renamed: {}
 }
 
@@ -294,6 +300,62 @@ test('a start goes to the board Run as the board terminal, never to whichever se
   assert.equal(flag('--effort'), 'xhigh')
   assert.ok(args.includes('--keep-open'), 'the session stays open after the agent reports, until the card is Done')
   assert.ok(Number(flag('--timeout-ms')) < 110_000, 'the start fits in the editor request timeout')
+})
+
+test('a start in an open terminal names the terminal and its worktree, and no agent, model or effort', () => {
+  const [bagas] = config.agents
+  const args = workerStartArgs({ agent: { ...bagas, effort: 'xhigh' }, specPath: 'C:\\team\\tasks\\bagas-x.md', title: 'Add login', worktree: 'branch:orchestra/bagas-x', home: { terminal: 'term_board', runId: 'run_board' }, terminal: 'term_worker' })
+  const flag = (name: string) => args[args.indexOf(name) + 1]
+  assert.equal(flag('--terminal'), 'term_worker')
+  assert.equal(flag('--worktree'), 'branch:orchestra/bagas-x')
+  for (const name of ['--agent', '--model', '--effort']) assert.ok(!args.includes(name), name)
+  assert.equal(flag('--spec-file'), 'C:\\team\\tasks\\bagas-x.md')
+  assert.ok(args.includes('--keep-open'))
+})
+
+test("a rework goes to the last work dispatch's terminal while it is open, and to a new agent when it is not", async () => {
+  const run = (patch: Partial<RecordedRun>): RecordedRun => ({ runId: 'run_board', taskId: 't', dispatchId: 'ctx_1', key: 'spec:a-x', agent: 'a', kind: 'work', startedAt: '2026-11-09T00:00:00.000Z', ...patch })
+  const runs = [
+    run({ dispatchId: 'ctx_1' }),
+    run({ dispatchId: 'ctx_review', kind: 'review', key: 'spec:b-review-x', agent: 'b' }),
+    run({ dispatchId: 'ctx_2', key: 'spec:old-name-x' }),
+    run({ dispatchId: 'ctx_other', key: 'spec:a-other' }),
+    run({ dispatchId: '', key: 'spec:a-x' })
+  ]
+  assert.equal(lastRun(runs, 'work', ['spec:a-x', 'spec:old-name-x'])?.dispatchId, 'ctx_2', 'the last start under any of its names, with a dispatch')
+  assert.equal(lastRun(runs, 'work', ['spec:a-x'], 'a')?.dispatchId, 'ctx_1')
+  assert.equal(lastRun(runs, 'work', ['spec:a-x'], 'c'), null, "another agent's start")
+  assert.equal(lastRun(runs, 'review', ['spec:b-review-x'], 'b')?.dispatchId, 'ctx_review')
+  assert.equal(lastRun([], 'work', ['spec:a-x']), null)
+
+  assert.equal(openTerminal({ terminal: 'term_1', terminalState: 'retained', liveness: 'live' }), 'term_1')
+  assert.equal(openTerminal({ terminal: 'term_1' }), 'term_1')
+  assert.equal(openTerminal({ terminal: 'term_1', terminalState: 'released' }), null)
+  assert.equal(openTerminal({ terminal: 'term_1', liveness: 'exited' }), null)
+  assert.equal(openTerminal({ terminal: null }), null)
+  assert.equal(openTerminal(null), null)
+
+  const shows: Record<string, unknown> = { ctx_open: { terminal: 'term_open', terminalState: 'retained', liveness: 'live' }, ctx_gone: { terminal: 'term_gone', terminalState: 'released' } }
+  const orca: OrcaCall = async (args) => {
+    const shown = shows[args[args.indexOf('--dispatch') + 1]]
+    if (!shown) throw new OrcaError('dispatch_not_found', { code: 'dispatch_not_found' })
+    return shown
+  }
+  assert.equal(await dispatchTerminal(orca, 'ctx_open'), 'term_open')
+  assert.equal(await dispatchTerminal(orca, 'ctx_gone'), null)
+  assert.equal(await dispatchTerminal(orca, 'ctx_unknown'), null, 'a dispatch Orca cannot show has no terminal')
+})
+
+test('a refused start in an open terminal starts a new agent; one that may have started does not', () => {
+  assert.equal(startsAfresh(new OrcaError('The terminal is being released.', { code: 'terminal_releasing' })), true)
+  assert.equal(startsAfresh(new OrcaError('timed out', { timedOut: true })), false)
+  assert.equal(startsAfresh(new OrcaError('unknown', { code: 'outcome_unknown' })), false)
+  assert.equal(startsAfresh(new OrcaError('failed after the task', { data: { taskId: 'task_9' } })), false)
+  assert.equal(startsAfresh(new Error('not from orca')), false)
+})
+
+test('every Rework line says to amend the task commit and add none', () => {
+  assert.equal(reworkLine('Agent A'), "Agent A continues with the changes above: amend the task's commit, add no commit.")
 })
 
 test('a task runs in the checkout, or in the worktree of its branch; the Branch line sits under Priority', () =>

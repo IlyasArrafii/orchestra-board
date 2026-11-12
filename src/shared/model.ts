@@ -305,11 +305,124 @@ export const VERDICT_LABEL: Record<ReviewVerdict, string> = {
 }
 
 /**
+ * The note that hands a review back to its worker: a line naming the reviewer and the round, then the review's
+ * subject and its full body.
+ */
+export function reviewHandbackNote(review: { reviewer: string; round: number; subject: string | null | undefined; body: string | null | undefined }): string {
+  return [`${review.reviewer}'s review of round ${review.round}:`, (review.subject ?? '').trim(), (review.body ?? '').trim()].filter(Boolean).join('\n\n')
+}
+
+const PERSON = 'user'
+const BOARD_AUTHOR = / via Orchestra Board$/
+/** Who the board writes a line of the person's as (Changes requested, Send back, a verdict). */
+export const PERSON_AUTHOR = `${PERSON} via Orchestra Board`
+
+/**
+ * Who writes the lines of a round the board sends back by itself: "<reviewer> via Orchestra Board". The board
+ * controls the name it puts there, so the line reads back as the reviewer's: "(" and ")" go, which would end the
+ * author early, and a name that reads as the person's ("user") gives way to the agent id ("agent <id>" when that
+ * reads as the person's too).
+ */
+export function boardAuthor(reviewer: { id: string; name: string }): string {
+  const clean = (text: string) => text.replace(/[()]/g, ' ').replace(/\s+/g, ' ').trim()
+  const isPerson = (text: string) => !text || text.toLowerCase() === PERSON
+  const name = clean(reviewer.name)
+  const id = clean(reviewer.id)
+  const who = !isPerson(name) ? name : !isPerson(id) ? id : `agent ${id || 'unknown'}`
+  return `${who} via Orchestra Board`
+}
+
+/** Whether a Changes requested entry is one the board wrote by itself for a reviewer (boardAuthor), not the person's. */
+function isAutomatic(entry: ReviewEntry): boolean {
+  if (entry.head !== 'Changes requested' || !entry.by || !BOARD_AUTHOR.test(entry.by)) return false
+  return entry.by.replace(BOARD_AUTHOR, '').trim().toLowerCase() !== PERSON
+}
+
+/** How many review rounds the board sent back to the worker by itself, from the card's `## Review` lines. */
+export function automaticRounds(lines: string[]): number {
+  return reviewEntries(lines).filter(isAutomatic).length
+}
+
+/** Whether the board sent the card's last Changes requested by itself (so the next review goes to the same reviewer). */
+export function lastRoundAutomatic(lines: string[]): boolean {
+  const last = reviewEntries(lines)
+    .filter((entry) => entry.head === 'Changes requested')
+    .pop()
+  return Boolean(last && isAutomatic(last))
+}
+
+/** A note as `## Review` keeps it: lines trimmed, runs of spaces as one, blank lines gone. */
+const noteText = (note: string) =>
+  note
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/\s+/g, ' '))
+    .filter(Boolean)
+    .join('\n')
+
+/**
+ * Whose hand-back the card's last `## Review` entries are, when they are this very one (Changes requested with
+ * `note`, then its Rework) and the worker's start did not happen (Orca was unreachable), so only the start is left:
+ * 'board' when the board wrote them by `by` (an automatic round), 'person' when the person sent the same review back
+ * (Send back with the review). Else null. The note names the round, so an earlier round's lines never match.
+ * The person's lines match only with the note as Send back prefills it: a note the person edited is not retried as
+ * the person's: a later pass sees the review as not sent back yet (and with rounds left, sends it back by itself).
+ */
+export function sendBackPending(lines: string[], note: string, by: string): 'board' | 'person' | null {
+  const entries = reviewEntries(lines)
+  const [asked, rework] = entries.slice(-2)
+  if (entries.length < 2 || asked.head !== 'Changes requested' || rework.head !== 'Rework' || noteText(asked.note) !== noteText(note)) return null
+  return asked.by === by ? 'board' : asked.by === PERSON_AUTHOR ? 'person' : null
+}
+
+/**
+ * The agent who reviewed a round of a card: its review card of that round, a started one before one not started,
+ * then the later spec name (as board.ps1 links a card's review).
+ */
+export function roundReviewerId(item: BoardItem, items: Iterable<BoardItem>, round: number): string | null {
+  if (!item.specFile) return null
+  const reviews = [...items].filter((entry) => entry.reviews === item.specFile && entry.reviewRound === round && entry.persona !== '-')
+  reviews.sort((a, b) => Number(Boolean(a.taskId)) - Number(Boolean(b.taskId)) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+  return reviews.pop()?.persona ?? null
+}
+
+/**
+ * Whether the board sends the card's current review back to its worker by itself (Settings → Decisions → Automatic
+ * review rounds), and with which note and author. Only a task card in Under Review whose worker completed, with no
+ * verdict of the person's, whose review of this round completed with request changes or approve with changes, and
+ * while fewer automatic rounds than `reviewRounds` have run. Anything else waits for the person: approve, an unclear
+ * verdict, rounds used up, and every Merged. `pending`: the lines of this hand-back are written already and only the
+ * worker's start is left (sendBackPending); they do not count as a round used. A pending hand-back of the person's
+ * (Send back with the review) is the person's decision: it is retried whatever the verdict and the rounds used, and
+ * its lines stay the person's.
+ */
+export function automaticSendBack(
+  item: BoardItem,
+  review: BoardItem | null | undefined,
+  reviewRounds: number,
+  reviewer: { id: string; name: string }
+): { note: string; by: string; pending: boolean } | null {
+  if (reviewRounds < 1) return null
+  if (item.column !== 'Under Review' || !item.specFile || item.reviews || item.consults || item.persona === '-') return null
+  if (item.status !== 'completed' || item.review?.verdict) return null
+  const round = item.taskId ? item.olderTaskIds.length + 1 : 1
+  if (!review || !item.reviewer || item.reviewer.key !== review.key || item.reviewer.round !== round || review.status !== 'completed') return null
+  const lines = item.review?.lines ?? []
+  const note = reviewHandbackNote({ reviewer: reviewer.name, round, subject: review.report?.subject, body: review.report?.body })
+  const by = boardAuthor(reviewer)
+  const pending = sendBackPending(lines, note, by)
+  if (pending === 'person') return { note, by: PERSON_AUTHOR, pending: true }
+  const verdict = reviewVerdict(review.report?.subject)
+  if (verdict !== 'request-changes' && verdict !== 'approve-with-changes') return null
+  if (automaticRounds(lines) - (pending ? 1 : 0) >= reviewRounds) return null
+  return { note, by, pending: pending === 'board' }
+}
+
+/**
  * What moving a card to another column does. The worker carries it out; it never stops a worker:
  * - Backlog → In Progress starts the assignee in Orca (Jev picks one when there is none).
  * - In Progress (a start request from an older board) → Backlog takes that request back.
  * - → Done writes a verdict: Merged, Approved (PR open) or Closed; a card nobody started can only be Closed.
- * - Under Review → In Progress writes "Changes requested" with a note and starts the same agent again.
+ * - Under Review → In Progress writes "Changes requested" with a note and sends it to the same agent, in its open session when it has one.
  * Everything else moves by itself (an agent starting or reporting) and is refused here.
  */
 export type MovePlan =

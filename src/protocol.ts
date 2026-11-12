@@ -239,6 +239,8 @@ export type ConsultMode = 'board' | 'in-session'
 /**
  * The team's rules, in team.json `board`. When the picker cannot decide, the board asks you. `commands`: the
  * board keeps the `orchestra-board` command (a Claude Code skill and .orca-team/ORCHESTRA.md) in the repository.
+ * `reviewRounds`: how many times a review that asks for changes goes back to the worker by itself (0 to 5, default 1;
+ * 0: the board asks you each time).
  */
 export type BoardPolicy = {
   picker: Picker
@@ -247,6 +249,8 @@ export type BoardPolicy = {
   commands: boolean
   reviews: ReviewMode
   consults: ConsultMode
+  /** Settings → Decisions → Automatic review rounds: how many times a review's requested changes go back by themselves. */
+  reviewRounds: number
   /** Settings → Board, "Merge checks": commands Approve & merge runs from the repository root, in order, after the ones it finds. */
   checks: MergeCheckConfig[]
   /** Settings → Board, "Merge conflicts are resolved by": an agent ID, or null for the task's worker. */
