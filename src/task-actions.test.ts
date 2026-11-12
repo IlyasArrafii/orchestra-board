@@ -936,11 +936,71 @@ test('worker-release: released, already released and pending count as closed; a 
     'Closed 2 sessions of the task. Orca kept open: ctx_task_review (retained, identity_unproven). Kept the worktree and the branch orchestra/bagas-ship: a session of the task may still be open in it.'
   )
   assert.deepEqual(removes(orcaCalls), [])
-  const closedOnly = fakeCleanup({ workers: CARD_WORKERS, release: { ctx_task_2: { state: 'retained', reason: 'ownership_transferred' } } })
+  const closedOnly = fakeCleanup({ workers: CARD_WORKERS, release: { ctx_task_2: { state: 'retained', reason: 'user_kept' } } })
   assert.equal(
     await cleanUpTask(closedOnly.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: false }),
-    'Closed 2 sessions of the task. Orca kept open: ctx_task_2 (retained, ownership_transferred).'
+    'Closed 2 sessions of the task. Orca kept open: ctx_task_2 (retained, user_kept).'
   )
+})
+
+const onTerminal = (taskId: string, terminal: string, terminalState: string): WorkerRow => ({ dispatchId: `ctx_${taskId}`, taskId, terminal, terminalState })
+/** As Orca lists them, newest first: round 2's work and review continued in round 1's terminals and were released. */
+const MOVED_WORKERS = [
+  onTerminal('task_r2_review', 'term_review', 'released'),
+  onTerminal('task_r2', 'term_work', 'released'),
+  onTerminal('task_r1_review', 'term_review', 'retained'),
+  onTerminal('task_r1', 'term_work', 'retained')
+]
+const MOVED_TASKS = ['task_r1', 'task_r1_review', 'task_r2', 'task_r2_review']
+
+test("a session that continued in a later round's terminal is not open: Left over shows none and Merged removes the worktree", async () => {
+  assert.deepEqual(openSessions(MOVED_WORKERS, MOVED_TASKS), [])
+  const moved = { ctx_task_r1: { state: 'retained', reason: 'ownership_transferred' }, ctx_task_r1_review: { state: 'retained', reason: 'ownership_transferred' } }
+  const left = fakeCleanup({ workers: MOVED_WORKERS, worktrees: TASK_WORKTREES, release: moved })
+  assert.deepEqual(await cleanupLeft(left.deps, { repoRoot: CHECKOUT, taskIds: MOVED_TASKS, branch: 'orchestra/bagas-ship', merged: true }), { sessions: 0, worktree: 'C:/wt/ship', branch: null })
+  const { deps, orcaCalls } = fakeCleanup({ workers: MOVED_WORKERS, worktrees: TASK_WORKTREES, git: gone, release: moved })
+  const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: MOVED_TASKS, branch: 'orchestra/bagas-ship', merged: true })
+  assert.deepEqual(removes(orcaCalls), [['worktree', 'rm', '--worktree', 'id:r::C:/wt/ship', '--delete-branch']])
+  assert.equal(message, 'No session of the task was open. Removed the worktree and deleted the branch orchestra/bagas-ship, was abc1234 (merged into fix/0.5.0).')
+  // The same Dispatch listed twice (in two Runs) is not another Dispatch: it stays open.
+  assert.deepEqual(openSessions([onTerminal('task_r1', 'term_work', 'retained'), onTerminal('task_r1', 'term_work', 'active')], ['task_r1']).map((row) => row.dispatchId), ['ctx_task_r1'])
+})
+
+test('when every row on a terminal reads retained, worker-release tells them apart: a moved session counts as moved, one Orca keeps keeps the worktree', async () => {
+  const workers = [onTerminal('task_r2', 'term_work', 'retained'), onTerminal('task_r1', 'term_work', 'retained')]
+  const tasks = ['task_r1', 'task_r2']
+  assert.deepEqual(openSessions(workers, tasks).map((row) => row.dispatchId), ['ctx_task_r2', 'ctx_task_r1'])
+  const left = fakeCleanup({ workers, worktrees: TASK_WORKTREES })
+  assert.deepEqual(await cleanupLeft(left.deps, { repoRoot: CHECKOUT, taskIds: tasks, branch: 'orchestra/bagas-ship', merged: true }), { sessions: 1, worktree: 'C:/wt/ship', branch: null }, 'one terminal, one session')
+
+  const kept = fakeCleanup({
+    workers,
+    worktrees: TASK_WORKTREES,
+    git: gone,
+    release: { ctx_task_r1: { state: 'retained', reason: 'ownership_transferred' }, ctx_task_r2: { state: 'retained', reason: 'user_kept' } }
+  })
+  assert.equal(
+    await cleanUpTask(kept.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: tasks, branch: 'orchestra/bagas-ship', merged: true }),
+    '1 session had moved to a later round. Orca kept open: ctx_task_r2 (retained, user_kept). Kept the worktree and the branch orchestra/bagas-ship: a session of the task may still be open in it.'
+  )
+  assert.deepEqual(removes(kept.orcaCalls), [])
+
+  const closed = fakeCleanup({ workers, worktrees: TASK_WORKTREES, git: gone, release: { ctx_task_r1: { state: 'retained', reason: 'ownership_transferred' } } })
+  assert.equal(
+    await cleanUpTask(closed.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: tasks, branch: 'orchestra/bagas-ship', merged: true }),
+    'Closed 1 session of the task. 1 session had moved to a later round. Removed the worktree and deleted the branch orchestra/bagas-ship, was abc1234 (merged into fix/0.5.0).'
+  )
+})
+
+test('a retained session whose terminal no other Dispatch owns stays open and keeps the worktree', async () => {
+  const workers = [onTerminal('task_r1', 'term_work', 'retained'), onTerminal('task_r2', 'term_other', 'released')]
+  assert.deepEqual(openSessions(workers, ['task_r1', 'task_r2']).map((row) => row.dispatchId), ['ctx_task_r1'])
+  const { deps, orcaCalls } = fakeCleanup({ workers, worktrees: TASK_WORKTREES, git: gone, release: { ctx_task_r1: { state: 'retained', reason: 'external_terminal' } } })
+  assert.equal(
+    await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: ['task_r1', 'task_r2'], branch: 'orchestra/bagas-ship', merged: true }),
+    'Orca kept open: ctx_task_r1 (retained, external_terminal). Kept the worktree and the branch orchestra/bagas-ship: a session of the task may still be open in it.'
+  )
+  assert.deepEqual(removes(orcaCalls), [])
 })
 
 test('a worktree with uncommitted changes is never removed, even when its branch is merged', async () => {

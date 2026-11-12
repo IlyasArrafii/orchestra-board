@@ -1565,12 +1565,25 @@ export async function listAllWorkers(orca: OrcaCall): Promise<WorkerRow[]> {
   return rows
 }
 
-/** The workers of these tasks whose terminal Orca has not released yet, one per Dispatch. */
+/**
+ * The workers of these tasks whose terminal Orca has not released yet, one per Dispatch. A session that continued in a
+ * later Dispatch's terminal (a rework or a review in the same terminal) is not one: Orca moves the terminal to the later
+ * Dispatch and lists the earlier one as `retained`. Only a Dispatch that owns its terminal reads anything but `retained`,
+ * so a `retained` row is moved when another Dispatch's row on the same terminal reads something else. When every row on
+ * a terminal reads `retained`, the list cannot tell the owner, so all stay open and worker-release tells them apart.
+ */
 export function openSessions(rows: WorkerRow[], taskIds: Iterable<string>): WorkerRow[] {
   const tasks = new Set(taskIds)
   const seen = new Set<string>()
+  const owners = new Map<string, Set<string>>()
+  for (const row of rows) {
+    if (!row.terminal || !row.dispatchId || !row.terminalState || row.terminalState === 'retained') continue
+    owners.set(row.terminal, (owners.get(row.terminal) ?? new Set()).add(row.dispatchId))
+  }
+  const moved = (row: WorkerRow) => [...(owners.get(row.terminal as string) ?? [])].some((owner) => owner !== row.dispatchId)
   return rows.filter((row) => {
     if (!row.dispatchId || !row.terminal || !row.terminalState || row.terminalState === 'released') return false
+    if (row.terminalState === 'retained' && moved(row)) return false
     if (!tasks.has(row.taskId ?? '') || seen.has(row.dispatchId)) return false
     seen.add(row.dispatchId)
     return true
@@ -1791,19 +1804,26 @@ async function releaseSessions(orca: OrcaCall, taskIds: string[], workers: Worke
   if (!open.length) return { text: 'No session of the task was open.', allClosed: true }
   const kept: string[] = []
   const failed: string[] = []
+  let moved = 0
   for (const row of open) {
     try {
       const answer = (await orca(['orchestration', 'worker-release', '--dispatch', row.dispatchId as string])) as { state?: string; reason?: string } | null
       if (RELEASED.has(answer?.state ?? '')) continue
+      // Its terminal belongs to a later Dispatch now; that one is released with its own row.
+      if (answer?.state === 'retained' && answer.reason === 'ownership_transferred') {
+        moved++
+        continue
+      }
       const why = [answer?.state ?? 'no state', answer?.reason].filter(Boolean).join(', ')
       kept.push(`${row.dispatchId} (${why})`)
     } catch (error) {
       failed.push(`${row.dispatchId} (${errorText(error)})`)
     }
   }
-  const closed = open.length - kept.length - failed.length
+  const closed = open.length - kept.length - failed.length - moved
   const text = [
     closed ? `Closed ${closed} ${closed === 1 ? 'session' : 'sessions'} of the task.` : '',
+    moved ? `${moved} ${moved === 1 ? 'session had' : 'sessions had'} moved to a later round.` : '',
     kept.length ? `Orca kept open: ${kept.join(', ')}.` : '',
     failed.length ? `Not closed: ${failed.join(', ')}.` : ''
   ]
@@ -1996,7 +2016,8 @@ export function recordBoardMerge(teamFolder: string, key: string, found: Outside
  * (one the board made, not the team checkout's). Null when nothing is left. Reads only.
  */
 export async function cleanupLeft(deps: CleanupDeps, input: Omit<CleanupInput, 'saveHistory' | 'teamFolder'>): Promise<CleanupLeft | null> {
-  const sessions = input.taskIds.length ? openSessions(await listAllWorkers(deps.orca), input.taskIds).length : 0
+  // One per terminal: Dispatches that all read `retained` on one terminal are one session.
+  const sessions = input.taskIds.length ? new Set(openSessions(await listAllWorkers(deps.orca), input.taskIds).map((row) => row.terminal)).size : 0
   const branch = safeBranch(input.branch)
   let worktree: string | null = null
   let left: string | null = null
