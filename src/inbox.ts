@@ -218,6 +218,7 @@ Show this list, as it is:
     orchestra-board start <task> [agent]         start a card, as Start on the board does
     orchestra-board review <task> <agent>        start a review of an Under Review card by that agent
     orchestra-board steer <task> "<update>"      send a running card's worker an update to its task
+    orchestra-board remove <task>                remove a card: stop its work and delete it from the board
     orchestra-board help                         this list
 
 A <task> is a card's title or its spec file (tasks/<name>.md).
@@ -309,9 +310,17 @@ An update of plain words only (letters, digits, spaces and . , : ; ? -) may go o
 
 Steer a card whose worker runs (In Progress, working or paused) when its task is right but needs an update: the worker gets the update at once in its own session and applies it in the same round, and the board records it in the spec as a \`Steer\` line under \`## Review\`, which the review checks too. A running task you wrote that only needs an update is steered, never replaced or removed. The board refuses a card that has not started (edit its spec instead), one under review (send it back with a note instead) and one that is done (there is nothing to steer).
 
-### How assign, start, review and steer run
+## remove <task>
 
-The command writes one request file to ${join(teamFolder, REQUESTS_DIR)}, \`{ "action": "assign" | "start" | "review" | "steer", "task": "<title or spec file>", "agent": "<name or id>" }\` (a steer adds \`"update"\`, and its agent is the one who signs it; \`session --new-tab\` writes \`{ "action": "session", "agent": "<id>", "topic": "<topic>" }\`), and waits up to ${REQUEST_WAIT_SECONDS} seconds for the board's outcome in requests/done/. The board runs it exactly as its own button (Assign or Start in a card's details, Review on an Under Review card, Steer on a running card, or Start session) and refuses what the button refuses. Show the line the command prints, as it is. Exit code 0: done. 1: the board refused, and the line says why. 2: no outcome within ${REQUEST_WAIT_SECONDS} seconds, and the line says which case it is: the board is not running in Orca, so the command withdrew the request and nothing changed (send it again once the board runs); or the board is still working on it (check with \`tasks\`, and do not send it again).
+Run exactly this one command:
+
+    ${cli} remove "<task>"
+
+It removes the card as Remove card in its details does, and cannot be undone: the board stops the card's running work (its worker, review, consult, triage or conflict resolver), closes its sessions, deletes its worktree and its branch with any commits and uncommitted files on them, deletes its spec, its review, consult and triage specs and its history, and the card never shows on the board again. A Merged card cannot be removed. A card whose **Depends on:** names the removed one waits for a removed task until a person starts it or edits that line. An agent that replaces a task it wrote (a rewritten brief) writes the new task first, then removes the old card this way. A <task> here may also be the Orca task ID of a card that has no spec file.
+
+### How assign, start, review, steer and remove run
+
+The command writes one request file to ${join(teamFolder, REQUESTS_DIR)}, \`{ "action": "assign" | "start" | "review" | "steer" | "remove", "task": "<title or spec file>", "agent": "<name or id>" }\` (a steer adds \`"update"\`, and its agent is the one who signs it; a remove names no agent; \`session --new-tab\` writes \`{ "action": "session", "agent": "<id>", "topic": "<topic>" }\`), and waits up to ${REQUEST_WAIT_SECONDS} seconds for the board's outcome in requests/done/. The board runs it exactly as its own button (Assign or Start in a card's details, Review on an Under Review card, Steer on a running card, Remove card, or Start session) and refuses what the button refuses. Show the line the command prints, as it is. Exit code 0: done. 1: the board refused, and the line says why. 2: no outcome within ${REQUEST_WAIT_SECONDS} seconds, and the line says which case it is: the board is not running in Orca, so the command withdrew the request and nothing changed (send it again once the board runs); or the board is still working on it (check with \`tasks\`, and do not send it again).
 
 The file way is always safe, whatever the text holds, because no shell reads it: write that JSON yourself with your file tool to requests/<any name>.tmp, rename it to the same name ending in .json, wait for requests/done/<that name> (\`{ "ok": true | false, "message": "<what the board did>" }\`), show its message and remove it.
 
@@ -329,7 +338,7 @@ export function skillText(teamFolder: string): string {
   const folder = basename(teamFolder)
   return `---
 name: orchestra-board
-description: Orchestra Board commands for this repository's agent team. Use when the user types "orchestra-board" with a command (setup, help, agents, agent <name>, board, tasks, task, assign, start, review), or /orchestra-board, or asks to set up the board or call a board agent by name.
+description: Orchestra Board commands for this repository's agent team. Use when the user types "orchestra-board" with a command (setup, help, agents, agent <name>, board, tasks, task, assign, start, review, remove), or /orchestra-board, or asks to set up the board or call a board agent by name.
 ---
 <!-- ${SKILL_MARKER}: written by the Orchestra Board plugin; it rewrites this file. Turn it off in Settings → Board. -->
 
@@ -426,7 +435,7 @@ export function sessionBrief(input: SessionAgent): string {
       : 'The board picks the worker of each task and starts it, so write each brief for a worker who has not seen this conversation.',
     START_RULE,
     CHAT_SESSION_RULE,
-    `The orchestra-board commands (\`tasks\`, \`assign\`, \`start\`, \`review\`) are in ${join(teamFolder, COMMANDS_FILE)}. Keep track of your own work: open by listing your open cards as its \`agent <name>\` section says, and check them again before the session ends.`
+    `The orchestra-board commands (\`tasks\`, \`assign\`, \`start\`, \`review\`, \`remove\`) are in ${join(teamFolder, COMMANDS_FILE)}. Keep track of your own work: open by listing your open cards as its \`agent <name>\` section says, and check them again before the session ends.`
   ].join(' ')
 }
 
@@ -442,7 +451,7 @@ export function sessionPrompt(input: SessionAgent & { topic: string }): string {
 }
 
 export const SESSIONS_DIR = 'sessions'
-/** Where `orchestra-board assign|start|review|steer` leaves its requests for the worker (requests.ts). */
+/** Where `orchestra-board assign|start|review|steer|remove` leaves its requests for the worker (requests.ts). */
 export const REQUESTS_DIR = 'requests'
 
 /**

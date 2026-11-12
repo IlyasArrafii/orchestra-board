@@ -818,6 +818,89 @@ export function consultLinks(runs: RecordedRun[], specs: ConsultSpec[]): Consult
   return [...links.values()]
 }
 
+/** Leaves out the run records of removed cards: those under their keys, and those of their Orca tasks. */
+export async function dropRunRecords(teamFolder: string, keys: ReadonlySet<string>, taskIds: ReadonlySet<string>): Promise<number> {
+  const runs = await readRuns(teamFolder)
+  const kept = runs.filter((run) => !keys.has(run.key) && !taskIds.has(run.taskId))
+  if (kept.length === runs.length) return 0
+  await writeWhole(runsFile(teamFolder), `${JSON.stringify({ runs: kept }, null, 2)}\n`)
+  return runs.length - kept.length
+}
+
+/** Writes a file whole, then renames it into place: a cut-off write never leaves half a file. */
+export async function writeWhole(file: string, text: string): Promise<void> {
+  await mkdir(dirname(file), { recursive: true })
+  const temp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
+  await writeFile(temp, text, 'utf8')
+  await rename(temp, file)
+}
+
+/**
+ * A card removed from the board (Remove card, `orchestra-board remove`): its key, title and spec file when it had one,
+ * and its Orca tasks. Orca cannot delete a task, so the board reader (board-read.ts) leaves these task IDs out everywhere, and a
+ * `**Depends on:**` line naming the card's title or spec file waits for a removed task.
+ */
+export type RemovedCard = { key: string; title: string; specFile: string | null; taskIds: string[]; removedAt: string }
+
+const removedFile = (teamFolder: string) => join(teamFolder, 'state', 'removed-tasks.json')
+
+/** The cards removed from the board (state/removed-tasks.json); none when the file is missing. Throws when it is broken. */
+export async function readRemovedCards(teamFolder: string): Promise<RemovedCard[]> {
+  let text: string
+  try {
+    text = await readFile(removedFile(teamFolder), 'utf8')
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 'ENOENT') return []
+    throw error
+  }
+  const parsed = JSON.parse(text.replace(/^﻿/, '')) as { cards?: unknown }
+  return Array.isArray(parsed.cards) ? (parsed.cards as RemovedCard[]).filter((card) => card && Array.isArray(card.taskIds)) : []
+}
+
+/** Every Orca task ID of a removed card. */
+export async function removedTaskIds(teamFolder: string): Promise<Set<string>> {
+  return new Set((await readRemovedCards(teamFolder)).flatMap((card) => card.taskIds))
+}
+
+/** Writes to state/removed-tasks.json wait for the one before: two removals at once never lose a record. */
+const removedWrites = new Map<string, Promise<unknown>>()
+
+/** Reads the removed cards, applies `change` and writes the file whole, one change at a time per team folder. */
+async function changeRemovedCards(teamFolder: string, change: (cards: RemovedCard[]) => RemovedCard[]): Promise<void> {
+  const file = removedFile(teamFolder)
+  const write = (removedWrites.get(file) ?? Promise.resolve())
+    .catch(() => undefined)
+    .then(async () => {
+      const cards = await readRemovedCards(teamFolder)
+      const next = change(cards)
+      if (next !== cards) await writeWhole(file, `${JSON.stringify({ cards: next }, null, 2)}\n`)
+    })
+  removedWrites.set(file, write)
+  try {
+    await write
+  } finally {
+    if (removedWrites.get(file) === write) removedWrites.delete(file)
+  }
+}
+
+/** Adds a removed card; a broken file throws, so it is never written over. */
+export function recordRemovedCard(teamFolder: string, card: RemovedCard): Promise<void> {
+  return changeRemovedCards(teamFolder, (cards) => [...cards, card])
+}
+
+/**
+ * Takes back a removal recorded by recordRemovedCard (its key and time) that did not finish, except for `keep`: the
+ * Orca tasks of linked specs already deleted, which would otherwise come back as cards of their own.
+ */
+export function forgetRemovedCard(teamFolder: string, card: Pick<RemovedCard, 'key' | 'removedAt'>, keep: string[] = []): Promise<void> {
+  return changeRemovedCards(teamFolder, (cards) => {
+    const index = cards.findIndex((entry) => entry.key === card.key && entry.removedAt === card.removedAt)
+    if (index < 0) return cards
+    const rest = cards.filter((_, at) => at !== index)
+    return keep.length ? [...rest, { ...cards[index], taskIds: keep }] : rest
+  })
+}
+
 /** After an agent's new ID renamed its specs: the run records follow (spec names old → new, and the agent). */
 export async function renameRunRecords(teamFolder: string, renamed: Map<string, string>, oldId: string, newId: string): Promise<void> {
   const runs = await readRuns(teamFolder)
@@ -1568,7 +1651,7 @@ export async function createTriageSpec(teamFolder: string, config: TeamConfig, t
 }
 
 /** A row of `orca orchestration worker-list`: a Dispatch, its task and its terminal. A context-only Dispatch has no terminal. */
-export type WorkerRow = { dispatchId?: string; taskId?: string; terminal?: string | null; terminalState?: string; workspace?: string }
+export type WorkerRow = { dispatchId?: string; taskId?: string; terminal?: string | null; terminalState?: string; workspace?: string; state?: string }
 
 /** Pages of `worker-list` read at most, 100 workers each. */
 const WORKER_LIST_MAX_PAGES = 50
@@ -1847,7 +1930,7 @@ const bothKept = (text: string, reason: string, detail = text): Removal => ({ te
 const RELEASED = new Set(['released', 'already_released', 'release_pending'])
 
 /** `allClosed` is false when a session may still be open: Orca kept one, one would not close, or the list was not read. */
-async function releaseSessions(
+export async function releaseSessions(
   orca: OrcaCall,
   taskIds: string[],
   workers: WorkerRow[] | null,
@@ -2104,4 +2187,192 @@ export async function cleanupLeft(deps: CleanupDeps, input: Omit<CleanupInput, '
     if (!worktree && branch !== homeBranch && (await gitAsks(deps.git, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], input.repoRoot))) left = branch
   }
   return sessions || worktree || left ? { sessions, worktree, branch: left } : null
+}
+
+/**
+ * The worktree and the branch the board made for a card (orchestra/...), while either is left; null when neither is,
+ * and for the team's checkout or a branch the spec named that the board did not make. `id` and `path` are null when
+ * only the branch is left; `base` is the branch it was made from, when the board can tell.
+ */
+export type RemovalWorktree = { id: string | null; path: string | null; branch: string; base: string | null }
+
+export async function removalWorktree(deps: CleanupDeps, repoRoot: string, branch: string | null): Promise<RemovalWorktree | null> {
+  const name = safeBranch(branch)
+  if (!name?.startsWith(TASK_BRANCH_PREFIX)) return null
+  const rows = await worktreeRows(deps.orca)
+  const home = rows.find((row) => row.path && samePath(row.path, repoRoot))
+  if (bareBranch(home?.branch) === name) return null
+  const own = findTaskWorktree(rows, repoRoot, name)
+  if (!own && !(await gitAsks(deps.git, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`], repoRoot))) return null
+  return { id: own?.id ?? null, path: own?.path ?? null, branch: name, base: taskBase(rows, repoRoot, name) }
+}
+
+/**
+ * What removing the worktree and branch loses: the commits of the branch that are not in its base, and the worktree's
+ * uncommitted files. Each is null when git could not tell (no base known, git failed). Reads only.
+ */
+export async function removalLoss(git: GitCall, repoRoot: string, worktree: RemovalWorktree): Promise<{ commits: number | null; uncommitted: string[] | null }> {
+  const commits = worktree.base
+    ? await git(['rev-list', '--count', `refs/heads/${worktree.base}..refs/heads/${worktree.branch}`], repoRoot).then(
+        (text) => Number(text.trim()),
+        () => null
+      )
+    : null
+  const uncommitted = worktree.path ? await git(['status', '--porcelain', '-z', '--untracked-files=all'], worktree.path).then(porcelainPaths, () => null) : []
+  return { commits: commits !== null && Number.isFinite(commits) ? commits : null, uncommitted }
+}
+
+/**
+ * What is open in the card's worktree that is not the card's (otherSessionsIn): the removal refuses while a session is,
+ * and stops the terminals that printed output lately (`activeShells`) with the worktree. Reads only.
+ */
+export async function sessionsInWorktree(deps: CleanupDeps, path: string, taskIds: string[], workers?: WorkerRow[]): Promise<{ sessions: string[]; activeShells: string[] }> {
+  const rows = workers ?? (await listAllWorkers(deps.orca))
+  return otherSessionsIn(rows, await terminalRows(deps.orca), path, taskIds, (deps.now ?? Date.now)())
+}
+
+/** `stop` stops a dispatch, as the board stops a dead worker (settling a stop Orca could not prove). */
+export type RemovalDeps = CleanupDeps & { stop: (dispatchId: string) => Promise<void> }
+
+/**
+ * `running`: the card's dispatches still working, each with what it is ("<agent>'s work"). `files`: what to delete, from
+ * the team folder, the card's own spec last; `fileTasks` names the Orca tasks of each linked spec among them. `keys`: the card's key and its reviews', consults' and triages', whose run
+ * records go. `taskIds`: every Orca task of the card, recorded as removed.
+ */
+export type RemovalInput = {
+  repoRoot: string
+  teamFolder: string
+  card: { key: string; title: string; specFile: string | null }
+  taskIds: string[]
+  running: Array<{ dispatchId: string; what: string }>
+  branch: string | null
+  files: string[]
+  fileTasks: Record<string, string[]>
+  keys: string[]
+}
+
+/**
+ * Remove card, in order: stop the card's running work, close its sessions, remove its worktree (with --force: the
+ * person confirmed the loss) and delete its branch, record its Orca tasks as removed, delete its files and leave out
+ * its run records. It stops at the first step that fails and says what was done and what was not; a failed last step
+ * takes back the record, so the card stays on the board until every step passed (the tasks of a linked spec already
+ * deleted stay hidden: they would come back as cards of their own, which a new removal no longer finds). The run records
+ * go just before the card's own spec, the last file: a failure up to then leaves the card with its own rounds. A session
+ * that is not the card's open in the worktree fails the worktree step. Never throws.
+ */
+export async function removeCardSteps(deps: RemovalDeps, input: RemovalInput): Promise<{ ok: boolean; message: string }> {
+  const done: string[] = []
+  const record: RemovedCard = { key: input.card.key, title: input.card.title, specFile: input.card.specFile, taskIds: input.taskIds, removedAt: new Date().toISOString() }
+  let recorded = false
+  let recordedAt = -1
+  const deleted: string[] = []
+  const steps: Array<{ name: string; todo: string; run: () => Promise<void> }> = [
+    {
+      name: 'stopping its running work',
+      todo: 'stop its running work',
+      run: async () => {
+        for (const work of input.running) {
+          try {
+            await deps.stop(work.dispatchId)
+          } catch (error) {
+            throw new Error(`${work.what} (${work.dispatchId}) was not stopped: ${errorText(error)}`)
+          }
+          done.push(`Stopped ${work.what}.`)
+        }
+      }
+    },
+    {
+      name: 'closing its sessions',
+      todo: 'close its sessions',
+      run: async () => {
+        if (!input.taskIds.length) return
+        const sessions = await releaseSessions(deps.orca, input.taskIds, await listAllWorkers(deps.orca), '')
+        if (!sessions.allClosed) throw new Error(sessions.text)
+        if (!/^No session/.test(sessions.text)) done.push(sessions.text)
+      }
+    },
+    {
+      name: 'removing its worktree and branch',
+      todo: 'remove its worktree and branch',
+      run: async () => {
+        const worktree = await removalWorktree(deps, input.repoRoot, input.branch)
+        if (!worktree) return
+        const hasBranch = () => gitAsks(deps.git, ['rev-parse', '--verify', '--quiet', `refs/heads/${worktree.branch}`], input.repoRoot)
+        const tip = (await hasBranch()) ? await branchTip(deps.git, input.repoRoot, worktree.branch) : ''
+        if (worktree.id && worktree.path) {
+          const others = (await sessionsInWorktree(deps, worktree.path, input.taskIds)).sessions
+          if (others.length) throw new Error(`a session that is not this card's is open in its worktree (${others.join('; ')})`)
+          await deps.orca(['worktree', 'rm', '--worktree', `id:${worktree.id}`, '--force', '--delete-branch'], WORKTREE_RM_TIMEOUT_MS)
+          done.push(`Removed the worktree ${worktree.path}.`)
+        }
+        // Orca keeps a branch it cannot prove merged; a branch with no worktree left is git's alone.
+        if (await hasBranch()) await deps.git(['branch', '-D', worktree.branch], input.repoRoot)
+        done.push(`Deleted the branch ${worktree.branch}${tip ? `, was ${tip}` : ''}.`)
+      }
+    },
+    {
+      name: 'recording its Orca tasks as removed',
+      todo: 'record its Orca tasks as removed',
+      run: async () => {
+        await recordRemovedCard(input.teamFolder, record)
+        recorded = true
+        if (!input.taskIds.length) return
+        // Only a pushed line is taken back on a rollback, or the splice would drop another step's line.
+        recordedAt = done.length
+        done.push(`Recorded ${input.taskIds.length === 1 ? 'its Orca task' : `its ${input.taskIds.length} Orca tasks`} as removed (${input.taskIds.join(', ')}).`)
+      }
+    },
+    {
+      name: 'deleting its files',
+      todo: 'delete its files',
+      run: async () => {
+        const own = input.card.specFile && input.files.at(-1) === input.card.specFile ? input.card.specFile : null
+        const dropRuns = () => dropRunRecords(input.teamFolder, new Set(input.keys), new Set(input.taskIds))
+        try {
+          for (const file of input.files) {
+            if (file === own) await dropRuns()
+            if (!existsSync(join(input.teamFolder, file))) continue
+            await rm(join(input.teamFolder, file))
+            deleted.push(file)
+          }
+          if (!own) await dropRuns()
+        } finally {
+          if (deleted.length) done.push(`Deleted ${deleted.join(', ')}.`)
+        }
+      }
+    }
+  ]
+  for (const [index, step] of steps.entries()) {
+    try {
+      await step.run()
+    } catch (error) {
+      const left = steps.slice(index + 1).map((entry) => entry.todo)
+      let back = ''
+      if (recorded) {
+        // The record hides the card's Orca tasks: taken back, the card shows as it is now.
+        const keep = deleted.flatMap((file) => input.fileTasks[file] ?? [])
+        back = await forgetRemovedCard(input.teamFolder, record, keep).then(
+          () => {
+            // The record taken back: the message says what stays hidden, not the whole record.
+            const kept = keep.length ? [`Kept ${keep.length === 1 ? 'the Orca task' : `the ${keep.length} Orca tasks`} of the deleted specs recorded as removed (${keep.join(', ')}).`] : []
+            if (recordedAt >= 0) done.splice(recordedAt, 1, ...kept)
+            return ''
+          },
+          (undo: unknown) => ` Its Orca tasks stay recorded as removed: state/removed-tasks.json could not be written (${errorText(undo)}).`
+        )
+      }
+      return {
+        ok: false,
+        message: [
+          `"${input.card.title}" was not removed: ${step.name} failed: ${errorText(error).replace(/\.$/, '')}.`,
+          done.length ? `Done: ${done.join(' ')}` : 'Nothing was changed.',
+          left.length ? `Not done: ${left.join('; ')}.` : '',
+          `The card stays on the board; Remove card tries again.${back}`
+        ]
+          .filter(Boolean)
+          .join(' ')
+      }
+    }
+  }
+  return { ok: true, message: [`Removed "${input.card.title}".`, ...done].join(' ') }
 }

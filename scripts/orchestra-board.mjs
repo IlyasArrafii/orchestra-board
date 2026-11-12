@@ -22,6 +22,7 @@ const USAGE = `Usage: orchestra-board <command>
   start <task> [agent]                    start a card, as Start on the board does
   review <task> <agent>                   start a review of an Under Review card by that agent
   steer <task> "<update>" [agent]         send a running card's worker an update to its task
+  remove <task>                           remove a card: stop its work and delete it from the board, for good
   session <agent> [topic]                 start the agent's CLI in this terminal, on its CLI, model and effort
       --cli <cli> --model <id> --effort <level>   another CLI, model or effort
       --print-only                        print the command instead of running it
@@ -31,7 +32,7 @@ ${BOARD.noEffort.map((cli) => `${cli} takes no effort flag, so it starts on the 
 steer and session also take --text-file <path> (or --text-file - for stdin): the update or the topic is read from
 that file, as it is. Use it for any text with > < | & ^ % ! or quotes in it, or with line breaks: a shell acts on
 those characters when they are on a command line.
-assign, start, review, steer and session --new-tab wait up to --timeout <seconds> (default ${BOARD.waitSeconds}) for the
+assign, start, review, steer, remove and session --new-tab wait up to --timeout <seconds> (default ${BOARD.waitSeconds}) for the
 board's outcome. Exit code 0: done. 1: the board refused, or the command was wrong. 2: no outcome in time.`
 
 class UsageError extends Error {}
@@ -182,11 +183,11 @@ const timeoutOf = (options) => {
   return seconds
 }
 
-/** assign | start | review | steer: one request to the board, as its buttons do. */
+/** assign | start | review | steer | remove: one request to the board, as its buttons do. */
 async function cardRequest(action, args) {
   const { values, options } = parseOptions(args, ['text-file', 'timeout'], [])
   const timeout = timeoutOf(options)
-  const usage = { assign: 'assign <task> <agent>', start: 'start <task> [agent]', review: 'review <task> <agent>', steer: 'steer <task> "<update>" [agent]' }[action]
+  const usage = { assign: 'assign <task> <agent>', start: 'start <task> [agent]', review: 'review <task> <agent>', remove: 'remove <task>', steer: 'steer <task> "<update>" [agent]' }[action]
   if (options['text-file'] !== undefined && action !== 'steer') throw new UsageError(`${action} takes no --text-file: orchestra-board ${usage}.`)
   const [task = '', ...rest] = values
   if (!task.trim()) throw new UsageError(`${action} needs a task: orchestra-board ${usage}.`)
@@ -196,6 +197,11 @@ async function cardRequest(action, args) {
     if (!update.trim()) throw new UsageError('steer needs the update: orchestra-board steer <task> "<update>".')
     if (rest.length > 1) throw new UsageError('steer takes a task, the update and the agent who signs it, nothing after them.')
     return sendRequest({ action, task: task.trim(), agent: rest[0]?.trim() || null, update }, timeout)
+  }
+  if (action === 'remove') {
+    // Remove names no agent: the card goes whoever works on it.
+    if (rest.length) throw new UsageError('remove takes a task, nothing after it: orchestra-board remove <task>.')
+    return sendRequest({ action, task: task.trim(), agent: null }, timeout)
   }
   if (action !== 'start' && !rest[0]?.trim()) throw new UsageError(`${action} needs an agent: orchestra-board ${action} <task> <agent>.`)
   if (rest.length > 1) throw new UsageError(`${action} takes a task and an agent, nothing after them: orchestra-board ${action} <task> <agent>.`)
@@ -357,6 +363,7 @@ async function main() {
     case 'start':
     case 'review':
     case 'steer':
+    case 'remove':
       return cardRequest(command, args)
     case 'session':
       return session(args)

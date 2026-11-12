@@ -1,0 +1,167 @@
+import { useEffect, useState, type ReactNode } from 'react'
+import { Loader2, Trash2 } from 'lucide-react'
+import { toast } from 'sonner'
+import type { BoardItem, RemovalPlan } from '@protocol'
+import { REMOVAL_WORK_LABEL } from '@shared/model'
+import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
+import { Button } from '@/components/ui/button'
+import { messageOf, request } from '@/lib/orca'
+
+const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
+
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="space-y-1">
+      <h3 className="text-xs font-medium text-muted-foreground">{title}</h3>
+      <div className="text-[13px] leading-snug [overflow-wrap:anywhere]">{children}</div>
+    </section>
+  )
+}
+
+/** What the removal loses on the worktree and branch: the commits not in its base and the uncommitted files. */
+function WorktreeLoss({ worktree }: { worktree: NonNullable<RemovalPlan['worktree']> }) {
+  const commits = worktree.commits === null ? 'commits git could not count' : count(worktree.commits, 'commit', 'commits')
+  const base = worktree.base ?? 'the branch it was made from'
+  const files = worktree.uncommitted
+  return (
+    <ul className="list-disc space-y-0.5 pl-4">
+      {worktree.path && (
+        <li>
+          the worktree <code className="font-mono text-[12px]">{worktree.path}</code>
+        </li>
+      )}
+      <li>
+        the branch <code className="font-mono text-[12px]">{worktree.branch}</code>, with {commits} not in {base}
+      </li>
+      {worktree.path && (
+        <li>
+          {files === null ? 'uncommitted files git could not list' : files.length ? `${count(files.length, 'uncommitted file', 'uncommitted files')}: ${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''}` : 'no uncommitted file'}
+        </li>
+      )}
+      {worktree.activeShells.length > 0 && (
+        <li>
+          {count(worktree.activeShells.length, 'terminal', 'terminals')} there printed output in the last 10 minutes ({worktree.activeShells.join(', ')}): a command may be running, and it stops with the worktree
+        </li>
+      )}
+    </ul>
+  )
+}
+
+/**
+ * Remove card's confirmation: what the removal stops, closes and deletes, read from the board, Orca and git when it
+ * opens. The removal cannot be undone, so Remove stays off until that list is read, and while the board refuses.
+ */
+export function RemoveDialog({ item, open, onOpenChange, onRemoved }: { item: BoardItem; open: boolean; onOpenChange: (open: boolean) => void; onRemoved: () => void }) {
+  const [plan, setPlan] = useState<RemovalPlan | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (!open) return
+    let live = true
+    setPlan(null)
+    setError(null)
+    request('task.removePlan', { key: item.key }).then(
+      (result) => live && setPlan(result.plan),
+      (failure) => live && setError(messageOf(failure))
+    )
+    return () => {
+      live = false
+    }
+  }, [open, item.key])
+
+  const remove = async () => {
+    setBusy(true)
+    try {
+      const result = await request('task.remove', { key: item.key })
+      toast.success(result.message)
+      onRemoved()
+    } catch (failure) {
+      // A step that failed says what was done: the card stays, and the list is read again.
+      toast.error(messageOf(failure), { duration: 20_000 })
+      request('task.removePlan', { key: item.key }).then(
+        (result) => setPlan(result.plan),
+        (again) => setError(messageOf(again))
+      )
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <AlertDialog open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
+      <AlertDialogContent className="max-h-[85vh] overflow-y-auto">
+        <AlertDialogHeader>
+          <AlertDialogTitle className="[overflow-wrap:anywhere]">Remove "{item.title}"?</AlertDialogTitle>
+          <AlertDialogDescription>The card leaves the board for good, in every column. This cannot be undone.</AlertDialogDescription>
+        </AlertDialogHeader>
+        {error ? (
+          <p className="text-sm text-destructive">{error}</p>
+        ) : !plan ? (
+          <p className="flex items-center gap-2 text-sm text-muted-foreground">
+            <Loader2 className="size-4 animate-spin" /> Reading what it would remove…
+          </p>
+        ) : (
+          <div className="space-y-3">
+            {plan.refused && <p className="text-sm text-destructive">{plan.refused}</p>}
+            <Section title="Running work it stops">
+              {plan.running.length ? (
+                <ul className="list-disc space-y-0.5 pl-4">
+                  {plan.running.map((work) => (
+                    <li key={work.taskId}>
+                      {work.agent}'s {REMOVAL_WORK_LABEL[work.kind]} <span className="font-mono text-[11px] text-muted-foreground">{work.taskId}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <span className="text-muted-foreground">Nothing runs.</span>
+              )}
+            </Section>
+            <Section title="Sessions it closes">{plan.sessions ? count(plan.sessions, 'open session', 'open sessions') : <span className="text-muted-foreground">No session is open.</span>}</Section>
+            <Section title="Worktree and branch it deletes">
+              {plan.worktree ? (
+                <WorktreeLoss worktree={plan.worktree} />
+              ) : (
+                <span className="text-muted-foreground">
+                  {item.specFile ? 'It has no worktree or branch of its own left.' : 'None: a task with no spec file names no branch the board made for it, so any worktree it ran in stays.'}
+                </span>
+              )}
+            </Section>
+            <Section title="Files it deletes">
+              {plan.files.length ? (
+                <ul className="list-disc space-y-0.5 pl-4 font-mono text-[12px]">
+                  {plan.files.map((file) => (
+                    <li key={file}>{file}</li>
+                  ))}
+                </ul>
+              ) : (
+                <span className="text-muted-foreground">No file: an Orca task with no spec file.</span>
+              )}
+            </Section>
+            <Section title="Cards that depend on it">
+              {plan.dependents.length ? (
+                <>
+                  <ul className="list-disc space-y-0.5 pl-4">
+                    {plan.dependents.map((title) => (
+                      <li key={title}>{title}</li>
+                    ))}
+                  </ul>
+                  <p className="mt-1 text-xs text-muted-foreground">They wait for a removed task until you start them or edit their Depends on line.</p>
+                </>
+              ) : (
+                <span className="text-muted-foreground">None.</span>
+              )}
+            </Section>
+            {plan.unread.length > 0 && <p className="text-xs text-muted-foreground">Not read, so the list may miss something: {plan.unread.join('; ')}.</p>}
+          </div>
+        )}
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
+          <Button variant="destructive" disabled={busy || !plan || Boolean(plan.refused)} onClick={remove}>
+            {busy ? <Loader2 className="animate-spin" /> : <Trash2 />} Remove
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+}

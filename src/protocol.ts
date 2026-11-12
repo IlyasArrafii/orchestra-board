@@ -187,6 +187,11 @@ export type BoardItem = {
   dependsOn: string[]
   /** Titles of `dependsOn` tasks that are not Done yet (or not found); the card waits in Backlog until it is empty. */
   waitingFor: string[]
+  /**
+   * The entries of `waitingFor` that name a removed card (state/removed-tasks.json): only a person's Start, or an edit of
+   * the `**Depends on:**` line, ends that wait. Left out on an older board.
+   */
+  waitingForRemoved?: string[]
   branch: string | null
   /** Review cards: the spec they review (`**Reviews:** tasks/x.md (round n)`). */
   reviews: string | null
@@ -285,6 +290,30 @@ export type CleanupResult = {
   sessions: { closed: number; moved: number; kept: { dispatchId: string; reason: string }[]; error: string | null }
   worktree: CleanupPart
   branch: CleanupPart
+}
+
+/** One Orca task of a card that Remove card stops: its work, a review, a consult, the lead's triage or a conflict resolver. */
+export type RemovalWork = { kind: 'work' | 'review' | 'consult' | 'triage' | 'resolve'; agent: string; taskId: string }
+
+/**
+ * What Remove card takes away, for its confirmation (`task.removePlan`). Nothing changes while it is read.
+ * `refused`: why the card cannot be removed now (a Merged card, a session that is not the card's open in its worktree).
+ * `worktree`: the card's worktree (`path`, null when only its branch is left) and the branch the board made for it, with
+ * the commits not in `base` and the uncommitted files the removal loses (null when git could not count them), and the
+ * terminals there with no agent that printed output lately (`activeShells`), which the removal stops with it.
+ * `files`: the files it deletes, from the team folder. `dependents`: the titles of the cards whose `**Depends on:**`
+ * names it. `unread`: what could not be read, so the list may miss something.
+ */
+export type RemovalPlan = {
+  key: string
+  title: string
+  refused: string | null
+  running: RemovalWork[]
+  sessions: number
+  worktree: { path: string | null; branch: string; base: string | null; commits: number | null; uncommitted: string[] | null; activeShells: string[] } | null
+  files: string[]
+  dependents: string[]
+  unread: string[]
 }
 
 export type Agent = {
@@ -610,6 +639,14 @@ declare module 'orca' {
      * landed (the same steps as the Merged verdict). The message says what was done and what was kept.
      */
     'task.cleanup': { input: { key: string }; output: { message: string } }
+    /** What Remove card would stop, close and delete, for its confirmation; it changes nothing. */
+    'task.removePlan': { input: { key: string }; output: { plan: RemovalPlan } }
+    /**
+     * Remove card: stops the card's running Orca tasks, closes their sessions, removes its worktree and branch, records
+     * its Orca tasks as removed (the board leaves them out from then on) and deletes its spec, its review, consult and
+     * triage specs and its history file. It stops at the first step that fails, and the card stays until all passed.
+     */
+    'task.remove': { input: { key: string }; output: { message: string } }
     /**
      * Starts the same agent again on the same Orca task and worktree, after the board stopped a worker that left no
      * report; for a worker that is not answering, it stops the dispatch first.

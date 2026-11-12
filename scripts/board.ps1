@@ -62,6 +62,20 @@ $StateLabels = @{
   'not-reviewed'      = 'Not reviewed'
   'waiting'           = 'Waiting for another task'
 }
+# Cards removed from the board (src/task-actions.ts writes state/removed-tasks.json). Orca cannot delete a task, so the
+# removed cards' Orca tasks are left out of everything below; a **Depends on:** line naming one waits for a removed task.
+$RemovedFile = Join-Path $TeamFolder 'state/removed-tasks.json'
+$RemovedTaskIds = [System.Collections.Generic.HashSet[string]]::new()
+$RemovedCards = @()
+if (Test-Path -LiteralPath $RemovedFile) {
+  try {
+    $RemovedCards = @((Get-Content -Raw -Encoding utf8 -LiteralPath $RemovedFile | ConvertFrom-Json).cards | Where-Object { $_ })
+  } catch {
+    # A file that cannot be read would bring the removed cards back: the board says so instead.
+    throw "state/removed-tasks.json could not be read, so the board cannot leave out the cards removed from it: $($_.Exception.Message)"
+  }
+  foreach ($card in $RemovedCards) { foreach ($id in @($card.taskIds)) { if ("$id") { [void]$RemovedTaskIds.Add("$id") } } }
+}
 $BriefLimit = 30000
 $PriorityRank = @{ P1 = 1; P2 = 2; P3 = 3 }
 $DoneVerdicts = 'Approved', 'Merged', 'Closed'
@@ -152,7 +166,7 @@ function Get-OrcaTasks {
     if ($cursor) { $arguments += '--cursor', $cursor }
     $page = Invoke-Orca $arguments
     foreach ($run in @($page.runs | Where-Object { $_ -and -not $_.legacy })) {
-      $runTasks = @((Invoke-Orca 'orchestration', 'task-list', '--run', $run.id, '--full').tasks | Where-Object { $_ })
+      $runTasks = @((Invoke-Orca 'orchestration', 'task-list', '--run', $run.id, '--full').tasks | Where-Object { $_ -and -not $RemovedTaskIds.Contains("$($_.id)") })
       # Only a Run with a blocked task is asked why.
       $blockers = if (@($runTasks | Where-Object { $_.status -eq 'blocked' }).Count) { Get-RunBlockers $run.id } else { $null }
       foreach ($task in $runTasks) {
@@ -560,19 +574,32 @@ foreach ($triageItem in @($items | Where-Object { $_.triages -and $_.taskId -and
 
 # A card not started yet waits while a task it depends on (by title or spec file; a file named by an agent's old ID
 # reaches it under the new one) is not Done. A dependency that matches no card also waits, so a typo never starts
-# work early. The worker starts it once nothing waits.
+# work early; one that names a removed card waits for a removed task, which only a person's Start or an edit of the
+# line ends. The worker starts it once nothing waits.
 foreach ($item in @($items | Where-Object { $_.state -eq 'not-started' -and @($_.dependsOn).Count })) {
   $waiting = [System.Collections.Generic.List[string]]::new()
+  $waitingRemoved = [System.Collections.Generic.List[string]]::new()
   foreach ($dependency in @($item.dependsOn)) {
     $ref = "$dependency".Trim()
     $file = ($ref -replace '^tasks/', '' -replace '\.md$', '')
     $match = $items | Where-Object { $_.key -ne $item.key -and ($_.title -eq $ref -or $_.specFile -eq "tasks/$file.md") } | Select-Object -First 1
     if (-not $match) { $match = Find-SpecItem "tasks/$file.md" $item.key }
-    if (-not $match) { $waiting.Add("$ref (no such task)") }
-    elseif ($match.column -ne 'Done') { $waiting.Add($match.title) }
+    if ($match) {
+      if ($match.column -ne 'Done') { $waiting.Add($match.title) }
+      continue
+    }
+    $removed = $RemovedCards | Where-Object { "$($_.title)" -eq $ref -or ("$($_.specFile)" -and "$($_.specFile)" -eq "tasks/$file.md") } | Select-Object -First 1
+    if ($removed) {
+      $waiting.Add("$ref (removed task)")
+      $waitingRemoved.Add("$ref (removed task)")
+    } else {
+      $waiting.Add("$ref (no such task)")
+    }
   }
   if ($waiting.Count) {
     $item.waitingFor = @($waiting)
+    # Only a card that waits for a removed task carries the list, as the Node reader builds it.
+    if ($waitingRemoved.Count) { $item | Add-Member -NotePropertyName waitingForRemoved -NotePropertyValue @($waitingRemoved) -Force }
     $item.state = 'waiting'
     $item.label = "Waiting for: $($waiting -join '; ')"
   }

@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import type { BoardItem, BoardReport, Column, ItemState, Priority, TaskRound } from './protocol'
 import { childEnv, COLUMNS, emptySnapshot, isTeamFolder, normalizeSnapshot, type ScriptSnapshot } from './board-source'
-import { orcaCandidates } from './task-actions'
+import { orcaCandidates, readRemovedCards, type RemovedCard } from './task-actions'
 
 /** One orca CLI call (`--json` is added by the runner); resolves with the answer's `result`, rejects on a failed call. */
 export type OrcaCall = (args: string[]) => Promise<unknown>
@@ -745,9 +745,15 @@ function labelTriages(items: BoardItem[], team: Team): void {
   }
 }
 
-function waitForDependencies(items: BoardItem[], team: Team): void {
+/**
+ * A card not started yet waits while a task it depends on is not Done. A dependency that matches no card waits too, so a
+ * typo never starts work early; one that names a removed card waits for a removed task, which only a person's Start or
+ * an edit of the line ends (waitingForRemoved, set only on a card that has one).
+ */
+function waitForDependencies(items: BoardItem[], team: Team, removed: RemovedCard[]): void {
   for (const item of items.filter((entry) => ieq(entry.state, 'not-started') && entry.dependsOn.length)) {
     const waiting: string[] = []
+    const waitingRemoved: string[] = []
     for (const dependency of item.dependsOn) {
       const ref = trim(psStr(dependency))
       const file = ref.replace(/^tasks\//i, '').replace(/\.md$/i, '')
@@ -755,9 +761,15 @@ function waitForDependencies(items: BoardItem[], team: Team): void {
       const match =
         items.find((entry) => !ieq(entry.key, item.key) && (ieq(entry.title, ref) || ieq(entry.specFile, specFile))) ??
         findSpecItem(items, specFile, team, item.key)
-      if (!match) waiting.push(`${ref} (no such task)`)
-      else if (!ieq(match.column, 'Done')) waiting.push(match.title)
+      if (match) {
+        if (!ieq(match.column, 'Done')) waiting.push(match.title)
+        continue
+      }
+      const gone = removed.find((card) => ieq(card.title, ref) || (card.specFile && ieq(card.specFile, specFile)))
+      if (gone) waitingRemoved.push(`${ref} (removed task)`)
+      waiting.push(gone ? `${ref} (removed task)` : `${ref} (no such task)`)
     }
+    if (waitingRemoved.length) item.waitingForRemoved = waitingRemoved
     if (waiting.length) {
       item.waitingFor = waiting
       item.state = 'waiting'
@@ -882,7 +894,14 @@ export async function readBoard(teamFolder: string, orca: OrcaCall = boardOrca()
   if (!isTeamFolder(teamFolder)) return emptySnapshot(teamFolder, now)
   const folder = resolve(teamFolder)
   const team = await readTeam(folder)
-  const [specs, tasks] = await Promise.all([readSpecs(folder, team), orcaTasks(orca)])
+  // Cards removed from the board: Orca cannot delete a task, so their tasks are left out of everything below. A record
+  // that cannot be read fails the read, since it would bring the removed cards back.
+  const removed = await readRemovedCards(folder).catch((error: unknown) => {
+    throw new Error(`state/removed-tasks.json could not be read, so the board cannot leave out the cards removed from it: ${error instanceof Error ? error.message : String(error)}`)
+  })
+  const removedIds = new Set(removed.flatMap((card) => card.taskIds))
+  const [specs, allTasks] = await Promise.all([readSpecs(folder, team), orcaTasks(orca)])
+  const tasks = allTasks.filter((entry) => !removedIds.has(psStr(entry.task.id)))
   const known = tasks.map((entry) => ({ entry, spec: trimEnd(lf(psStr(entry.task.spec))), used: false }))
   const items: BoardItem[] = []
 
@@ -906,7 +925,7 @@ export async function readBoard(teamFolder: string, orca: OrcaCall = boardOrca()
 
   linkReviews(items, team)
   labelTriages(items, team)
-  waitForDependencies(items, team)
+  waitForDependencies(items, team, removed)
 
   const generatedAt = `${utcKeyOf(now)}Z`
   return normalizeSnapshot({ generatedAt, teamFolder: printedFolder(folder), columns: [...COLUMNS], items })

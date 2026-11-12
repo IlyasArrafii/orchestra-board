@@ -12,6 +12,7 @@ import {
   cardConsults,
   cardDetail,
   cardHistoryFor,
+  cardRemoval,
   cardTaskIds,
   checkDetailSize,
   historyEntry,
@@ -65,9 +66,9 @@ import { AttentionStore, settleFailedStop, dispatchHealth, hiddenMark, readKille
 import { boardEvents, classifyEscalation, clock, CONTINUE_NOTE, pauseTiming, reviewerWaits, roundNumber, SentLog, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
-import { NOTIFY_SETTINGS, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
+import { NOTIFY_SETTINGS, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { assigneeChoice, automaticReviewerPick, boardReviewerPick, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold } from './shared/model'
+import { assigneeChoice, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -100,8 +101,15 @@ import {
   gitCall,
   gitCallWithin,
   joinSpec,
+  listAllWorkers,
   listRunTasks,
+  openSessions,
   orcaCandidates,
+  removalLoss,
+  removalWorktree,
+  removeCardSteps,
+  removedTaskIds,
+  sessionsInWorktree,
   promptHead,
   recordBoardMerge,
   messagePayload,
@@ -170,6 +178,8 @@ const TOKEN_SECRET = 'jevToken'
 const SPEC_FILE = /^tasks\/[^/\\]+\.md$/
 const WATCHED = ['tasks', 'agents', 'teams', INBOX_DIR, REQUESTS_DIR]
 const DETECT_CACHE_MS = 10 * 60_000
+/** Orca worker states after which a dispatch no longer works (the board reader's ENDED_WORKER_STATES). */
+const ENDED_WORKERS: ReadonlySet<string> = new Set(['stopped', 'failed', 'abandoned'])
 /** How long the picker waits for Jev: a person's Start may be queued behind the pick. */
 const JEV_PICK_TIMEOUT_MS = 30_000
 /** After automatic starts refused for uncommitted work in the team's checkout (see startReady). */
@@ -943,7 +953,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     // Mail read at activation can arrive before the first board read, which names the cards and their agents.
     if (!cache?.ok) await load(false)
     const reports: InboxMessage[] = []
+    // Mail of a removed card's task (one sent while Remove card stopped it) is not news: the card is gone.
+    const removed = await removedTaskIds(folder).catch(() => new Set<string>())
     for (const message of messages) {
+      const taskId = messagePayload(message).taskId
+      if (taskId && (removed.has(taskId) || removing.taskIds.has(taskId))) {
+        orca.log(`A ${message.type} message of a removed card's Orca task ${taskId} (${message.id}) was left alone.`)
+        continue
+      }
       try {
         if (message.type === 'worker_done') {
           reports.push(message)
@@ -1442,6 +1459,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const call = cleanupDeps().orca
       for (const seen of [...fullItems.values()]) {
         if (stopped) return
+        if (removing.keys.has(cardOf(seen).key)) continue
         const marked = seen.taskId ? marks[seen.taskId]?.kind : undefined
         if (seen.column !== 'In Progress' || seen.status !== 'dispatched' || !seen.taskId || marked === 'stopped') continue
         const run = runs.filter((entry) => entry.taskId === seen.taskId && entry.dispatchId && entry.runId === home.runId).pop()
@@ -1911,7 +1929,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const home = await readBoardHome(folder)
     if (!taskId || !home.runId) return false
     try {
-      const task = (await listRunTasks(childEnv(process.env), home.runId)).find((entry) => entry.id === taskId)
+      const task = (await boardRunTasks(folder, home.runId)).find((entry) => entry.id === taskId)
       if (!task || ['completed', 'failed', 'cancelled', 'blocked'].includes(task.status ?? '')) return false
       const dispatchId = view.resolver?.dispatchId
       return !dispatchId || (await dispatchHealth(cleanupDeps().orca, dispatchId)).verdict !== 'dead'
@@ -2169,6 +2187,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  /**
+   * The board Run's Orca tasks without those of removed cards (state/removed-tasks.json): Orca cannot delete a task, so a
+   * removed card's task would otherwise count as a start of a new spec with the same title, or as a review of a round.
+   */
+  async function boardRunTasks(folder: string, runId: string): Promise<OrcaTaskRow[]> {
+    const [tasks, removed] = await Promise.all([listRunTasks(childEnv(process.env), runId), removedTaskIds(folder)])
+    return tasks.filter((task) => !removed.has(task.id))
+  }
+
   /** The card as the board last saw it; actions refuse cards that are gone or changed state. */
   async function currentItem(key: string): Promise<BoardItem> {
     const result = await load(true)
@@ -2273,7 +2300,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     let tasks: OrcaTaskRow[] = []
     if (home.runId) {
       try {
-        tasks = await listRunTasks(childEnv(process.env), home.runId)
+        tasks = await boardRunTasks(folder, home.runId)
       } catch (error) {
         orca.log(`Orca's task list not read before changing ${lock.key}: ${errorMessage(error)}`)
       }
@@ -2345,7 +2372,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const home = await boardHome(folder)
     let tasks: OrcaTaskRow[]
     try {
-      tasks = await listRunTasks(childEnv(process.env), home.runId)
+      tasks = await boardRunTasks(folder, home.runId)
     } catch (error) {
       throw codedError('action_failed', `Orca's task list could not be read, so the board cannot tell whether "${item.title}" is started already: ${errorMessage(error)}`)
     }
@@ -2869,7 +2896,7 @@ ${section}` }
     const home = await boardHome(folder)
     let tasks: OrcaTaskRow[]
     try {
-      tasks = await listRunTasks(childEnv(process.env), home.runId)
+      tasks = await boardRunTasks(folder, home.runId)
     } catch (error) {
       throw codedError('action_failed', `Orca's task list could not be read, so the board cannot tell whether "${item.title}" is under review already: ${errorMessage(error)}`)
     }
@@ -3530,7 +3557,8 @@ ${section}` }
   async function notifyBoard(folder: string): Promise<void> {
     if (!cache?.ok || !teamState) return
     const config = teamState.config
-    const items = [...fullItems.values()]
+    // A card being removed is not news: its stopped worker would read as a failed task.
+    const items = [...fullItems.values()].filter((item) => !removing.keys.has(item.key))
     const decided = engine.current()
     const pending = await reviewWait.entries(folder)
     const asked = new Set(cardsNeedingReviewer({ items, board: config.board, agents: config.agents, decisions: decided, renamed: config.renamed, reviewFailed: [...reviewErrors.keys()] }).map((item) => item.key))
@@ -3721,6 +3749,136 @@ ${section}` }
     }
   }
 
+  /** The Orca tasks and card keys of each removal running now: the board's own passes leave them alone meanwhile. */
+  const removing = { keys: new Set<string>(), taskIds: new Set<string>() }
+
+  /**
+   * What Remove card would do to the card, read from the board, Orca and git; nothing changes. `running` carries the
+   * dispatch to stop for each running task; `refused` says why the card cannot be removed now.
+   */
+  async function removalPlan(
+    folder: string,
+    item: BoardItem
+  ): Promise<{ plan: RemovalPlan; running: Array<{ dispatchId: string; what: string }>; taskIds: string[]; keys: string[]; files: string[]; fileTasks: Record<string, string[]>; branch: string | null }> {
+    const repoRoot = dirname(folder)
+    const deps = cleanupDeps()
+    const items = [...fullItems.values()]
+    const config = teamState?.config
+    const runs = await readRuns(folder)
+    const parts = cardRemoval(folder, item, items, runs, config?.renamed)
+    const taskIds = parts.tasks.map((task) => task.taskId)
+    const unread: string[] = []
+    const workers = await listAllWorkers(deps.orca).catch((error: unknown) => {
+      unread.push(`Orca's worker list (${errorMessage(error)})`)
+      return null
+    })
+    const name = (id: string) => (config ? findAgent(id, config.agents, config.renamed)?.name : undefined) ?? id
+    const refusals: string[] = []
+    const work: RemovalWork[] = []
+    const running: Array<{ dispatchId: string; what: string }> = []
+    for (const task of parts.tasks) {
+      const rows = (workers ?? []).filter((row) => row.taskId === task.taskId)
+      // The board's read of a card's task decides; a task it shows on no card runs while Orca keeps its worker open.
+      const live = task.status === null ? rows.some((row) => row.terminalState !== 'released' && !ENDED_WORKERS.has(row.state ?? '')) : task.status === 'dispatched' || (task.status === 'blocked' && !task.workerEnded)
+      if (!live) continue
+      const what = `${name(task.agent)}'s ${REMOVAL_WORK_LABEL[task.kind]}`
+      work.push({ kind: task.kind, agent: name(task.agent), taskId: task.taskId })
+      const dispatchId = runs.filter((run) => run.taskId === task.taskId && run.dispatchId).at(-1)?.dispatchId ?? rows.find((row) => row.dispatchId)?.dispatchId
+      if (dispatchId) running.push({ dispatchId, what })
+      else refusals.push(`Orca names no dispatch of ${what} (Orca task ${task.taskId}), so the board cannot stop it`)
+    }
+    const branch = item.specFile ? await readSpecBranch(folder, item.key).catch(() => item.branch) : null
+    let worktree: RemovalPlan['worktree'] = null
+    try {
+      const found = await removalWorktree(deps, repoRoot, branch)
+      if (found) {
+        const loss = await removalLoss(deps.git, repoRoot, found)
+        const others = found.path && workers ? await sessionsInWorktree(deps, found.path, taskIds, workers) : { sessions: [], activeShells: [] }
+        worktree = { path: found.path, branch: found.branch, base: found.base, commits: loss.commits, uncommitted: loss.uncommitted, activeShells: others.activeShells }
+        if (others.sessions.length) refusals.push(`a session that is not this card's is open in its worktree (${others.sessions.join('; ')}): close it first`)
+      }
+    } catch (error) {
+      unread.push(`its worktree (${errorMessage(error)})`)
+    }
+    if (merging.has(`${folder}|${item.key}`)) refusals.push('Approve & merge is running on it: wait until it ends')
+    const refused = removalBlocked(item) ?? (refusals.length ? `"${item.title}" cannot be removed now: ${refusals.join('; ')}.` : null)
+    const dependents = items
+      .filter((other) => other.key !== item.key && other.dependsOn.some((ref) => dependencyCard(ref, other, items, config?.renamed)?.key === item.key))
+      .map((other) => other.title)
+    const plan: RemovalPlan = {
+      key: item.key,
+      title: item.title,
+      refused,
+      running: work,
+      sessions: workers ? openSessions(workers, taskIds).length : 0,
+      worktree,
+      files: parts.files.filter((file) => existsSync(join(folder, file))),
+      dependents,
+      unread
+    }
+    return { plan, running, taskIds, keys: parts.keys, files: parts.files, fileTasks: parts.fileTasks, branch }
+  }
+
+  orca.panels.handle('task.removePlan', async (input) => {
+    try {
+      if (!fullItems.size) await load(false)
+      const item = fullItems.get(String(input?.key ?? ''))
+      if (!item) throw codedError('invalid_params', 'That card is no longer on the board.')
+      return { plan: (await removalPlan(await requireFolder(), item)).plan }
+    } catch (error) {
+      throw asHostError(error)
+    }
+  })
+
+  /**
+   * Remove card in a card's details, and `orchestra-board remove`: under the card's lock, the steps removeCardSteps
+   * runs (stop, close, remove the worktree and branch, record, delete). A step that fails throws its message, which
+   * says what was done; the card stays until every step passed.
+   */
+  async function removeAction(input: { key: string }): Promise<{ message: string }> {
+    const seen = await currentItem(String(input.key))
+    const refused = removalBlocked(seen)
+    if (refused) throw codedError('invalid_params', refused)
+    return cardCall(seen, 'remove', async (item, lock, folder) => {
+      const { plan, running, taskIds, keys, files, fileTasks, branch } = await removalPlan(folder, item)
+      if (plan.refused) throw codedError('invalid_params', plan.refused)
+      for (const key of keys) removing.keys.add(key)
+      for (const taskId of taskIds) removing.taskIds.add(taskId)
+      try {
+        const outcome = await removeCardSteps(
+          { ...cleanupDeps(), stop: stopDispatch },
+          { repoRoot: dirname(folder), teamFolder: folder, card: { key: lock.key, title: item.title, specFile: item.specFile }, taskIds, running, branch, files, fileTasks, keys }
+        )
+        if (!outcome.ok) throw codedError('action_failed', outcome.message)
+        await forgetRemoved(folder, keys, taskIds)
+        return { message: outcome.message }
+      } finally {
+        // A refresh started while the steps ran (the stop's agent event starts one) read the board before the record:
+        // the guard stays until a board read made after the steps, so no notice of the card and no stale card come in between.
+        await freshLoad().catch(() => undefined)
+        for (const key of keys) removing.keys.delete(key)
+        for (const taskId of taskIds) removing.taskIds.delete(taskId)
+      }
+    })
+  }
+  orca.panels.handle('task.remove', (input) => removeAction(input))
+
+  /** What the board remembers of a removed card goes too: its merge view, its waits, its marks and its review error. */
+  async function forgetRemoved(folder: string, keys: string[], taskIds: string[]): Promise<void> {
+    try {
+      for (const key of keys) {
+        await mergeViews.delete(folder, key)
+        await checkoutWait.delete(folder, key)
+        await pickWait.delete(folder, key)
+        await reviewWait.delete(folder, key)
+        reviewErrors.delete(key)
+      }
+      for (const taskId of taskIds) await attention.delete(folder, taskId)
+    } catch (error) {
+      orca.log(`What the board remembered of a removed card was not all forgotten: ${errorMessage(error)}`)
+    }
+  }
+
   /** Review in a card's details, and `orchestra-board review`. */
   async function reviewAction(input: { key: string; reviewer?: string }): Promise<{ message: string }> {
     const seen = await currentItem(String(input.key))
@@ -3786,8 +3944,8 @@ ${section}` }
   }
 
   /**
-   * `orchestra-board assign|start|review` from any CLI (requests.ts). Each request in requests/ is claimed, then runs
-   * as the board's own button does (assignAction, moveAction, reviewAction: the card's lock, the same refusals), and
+   * `orchestra-board assign|start|review|remove` from any CLI (requests.ts). Each request in requests/ is claimed, then
+   * runs as the board's own button does (assignAction, moveAction, reviewAction, removeAction: the card's lock, the same refusals), and
    * its outcome goes to requests/done/. Requests on different cards run side by side, as two people's clicks would.
    * A request a stopped worker had claimed is never run again: at its first pass on a team folder, the worker marks
    * it interrupted (recoverRequests).
@@ -3843,8 +4001,10 @@ ${section}` }
       if (request.action === 'session') return { ok: true, ...(await startSession(request.agent, request.topic)) }
       const board = await freshLoad()
       if (!board.ok) return { ok: false, message: 'The board could not be read, so nothing changed. The plugin log has the error.' }
-      const card = findRequestCard(request.task, [...fullItems.values()])
+      const card = findRequestCard(request.task, [...fullItems.values()], request.action === 'remove')
       if ('error' in card) return { ok: false, message: card.error }
+      // Remove card, as the button runs it: the same refusals, and the message says what went.
+      if (request.action === 'remove') return { ok: true, message: (await removeAction({ key: card.key })).message }
       const config = await readConfig(folder)
       if (request.action === 'steer') {
         // The agent who asks signs the line: any agent of the team, a lead too, whether or not it has a CLI.
