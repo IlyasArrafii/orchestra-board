@@ -42,8 +42,8 @@ export function tasksOfSpec(tasks: OrcaTaskRow[], specText: string): OrcaTaskRow
 export type StartCheck = {
   /** `start`: the card has never run (also asked before an assign or priority change). `rework`: it ran and reported, and starts again. */
   kind: 'start' | 'rework'
-  /** The card as the board last saw it. */
-  item: Pick<BoardItem, 'taskId'>
+  /** The card as the board last saw it: its task, and for a rework its earlier rounds' tasks. */
+  item: Pick<BoardItem, 'taskId'> & Partial<Pick<BoardItem, 'olderTaskIds'>>
   /** The spec file's text now. */
   specText: string
   /** Every key the card had while locked (see CardLock.names). */
@@ -59,7 +59,9 @@ export type StartCheck = {
 /**
  * Why the card must not start (or change) now, as "Orca task <id> (<status>)", or null when it may. A card that
  * never ran may have no task at all. A rework may follow its own finished task (one whose worker ended blocked counts,
- * see `ended`), but not a task still running or a recent start Orca does not show as finished.
+ * see `ended`), but not a task still running or a recent start Orca does not show as finished. Nor may it follow a
+ * read of the card older than the board's own last start of it: a recent work start Orca has that is none of the
+ * card's rounds as the board saw them is that rework, started already, even once it finished.
  */
 export function earlierStart(check: StartCheck): string | null {
   const status = (id: string) => check.tasks.find((task) => task.id === id)?.status ?? null
@@ -70,8 +72,10 @@ export function earlierStart(check: StartCheck): string | null {
   const matched = tasksOfSpec(check.tasks, check.specText).filter((task) => blocks(task.id))
   const latest = matched.sort((a, b) => (orcaTime(b.created_at) ?? 0) - (orcaTime(a.created_at) ?? 0))[0]
   if (latest) return describe(latest.id)
+  const seen = new Set([check.item.taskId, ...(check.item.olderTaskIds ?? [])])
+  const unseen = (run: RecordedRun) => check.kind === 'rework' && run.kind === 'work' && !seen.has(run.taskId) && status(run.taskId) !== null
   const recent = check.runs
-    .filter((run) => check.keys.includes(run.key) && check.now - (orcaTime(run.startedAt) ?? 0) < RECENT_START_MS && blocks(run.taskId))
+    .filter((run) => check.keys.includes(run.key) && check.now - (orcaTime(run.startedAt) ?? 0) < RECENT_START_MS && (blocks(run.taskId) || unseen(run)))
     .sort((a, b) => (orcaTime(b.startedAt) ?? 0) - (orcaTime(a.startedAt) ?? 0))[0]
   return recent ? `${describe(recent.taskId)}, started ${recent.startedAt}` : null
 }

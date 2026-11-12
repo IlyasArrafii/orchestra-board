@@ -19,6 +19,11 @@ export type MergeProps = {
   shown: boolean
   /** Who resolves a conflict: Settings → Board's agent, else the task's worker. */
   resolverName: string
+  /**
+   * The latest round is the rework of the last review round, which the board does not review again: the line the
+   * section shows above the steps ("Round 2 reworked …'s review of round 1 and was not reviewed again …"), else null.
+   */
+  roundsUsed: string | null
   /** The task's worker, for Send back. */
   workerName: string
   /** Sends the card back to its worker with this note (the same confirm as moving it to In Progress). */
@@ -344,6 +349,7 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
           )}
         </div>
       )}
+      {merge.roundsUsed && !merged && <p className="text-xs text-status-review [overflow-wrap:anywhere]">{merge.roundsUsed}</p>}
       {merge.triage && !merged && (
         merge.triage.running ? (
           <p className="flex items-center gap-1.5 text-xs text-muted-foreground">

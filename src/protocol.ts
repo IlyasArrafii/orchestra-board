@@ -318,8 +318,8 @@ export type ConsultMode = 'board' | 'in-session'
 /**
  * The team's rules, in team.json `board`. When the picker cannot decide, the board asks you. `commands`: the
  * board keeps the `orchestra-board` command (a Claude Code skill and .orca-team/ORCHESTRA.md) in the repository.
- * `reviewRounds`: how many times a review that asks for changes goes back to the worker by itself (0 to 5, default 1;
- * 0: the board asks you each time).
+ * `reviewRounds`: how many review rounds the board runs by itself (1 to 5, default 1): a round is a review, then,
+ * when it asks for changes, the worker's rework. The last round's rework is not reviewed again: the card waits for you.
  */
 export type BoardPolicy = {
   picker: Picker
@@ -328,7 +328,7 @@ export type BoardPolicy = {
   commands: boolean
   reviews: ReviewMode
   consults: ConsultMode
-  /** Settings → Decisions → Automatic review rounds: how many times a review's requested changes go back by themselves. */
+  /** Settings → Decisions → Review rounds: how many review ↔ rework rounds the board runs by itself (1 to 5). */
   reviewRounds: number
   /**
    * Settings → Decisions, "The lead triages what a task leaves over": after an approving review, the lead (`lead`)

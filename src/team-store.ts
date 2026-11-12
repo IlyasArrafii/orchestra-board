@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Agent, BoardPolicy, BranchMode, ConsultMode, MergeCheckConfig, Picker, ReviewMode, Team, TeamConfig, TeamExport, TeamState } from './protocol'
-import { idFromName, namesAgent, nextAgentId, renamedFrom, specOwner } from './shared/model'
+import { idFromName, namesAgent, nextAgentId, renamedFrom, reviewRoundsOf, specOwner } from './shared/model'
 import { renameCardHistories } from './card-detail'
 import { readRuns, renameRunRecords } from './task-actions'
 
@@ -132,12 +132,12 @@ export function followRename(renamed: Record<string, string>, oldId: string, new
   return next
 }
 
-/** The automatic review rounds of a team that never set them. */
+/** The review rounds (Settings → Decisions → Review rounds) of a team that never set them. */
 export const DEFAULT_REVIEW_ROUNDS = 1
 
 /**
  * Jev picks, every task gets its own branch, reviews start by themselves, consults go through the board, one review
- * round runs by itself, and the repository has the orchestra-board command, until Settings says otherwise.
+ * round (a review and its rework) runs by itself, and the repository has the orchestra-board command, until Settings says otherwise.
  */
 export const DEFAULT_BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'board', reviewRounds: DEFAULT_REVIEW_ROUNDS, leadTriage: true, checks: [], resolver: null }
 
@@ -158,9 +158,6 @@ export function normalizeChecks(input: unknown): MergeCheckConfig[] {
   return checks.slice(0, MAX_CHECKS)
 }
 
-/** The most review rounds the board runs by itself (Settings → Decisions → Automatic review rounds). */
-export const MAX_REVIEW_ROUNDS = 5
-
 export function normalizeBoard(input: unknown): BoardPolicy {
   const value = input && typeof input === 'object' ? (input as Partial<BoardPolicy>) : {}
   const picker: Picker = value.picker === 'lead' || value.picker === 'me' ? value.picker : 'jev'
@@ -168,9 +165,8 @@ export function normalizeBoard(input: unknown): BoardPolicy {
   const reviews: ReviewMode = value.reviews === 'ask' ? 'ask' : 'auto'
   // Before consults went through the board by default, `session` was the default and `separate` the option: both read as the board.
   const consults: ConsultMode = value.consults === 'in-session' ? 'in-session' : 'board'
-  // A team that never set it (or set something that is no whole number) gets the default; 0 turns automatic rounds off.
-  const rounds = value.reviewRounds === undefined || value.reviewRounds === null || (value.reviewRounds as unknown) === '' ? Number.NaN : Number(value.reviewRounds)
-  const reviewRounds = Number.isInteger(rounds) ? Math.min(MAX_REVIEW_ROUNDS, Math.max(0, rounds)) : DEFAULT_REVIEW_ROUNDS
+  // 1 to 5 (MAX_REVIEW_ROUNDS in shared/model.ts); a team that never set it, or set something that is no whole number, gets the default.
+  const reviewRounds = reviewRoundsOf(value.reviewRounds, DEFAULT_REVIEW_ROUNDS)
   return {
     picker,
     lead: nullable(value.lead, 32)?.toLowerCase() ?? null,

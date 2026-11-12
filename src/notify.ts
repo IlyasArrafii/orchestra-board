@@ -3,7 +3,7 @@
 // when; this module keeps the rules, the sent keys and the clock. Node only.
 import type { BoardItem, NotifyKind } from './protocol'
 import type { InboxMessage } from './task-actions'
-import { latestReportOf, parseTriage, reviewVerdict, triageSummary, type ReviewVerdict } from './shared/model'
+import { latestReportOf, parseTriage, reviewVerdict, triageSummary, type ReviewVerdict, type RoundsHold } from './shared/model'
 
 /**
  * One thing the person hears about. `key` names the Orca task (or the card) and the event, so it is told once;
@@ -134,6 +134,8 @@ export function boardEvents(
     waitsForReviewer: (item: BoardItem) => boolean
     /** Whether the team's lead triages what the card's approved round leaves over (the card is not ready to merge yet). */
     triageFollows?: (card: BoardItem) => boolean
+    /** The hold of a rework whose review rounds are used up (roundsUsedHold): the board does not review it again. */
+    roundsUsed?: (item: BoardItem) => RoundsHold | null
   }
 ): BoardEvent[] {
   const events: BoardEvent[] = []
@@ -182,13 +184,15 @@ export function boardEvents(
       continue
     }
     if (item.status !== 'completed' || item.column !== 'Under Review') continue
-    const starts = ctx.reviewStarts(item)
-    const waits = !starts && ctx.waitsForReviewer(item)
+    const held = ctx.roundsUsed?.(item) ?? null
+    const starts = !held && ctx.reviewStarts(item)
+    const waits = !held && !starts && ctx.waitsForReviewer(item)
+    const next = held ? `review rounds used (${held.rounds} of ${held.rounds}), it waits for you` : starts ? 'the review starts' : waits ? 'waits for a reviewer' : 'it is under review'
     events.push({
       key: `report:${item.taskId}`,
       kind: 'results',
       title: 'Work finished',
-      body: `${item.title}: ${ctx.name(item.persona)} finished round ${roundNumber(item)}; ${starts ? 'the review starts' : waits ? 'waits for a reviewer' : 'it is under review'}`,
+      body: `${item.title}: ${ctx.name(item.persona)} finished round ${roundNumber(item)}; ${next}`,
       tone: 'success',
       also: waits ? [waitKey('review', item.taskId)] : []
     })

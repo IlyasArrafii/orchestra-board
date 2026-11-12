@@ -286,13 +286,16 @@ export const isTaskBranch = (branch: string | null | undefined): boolean => /^or
  * Why a card is not ready for Approve & merge, or null when it is: an Under Review task in its own branch whose
  * latest round reported and whose review of that round approves (with or without changes). `review` is the card of
  * that review (`item.reviewer.key`), which carries its report. While a review asks for changes or still runs, the
- * card is not final. A lead's triage that is still running, or says an item blocks, does not block the merge here on
- * purpose: the Merge section says so, and the verdict stays the person's.
+ * card is not final, unless the latest round is the rework of the last review round (roundsUsedHold): the board
+ * reviews it no more, so it waits for the person, who may merge it. A lead's triage that is still running, or says an
+ * item blocks, does not block the merge here on purpose: the Merge section says so, and the verdict stays the person's.
  */
-export function mergeBlocker(item: BoardItem, review: Pick<BoardItem, 'report'> | null | undefined): string | null {
+export function mergeBlocker(item: BoardItem, review: Pick<BoardItem, 'report'> | null | undefined, reviewRounds: number): string | null {
   if (item.column !== 'Under Review' || !isTaskCard(item)) return 'Only a task card in Under Review is merged.'
   if (!isTaskBranch(item.branch)) return 'The task did not run in a branch of its own (orchestra/…), so the board does not merge it.'
   if (item.status !== 'completed') return 'The latest round has not reported.'
+  // The last round's rework, which the board does not review again (roundsUsedHold), is the person's to merge.
+  if (roundsUsedHold(item, reviewRounds)) return null
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
   if (!item.reviewer || item.reviewer.round !== round || !item.reviewer.status) return `Round ${round} has no review yet.`
   if (item.reviewer.status !== 'completed') return `The review of round ${round} has not finished.`
@@ -359,9 +362,29 @@ function isAutomatic(entry: ReviewEntry): boolean {
   return entry.by.replace(BOARD_AUTHOR, '').trim().toLowerCase() !== PERSON
 }
 
-/** How many review rounds the board sent back to the worker by itself, from the card's `## Review` lines. */
+/** The round a hand-back note names ("B's review of round 1:", "C's triage of round 1: …"), or null for a note of the person's own. */
+const handbackRound = (entry: ReviewEntry) => {
+  const named = /'s (?:review|triage) of round (\d+):/.exec(entry.note.split('\n')[0])
+  return named ? Number(named[1]) : null
+}
+
+/**
+ * The card's Changes requested entries that each started a round, oldest first. A hand-back whose start failed and
+ * was written again (the person's Send back of the same review) names the same round as the one after it: only the
+ * later one counts. The hold (roundsUsedHold) and the board's own send-backs (automaticRounds) both read this list,
+ * so they never disagree on the rounds used.
+ */
+function roundStarts(lines: string[]): ReviewEntry[] {
+  const asked = reviewEntries(lines).filter((entry) => entry.head === 'Changes requested')
+  return asked.filter((entry, index) => {
+    const named = handbackRound(entry)
+    return named === null || index === asked.length - 1 || named !== handbackRound(asked[index + 1])
+  })
+}
+
+/** How many review rounds the board sent back to the worker by itself, from the card's `## Review` lines (roundStarts). */
 export function automaticRounds(lines: string[]): number {
-  return reviewEntries(lines).filter(isAutomatic).length
+  return roundStarts(lines).filter(isAutomatic).length
 }
 
 /** Whether the board sent the card's last Changes requested by itself (so the next review goes to the same reviewer). */
@@ -415,6 +438,59 @@ export function steerAuthor(by: string | null, agents: Agent[] = []): string {
   return agents.find((agent) => agent.id === who)?.name ?? who
 }
 
+/** Settings → Decisions → Review rounds: the fewest and the most review rounds the board runs by itself. */
+export const MIN_REVIEW_ROUNDS = 1
+export const MAX_REVIEW_ROUNDS = 5
+
+/**
+ * A Review rounds value as the board uses it: a whole number clamped to 1 to 5 (0 or below reads as 1, above 5 as
+ * 5); a missing value or one that is no whole number reads as `fallback`.
+ */
+export function reviewRoundsOf(value: unknown, fallback = MIN_REVIEW_ROUNDS): number {
+  const rounds = value === undefined || value === null || value === '' ? Number.NaN : Number(value)
+  return Math.min(MAX_REVIEW_ROUNDS, Math.max(MIN_REVIEW_ROUNDS, Number.isInteger(rounds) ? rounds : fallback))
+}
+
+/** What a Review rounds number runs, as Settings says it: "2: review → rework → review → rework → waits for you." */
+export function reviewRoundsFlow(reviewRounds: number): string {
+  const rounds = reviewRoundsOf(reviewRounds)
+  return `${rounds}: ${Array.from({ length: rounds }, () => 'review → rework').join(' → ')} → waits for you.`
+}
+
+/** A held rework (roundsUsedHold): the reworked `round`, the `reviewed` round whose review asked for it, that reviewer's name as the board signed it, and the setting. */
+export type RoundsHold = { round: number; reviewed: number; reviewer: string; rounds: number }
+
+/**
+ * A reported card whose review the board holds because its review rounds are used up: the worker reported the
+ * rework of a review the board sent back by itself, and that send-back was the last of the `reviewRounds` rounds
+ * (Settings → Decisions → Review rounds). The board starts no review of it; the card waits for the person, who may
+ * start one more review, Approve & merge, or Send back. Null for any other card: a first report, a report after the
+ * board's own send-back with rounds left, and a report after the person's Send back (never counted: it is reviewed
+ * as Start reviews says).
+ */
+export function roundsUsedHold(item: BoardItem, reviewRounds: number): RoundsHold | null {
+  if (!item.taskId || !needsReviewer(item)) return null
+  const round = item.olderTaskIds.length + 1
+  if (round < 2) return null
+  const starts = roundStarts(item.review?.lines ?? [])
+  // A newer send-back (the person's Send back whose round the board does not see yet) does not lift the hold of the
+  // round the board shows.
+  const index = Math.min(round - 2, starts.length - 1)
+  const started = starts[index]
+  if (!started || !isAutomatic(started)) return null
+  const rounds = reviewRoundsOf(reviewRounds)
+  if (starts.slice(0, index + 1).filter(isAutomatic).length < rounds) return null
+  return { round, reviewed: round - 1, reviewer: (started.by ?? '').replace(BOARD_AUTHOR, '').trim(), rounds }
+}
+
+/** How the card says a held rework (roundsUsedHold): "Reworked after B's review of round 1; not reviewed again (Review rounds: 1)". */
+export const roundsHoldText = (hold: RoundsHold) =>
+  `Reworked after ${hold.reviewer}'s review of round ${hold.reviewed}; not reviewed again (Review rounds: ${hold.rounds})`
+
+/** How the Merge section says it: "Round 2 reworked B's review of round 1 and was not reviewed again (Review rounds: 1)". */
+export const roundsHoldMergeText = (hold: RoundsHold) =>
+  `Round ${hold.round} reworked ${hold.reviewer}'s review of round ${hold.reviewed} and was not reviewed again (Review rounds: ${hold.rounds})`
+
 /** A note as `## Review` keeps it: lines trimmed, runs of spaces as one, blank lines gone. */
 const noteText = (note: string) =>
   note
@@ -451,11 +527,12 @@ export function roundReviewerId(item: BoardItem, items: Iterable<BoardItem>, rou
 }
 
 /**
- * Whether the board sends the card's current review back to its worker by itself (Settings → Decisions → Automatic
- * review rounds), and with which note and author. Only a task card in Under Review whose worker completed, with no
+ * Whether the board sends the card's current review back to its worker by itself (Settings → Decisions → Review
+ * rounds), and with which note and author. Only a task card in Under Review whose worker completed, with no
  * verdict of the person's, whose review of this round completed with request changes or approve with changes, and
- * while fewer automatic rounds than `reviewRounds` have run. Anything else waits for the person: approve, an unclear
- * verdict, rounds used up, and every Merged. `pending`: the lines of this hand-back are written already and only the
+ * while fewer automatic rounds than `reviewRounds` (1 to 5, reviewRoundsOf) have run. Anything else waits for the
+ * person: approve, an unclear verdict, rounds used up, and every Merged. The rework of the last round is not
+ * reviewed again (roundsUsedHold). `pending`: the lines of this hand-back are written already and only the
  * worker's start is left (sendBackPending); they do not count as a round used. A pending hand-back of the person's
  * (Send back with the review) is the person's decision: it is retried whatever the verdict and the rounds used, and
  * its lines stay the person's.
@@ -466,7 +543,6 @@ export function automaticSendBack(
   reviewRounds: number,
   reviewer: { id: string; name: string }
 ): { note: string; by: string; pending: boolean } | null {
-  if (reviewRounds < 1) return null
   if (item.column !== 'Under Review' || !isTaskCard(item) || item.persona === '-') return null
   if (item.status !== 'completed' || item.review?.verdict) return null
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
@@ -478,7 +554,7 @@ export function automaticSendBack(
   if (pending === 'person') return { note, by: PERSON_AUTHOR, pending: true }
   const verdict = reviewVerdict(review.report?.subject)
   if (verdict !== 'request-changes' && verdict !== 'approve-with-changes') return null
-  if (automaticRounds(lines) - (pending ? 1 : 0) >= reviewRounds) return null
+  if (automaticRounds(lines) - (pending ? 1 : 0) >= reviewRoundsOf(reviewRounds)) return null
   return { note, by, pending: pending === 'board' }
 }
 
@@ -545,13 +621,13 @@ export type LeftOver = { from: 'report' | 'review'; kind: 'follow-up' | 'finding
 /**
  * Everything an approved round leaves over, in the order the triage lists it. An approve-with-changes review's
  * findings are the changes it asks for (or, with none tagged, the verdict itself is one item); `ranOut` says they did
- * not go back because the automatic review rounds ran out. A plain approve's findings are advisory.
+ * not go back because the review rounds are used up (Settings → Decisions → Review rounds). A plain approve's findings are advisory.
  */
 export function leftOvers(input: { report: string | null | undefined; review: { subject: string | null | undefined; body: string | null | undefined }; ranOut: boolean }): LeftOver[] {
   const verdict = reviewVerdict(input.review.subject)
   const items: LeftOver[] = followUps(input.report).map((text) => ({ from: 'report', kind: 'follow-up', text }))
   const findings = reviewFindings(input.review.body)
-  const why = input.ranOut ? ' (they did not go back to the worker: the automatic review rounds ran out)' : ''
+  const why = input.ranOut ? ' (they did not go back to the worker: the review rounds are used up)' : ''
   if (verdict === 'approve-with-changes') {
     if (findings.length) items.push(...findings.map((text) => ({ from: 'review' as const, kind: 'changes' as const, text: `${text} — asked by the review${why}` })))
     else items.push({ from: 'review', kind: 'changes', text: `The review approves with changes: ${(input.review.subject ?? '').trim()}${why}` })
@@ -618,7 +694,7 @@ export function triagePlan(
   const items = leftOvers({
     report: followUps(body).length || !fullReport ? body : fullReport,
     review: { subject, body: latestReportOf(review)?.body },
-    ranOut: verdict === 'approve-with-changes' && board.reviewRounds > 0
+    ranOut: verdict === 'approve-with-changes'
   })
   return items.length ? { lead, round, items } : null
 }
@@ -693,8 +769,8 @@ function triageBlocks(triage: BoardItem): TriageItem[] {
 
 /**
  * Whether the board sends a card back to its worker by itself for what its lead's triage says blocks the merge, and
- * with which note and author: as automaticSendBack does for a review, within the same automatic rounds (the lines are
- * signed by the lead, so they count as one). Only a task card in Under Review whose worker completed, with no
+ * with which note and author: as automaticSendBack does for a review, within the same review rounds (the lines are
+ * signed by the lead, so they count as one, and the rework of the last round is not reviewed again: roundsUsedHold). Only a task card in Under Review whose worker completed, with no
  * verdict of the person's, whose triage of this very round completed with at least one blocking item in the board's
  * format. `pending`: the lines are written already and only the worker's start is left (sendBackPending); a pending
  * send back of the person's (Send back with the lead's reasons) is retried whatever the rounds used.
@@ -705,7 +781,7 @@ export function triageSendBack(
   reviewRounds: number,
   lead: { id: string; name: string }
 ): { note: string; by: string; pending: boolean } | null {
-  if (reviewRounds < 1 || !triage) return null
+  if (!triage) return null
   if (item.column !== 'Under Review' || !isTaskCard(item) || item.persona === '-') return null
   if (item.status !== 'completed' || item.review?.verdict) return null
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
@@ -717,7 +793,7 @@ export function triageSendBack(
   const lines = item.review?.lines ?? []
   const pending = sendBackPending(lines, note, by)
   if (pending === 'person') return { note, by: PERSON_AUTHOR, pending: true }
-  if (automaticRounds(lines) - (pending ? 1 : 0) >= reviewRounds) return null
+  if (automaticRounds(lines) - (pending ? 1 : 0) >= reviewRoundsOf(reviewRounds)) return null
   return { note, by, pending: pending === 'board' }
 }
 
@@ -1152,18 +1228,20 @@ export function automaticReviewerPick(
 }
 
 /**
- * The reviewer the board starts by itself for a reported card, and how: after a round the board sent back by itself,
- * the reviewer who asked for it (the agent of that round's review card in `items`), whatever the setting; else by the
- * team's rules and Jev's decision (automaticReviewerPick). The worker starts reviews with it; the details show it.
+ * The reviewer the board starts by itself for a reported card, and how: none for the rework of the last review round
+ * (roundsUsedHold), which waits for the person; after another round the board sent back by itself, the reviewer who
+ * asked for it (the agent of that round's review card in `items`), whatever the setting; else by the team's rules and
+ * Jev's decision (automaticReviewerPick). The worker starts reviews with it; the details show it.
  */
 export function boardReviewerPick(
   item: BoardItem,
   items: Iterable<BoardItem>,
-  board: Pick<BoardPolicy, 'picker' | 'reviews'>,
+  board: Pick<BoardPolicy, 'picker' | 'reviews' | 'reviewRounds'>,
   agents: Agent[],
   decision: Decision | undefined,
   renamed: RenameMap = {}
 ): ReviewerChoice | null {
+  if (roundsUsedHold(item, board.reviewRounds)) return null
   // The reviewer of the round before, by its review card's agent id: the line's name is only for reading.
   const asked = item.taskId && lastRoundAutomatic(item.review?.lines ?? []) ? roundReviewerId(item, items, item.olderTaskIds.length) : null
   const again = asked ? findAgent(asked, agents, renamed) : null
@@ -1182,8 +1260,16 @@ export function unassignedCards(items: BoardItem[]): BoardItem[] {
  */
 export function cardsNeedingReviewer(snapshot: Pick<BoardSnapshot, 'items' | 'board' | 'agents' | 'decisions' | 'renamed' | 'reviewFailed'>): BoardItem[] {
   return snapshot.items.filter(
-    (item) => needsReviewer(item) && (snapshot.reviewFailed.includes(item.key) || !automaticReviewer(item, snapshot.board, snapshot.agents, snapshot.decisions[item.key], snapshot.renamed))
+    (item) =>
+      needsReviewer(item) &&
+      !roundsUsedHold(item, snapshot.board.reviewRounds) &&
+      (snapshot.reviewFailed.includes(item.key) || !automaticReviewer(item, snapshot.board, snapshot.agents, snapshot.decisions[item.key], snapshot.renamed))
   )
+}
+
+/** Reported cards whose review rounds are used up (roundsUsedHold): the board reviews them no more; they wait for you. */
+export function cardsRoundsUsed(snapshot: Pick<BoardSnapshot, 'items' | 'board'>): BoardItem[] {
+  return snapshot.items.filter((item) => roundsUsedHold(item, snapshot.board.reviewRounds))
 }
 
 /** A mark that asks for the person: every kind but a pause (an idle turn or a usage limit the board waits out). */
@@ -1193,12 +1279,13 @@ export function markNeedsYou(attention: BoardItem['attention']): boolean {
 
 /**
  * The cards that wait for the person, each with why, as the status bar counts them: a worker that needs you (an
- * escalation, a stopped or silent worker), a failed task, a reported card whose reviewer you pick, and a task with no
- * assignee. Reviews count on their card.
+ * escalation, a stopped or silent worker), a failed task, a reported card whose reviewer you pick, a reworked card
+ * whose review rounds are used up, and a task with no assignee. Reviews count on their card.
  */
 export function cardsNeedingYou(snapshot: Pick<BoardSnapshot, 'items' | 'board' | 'agents' | 'decisions' | 'renamed' | 'reviewFailed'>): Array<{ item: BoardItem; why: string }> {
   const cards = taskItems(snapshot.items, snapshot.renamed)
   const reviewer = new Set(cardsNeedingReviewer(snapshot).map((item) => item.key))
+  const roundsUsed = new Set(cardsRoundsUsed({ items: cards, board: snapshot.board }).map((item) => item.key))
   const unassigned = new Set(unassignedCards(cards).map((item) => item.key))
   const found: Array<{ item: BoardItem; why: string }> = []
   for (const item of cards) {
@@ -1209,9 +1296,11 @@ export function cardsNeedingYou(snapshot: Pick<BoardSnapshot, 'items' | 'board' 
         ? 'its worker failed'
         : reviewer.has(item.key)
           ? 'pick a reviewer'
-          : unassigned.has(item.key)
-            ? 'pick an assignee'
-            : null
+          : roundsUsed.has(item.key)
+            ? 'review rounds used: review once more, merge or send back'
+            : unassigned.has(item.key)
+              ? 'pick an assignee'
+              : null
     if (why) found.push({ item, why })
   }
   return found
@@ -1341,6 +1430,7 @@ export type NextCase =
   | 'failed'
   | 'needs-you'
   | 'review-starts'
+  | 'rounds-used'
   | 'jev-assessing'
   | 'pick-reviewer'
   | 'reviewing'
@@ -1468,6 +1558,17 @@ export function nextStep(input: NextStepInput): NextStep | null {
   if (item.column === 'In Progress') return { case: 'working', waiter: 'agent', agent: item.persona, text: `${worker} is working on round ${round}`, actions: [], round, since: parseUtc(item.createdAt) }
 
   if (needsReviewer(item)) {
+    // The rework of the last review round: the board starts no review of it (roundsUsedHold).
+    const hold = roundsUsedHold(item, board.reviewRounds)
+    if (hold) {
+      return {
+        case: 'rounds-used',
+        waiter: 'you',
+        text: `${roundsHoldText(hold)}. Review it once more, merge it, or send it back to ${worker}.`,
+        actions: [{ kind: 'review' }, { kind: 'merge' }, { kind: 'send-back' }],
+        round
+      }
+    }
     const auto = input.reviewFailed ? null : boardReviewerPick(item, input.items ?? [], board, agents, decision, renamed)
     if (auto) return { case: 'review-starts', waiter: 'board', text: `The board starts ${name(auto.agent)}'s review.`, actions: [], suggested: from(auto), round }
     // With Jev as the picker and no decision yet, the board asks Jev and then starts the review or asks you; with no
@@ -1509,7 +1610,7 @@ export function nextStep(input: NextStepInput): NextStep | null {
     }
   }
   if (verdict === 'approve') {
-    if (mergeBlocker(item, review) === null) return { case: 'merge', waiter: 'you', text: `${reviewer} approved round ${round}. Merge it at the end of the Report tab.`, actions: [{ kind: 'merge' }], verdict, round }
+    if (mergeBlocker(item, review, board.reviewRounds) === null) return { case: 'merge', waiter: 'you', text: `${reviewer} approved round ${round}. Merge it at the end of the Report tab.`, actions: [{ kind: 'merge' }], verdict, round }
     return { case: 'decide-done', waiter: 'you', text: `${reviewer} approved round ${round}. Decide whether it is Done.`, actions: done(), verdict, round }
   }
   const subject = review?.report?.subject?.trim()

@@ -76,3 +76,16 @@ Rework — Bagas restarted.
   assert.equal(rework({ ended: new Set(['task_9']) }), 'Orca task task_1 (blocked)')
   assert.equal(earlierStart(check({ item: { taskId: 'task_1' }, tasks: [blocked], ended: new Set(['task_1']) })), 'Orca task task_1 (blocked)', 'a first start still refuses')
 })
+
+test("a rework refuses a read of the card older than the board's own start of it: a recent work start Orca has that is none of the card's rounds", () => {
+  const reworked = `${SPEC}\n## Review\nChanges requested — note\nRework — Bagas restarted.\n`
+  const first: OrcaTaskRow = { id: 'task_1', spec: SPEC, status: 'completed', created_at: '2026-11-09 06:20:00' }
+  const second: OrcaTaskRow = { id: 'task_2', spec: reworked, status: 'completed', created_at: '2026-11-09 06:26:00' }
+  const runs = [run({ startedAt: '2026-11-09T06:20:00.000Z' }), run({ taskId: 'task_2', dispatchId: 'ctx_2', startedAt: '2026-11-09T06:26:00.000Z' })]
+  const rework = (over: Partial<StartCheck>) => earlierStart(check({ kind: 'rework', item: { taskId: 'task_1', olderTaskIds: [] }, specText: reworked, runs, tasks: [first, second], ...over }))
+  assert.equal(rework({}), 'Orca task task_2 (completed), started 2026-11-09T06:26:00.000Z', 'the board still shows round 1: round 2 started already and finished')
+  assert.equal(rework({ item: { taskId: 'task_2', olderTaskIds: ['task_1'] } }), null, 'the board shows round 2: its rework may follow')
+  assert.equal(rework({ runs: [runs[0], { ...runs[1], kind: 'review' }] }), null, "another kind of start is not the card's round")
+  assert.equal(rework({ runs: [runs[0], { ...runs[1], startedAt: new Date(NOW - RECENT_START_MS - 1000).toISOString() }] }), null, 'only a recent start')
+  assert.equal(rework({ runs: [runs[0], { ...runs[1], key: 'spec:bagas-other' }] }), null, "another card's start")
+})

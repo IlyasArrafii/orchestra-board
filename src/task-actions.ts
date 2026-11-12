@@ -1470,7 +1470,7 @@ export function triageProcedure(input: { inbox: string; guide: string; outOfScop
     '2. **Already done or already planned?** Search the code by concept, not by the item\'s wording, and the open cards above. Say where you found it (a path, or a card title).',
     `3. **Rejected before?** Read the out-of-scope record above (\`${input.outOfScope}\`). An item it covers is a wontfix rejected before.`,
     '4. **One outcome:**',
-    '   - **blocks:** it must be fixed before this task merges. Give the reason. The board sends it back to the worker (within the automatic review rounds), or the person does.',
+    '   - **blocks:** it must be fixed before this task merges. Give the reason. The board sends it back to the worker (within the review rounds), or the person does.',
     `   - **ready-for-agent:** a worker can do it alone. Write one task file to \`${input.inbox}\` as \`${input.guide}\` says, with these three lines under its title, indented here only so the board does not read them from this spec:`,
     '',
     `         **From:** ${input.lead}`,

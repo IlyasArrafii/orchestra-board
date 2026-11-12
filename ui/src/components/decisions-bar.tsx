@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { AlertTriangle, Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, BoardSnapshot, CardIssue, CardProblem } from '@protocol'
-import { cardsNeedingReviewer, dependencyCard, personaName, suggestedAssignee, suggestedReviewer, unassignedCards } from '@shared/model'
+import { cardsNeedingReviewer, cardsRoundsUsed, dependencyCard, personaName, suggestedAssignee, suggestedReviewer, unassignedCards } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { messageOf, request } from '@/lib/orca'
@@ -26,19 +26,21 @@ export function problemSummary(problems: CardProblem[]): string[] {
 }
 
 /**
- * The board's open questions to you: work that reported and needs a reviewer the board does not start itself, tasks
+ * The board's open questions to you: work that reported and needs a reviewer the board does not start itself, a
+ * rework whose review rounds are used up (one more review, or open the card to merge or send it back), tasks
  * with no assignee, and cards the team check flagged. Here the team's picker (Jev, the lead, or nobody) only
  * suggests; you confirm, so nothing starts without you here, and the check never edits a spec by itself.
  */
 export function DecisionsBar({ snapshot, onChanged }: { snapshot: BoardSnapshot; onChanged: () => Promise<void> }) {
-  const [open, setOpen] = useState<'assign' | 'review' | 'fix' | null>(null)
+  const [open, setOpen] = useState<'assign' | 'review' | 'rounds' | 'fix' | null>(null)
   const unassigned = unassignedCards(snapshot.items)
   const reviews = cardsNeedingReviewer(snapshot)
+  const roundsUsed = cardsRoundsUsed(snapshot)
   const problems = snapshot.problems
-  if (!unassigned.length && !reviews.length && !problems.length && !open) return null
+  if (!unassigned.length && !reviews.length && !roundsUsed.length && !problems.length && !open) return null
   return (
     <>
-      {(unassigned.length > 0 || reviews.length > 0 || problems.length > 0) && (
+      {(unassigned.length > 0 || reviews.length > 0 || roundsUsed.length > 0 || problems.length > 0) && (
         <div className="mx-4 mt-2 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-md border px-3 py-2 text-[13px]" role="status">
           {problems.length > 0 && (
             <span className="flex flex-wrap items-center gap-2">
@@ -58,6 +60,15 @@ export function DecisionsBar({ snapshot, onChanged }: { snapshot: BoardSnapshot;
               </Button>
             </span>
           )}
+          {roundsUsed.length > 0 && (
+            <span className="flex flex-wrap items-center gap-2">
+              <ColumnDot column="Under Review" />
+              {plural(roundsUsed.length, 'card was reworked and not reviewed again', 'cards were reworked and not reviewed again')}
+              <Button size="xs" variant="outline" onClick={() => setOpen('rounds')}>
+                Decide
+              </Button>
+            </span>
+          )}
           {unassigned.length > 0 && (
             <span className="flex flex-wrap items-center gap-2">
               <ColumnDot column="Backlog" />
@@ -74,6 +85,16 @@ export function DecisionsBar({ snapshot, onChanged }: { snapshot: BoardSnapshot;
         title="Who reviews this work?"
         description="The worker reported. Pick a reviewer for each card; it starts in read-only mode on the card's spec. The implementer never reviews their own work."
         items={reviews}
+        snapshot={snapshot}
+        kind="review"
+        onClose={() => setOpen(null)}
+        onChanged={onChanged}
+      />
+      <ChoiceDialog
+        open={open === 'rounds'}
+        title="Review rounds used"
+        description="The worker reworked the last review round's changes. The board reviews these cards no more (Settings → Decisions → Review rounds). Start one more review here, or open the card to Approve & merge or Send back."
+        items={roundsUsed}
         snapshot={snapshot}
         kind="review"
         onClose={() => setOpen(null)}

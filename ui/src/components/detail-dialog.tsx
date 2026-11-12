@@ -31,7 +31,10 @@ import {
   rankedFits,
   reviewHandbackNote,
   reviewVerdict,
+  roundsHoldMergeText,
+  roundsHoldText,
   roundsOf,
+  roundsUsedHold,
   isTaskCard,
   steerRefusal,
   suggestedReviewerPick,
@@ -370,15 +373,18 @@ export function DetailDialog({
     setTab('reviewer')
   }
   const lockedReason = editable.ok ? null : editable.reason
+  // The rework of the last review round, which the board does not review again: it waits for you (Settings → Review rounds).
+  const hold = isReview ? null : roundsUsedHold(item, snapshot.board.reviewRounds)
   // The Merge section at the end of the Report tab: on a final card (its review approves), and on a Merged one.
   const merge = {
-    shown: !isReview && (item.state === 'merged' || mergeBlocker(item, reviewCard) === null),
+    shown: !isReview && (item.state === 'merged' || mergeBlocker(item, reviewCard, snapshot.board.reviewRounds) === null),
+    roundsUsed: hold ? roundsHoldMergeText(hold) : null,
     resolverName: personaName(snapshot.board.resolver ?? item.persona, agents),
     workerName: personaName(item.persona, agents),
     onSendBack: (note: string) => onMove(item, 'In Progress', note),
     // "Approve with changes" may merge, but the section says so plainly and offers Send back with the review.
     review: (() => {
-      const shown = approveWithChanges(reviewCard, detail?.reviewTasks)
+      const shown = hold ? null : approveWithChanges(reviewCard, detail?.reviewTasks)
       return shown && reviewCard ? { reviewer: personaName(reviewCard.persona, agents), ...shown, note: reviewNote, noteMissing: reviewNoteMissing } : null
     })(),
     // The lead's triage of this round: running, ready to merge, or what blocks it (with Send back's note).
@@ -522,6 +528,14 @@ export function DetailDialog({
           </TipButton>
         )
       case 'send-back':
+        // A held rework has reworked the last review already: Send back asks for your note.
+        if (hold) {
+          return (
+            <TipButton key="send-back" {...common} disabled={busy !== null} tip={`Send the card back to ${worker} with a note`} onClick={() => onMove(item, 'In Progress')}>
+              <Undo2 /> Send back
+            </TipButton>
+          )
+        }
         return (
           <TipButton
             key="send-back"
@@ -679,7 +693,10 @@ export function DetailDialog({
                   </div>
                 )}
                 {step.actions.some((action) => action.kind === 'review') ? (
-                  reviewerGroup(step.waiter === 'you')
+                  <>
+                    {reviewerGroup(step.waiter === 'you')}
+                    {step.actions.length > 1 && <ButtonGroup>{step.actions.filter((action) => action.kind !== 'review').map((action) => actionButton(action, false))}</ButtonGroup>}
+                  </>
                 ) : step.actions.length > 0 ? (
                   <ButtonGroup>{step.actions.map((action, index) => actionButton(action, index === 0))}</ButtonGroup>
                 ) : null}
@@ -851,6 +868,7 @@ export function DetailDialog({
                     ) : (
                       <span className="text-xs text-muted-foreground">{snapshot.board.reviews === 'auto' ? 'Starts when the work is reported, or the board asks you' : 'The board asks you when the work is reported'}</span>
                     )}
+                    {hold && <p className="text-xs leading-snug text-status-review">{roundsHoldText(hold)}</p>}
                     {/* Next step holds the picker when starting a review is the step; here it stays for another reviewer. */}
                     {canReview && !step?.actions.some((action) => action.kind === 'review') && reviewerGroup(false)}
                   </div>
