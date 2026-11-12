@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { AlertTriangle, Bot, Gauge, Loader2, Minus, Plus, Sparkles, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { NOTIFY_SETTINGS, type Agent, type BoardPolicy, type DetectedAgent, type JevStatus, type MergeCheckConfig, type NotifyKind, type Team, type TeamState, type WatchStatus } from '@protocol'
-import { nameFromId, relativeTime, renamedFrom } from '@shared/model'
+import { nameFromId, relativeTime, renamedFrom, triageLeadProblem } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -218,12 +218,60 @@ function ReviewRoundsRow({ rounds, busy, onChange }: { rounds: number; busy: boo
   )
 }
 
+const NO_LEAD = '__none'
+
+/**
+ * The team's lead, whatever the picker: an active agent, or none. With a lead and the switch on, the lead triages what
+ * an approved task leaves over. The lead picker ("A lead agent") uses the same lead, so it cannot go to none then.
+ */
+function LeadRow({ board, agents, busy, onSave }: { board: BoardPolicy; agents: Agent[]; busy: boolean; onSave: (input: Partial<BoardPolicy>) => void }) {
+  const active = agents.filter((agent) => agent.active || agent.id === board.lead)
+  const problem = triageLeadProblem(board, agents)
+  return (
+    <div className="mt-2 grid gap-2.5 rounded-md border px-3 py-2.5">
+      <div className="flex items-center justify-between gap-4">
+        <div>
+          <Label id="lead-label">Lead agent</Label>
+          <p className="text-[11px] text-muted-foreground">The agent who plans with you and writes tasks to inbox/. It never writes code.</p>
+        </div>
+        <Select value={board.lead ?? NO_LEAD} onValueChange={(lead) => onSave({ lead: lead === NO_LEAD ? null : lead })} disabled={busy}>
+          <SelectTrigger size="sm" className="w-56 max-w-full shrink-0" aria-labelledby="lead-label">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={NO_LEAD} disabled={board.picker === 'lead'}>
+              No lead
+            </SelectItem>
+            {active.map((agent) => (
+              <SelectItem key={agent.id} value={agent.id}>
+                <AgentAvatar persona={agent.id} agents={agents} className="size-4 text-[9px]" /> {agent.name}
+                <span className="text-muted-foreground">· {agent.role}</span>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="flex items-center justify-between gap-4">
+        <div>
+          <Label htmlFor="lead-triage">The lead triages what a task leaves over</Label>
+          <p className="text-[11px] text-muted-foreground">
+            When a review approves and the worker's or the reviewer's report lists follow-ups or advisory findings, the lead reads them, read-only, and turns each into a task that waits for your Start, a recorded wontfix, a question for you, or a reason the task goes back. It never reviews the code again. The verdict stays yours.
+          </p>
+        </div>
+        <Switch id="lead-triage" checked={board.leadTriage} disabled={busy || !board.lead} onCheckedChange={(leadTriage) => onSave({ leadTriage })} />
+      </div>
+      {!board.lead && <p className="text-[11px] text-muted-foreground">Choose a lead to turn the triage on.</p>}
+      {problem && <p className="text-[11px] text-status-review">{problem}</p>}
+    </div>
+  )
+}
+
 /** Who picks the worker of a new task and its reviewer, and whether the board starts reviews by itself. */
 function PickerSection({ state, onState, jevReady }: { state: TeamState; onState: (state: TeamState) => void; jevReady: boolean }) {
   const { busy, save } = useBoardPolicy(state, onState)
   const board = state.config.board
-  const [draftLead, setDraftLead] = useState(false)
-  const picker = draftLead ? 'lead' : board.picker
+  const picker = board.picker
+  const lead = board.lead ? state.config.agents.find((agent) => agent.id === board.lead) : undefined
   return (
     <div className="mb-8 grid gap-2">
       <Label id="picker-label">Who picks the agents</Label>
@@ -233,10 +281,7 @@ function PickerSection({ state, onState, jevReady }: { state: TeamState; onState
           value="jev"
           checked={picker === 'jev'}
           disabled={busy}
-          onPick={() => {
-            setDraftLead(false)
-            void save({ picker: 'jev' })
-          }}
+          onPick={() => void save({ picker: 'jev' })}
           title="Jev (TypeSafe)"
           detail={`Jev picks the worker of each new task and suggests reviewers. When Jev is not sure, the board asks you.${jevReady ? '' : ' Needs a TypeSafe key, below; none is saved yet.'}`}
         />
@@ -244,43 +289,19 @@ function PickerSection({ state, onState, jevReady }: { state: TeamState; onState
           name="picker"
           value="lead"
           checked={picker === 'lead'}
-          disabled={busy}
-          onPick={() => (board.lead ? void save({ picker: 'lead' }) : setDraftLead(true))}
+          disabled={busy || !lead}
+          onPick={() => void save({ picker: 'lead' })}
           title="A lead agent"
-          detail="The lead names the worker and the reviewer of each task it writes (**Assignee:** and **Reviewer:** lines), for example in a session you start with it. Tasks without them wait for you."
+          detail={`The lead${lead ? ` (${lead.name})` : ''} names the worker and the reviewer of each task it writes (**Assignee:** and **Reviewer:** lines), for example in a session you start with it. Tasks without them wait for you.`}
         >
-          {picker === 'lead' && (
-            <Select
-              value={board.lead ?? undefined}
-              onValueChange={(lead) => {
-                setDraftLead(false)
-                void save({ picker: 'lead', lead })
-              }}
-              disabled={busy}
-            >
-              <SelectTrigger size="sm" className="w-64 max-w-full" aria-label="Lead agent">
-                <SelectValue placeholder="Choose the lead" />
-              </SelectTrigger>
-              <SelectContent>
-                {state.config.agents.map((agent) => (
-                  <SelectItem key={agent.id} value={agent.id}>
-                    <AgentAvatar persona={agent.id} agents={state.config.agents} className="size-4 text-[9px]" /> {agent.name}
-                    <span className="text-muted-foreground">· {agent.role}</span>
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
+          {!lead && <p className="text-[11px] text-muted-foreground">Choose the Lead agent below first.</p>}
         </Choice>
         <Choice
           name="picker"
           value="me"
           checked={picker === 'me'}
           disabled={busy}
-          onPick={() => {
-            setDraftLead(false)
-            void save({ picker: 'me' })
-          }}
+          onPick={() => void save({ picker: 'me' })}
           title="Me"
           detail="The board asks you who does each task. Jev's suggestion is shown when a key is saved."
         />
@@ -311,6 +332,7 @@ function PickerSection({ state, onState, jevReady }: { state: TeamState; onState
       </div>
       <p className="text-[11px] text-muted-foreground">The implementer never reviews their own work. The verdict stays yours: Approve, Send back or Merged, with the reviewer's verdict as the suggestion.</p>
       <ReviewRoundsRow rounds={board.reviewRounds} busy={busy} onChange={(reviewRounds) => void save({ reviewRounds })} />
+      <LeadRow board={board} agents={state.config.agents} busy={busy} onSave={(input) => void save(input)} />
       <Label id="consults-label" className="mt-4">
         Consults run
       </Label>

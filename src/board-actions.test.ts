@@ -2280,7 +2280,7 @@ test('with reviews ask, a report waits for you; switching to automatically start
       assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-ship-it.md'])
       assert.equal((await shipItCard(worker))?.state, 'not-reviewed')
 
-      const state = (await worker.request('team.saveBoard', { board: { picker: 'lead', lead: 'bagas', branch: 'current', commands: true, reviews: 'auto', consults: 'board', reviewRounds: 0, checks: [], resolver: null } })) as TeamState
+      const state = (await worker.request('team.saveBoard', { board: { picker: 'lead', lead: 'bagas', branch: 'current', commands: true, reviews: 'auto', consults: 'board', reviewRounds: 0, leadTriage: false, checks: [], resolver: null } })) as TeamState
       assert.equal(state.config.board.reviews, 'auto')
       await refreshUntil(worker, () => (reviewStarted(worker).length ? true : undefined))
       assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
@@ -4112,3 +4112,264 @@ test("each start keeps how its worker was picked: your assign follows the spec's
     },
     { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
   ))
+
+// The lead's triage: Agent A does the task, Agent B reviews it, Agent C is the team's lead.
+const AGENT_C = { id: 'agent-c', name: 'Agent C', role: 'Lead', agent: 'claude', active: true }
+const TRIAGE_SPEC = 'agent-c-triage-ship-it-r1.md'
+const TWO_FOLLOW_UPS = 'Shipped.\n\n## Follow-ups\n- Retry the upload on a timeout\n- Cache the agent list'
+const NO_FOLLOW_UPS = 'Shipped.\n\nFollow-ups: None.'
+const triageStarts = (fake: FakeOrca) => fake.starts.filter((args) => /-triage-/.test(specArg(args)))
+
+/** Agent A reported round 1 with `report`; Agent B's review of it finished with `verdict` and `review`. */
+async function approvedRound(ctx: { bin: string; fake: FakeOrca; worker: Awaited<ReturnType<typeof mountWorker>> }, report: string, verdict = 'Approve: clean', review = NO_FOLLOW_UPS): Promise<void> {
+  const { bin, fake, worker } = ctx
+  // Orca names when a task completed; History places each step by it.
+  fake.tasks.push(Object.assign(finish(taskA('task_1'), 'feat: ship it', report), { completed_at: '2026-11-09 08:30:00' }))
+  boardSees(bin, fake.tasks)
+  await worker.request('board.load', { force: true })
+  await worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
+  finish(fake.tasks[1], verdict, review)
+  boardSees(bin, fake.tasks)
+}
+
+/** A few refreshes, each with time for the board's pass after it. */
+async function settle(worker: Awaited<ReturnType<typeof mountWorker>>, passes = 3): Promise<void> {
+  for (let pass = 0; pass < passes; pass += 1) {
+    await worker.request('board.load', { force: true })
+    await new Promise((resolve) => setTimeout(resolve, 700))
+  }
+}
+
+/** With a lead and the triage on, whatever the picker: two follow-ups start one read-only triage in the task's worktree. */
+function oneTriage(board: Record<string, unknown>): Promise<void> {
+  return withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      await approvedRound(ctx, TWO_FOLLOW_UPS)
+      const start = await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+      assert.equal(specArg(start), TRIAGE_SPEC)
+      assert.equal(flagOf(start, '--worktree'), 'branch:orchestra/agent-a-ship-it', "the task's own worktree, never a new one")
+      await waitFor(() => notices(worker).find((message) => message === 'Triage started: Agent C triages "Ship it" (2 items).'))
+      const spec = readFileSync(join(dir, 'tasks', TRIAGE_SPEC), 'utf8')
+      assert.match(spec, /^# Agent C\n/)
+      assert.match(spec, /\n\*\*Triages:\*\* tasks\/agent-a-ship-it\.md \(round 1\)\n/)
+      assert.match(spec, /\n1\. \(from Agent A's report, follow-up\) Retry the upload on a timeout\n2\. \(from Agent A's report, follow-up\) Cache the agent list\n/)
+      assert.match(spec, /### Open cards on the board/)
+      assert.match(spec, /### Rejected before\n.*out-of-scope/)
+      assert.match(spec, /## Procedure\n/)
+      assert.match(spec, /never to review the change again/)
+      assert.match(spec, /\n {9}\*\*Start:\*\* manual\n {9}\*\*Follow-up of:\*\* Ship it\n/, 'the lines a follow-up gets, indented so this spec is no follow-up itself')
+      assert.ok(!/Review the change on two axes/.test(spec), 'no code review')
+      assert.ok(!/^\*\*(Follow-up of|Start|Reviews|Consults):\*\*/m.test(spec))
+      await settle(worker)
+      assert.equal(triageStarts(fake).length, 1, 'one triage per round')
+
+      // The lead reports: History shows each outcome, and the card waits for the person, ready to merge.
+      Object.assign(finish(fake.tasks[2], 'Triaged: 1 task, 1 wontfix', '- [ready-for-agent] Retry on timeout — enhancement — task: Retry the upload on a timeout\n- [wontfix] Cache the list — not worth it'), {
+        completed_at: new Date().toISOString().slice(0, 19).replace('T', ' ')
+      })
+      boardSees(bin, fake.tasks)
+      await settle(worker, 2)
+      const card = await taskACard(worker)
+      assert.equal(card?.column, 'Under Review')
+      assert.ok(!card?.review?.verdict, 'the lead decides no verdict')
+      const detail = ((await worker.request('board.item', { key: TASK_A_KEY })) as { item: BoardItem }).item
+      assert.equal(detail.triageTasks?.length, 1)
+      const steps = historySteps(detail, [AGENT_A, AGENT_B, AGENT_C].map((agent) => ({ ...agent, team: null, model: null, effort: null, color: '', note: '' })))
+      assert.ok(steps.some((step) => step.title === 'Agent C triaged · 2 items: 1 task, 1 wontfix' && step.aside === 'ready to merge'))
+      assert.ok(steps.some((step) => step.title.startsWith('Handoff') && step.aside === '2 follow-ups'))
+      assert.equal(triageStarts(fake).length, 1)
+      assert.ok(!/^(Merged|Approved|Changes requested) — /m.test(readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')), 'nothing is decided for the person')
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: { reviews: 'ask', reviewRounds: 1, ...board }, runs: [ROUND_1_RUN] }
+  )
+}
+
+test('with a lead and the triage on, an approving review whose report lists two follow-ups starts one triage by the lead (picker Me, no Jev key)', () => oneTriage({ picker: 'me', lead: 'agent-c' }))
+
+test("with Jev as the picker and a lead chosen, an approving review with follow-ups starts the lead's triage", () => oneTriage({ picker: 'jev', lead: 'agent-c' }))
+
+/** No triage starts, and the card waits for the person as before. */
+function noTriage(board: Record<string, unknown>, report: string, review = NO_FOLLOW_UPS): Promise<void> {
+  return withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      await approvedRound(ctx, report, 'Approve: clean', review)
+      await settle(worker)
+      assert.equal(triageStarts(fake).length, 0)
+      assert.ok(!readdirSync(join(dir, 'tasks')).some((name) => name.includes('-triage-')))
+      const card = await taskACard(worker)
+      assert.deepEqual([card?.column, card?.state], ['Under Review', 'reviewed'])
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', reviews: 'ask', reviewRounds: 1, ...board }, runs: [ROUND_1_RUN] }
+  )
+}
+
+test('an approving review with no follow-ups and no advisory findings starts no triage, and the card goes to the person', () => noTriage({ lead: 'agent-c' }, NO_FOLLOW_UPS))
+
+test('without a lead, or with the triage off, an approving review with follow-ups goes straight to the person', async () => {
+  await noTriage({ lead: null }, TWO_FOLLOW_UPS)
+  await noTriage({ lead: 'agent-c', leadTriage: false }, TWO_FOLLOW_UPS, 'Fine.\n\n- [standards] low · src/x.ts:1 · a name')
+})
+
+test("a blocking item goes back to the worker with the lead's reasons within the automatic rounds; with none left, the card waits", async () => {
+  const blocked = (rounds: number) =>
+    withBoard(
+      { 'agent-a-ship-it.md': TASK_A },
+      async (ctx) => {
+        const { dir, bin, fake, worker } = ctx
+        const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+        await approvedRound(ctx, TWO_FOLLOW_UPS)
+        await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+        finish(fake.tasks[2], 'Triaged: 1 blocker, 1 task', '- [blocks] Retry on timeout — bug: the upload hangs, AC 3 fails\n- [ready-for-agent] Cache the list — task: Cache the agent list')
+        boardSees(bin, fake.tasks)
+        if (rounds) {
+          await refreshUntil(worker, () => fake.tasks.length === 4 || undefined)
+          assert.equal(specArg(fake.starts.at(-1) as string[]), 'agent-a-ship-it.md')
+          assert.match(spec(), /\nChanges requested — .+ \(Agent C via Orchestra Board\)\. Agent C's triage of round 1: these items block the merge\.\n {2}1\. Retry on timeout — bug: the upload hangs, AC 3 fails\nRework — .+ \(Agent C via Orchestra Board\)\. Agent A continues/)
+          await waitFor(() => notices(worker).find((message) => message.startsWith("Sent back for what the lead's triage says blocks the merge")))
+        } else {
+          await settle(worker)
+          assert.equal(fake.starts.length, 2, 'the review and the triage; nothing goes back by itself')
+          assert.ok(!/Changes requested/.test(spec()))
+          assert.equal((await taskACard(worker))?.column, 'Under Review')
+        }
+      },
+      { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: rounds }, runs: [ROUND_1_RUN] }
+    )
+  await blocked(1)
+  await blocked(0)
+})
+
+test('a follow-up from the inbox (Start: manual) stays in Backlog even when Jev is sure, assigned as its Assignee line says; only Start starts it', async () => {
+  const jev = clearJev('bagas')
+  try {
+    await withBoard(
+      {},
+      async ({ dir, fake, worker, host }) => {
+        const imported = await waitFor(() => notices(worker).find((message) => message.includes('Waiting for your Start:')))
+        assert.ok(imported.includes('"Retry the upload" for Bagas') && imported.includes('"Cache the list"'), imported)
+        await afterJev(worker, jev.asked)
+        await settle(worker)
+        assert.equal(fake.starts.length, 0, 'the import, the picker and Jev start nothing')
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-retry-the-upload.md', 'unassigned-cache-the-list.md'])
+        assert.match(readFileSync(join(dir, 'tasks', 'unassigned-cache-the-list.md'), 'utf8'), /\*\*Start:\*\* manual\n\*\*Follow-up of:\*\* Ship it/, 'a follow-up without a Start line gets one')
+        assert.deepEqual(host.data().storage.pickWait ?? {}, {})
+        const result = (await worker.request('board.load', { force: true })) as BoardResult
+        assert.ok(result.ok)
+        const retry = result.snapshot.items.find((item) => item.key === 'spec:bagas-retry-the-upload')
+        assert.deepEqual([retry?.column, retry?.state, retry?.persona, retry?.startManual, retry?.followUpOf, retry?.followUpFrom], ['Backlog', 'not-started', 'bagas', true, 'Ship it', 'Agent C (agent-c), through inbox/'])
+        await worker.request('task.move', { key: 'spec:bagas-retry-the-upload', to: 'In Progress' })
+        assert.deepEqual(fake.starts.map(specArg), ['bagas-retry-the-upload.md'])
+      },
+      {
+        board: { picker: 'jev' },
+        secrets: { jevToken: 'test-token' },
+        agents: [AGENT_C],
+        inbox: {
+          'retry.md': '# Task: Retry the upload\n\n**Priority:** P2\n**From:** agent-c\n**Assignee:** bagas\n**Start:** manual\n**Follow-up of:** Ship it\n\nRetry it.\n',
+          'cache.md': '# Task: Cache the list\n\n**Priority:** P3\n**From:** agent-c\n**Follow-up of:** Ship it\n\nCache it.\n'
+        }
+      }
+    )
+  } finally {
+    jev.restore()
+  }
+})
+
+test('a follow-up whose Depends on is Done still waits for Start', () =>
+  withBoard(
+    {
+      'bagas-design-the-schema.md': `${HEAD}${DONE_SCHEMA.slice('---\n\n'.length)}`,
+      'bagas-build-it.md': `${HEAD}# Task: Build it\n\n**Priority:** P2\n**Depends on:** Design the schema\n**Start:** manual\n**Follow-up of:** Design the schema\n\nBuild it.\n`
+    },
+    async ({ fake, worker }) => {
+      await settle(worker)
+      assert.equal(fake.starts.length, 0)
+    }
+  ))
+
+test('a triage leaves the task branch at the same commit and its worktree as git status showed it, and Closed closes its session with the card', () => {
+  let wt = ''
+  const ship = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** agent-b\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
+  return withBoard(
+    { 'bagas-ship-it.md': ship },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipWorktree(repo, fake)
+      writeFileSync(join(wt, 'notes.txt'), 'left by the worker\n')
+      const before = { head: String(git(wt, 'rev-parse', 'HEAD')).trim(), status: String(git(wt, 'status', '--porcelain')).trimEnd() }
+      fake.tasks.push(finish({ id: 'task_1', spec: ship, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }, 'feat: ship it', TWO_FOLLOW_UPS))
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      await worker.request('task.review', { key: SHIP_KEY, reviewer: 'agent-b' })
+      finish(fake.tasks[1], 'Approve: clean', NO_FOLLOW_UPS)
+      boardSees(bin, fake.tasks)
+      const start = await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+      assert.equal(flagOf(start, '--worktree'), 'branch:orchestra/bagas-ship-it')
+      const run = (await readRuns(dir)).find((entry) => entry.kind === 'triage')
+      assert.deepEqual(run?.before, before, 'the board keeps HEAD and git status as the lead found them')
+      assert.match(readFileSync(join(dir, 'tasks', 'agent-c-triage-ship-it-r1.md'), 'utf8'), new RegExp(`You start in the task's worktree, \`${wt.replace(/[\\.]/g, '\\$&')}\`, on \`orchestra/bagas-ship-it\`, made from \`main\``))
+      finish(fake.tasks[2], 'Triaged: 1 task', '- [ready-for-agent] Retry — task: Retry the upload')
+      boardSees(bin, fake.tasks)
+      await settle(worker, 2)
+      assert.deepEqual({ head: String(git(wt, 'rev-parse', 'HEAD')).trim(), status: String(git(wt, 'status', '--porcelain')).trimEnd() }, before)
+      // The triage's session belongs to the card: Closed closes it with the work's and the review's.
+      fake.workers.push(retained('task_1'), retained('task_2'), retained('task_3'))
+      boardSeesWorkers(bin, fake.workers)
+      await worker.request('task.move', { key: SHIP_KEY, to: 'Done', verdict: 'Closed' })
+      assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released', task_3: 'released' })
+    },
+    { git: true, agents: [AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 } }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test('a report whose body is three sentences, with its Follow-ups in the saved full report, still starts the triage', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      mkdirSync(join(dir, 'state', 'history'), { recursive: true })
+      const report = { path: join(dir, 'report.md'), savedAt: new Date().toISOString(), missing: false, cut: false, text: '# Report\n\n## Follow-ups\n- Retry the upload on a timeout\n- Cache the agent list\n' }
+      writeFileSync(join(dir, 'state', 'history', 'agent-a-ship-it.json'), JSON.stringify({ version: 1, savedAt: new Date().toISOString(), rounds: [{ round: 1, taskId: 'task_1', commits: [], report }] }))
+      await approvedRound(ctx, 'I shipped it. The upload is slow. What is left: a retry.')
+      const start = await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+      assert.equal(specArg(start), TRIAGE_SPEC)
+      assert.match(readFileSync(join(dir, 'tasks', TRIAGE_SPEC), 'utf8'), /\n1\. \(from Agent A's report, follow-up\) Retry the upload on a timeout\n/)
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+  ))
+
+test("a triage that changes the task's worktree is caught when it ends, though no item blocks: History and the Merge section say so, once", () => {
+  let wt = ''
+  const ship = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** agent-b\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
+  return withBoard(
+    { 'bagas-ship-it.md': ship },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipWorktree(repo, fake)
+      fake.tasks.push(Object.assign(finish({ id: 'task_1', spec: ship, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }, 'feat: ship it', TWO_FOLLOW_UPS), { completed_at: '2026-11-09 08:30:00' }))
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      await worker.request('task.review', { key: SHIP_KEY, reviewer: 'agent-b' })
+      finish(fake.tasks[1], 'Approve: clean', NO_FOLLOW_UPS)
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+      // The lead ignores "read-only" and tidies the commit.
+      writeFileSync(join(wt, 'README.md'), '# Repo, tidied by the lead\n')
+      git(wt, 'commit', '-q', '--amend', '-am', 'ship it, tidied')
+      Object.assign(finish(fake.tasks[2], 'Triaged: 1 task', '- [ready-for-agent] Retry — task: Retry the upload'), { completed_at: new Date().toISOString().slice(0, 19).replace('T', ' ') })
+      boardSees(bin, fake.tasks)
+      const said = await refreshUntil(worker, () => notices(worker).find((message) => message.includes('changed the task\'s worktree')))
+      assert.match(said, /^The lead's triage of "Ship it" changed the task's worktree \(HEAD moved from [0-9a-f]{7} to [0-9a-f]{7}\)\./)
+      const detail = ((await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }).item
+      assert.match(detail.triageTasks?.[0].rounds?.at(-1)?.worktreeChanged ?? '', /^HEAD moved from /)
+      await settle(worker)
+      assert.equal(notices(worker).filter((message) => message.includes("changed the task's worktree")).length, 1, 'said once')
+      assert.ok(!/Changes requested/.test(readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8')))
+    },
+    { git: true, agents: [AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 } }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})

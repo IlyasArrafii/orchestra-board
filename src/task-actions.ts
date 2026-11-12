@@ -11,7 +11,8 @@ import { launchFlags, type LaunchSettings } from './launch'
 import type { Agent, BoardItem, CleanupLeft, Priority, TeamConfig } from './protocol'
 import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import type { WorkspaceEntry } from './setup'
-import { briefSection, currentAgentId, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwner, type ConsultLink, type RenameMap, type ReviewVerdict } from './shared/model'
+import { briefSection, currentAgentId, isTaskCard, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwner, type ConsultLink, type LeftOver, type RenameMap, type ReviewVerdict } from './shared/model'
+import { GUIDE_FILE, INBOX_DIR } from './inbox'
 
 export const UNASSIGNED = 'unassigned'
 const SPEC_KEY = /^spec:([a-z0-9][a-z0-9-]*)$/
@@ -742,13 +743,15 @@ export type RecordedRun = StartedWorker & {
   key: string
   agent: string
   /** `resolve`: the agent Approve & merge started to resolve a conflict, recorded under the card's key. */
-  kind: 'work' | 'review' | 'consult' | 'resolve'
+  kind: 'work' | 'review' | 'consult' | 'resolve' | 'triage'
   worktree?: string
   /** A consult: the question message it answers (replied to with the consultant's report) and the asking task. */
   question?: string
   asker?: string
   /** A consult that was answered: the verdict its answer's subject starts with (null: none). */
   verdict?: ReviewVerdict | null
+  /** A triage: HEAD and `git status --porcelain` of the task's worktree when the lead started, to see it left both as they were. */
+  before?: { head: string; status: string }
   model?: LaunchSettings['model']
   effort?: LaunchSettings['effort']
   startedAt: string
@@ -965,6 +968,7 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
     '',
     '## Evidence & reporting',
     `- ${FOREGROUND_RULE}`,
+    `- ${FOLLOW_UPS_RULE}`,
     '- Finish with worker_done, outcome succeeded once the review is done, whatever the verdict; put the verdict in the subject.',
     ''
   ]
@@ -1072,9 +1076,18 @@ export function consultParagraph(input: { way: ConsultWay; teamFolder: string; t
   ].join('\n')
 }
 
-/** The section the board writes into a work spec at its first start: the consult paragraph, the commit paragraph, then the foreground rule. */
+/**
+ * Every work and review spec asks for this, whatever the CLI: what the task leaves over goes in the report, one per
+ * line, so the team's lead can triage it (or the person sees it) instead of it sitting in prose.
+ */
+export const FOLLOW_UPS_RULE =
+  'End the `--body` of your worker_done with a **Follow-ups** section, after your summary: out-of-scope work you noticed, risks and ideas, one per line ' +
+  '(write "None." when there are none), and repeat it in your full report file when you write one. ' +
+  'Keep anything that blocks this task out of it: that is a finding, or work still to do.'
+
+/** The section the board writes into a work spec at its first start: the consult paragraph, the commit paragraph, the follow-ups rule, then the foreground rule. */
 export function workRulesSection(consult: string): string {
-  return `${WORK_RULES_HEADING}\n\n${consult}\n\n${COMMIT_PARAGRAPH}\n\n${FOREGROUND_RULE}\n`
+  return `${WORK_RULES_HEADING}\n\n${consult}\n\n${COMMIT_PARAGRAPH}\n\n${FOLLOW_UPS_RULE}\n\n${FOREGROUND_RULE}\n`
 }
 
 /**
@@ -1336,6 +1349,185 @@ export function consultAnswer(consultant: string, report: { subject?: string; bo
   const cut = body.length > CONSULT_ANSWER_LIMIT ? `${body.slice(0, CONSULT_ANSWER_LIMIT)}\n…${fullPath ? `\n\nThe whole answer is in \`${fullPath}\`.` : ''}` : body
   const lead = report.outcome === 'failed' ? `${consultant} could not fully answer your consult (read-only; nothing was committed):` : `${consultant} answers your consult (read-only; nothing was committed):`
   return [lead, report.subject ? `**${report.subject.trim()}**` : '', cut].filter(Boolean).join('\n\n')
+}
+
+/** A triage spec's `**Triages:**` line: the triaged card's spec file, and the round whose leftovers it triages. */
+export const TRIAGES_LINE = /^\*\*Triages:\*\*\s*(tasks\/\S+\.md)(?:\s*\((?:round\s*)?(\d+)\))?/m
+
+/** A triage spec on disk: its key, its text, the lead it belongs to, and the round it triages. */
+export type TriageSpec = { key: string; text: string; lead: string | null; round: number }
+
+/**
+ * The triage specs in tasks/ whose `**Triages:**` line names this spec (after renames); `round` keeps one round's.
+ * Read from disk, not the board, so a spec written by a start a reload cut off counts at once.
+ */
+export async function triageSpecsOf(teamFolder: string, config: TeamConfig, specFile: string, round?: number): Promise<TriageSpec[]> {
+  const dir = join(teamFolder, 'tasks')
+  const names = existsSync(dir) ? (await readdir(dir)).filter((name) => name.endsWith('.md')) : []
+  const ids = [...config.agents.map((agent) => agent.id), ...Object.keys(config.renamed)]
+  const linked = reviewLink(teamFolder, config.renamed)
+  const found: TriageSpec[] = []
+  for (const file of names.sort()) {
+    const text = await readFile(join(dir, file), 'utf8').catch(() => '')
+    const match = TRIAGES_LINE.exec(aboveReview(text))
+    if (!match || linked(match[1]) !== specFile) continue
+    const triaged = Number(match[2] ?? 1)
+    if (round !== undefined && triaged !== round) continue
+    const name = file.slice(0, -3)
+    const owner = specOwner(name, ids)
+    found.push({ key: `spec:${name}`, text, lead: owner ? currentAgentId(owner, config.agents, config.renamed) : null, round: triaged })
+  }
+  return found
+}
+
+/** The team folder's record of what was decided not to do: out-of-scope/<concept>.md, one file per concept. */
+export const OUT_OF_SCOPE_DIR = 'out-of-scope'
+const OUT_OF_SCOPE_FILE_LIMIT = 3000
+const OUT_OF_SCOPE_TOTAL_LIMIT = 30_000
+
+/** The out-of-scope record as a triage spec quotes it: each file's name and text (clipped), oldest name first. */
+export async function readOutOfScope(teamFolder: string): Promise<Array<{ file: string; text: string }>> {
+  const dir = join(teamFolder, OUT_OF_SCOPE_DIR)
+  const names = existsSync(dir) ? (await readdir(dir)).filter((name) => name.endsWith('.md')).sort() : []
+  const record: Array<{ file: string; text: string }> = []
+  let total = 0
+  for (const name of names) {
+    const text = (await readFile(join(dir, name), 'utf8').catch(() => '')).replace(/\r\n/g, '\n').trim()
+    const clipped = excerpt(text, OUT_OF_SCOPE_FILE_LIMIT)
+    total += clipped.length
+    // Past the limit the spec names the file only: the lead reads it there.
+    record.push({ file: `${OUT_OF_SCOPE_DIR}/${name}`, text: total > OUT_OF_SCOPE_TOTAL_LIMIT ? '' : clipped })
+  }
+  return record
+}
+
+export type TriageTarget = { name: string; specFile: string; title: string; priority: Priority; worker: string; taskId: string | null; round: number }
+
+/**
+ * What the lead reads besides the items: the worker's latest report, the reviews of the card, the board's open cards
+ * (to find duplicates), the out-of-scope record, and where the code is (to place an item, never to review it).
+ */
+export type TriageContext = {
+  items: LeftOver[]
+  report: CardReport | null
+  reviews: CardReport[]
+  openCards: Array<{ title: string; column: string; label: string }>
+  outOfScope: Array<{ file: string; text: string }>
+  code: { worktree: string | null; branch: string | null; base: string | null }
+}
+
+const OPEN_CARDS_SHOWN = 200
+
+const LEFT_OVER_LABEL: Record<LeftOver['kind'], string> = { 'follow-up': 'follow-up', finding: 'advisory finding', changes: 'asked by the review' }
+
+/**
+ * The procedure every triage follows, whatever the lead's prompt says (after the triage idea of mattpocock/skills, in
+ * the board's words): a category, a check for work done or planned, a check of the out-of-scope record, then one
+ * outcome per item. Generic: no team or agent is named.
+ */
+export function triageProcedure(input: { inbox: string; guide: string; outOfScope: string; lead: string; title: string }): string[] {
+  return [
+    'For each item, in order:',
+    '',
+    '1. **Category:** bug (something the task or the code does wrong) or enhancement (something it could do better or also do).',
+    '2. **Already done or already planned?** Search the code by concept, not by the item\'s wording, and the open cards above. Say where you found it (a path, or a card title).',
+    `3. **Rejected before?** Read the out-of-scope record above (\`${input.outOfScope}\`). An item it covers is a wontfix rejected before.`,
+    '4. **One outcome:**',
+    '   - **blocks:** it must be fixed before this task merges. Give the reason. The board sends it back to the worker (within the automatic review rounds), or the person does.',
+    `   - **ready-for-agent:** a worker can do it alone. Write one task file to \`${input.inbox}\` as \`${input.guide}\` says, with these three lines under its title, indented here only so the board does not read them from this spec:`,
+    '',
+    `         **From:** ${input.lead}`,
+    '         **Start:** manual',
+    `         **Follow-up of:** ${input.title}`,
+    '',
+    '     The brief says the current behaviour, the desired behaviour, the acceptance criteria and what is out of scope. It describes behaviour and interfaces, names files by their path from the repository root as hints only, and never names line numbers, so it stays true while the code changes. Its card waits in Backlog until the person starts it.',
+    '   - **ready-for-human:** it needs a person\'s judgment or access. Write no task: give the question.',
+    '   - **needs-info:** a question the code cannot answer. Write no task: give the specific question.',
+    `   - **wontfix:** not worth doing. Create or extend \`${input.outOfScope}/<concept>.md\`, one file per concept (a short lowercase name such as \`retry-on-timeout\`): the decision, the reason, and the tasks that raised it (add this task's title). A later triage reads it there.`,
+    '5. Read the diff only to place an item (where it is, whether it is done), never to review the change again: the review is the only code review.'
+  ]
+}
+
+/**
+ * A read-only triage spec for the team's lead: the lead's prompts, then the items an approved round leaves over, the
+ * worker's report and the reviews, the board's open cards, the out-of-scope record, the procedure and the report
+ * format. `**Triages:**` links it to the card, like a review's `**Reviews:**` line. It never asks for a code review.
+ */
+export async function createTriageSpec(teamFolder: string, config: TeamConfig, target: TriageTarget, leadId: string, context: TriageContext): Promise<{ key: string; specPath: string; title: string }> {
+  const lead = findAgent(leadId, config.agents, config.renamed)
+  if (!lead) fail(`There is no agent "${leadId}".`)
+  const worker = config.agents.find((agent) => agent.id === target.worker)
+  const workerName = worker?.name ?? target.worker
+  const head = await promptHead(teamFolder, lead as Agent)
+  const base = target.name.startsWith(`${target.worker}-`) ? target.name.slice(target.worker.length + 1) : target.name
+  const name = uniqueName(teamFolder, (lead as Agent).id, `triage-${base}-r${target.round}`)
+  const title = `Triage — ${target.title} (round ${target.round})`
+  // The lead starts in the task's worktree, which has no team folder (it is gitignored): every path is absolute.
+  const taskSpec = join(teamFolder, target.specFile)
+  const inbox = join(teamFolder, INBOX_DIR)
+  const outOfScope = join(teamFolder, OUT_OF_SCOPE_DIR)
+  const none = (text: string) => [`- ${text}`]
+  const open = context.openCards.slice(0, OPEN_CARDS_SHOWN)
+  const lines = [
+    `# Task: ${title}`,
+    '',
+    `**Priority:** ${target.priority === '-' ? 'P2' : target.priority}`,
+    `**Triages:** ${target.specFile} (round ${target.round})`,
+    '',
+    '## Goal',
+    `The review of round ${target.round} of "${target.title}" approves. As the team's lead, triage what the task leaves over: give each item below exactly one outcome. ` +
+      'You do not review the code again: the review is the only code review. Then the person decides the card.',
+    '',
+    '## Items',
+    ...context.items.map((item, index) => `${index + 1}. (${item.from === 'report' ? `from ${workerName}'s report` : 'from the review'}, ${LEFT_OVER_LABEL[item.kind]}) ${item.text.replace(/\n+/g, ' ')}`),
+    '',
+    '## Context',
+    '### The task',
+    `- Its spec: \`${taskSpec}\` (read-only: it is in the team folder, outside your worktree; read it there, do not edit it).`,
+    `- Worker: ${workerName}${worker?.role ? ` (${worker.role})` : ''}${target.taskId ? `; Orca task ${target.taskId}` : ''}.`,
+    ...(context.report ? reportItem(`${workerName}'s latest report (round ${context.report.round})`, context.report) : none(`${workerName} left no report.`)),
+    '',
+    '### Reviews',
+    ...(context.reviews.length ? context.reviews.flatMap((review) => reportItem(`Round ${review.round}, ${review.who}`, review)) : none('None.')),
+    '',
+    '### Open cards on the board',
+    'Search these for an item that is already planned (column · state · title):',
+    '',
+    ...(open.length ? open.map((card) => `- ${card.column} · ${card.label} · ${card.title.replace(/\n+/g, ' ')}`) : none('None.')),
+    ...(context.openCards.length > open.length ? [`- … and ${context.openCards.length - open.length} more: \`orchestra-board tasks\` lists them all.`] : []),
+    '',
+    '### Rejected before',
+    `The out-of-scope record, \`${outOfScope}\`, one file per concept:`,
+    '',
+    ...(context.outOfScope.length
+      ? context.outOfScope.flatMap((entry) => (entry.text ? [`- \`${entry.file}\`:`, '', ...quoted(entry.text).map((line) => `  ${line}`), ''] : [`- \`${entry.file}\` (read it there)`]))
+      : none('Empty: nothing was rejected before.')),
+    '',
+    '### The code',
+    context.code.worktree
+      ? `- You start in the task's worktree, \`${context.code.worktree}\`${context.code.branch ? `, on \`${context.code.branch}\`` : ''}${context.code.base ? `, made from \`${context.code.base}\`` : ''}.`
+      : "- You start in the task's worktree.",
+    `- ${context.code.base && context.code.branch ? `\`git diff ${context.code.base}...${context.code.branch}\` is the change. ` : ''}Read it only to place an item.`,
+    '',
+    '## Procedure',
+    ...triageProcedure({ inbox, guide: join(teamFolder, GUIDE_FILE), outOfScope, lead: (lead as Agent).id, title: target.title }),
+    '',
+    '## Scope',
+    "- **Read-only in the worktree:** change no code, run nothing that changes the repository, commit nothing, push nothing. The task's branch and its worktree stay exactly as they are.",
+    `- You write only in the team folder: task files to \`${inbox}\`, and the record in \`${outOfScope}\`.`,
+    '- Do not review the code and do not start or ask teammates. Do not edit the task spec or tasks/.',
+    '',
+    '## Evidence & reporting',
+    `- ${FOREGROUND_RULE}`,
+    '- Finish with worker_done, outcome succeeded, the counts in the subject (for example "Triaged: 1 task, 1 wontfix, 1 question"). In `--body`, one line per item, in the board\'s format, which the board reads:',
+    '',
+    '      - [<outcome>] <the item, in a few words> — <the reason, the question or the detail>',
+    '',
+    '  `<outcome>` is one of blocks, ready-for-agent, ready-for-human, needs-info, wontfix. A ready-for-agent line ends with `— task: <the exact title of the task you wrote>`. A wontfix the record already held ends with `— rejected before: out-of-scope/<concept>.md`. Add the category and where you looked to the detail.',
+    ''
+  ]
+  await writeFile(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')), 'utf8')
+  return { key: `spec:${name}`, specPath: join(teamFolder, 'tasks', `${name}.md`), title }
 }
 
 /** A row of `orca orchestration worker-list`: a Dispatch, its task and its terminal. A context-only Dispatch has no terminal. */
@@ -1745,8 +1937,8 @@ export function taskBase(rows: WorktreeRow[], repoRoot: string, branch: string |
 }
 
 /** A card the merge check reads: in Under Review, so no work round is running, with a branch the board made for it. */
-export function checksOutsideMerge(item: Pick<BoardItem, 'column' | 'specFile' | 'reviews' | 'branch'>): boolean {
-  return item.column === 'Under Review' && Boolean(item.specFile) && !item.reviews && Boolean(safeBranch(item.branch)?.startsWith(TASK_BRANCH_PREFIX))
+export function checksOutsideMerge(item: Pick<BoardItem, 'column' | 'specFile' | 'reviews' | 'consults' | 'triages' | 'branch'>): boolean {
+  return item.column === 'Under Review' && isTaskCard(item) && Boolean(safeBranch(item.branch)?.startsWith(TASK_BRANCH_PREFIX))
 }
 
 /** A task branch merged into its base with git, outside the board: `merge` is the merge commit's short hash. */

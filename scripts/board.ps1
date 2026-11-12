@@ -51,6 +51,7 @@ $StateLabels = @{
   'reviewed'          = 'Reviewed'
   'review-done'       = 'Review delivered'
   'consult-done'      = 'Consult delivered'
+  'triage-done'       = 'Triage delivered'
   'failed-resolved'   = 'Failed, resolved'
   'inline-done'       = 'Inline: reviewed in parent spec'
   'approved'          = 'Approved'
@@ -208,6 +209,12 @@ function Get-ConsultsRound([string]$Text) {
   [pscustomobject]@{ Consults = $Matches[1]; Round = if ($Matches[2]) { [int]$Matches[2] } else { 1 } }
 }
 
+# The card and round a lead's triage spec triages, from its `**Triages:** tasks/x.md (round n)` line (src/task-actions.ts).
+function Get-TriagesRound([string]$Text) {
+  if ($Text -notmatch '(?m)^\*\*Triages:\*\*\s*(tasks/[^\s]+\.md)(?:\s*\((?:round\s*)?(\d+)\))?') { return $null }
+  [pscustomobject]@{ Triages = $Matches[1]; Round = if ($Matches[2]) { [int]$Matches[2] } else { 1 } }
+}
+
 function Read-Spec([System.IO.FileInfo]$File) {
   $text = (Get-Content -Raw -Encoding utf8 $File.FullName) -replace "`r`n", "`n"
   # The owner is the longest agent ID the file name starts with, since IDs may hold dashes ("dewi-lestari").
@@ -239,6 +246,14 @@ function Read-Spec([System.IO.FileInfo]$File) {
     $consults = $consulted.Consults
     $consultRound = $consulted.Round
   }
+  # A triage spec names the card whose leftovers the lead triages, and the round; it is linked like a review.
+  $triages = $null
+  $triageRound = $null
+  $triaged = if ($reviewed -or $consulted) { $null } else { Get-TriagesRound $beforeReview }
+  if ($triaged) {
+    $triages = $triaged.Triages
+    $triageRound = $triaged.Round
+  }
   # Assigned outside `if`: an `if` expression unrolls a one-element array into a plain string. A line keeps its
   # indent: an indented line continues the note of the line above, and Get-Verdict never reads it as a verdict.
   $reviewLines = @()
@@ -261,6 +276,11 @@ function Read-Spec([System.IO.FileInfo]$File) {
     ReviewRound = $reviewRound
     Consults    = $consults
     ConsultRound = $consultRound
+    Triages     = $triages
+    TriageRound = $triageRound
+    FollowUpOf  = Get-SpecField $briefPart 'Follow-up of'
+    From        = Get-SpecField $briefPart 'From'
+    StartManual = (Get-SpecField $briefPart 'Start') -match '^manual\b'
     Assignee    = Get-SpecField $briefPart 'Assignee'
     Reviewer    = Get-SpecField $briefPart 'Reviewer'
     Branch      = Get-SpecField $briefPart 'Branch'
@@ -361,6 +381,7 @@ function Get-Placement($Task, $Spec) {
       # went to the worker who asked.
       if ($Spec.Reviews -and -not $Spec.Verdict) { return 'Done', 'review-done' }
       if ($Spec.Consults -and -not $Spec.Verdict) { return 'Done', 'consult-done' }
+      if ($Spec.Triages -and -not $Spec.Verdict) { return 'Done', 'triage-done' }
       if ($Spec.Verdict -eq 'Changes requested') { return 'In Progress', 'changes-requested' }
       if ($Spec.Verdict -eq 'Interim') { return 'Under Review', 'interim' }
       return 'Under Review', 'not-reviewed'
@@ -420,6 +441,11 @@ function New-Item-Record($Entry, $Spec) {
     reviewRound  = if ($Spec) { $Spec.ReviewRound } else { $null }
     consults     = if ($Spec) { $Spec.Consults } else { $null }
     consultRound = if ($Spec) { $Spec.ConsultRound } else { $null }
+    triages      = if ($Spec) { $Spec.Triages } else { $null }
+    triageRound  = if ($Spec) { $Spec.TriageRound } else { $null }
+    followUpOf   = if ($Spec) { $Spec.FollowUpOf } else { $null }
+    followUpFrom = if ($Spec -and $Spec.FollowUpOf) { $Spec.From } else { $null }
+    startManual  = if ($Spec) { [bool]$Spec.StartManual } else { $false }
     reviewer     = $null
     proposedAssignee = if ($Spec) { $Spec.Assignee } else { $null }
     proposedReviewer = if ($Spec) { $Spec.Reviewer } else { $null }
@@ -463,9 +489,9 @@ foreach ($file in @(Get-ChildItem -Path $TasksDir -Filter '*.md' -File -ErrorAct
   $spec = Read-Spec $file
   # Orca keeps the spec as it was at start; reviews are only appended ("## Review"), so the file starts with it.
   $hits = @($tasks | Where-Object { $_.Spec -and $spec.Text.StartsWith($_.Spec, [StringComparison]::Ordinal) })
-  # Fallback for a spec edited after start, e.g. a changed Priority line. Not for a review or a consult spec: every
-  # review of a card has the same heading, and nothing edits either after its start, so they link by their start only.
-  if (-not $hits -and $spec.Heading -and -not $spec.Reviews -and -not $spec.Consults) {
+  # Fallback for a spec edited after start, e.g. a changed Priority line. Not for a review, consult or triage spec: every
+  # review of a card has the same heading, and nothing edits one after its start, so they link by their start only.
+  if (-not $hits -and $spec.Heading -and -not $spec.Reviews -and -not $spec.Consults -and -not $spec.Triages) {
     $hits = @($tasks | Where-Object { ($_.Spec -split "`n") -ccontains $spec.Heading })
   }
   $hits | ForEach-Object { $_.Used = $true }
@@ -519,6 +545,16 @@ foreach ($reviewItem in @($items | Where-Object { $_.reviews })) {
       $original.label = "In review: $name"
     }
   }
+}
+
+# While the lead triages what a reviewed round leaves over, the card's label says so; its state stays as it is.
+foreach ($triageItem in @($items | Where-Object { $_.triages -and $_.taskId -and $_.status -notin 'completed', 'failed' })) {
+  $original = Find-SpecItem $triageItem.triages
+  if (-not $original -or $original.state -ne 'reviewed') { continue }
+  $round = if ($original.taskId) { @($original.olderTaskIds).Count + 1 } else { 1 }
+  if ($triageItem.triageRound -ne $round) { continue }
+  $name = if ($AgentNames[$triageItem.persona]) { $AgentNames[$triageItem.persona] } else { $triageItem.persona }
+  $original.label = "Triaging: $name"
 }
 
 # A card not started yet waits while a task it depends on (by title or spec file; a file named by an agent's old ID

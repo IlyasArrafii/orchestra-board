@@ -16,6 +16,8 @@ import {
   checkDetailSize,
   historyEntry,
   reviewTasksOf,
+  triageTasksOf,
+  recordTriageWorktree,
   moveCardHistory,
   readCardHistory,
   recordAssignment,
@@ -52,7 +54,7 @@ import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resol
 import { awaitingPick, awaitingWorker, CheckoutWait, PickWait, ReviewWait, reviewWaits, roundOf, unstarted, type PendingReview } from './card-wait'
 import { DecisionEngine } from './decisions'
 import { safeBranch } from './git-history'
-import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt } from './inbox'
+import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt, startsManually } from './inbox'
 import { claimRequest, finishRequest, findRequestCard, readyRequests, recoverRequests, REQUESTS_DIR, type BoardRequest, type RequestOutcome } from './requests'
 import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
@@ -62,7 +64,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { automaticReviewerPick, briefSection, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer } from './shared/model'
+import { automaticReviewerPick, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -83,6 +85,9 @@ import {
   consultTeammates,
   consultWay,
   createConsultSpec,
+  createTriageSpec,
+  readOutOfScope,
+  triageSpecsOf,
   CONSULT_ANSWER_LIMIT,
   readConsultCode,
   createReviewSpec,
@@ -170,7 +175,7 @@ const startsAgain = (count: number) => `The board starts ${count === 1 ? 'it' : 
 type PickFailure = { started?: boolean; changed?: boolean; uncommitted?: boolean; assigned?: { name: string; key: string } }
 
 /** A start's pick for the card's history: the card, which of its tasks (Orca names the task at the start), and how. */
-type StartPick = { card: string; task: { kind: 'work'; round: number } | { kind: 'review' | 'consult'; key: string; round: number }; how: PickHow }
+type StartPick = { card: string; task: { kind: 'work'; round: number } | { kind: 'review' | 'consult' | 'triage'; key: string; round: number }; how: PickHow }
 
 const pickNow = (agent: string, how: PickHow): RoundPick => ({ agent, how, at: new Date().toISOString() })
 
@@ -478,6 +483,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           pickTried.clear()
           reviewTried.clear()
           sendBackTried.clear()
+          triageTried.clear()
+          triageSendTried.clear()
         }
         const folder = await teamFolder()
         if (!folder || stopped) return
@@ -489,6 +496,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         await startReady(folder)
         await sendBackReviews(folder)
         await startReviews(folder)
+        await checkTriages(folder)
+        await sendBackTriages(folder)
+        await startTriages(folder)
       } while (again && !stopped)
     })()
       .catch((error) => orca.log(`Board work after a refresh failed: ${errorMessage(error)}`))
@@ -583,7 +593,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const folder = await requireFolder()
       const item = fullItems.get(String(input?.key ?? ''))
       if (!item) throw codedError('invalid_params', 'That card is no longer on the board.')
-      const card = item.reviews || item.consults ? cardOwner(item, [...fullItems.values()], teamState?.config.renamed, { evenFailed: true }) : item
+      const card = linkOf(item) ? cardOwner(item, [...fullItems.values()], teamState?.config.renamed, { evenFailed: true }) : item
       const report = card ? savedReport(await readCardHistory(folder, card.key), String(input?.taskId ?? '')) : null
       if (!report) throw codedError('invalid_params', "The card's history keeps no full report for this task.")
       const { text, ...info } = report
@@ -598,7 +608,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!fullItems.size) await load(false)
     const item = fullItems.get(String(key ?? ''))
     if (!item) throw codedError('invalid_params', `The card ${String(key)} is no longer on the board.`)
-    if (!item.specFile || item.reviews) throw codedError('invalid_params', `"${item.title}" is not a task with a branch of its own.`)
+    if (!isTaskCard(item)) throw codedError('invalid_params', `"${item.title}" is not a task with a branch of its own.`)
     const folder = await requireFolder()
     return { item, repoRoot: dirname(folder), folder }
   }
@@ -885,9 +895,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     return load(true)
   }
 
-  /** The card a task belongs to: the card itself, for a review task the card it reviews, for a consult the card that asked. */
+  /** The card a task belongs to: the card itself, for a review task the card it reviews, for a consult the card that asked, for a triage the card it triages. */
   function cardOf(item: BoardItem): BoardItem {
-    if (item.consults) return cardOwner(item, [...fullItems.values()], teamState?.config.renamed) ?? item
+    if (item.consults || item.triages) return cardOwner(item, [...fullItems.values()], teamState?.config.renamed) ?? item
     if (!item.reviews) return item
     return [...fullItems.values()].find((entry) => entry.reviewer?.key === item.key) ?? item
   }
@@ -960,13 +970,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     const round = item.rounds?.find((entry) => entry.taskId === taskId)
     const path = reportPath ?? round?.report?.reportPath ?? (item.taskId === taskId ? item.report?.reportPath : null)
     if (!path) return null
-    const card = item.reviews || item.consults ? cardOwner(item, all, teamState?.config.renamed, { evenFailed: true }) : item.specFile ? item : null
+    const card = linkOf(item) ? cardOwner(item, all, teamState?.config.renamed, { evenFailed: true }) : item.specFile ? item : null
     if (!card) return null
     const task: HistoryTask = item.reviews
       ? { kind: 'review', key: item.key, round: item.reviewRound ?? 1, taskId }
       : item.consults
         ? { kind: 'consult', key: item.key, round: item.consultRound ?? 1, taskId }
-        : { kind: 'work', round: round?.round ?? roundOf(item), taskId }
+        : item.triages
+          ? { kind: 'triage', key: item.key, round: item.triageRound ?? 1, taskId }
+          : { kind: 'work', round: round?.round ?? roundOf(item), taskId }
     return { card, task, path, title: item.title }
   }
 
@@ -975,13 +987,7 @@ export default function activate(orca: OrcaWorkerApi): void {
    * worktreeSelector), where a relative report path is read; null when the run or its worktree is not known.
    */
   async function runWorktree(folder: string, taskId: string): Promise<string | null> {
-    const selector = (await readRuns(folder)).filter((run) => run.taskId === taskId).pop()?.worktree
-    if (!selector) return null
-    if (selector.startsWith('path:')) return selector.slice('path:'.length)
-    if (!selector.startsWith('branch:')) return null
-    const branch = selector.slice('branch:'.length)
-    const rows = await worktreeRows(cleanupDeps().orca).catch(() => [])
-    return rows.find((row) => row.path && row.branch?.replace(/^refs\/heads\//, '') === branch)?.path ?? null
+    return selectorPath((await readRuns(folder)).filter((run) => run.taskId === taskId).pop()?.worktree)
   }
 
   /** Task ids whose report file the pass after a load found already saved or could not save (logged once each). */
@@ -1173,7 +1179,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       orca.log(`${name}'s consult was refused: ${reason}`)
       await replyToQuestion(env, home, message.id, `The board did not start this consult: ${reason}`)
     }
-    if (!taskId || !item || item.taskId !== taskId || !item.specFile || item.reviews || item.consults) {
+    if (!taskId || !item || item.taskId !== taskId || !isTaskCard(item)) {
       return refuse("only the worker of a task on the board consults, in the task's current round. Decide from the spec and your prompt.")
     }
     let outcome: { reason: string } | { consultant: string; title: string; how: string }
@@ -1577,7 +1583,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       // The task may fail again: that is news again.
       await sent.forget(folder, [`failed:${taskId}`])
       const { model, effort } = launchSettings(agent)
-      await recordRun(folder, { ...started, key: run?.key ?? ran.key, agent: agent.id, kind: run?.kind ?? (ran.reviews ? 'review' : 'work'), worktree, model, effort })
+      await recordRun(folder, { ...started, key: run?.key ?? ran.key, agent: agent.id, kind: run?.kind ?? (ran.reviews ? 'review' : ran.triages ? 'triage' : 'work'), worktree, model, effort })
       return { message: `${agent.name} ${stoppedMark.kind === 'silent' ? 'was stopped and ' : ''}started again on "${ran.title}" (Orca task ${started.taskId}).` }
     })
   })
@@ -2349,6 +2355,8 @@ ${section}` }
       picked?: StartPick
       /** An open terminal of the agent's earlier round or review, to start this task in (worker-start --terminal). */
       terminal?: string
+      /** A triage: HEAD and `git status` of the worktree it starts in, kept with its run (checkTriages). */
+      before?: RecordedRun['before']
     } = {}
   ): Promise<{ name: string; taskId: string; reused: boolean }> {
     refuseIfStopped(title)
@@ -2389,7 +2397,7 @@ ${section}` }
     // Before recordRun too, for the same reason as the note.
     if (options.picked) await recordStartPick(folder, agent, started.taskId, options.picked)
     const { model, effort } = launchSettings(agent)
-    await recordRun(folder, { ...started, key, agent: agent.id, kind, worktree: where, model, effort, ...(options.consult ?? {}) })
+    await recordRun(folder, { ...started, key, agent: agent.id, kind, worktree: where, model, effort, ...(options.consult ?? {}), ...(options.before ? { before: options.before } : {}) })
     return { name: agent.name, taskId: started.taskId, reused }
   }
 
@@ -2491,7 +2499,7 @@ ${section}` }
       const { ready, waiting } = await readInbox(folder)
       if (waiting) schedule(INBOX_QUIET_MS)
       if (!ready.length) return
-      const created: Array<{ key: string; title: string }> = []
+      const created: Array<{ key: string; title: string; manual: boolean }> = []
       const refused: string[] = []
       for (const entry of ready) {
         const task = parseInboxTask(entry.text)
@@ -2500,11 +2508,13 @@ ${section}` }
           refused.push(`${entry.name} (${task.error})`)
           continue
         }
+        const manual = startsManually(task.brief)
         const spec = await createSpec(folder, config, { title: task.title, priority: task.priority, agentId: null, brief: inboxBrief(task, config.agents) })
-        // Before the pick: an import cut off from here on (a reload) leaves the card to retryPicks.
-        if (config.board.picker !== 'me') await pickWait.add(folder, spec.key)
+        // Before the pick: an import cut off from here on (a reload) leaves the card to retryPicks. A card that waits
+        // for the person's Start (a triage's follow-up) is never the picker's.
+        if (config.board.picker !== 'me' && !manual) await pickWait.add(folder, spec.key)
         await archiveInboxFile(folder, entry, 'processed')
-        created.push({ key: spec.key, title: task.title })
+        created.push({ key: spec.key, title: task.title, manual })
       }
       const started: string[] = []
       const queued: string[] = []
@@ -2513,6 +2523,7 @@ ${section}` }
       const changed: string[] = []
       const notStarted: string[] = []
       const notLaunched: string[] = []
+      const followUps: string[] = []
       if (created.length) {
         // The picker reads the new cards from the board (Jev's request, the lead's **Assignee:** line, what each waits for).
         if (inflight) await inflight.catch(() => undefined)
@@ -2525,6 +2536,12 @@ ${section}` }
             // made it, and then it is theirs. The card's queue forgets jobs that ended, so `waited` cannot tell.
             const outcome = await onCard(task.key, AUTOMATIC, undefined, async (item, lock) => {
               if (item.persona !== '-' || item.taskId || (item.state !== 'not-started' && item.state !== 'waiting')) return { list: changed, line: `"${task.title}"` }
+              if (task.manual) {
+                // Never started here: its Assignee line, when it names an active worker, is assigned so Start names them.
+                const named = resolveAgentRef(item.proposedAssignee, config.agents, config.renamed)
+                if (named) await assignCard(folder, config, lock, item, named.id, { by: 'line', line: 'Assignee' })
+                return { list: followUps, line: `"${task.title}"${named ? ` for ${named.name}` : ''}` }
+              }
               const choice = await chooseWorker(item, config)
               const agentId = choice.agent
               if (!agentId) {
@@ -2566,6 +2583,7 @@ ${section}` }
         changed.length ? `Changed on the board meanwhile: ${changed.join(', ')}.` : '',
         notStarted.length ? `Not started: ${notStarted.join(', ')}. ${startsOnceClean(notStarted.length)}` : '',
         notLaunched.length ? `Assigned but not started: ${notLaunched.join(', ')}. ${startsAgain(notLaunched.length)}` : '',
+        followUps.length ? `Waiting for your Start: ${followUps.join(', ')}.` : '',
         parked.length ? `Need an assignee: ${parked.join(', ')}.` : '',
         refused.length ? `Not imported: ${refused.join(', ')}; see inbox/rejected.` : ''
       ].filter(Boolean)
@@ -2757,7 +2775,7 @@ ${section}` }
     pick: (config: TeamConfig, open: ReviewerChoice | null) => Promise<ReviewerChoice | null>,
     pending?: PendingReview
   ): Promise<{ name: string; taskId: string; reused: boolean } | null> {
-    if (!item.specFile || item.reviews) throw codedError('invalid_params', 'Only a task card with a spec file can be reviewed.')
+    if (!item.specFile || !isTaskCard(item)) throw codedError('invalid_params', 'Only a task card with a spec file can be reviewed.')
     if (item.column !== 'Under Review') throw codedError('invalid_params', 'Only cards in Under Review can be reviewed.')
     // A card read before a rename of its implementer moved its spec: its round's review spec is not found under the
     // old file, so a second one would be written.
@@ -3012,6 +3030,248 @@ ${section}` }
     }
   }
 
+  /** Card rounds (`<key>#<round>`) whose triage a pass tried: tried again after the board's timer or a person's refresh. */
+  const triageTried = new Set<string>()
+  /** The last reason a card's triage did not start, so a start that keeps failing is said once, not on every pass. */
+  const triageErrors = new Map<string, string>()
+
+  /** The folder a `path:` or `branch:` worktree selector names (worktreeSelector); null when Orca names none. */
+  async function selectorPath(selector: string | undefined): Promise<string | null> {
+    if (!selector) return null
+    if (selector.startsWith('path:')) return selector.slice('path:'.length)
+    if (!selector.startsWith('branch:')) return null
+    const branch = selector.slice('branch:'.length)
+    const rows = await worktreeRows(cleanupDeps().orca).catch(() => [])
+    return rows.find((row) => row.path && row.branch?.replace(/^refs\/heads\//, '') === branch)?.path ?? null
+  }
+
+  /**
+   * After each refresh, with a lead who triages (Settings → Decisions): a card whose review of this round approves,
+   * with no automatic round pending and something left over (triagePlan), gets one read-only triage by the lead, in
+   * the task's worktree. One triage per card round: a triage spec of the round means none more (one a reload cut off
+   * before its start is started as it is). Without a lead, with the setting off, or with nothing left over, the card
+   * goes to the person as before.
+   */
+  async function startTriages(folder: string): Promise<void> {
+    const config = await readConfig(folder)
+    if (!triageLead(config.board, config.agents)) return
+    const plan = (item: BoardItem, fullReport?: string | null) => {
+      const id = item.reviewer?.persona ?? ''
+      const reviewer = { id, name: config.agents.find((agent) => agent.id === id)?.name ?? id }
+      return triagePlan(item, item.reviewer ? fullItems.get(item.reviewer.key) : null, config.board, config.agents, reviewer, fullReport)
+    }
+    // A worker that keeps its report's body to three sentences puts its Follow-ups in its full report file: the copy
+    // the board saved in the card's history is read when the body lists none (only for a card that could triage now).
+    const savedText = async (item: BoardItem) =>
+      item.taskId && item.column === 'Under Review' && item.reviewer?.status === 'completed'
+        ? (savedReport(await readCardHistory(folder, item.key).catch(() => null), item.taskId)?.text ?? null)
+        : null
+    const started: string[] = []
+    const all = [...fullItems.values()]
+    for (const seen of all) {
+      if (stopped) break
+      const tried = `${seen.key}#${roundOf(seen)}`
+      if (triageTried.has(tried) || cards.busy(seen.key, 'triage') || !isTaskCard(seen)) continue
+      // The round's triage has started already: nothing to read from disk.
+      if (triageTasksOf(seen, all, config.renamed).some((triage) => triage.triageRound === roundOf(seen) && triage.taskId)) continue
+      if (!plan(seen) && !plan(seen, await savedText(seen))) continue
+      triageTried.add(tried)
+      try {
+        // The card as it is now: a person's verdict or Send back got there first, and no triage starts.
+        const done = await onCard(seen.key, 'triage', seen, async (item, lock) => {
+          const now = plan(item) ?? plan(item, await savedText(item))
+          return now ? startTriage(folder, config, lock, item, now) : null
+        })
+        triageErrors.delete(seen.key)
+        if (done) started.push(`${done.name} triages "${seen.title}" (${done.items} ${done.items === 1 ? 'item' : 'items'})`)
+      } catch (error) {
+        const text = errorMessage(error)
+        if (stopped || (error as { changed?: boolean }).changed || triageErrors.get(seen.key) === text) {
+          orca.log(text)
+          continue
+        }
+        triageErrors.set(seen.key, text)
+        notice(`The lead's triage of "${seen.title}" did not start, so the card waits for you: ${text}`, 'warning')
+      }
+    }
+    if (started.length) {
+      notice(`Triage started: ${started.join('; ')}.`, 'success')
+      void load(true)
+    }
+  }
+
+  /**
+   * Starts the lead read-only in the task's own worktree (the latest work run's, else the card's branch; never a new
+   * one), on a triage spec with the items, the reports and reviews, the board's open cards and the out-of-scope
+   * record. Refuses when the board cannot tell where the task ran. Keeps HEAD and `git status` as the lead found them,
+   * so a triage that changed the worktree is seen (checkTriages).
+   */
+  async function startTriage(
+    folder: string,
+    config: TeamConfig,
+    lock: CardLock,
+    item: BoardItem,
+    plan: { lead: Agent; round: number; items: LeftOver[] }
+  ): Promise<{ name: string; taskId: string; items: number } | null> {
+    if (!item.specFile) return null
+    const specs = await triageSpecsOf(folder, config, item.specFile, plan.round)
+    // One triage per round: a started one (on the board, or in a run record) means none more.
+    const runs = await readRuns(folder)
+    const startedKeys = new Set(runs.filter((run) => run.kind === 'triage').map((run) => run.key))
+    if (specs.some((spec) => fullItems.get(spec.key)?.taskId || startedKeys.has(spec.key))) return null
+    const keys = [lock.key, item.key]
+    const work = runs.filter((run) => run.kind === 'work' && keys.includes(run.key)).pop()
+    const branch = safeBranch(item.branch)
+    const worktree = work?.worktree ?? (branch && branch !== 'new' && branch !== 'current' ? worktreeSelector(branch, dirname(folder)) : null)
+    if (!worktree) throw codedError('action_failed', 'the board cannot tell which worktree the task ran in, so it starts no triage there.')
+    const path = await selectorPath(worktree)
+    let spec: { key: string; title: string } | undefined = specs[0]
+      ? { key: specs[0].key, title: `Triage — ${item.title} (round ${plan.round})` }
+      : undefined
+    if (!spec) {
+      const full = fullItems.get(item.key) ?? item
+      const all = [...fullItems.values()]
+      const { reports, reviews } = cardHistoryFor(full, all, { runs, agents: config.agents, renamed: config.renamed }, null)
+      const rows = await worktreeRows(cleanupDeps().orca).catch(() => [])
+      const base = branch ? taskBase(rows, dirname(folder), branch) : null
+      spec = await createTriageSpec(
+        folder,
+        config,
+        { name: specPathOf(folder, lock.key).name, specFile: item.specFile, title: item.title, priority: item.priority, worker: item.persona, taskId: item.taskId, round: plan.round },
+        plan.lead.id,
+        {
+          items: plan.items,
+          report: reports.at(-1) ?? null,
+          reviews,
+          openCards: all.filter((card) => isTaskCard(card) && card.column !== 'Done' && card.key !== item.key).map((card) => ({ title: card.title, column: card.column, label: card.label })),
+          outOfScope: await readOutOfScope(folder),
+          code: { worktree: path, branch: branch ?? null, base: base && base !== branch ? base : null }
+        }
+      )
+    }
+    const before = path ? await worktreeState(path).catch(() => null) : null
+    try {
+      const started = await launch(folder, plan.lead.id, spec.key, 'triage', spec.title, {
+        worktree,
+        picked: { card: lock.key, task: { kind: 'triage', key: spec.key, round: plan.round }, how: { by: 'fallback', why: "the team's lead" } },
+        ...(before ? { before } : {})
+      })
+      return { name: started.name, taskId: started.taskId, items: plan.items.length }
+    } catch (error) {
+      // A launch Orca refused leaves no triage, so a later pass writes a new spec; one it may have started keeps its spec.
+      if (!specs.length && !(error instanceof OrcaError && error.timedOut)) await rm(specPathOf(folder, spec.key).file, { force: true })
+      throw error
+    }
+  }
+
+  /** HEAD and `git status --porcelain` of a worktree, to tell whether a read-only triage left it as it was. */
+  async function worktreeState(path: string): Promise<{ head: string; status: string }> {
+    const head = (await runGit(['rev-parse', 'HEAD'], path)).trim()
+    const status = (await runGit(['status', '--porcelain'], path)).trimEnd()
+    return { head, status }
+  }
+
+  /** What a triage changed in the task's worktree, against what the lead found there (`changed` null: nothing); null when it cannot tell. */
+  async function triageWorktree(folder: string, taskId: string): Promise<{ changed: string | null } | null> {
+    const run = (await readRuns(folder)).filter((entry) => entry.taskId === taskId).pop()
+    if (!run?.before) return null
+    const path = await selectorPath(run.worktree)
+    if (!path) return null
+    const now = await worktreeState(path).catch(() => null)
+    if (!now) return null
+    const changed = [now.head !== run.before.head ? `HEAD moved from ${run.before.head.slice(0, 7)} to ${now.head.slice(0, 7)}` : '', now.status !== run.before.status ? '`git status` changed' : ''].filter(Boolean)
+    return { changed: changed.length ? changed.join(' and ') : null }
+  }
+
+  /** Triage tasks whose worktree the board compared after they ended (checkTriages), or could not compare. */
+  const triagesChecked = new Set<string>()
+
+  /**
+   * After each refresh: a triage that ended (reported, or stopped) is compared once with the task's worktree as the
+   * lead found it, and the result is kept in the card's history, so History and the Merge section say when the lead
+   * changed it, whatever its items. A triage that changed it is never acted on by itself (sendBackTriages).
+   */
+  async function checkTriages(folder: string): Promise<void> {
+    const config = await readConfig(folder)
+    const all = [...fullItems.values()]
+    for (const triage of all) {
+      if (stopped) return
+      if (!triage.triages || !triage.taskId || triagesChecked.has(triage.taskId)) continue
+      if (triage.status !== 'completed' && !countsAsFailed(triage)) continue
+      const card = cardOwner(triage, all, config.renamed, { evenFailed: true })
+      if (!card) continue
+      const taskId = triage.taskId
+      try {
+        const history = await readCardHistory(folder, card.key)
+        const entry = history?.linked?.find((linked) => linked.taskId === taskId)
+        if (entry?.worktree) {
+          triagesChecked.add(taskId)
+          continue
+        }
+        const found = await triageWorktree(folder, taskId)
+        triagesChecked.add(taskId)
+        if (!found) continue
+        await recordTriageWorktree(folder, card.key, { key: triage.key, round: triage.triageRound ?? 1, taskId }, found.changed)
+        if (found.changed) notice(`The lead's triage of "${card.title}" changed the task's worktree (${found.changed}). The review did not see this change; nothing goes back by itself.`, 'warning')
+      } catch (error) {
+        orca.log(`The worktree after the triage of "${card.title}" was not checked: ${errorMessage(error)}`)
+      }
+    }
+  }
+
+  /** Card rounds (`<key>#<round>`) the board tried to send back for their triage: tried again after the board's timer or a person's refresh. */
+  const triageSendTried = new Set<string>()
+
+  /**
+   * After each refresh, within the automatic review rounds: a card whose triage of this round says an item blocks the
+   * merge goes back to its worker by itself with the lead's reasons (triageSendBack), unless the triage changed the
+   * task's worktree: then the card waits for the person. Without rounds left the card waits, and its Merge section
+   * offers Send back with the lead's reasons.
+   */
+  async function sendBackTriages(folder: string): Promise<void> {
+    const config = await readConfig(folder)
+    const rounds = config.board.reviewRounds
+    if (!rounds) return
+    const all = () => [...fullItems.values()]
+    const plan = (item: BoardItem) => {
+      const triage = currentTriage(item, triageTasksOf(item, all(), config.renamed))
+      if (!triage) return null
+      const lead = { id: triage.persona, name: config.agents.find((agent) => agent.id === triage.persona)?.name ?? triage.persona }
+      const sendBack = triageSendBack(item, triage, rounds, lead)
+      return sendBack ? { ...sendBack, triage } : null
+    }
+    const sent: string[] = []
+    for (const seen of all()) {
+      if (stopped) break
+      const tried = `${seen.key}#${roundOf(seen)}`
+      const first = plan(seen)
+      if (!first || triageSendTried.has(tried) || cards.busy(seen.key, 'start')) continue
+      triageSendTried.add(tried)
+      try {
+        // A triage that changed the worktree (checkTriages said so once, and History shows it) waits for the person.
+        if (first.by !== PERSON_AUTHOR && first.triage.taskId) {
+          const history = await readCardHistory(folder, seen.key)
+          if (history?.linked?.find((linked) => linked.taskId === first.triage.taskId)?.worktree?.changed) continue
+        }
+        const started = await onCard(seen.key, 'start', seen, async (item, lock) => {
+          const now = plan(item)
+          return now ? reworkCard(folder, lock, item, now.note, { by: now.by, pending: now.pending }) : null
+        })
+        if (started) sent.push(`"${seen.title}": ${reworkMessage(started)}`)
+      } catch (error) {
+        if (stopped || (error as { changed?: boolean }).changed) {
+          orca.log(errorMessage(error))
+          continue
+        }
+        notice(`The lead's triage of "${seen.title}" did not go back to its worker: ${errorMessage(error)}`, 'warning')
+      }
+    }
+    if (sent.length) {
+      notice(`Sent back for what the lead's triage says blocks the merge: ${sent.join('; ')}`, 'success')
+      void load(true)
+    }
+  }
+
   /** Card rounds (`<key>#<round>#<status>`) whose commits this worker saved after the round ended (saveReportedRounds). */
   const savedRounds = new Set<string>()
   /** The last save error logged for a card round, so a save that keeps failing is logged once, not every pass. */
@@ -3027,7 +3287,7 @@ ${section}` }
   async function saveReportedRounds(folder: string): Promise<void> {
     for (const item of fullItems.values()) {
       if (stopped) return
-      if (item.column === 'Done' || !item.specFile || item.reviews || item.consults || !item.taskId) continue
+      if (item.column === 'Done' || !isTaskCard(item) || !item.taskId) continue
       if (item.status !== 'completed' && !countsAsFailed(item)) continue
       const branch = safeBranch(item.branch)
       // The status is in the key: a Retry keeps the round, and its final commit is saved again when it reports.
@@ -3071,7 +3331,8 @@ ${section}` }
    * remembers such a card in the plugin storage (CheckoutWait), so a reload in between does not lose it.
    */
   const readyTried = new Set<string>()
-  const readyToStart = (item: BoardItem) => unstarted(item) && item.dependsOn.length > 0
+  // A follow-up a triage wrote (`**Start:** manual`) is never started by a dependency: only by the person's Start.
+  const readyToStart = (item: BoardItem) => unstarted(item) && item.dependsOn.length > 0 && !item.startManual
 
   /** Notes an automatic start refused for the checkout's uncommitted work, so startReady tries it again. */
   async function waitForCheckout(error: unknown, folder: string, key: string): Promise<unknown> {
@@ -3192,6 +3453,12 @@ ${section}` }
         name,
         cardOf: (item) => cardOf(item),
         waitsForReviewer: (item) => asked.has(item.key),
+        // The lead triages what the approved round leaves over, so the card is not ready to merge yet.
+        triageFollows: (card) => {
+          const id = card.reviewer?.persona ?? ''
+          const reviewer = { id, name: name(id) }
+          return Boolean(triagePlan(card, card.reviewer ? fullItems.get(card.reviewer.key) : null, config.board, config.agents, reviewer))
+        },
         // Its review runs or the board starts it in this pass: a reviewer of this round, a start cut off, or a clear pick.
         reviewStarts: (item) =>
           Boolean(item.reviewer && item.reviewer.round === roundNumber(item)) ||

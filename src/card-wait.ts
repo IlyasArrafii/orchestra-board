@@ -20,7 +20,7 @@ export const awaitingPick = (item: BoardItem) => item.persona === '-' && Boolean
  * An inbox card that waits for its worker: for the picker's choice, or, once the picker assigned it, for the start
  * that failed after the assign. One the picker assigned while it waits for another task is startReady's.
  */
-export const awaitingWorker = (item: BoardItem) => awaitingPick(item) || unstarted(item)
+export const awaitingWorker = (item: BoardItem) => !item.startManual && (awaitingPick(item) || unstarted(item))
 
 type Kind = {
   /** The plugin storage key. */

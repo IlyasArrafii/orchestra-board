@@ -1,6 +1,6 @@
 import { CircleDot } from 'lucide-react'
 import type { Agent, BoardItem, Decision } from '@protocol'
-import { activityTime, markNeedsYou, relativeTime, stateTone } from '@shared/model'
+import { activityTime, followUpLabel, markNeedsYou, relativeTime, stateTone, waitsForStart } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
 import { AgentAvatar, PriorityIcon, StatusIcon } from './icons'
@@ -96,6 +96,12 @@ export function BoardCard({
         {item.priority !== '-' && <PriorityIcon priority={item.priority} />}
       </div>
       <p className={cn('text-[13px] leading-snug font-medium', compact ? 'line-clamp-1' : 'line-clamp-2')}>{item.title}</p>
+      {!compact && item.followUpOf && (
+        <p className="truncate text-[11px] text-muted-foreground" title={followUpLabel(item) ?? undefined}>
+          {followUpLabel(item)}
+          {waitsForStart(item) ? ' · waits for Start' : ''}
+        </p>
+      )}
       <div className={cn('flex min-w-0 items-center gap-1.5', compact ? 'flex-nowrap' : 'flex-wrap')}>
         {!compact && <AgentAvatar persona={item.persona} agents={agents} />}
         <StateBadge item={item} className={compact ? 'min-w-0 shrink' : undefined} />

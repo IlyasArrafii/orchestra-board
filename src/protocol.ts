@@ -26,6 +26,7 @@ export type ItemState =
   | 'reviewed'
   | 'review-done'
   | 'consult-done'
+  | 'triage-done'
   | 'unknown'
 
 export type Priority = 'P1' | 'P2' | 'P3' | '-'
@@ -141,6 +142,13 @@ export type TaskRound = {
   picked?: RoundPick
   /** Only `board.item`: the full report saved for this round's task, when its agent named a report file. */
   fullReport?: SavedReportInfo
+  /**
+   * Only `board.item`: the Follow-ups of the saved full report, when the report's own body has none (an agent that keeps
+   * its body to three sentences puts the section in its report file).
+   */
+  followUps?: string[]
+  /** Only `board.item`, a triage: what it changed in the task's worktree (HEAD or `git status`), as the board saw on completion. */
+  worktreeChanged?: string
 }
 
 /** One card: a spec file, a task started with an inline spec, or a spec joined to its task. */
@@ -189,6 +197,18 @@ export type BoardItem = {
    */
   consults?: string | null
   consultRound?: number | null
+  /**
+   * Triage cards: the spec whose leftovers the team's lead triages (`**Triages:** tasks/x.md (round n)`). A triage is
+   * the lead's read-only pass over what an approved round leaves over; it lives inside that task's card.
+   */
+  triages?: string | null
+  triageRound?: number | null
+  /** A task a lead's triage wrote: the title of the task it follows up (`**Follow-up of:**`). */
+  followUpOf?: string | null
+  /** A follow-up's `**From:**` line, as written ("Budi (budi), through inbox/"): the lead whose triage wrote it. */
+  followUpFrom?: string | null
+  /** `**Start:** manual`: never started by the import, the picker or a dependency; only by a person's Start. */
+  startManual?: boolean
   /** Original cards: the review of their current round, when one exists. */
   reviewer: { key: string; persona: string; round: number; status: string | null; workerEnded?: boolean } | null
   /** The task brief (the spec below its persona prompt). Only `board.item` sends it. */
@@ -202,6 +222,13 @@ export type BoardItem = {
   reviewTasks?: BoardItem[]
   /** Only `board.item`: the brokered consults of this card, every round, oldest first, each in full like a review. */
   consultTasks?: BoardItem[]
+  /** Only `board.item`: the lead's triages of this card, every round, oldest first, each in full like a review. */
+  triageTasks?: BoardItem[]
+  /**
+   * Only `board.item`: the cards a triage of this card wrote (their `**Follow-up of:**` names this card's title), so
+   * the triage's History entry links them and offers Start.
+   */
+  followUps?: BoardItem[]
   /**
    * Only `board.item`, for a Done card: what it still holds (open sessions, and on Merged its worktree or branch), which
    * Clean up (`task.cleanup`) closes and removes. Left out when nothing is left or Orca could not be read.
@@ -283,6 +310,11 @@ export type BoardPolicy = {
   consults: ConsultMode
   /** Settings → Decisions → Automatic review rounds: how many times a review's requested changes go back by themselves. */
   reviewRounds: number
+  /**
+   * Settings → Decisions, "The lead triages what a task leaves over": after an approving review, the lead (`lead`)
+   * turns follow-ups and advisory findings into tasks, records, questions or blockers. On by default; does nothing without a lead.
+   */
+  leadTriage: boolean
   /** Settings → Board, "Merge checks": commands Approve & merge runs from the repository root, in order, after the ones it finds. */
   checks: MergeCheckConfig[]
   /** Settings → Board, "Merge conflicts are resolved by": an agent ID, or null for the task's worker. */

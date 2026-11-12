@@ -47,11 +47,24 @@ export function filterItems(items: BoardItem[], filters: Filters): BoardItem[] {
   })
 }
 
+/**
+ * The card a review, a consult or a lead's triage belongs to, as its spec's `**Reviews:**`, `**Consults:**` or
+ * `**Triages:**` line names it; null for any other item. Every place that tells those tasks from cards asks this.
+ */
+export function linkOf(item: Pick<BoardItem, 'reviews' | 'consults' | 'triages'>): string | null {
+  return item.reviews ?? item.consults ?? item.triages ?? null
+}
+
+/** A card of its own with a spec: not a review, a consult or a triage, which live inside the card they name. */
+export function isTaskCard(item: Pick<BoardItem, 'specFile' | 'reviews' | 'consults' | 'triages'>): boolean {
+  return Boolean(item.specFile) && !linkOf(item)
+}
+
 /** Task cards by spec file: the cards a review or a consult can belong to (never a review or a consult itself). */
 function tasksBySpec(items: BoardItem[]): Map<string, BoardItem> {
   const map = new Map<string, BoardItem>()
   for (const item of items) {
-    if (item.specFile && !item.reviews && !item.consults && !map.has(item.specFile)) map.set(item.specFile, item)
+    if (isTaskCard(item) && !map.has(item.specFile as string)) map.set(item.specFile as string, item)
   }
   return map
 }
@@ -92,7 +105,7 @@ export function ownerOf(
   renamed: RenameMap = {},
   options: { bySpec?: Map<string, BoardItem>; evenFailed?: boolean } = {}
 ): BoardItem | null {
-  const link = item.reviews ?? item.consults
+  const link = linkOf(item)
   if (!link || link === item.specFile || (item.state === 'failed' && !options.evenFailed)) return null
   const bySpec = options.bySpec ?? tasksBySpec(items)
   return bySpec.get(linkedSpecFile(link, (file) => bySpec.has(file), renamed) ?? '') ?? null
@@ -273,10 +286,11 @@ export const isTaskBranch = (branch: string | null | undefined): boolean => /^or
  * Why a card is not ready for Approve & merge, or null when it is: an Under Review task in its own branch whose
  * latest round reported and whose review of that round approves (with or without changes). `review` is the card of
  * that review (`item.reviewer.key`), which carries its report. While a review asks for changes or still runs, the
- * card is not final. Lead triage and automatic rounds do not exist yet; once they do, what they block goes here too.
+ * card is not final. A lead's triage that is still running, or says an item blocks, does not block the merge here on
+ * purpose: the Merge section says so, and the verdict stays the person's.
  */
 export function mergeBlocker(item: BoardItem, review: Pick<BoardItem, 'report'> | null | undefined): string | null {
-  if (item.column !== 'Under Review' || !item.specFile || item.reviews) return 'Only a task card in Under Review is merged.'
+  if (item.column !== 'Under Review' || !isTaskCard(item)) return 'Only a task card in Under Review is merged.'
   if (!isTaskBranch(item.branch)) return 'The task did not run in a branch of its own (orchestra/…), so the board does not merge it.'
   if (item.status !== 'completed') return 'The latest round has not reported.'
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
@@ -409,7 +423,7 @@ export function automaticSendBack(
   reviewer: { id: string; name: string }
 ): { note: string; by: string; pending: boolean } | null {
   if (reviewRounds < 1) return null
-  if (item.column !== 'Under Review' || !item.specFile || item.reviews || item.consults || item.persona === '-') return null
+  if (item.column !== 'Under Review' || !isTaskCard(item) || item.persona === '-') return null
   if (item.status !== 'completed' || item.review?.verdict) return null
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
   if (!review || !item.reviewer || item.reviewer.key !== review.key || item.reviewer.round !== round || review.status !== 'completed') return null
@@ -422,6 +436,290 @@ export function automaticSendBack(
   if (verdict !== 'request-changes' && verdict !== 'approve-with-changes') return null
   if (automaticRounds(lines) - (pending ? 1 : 0) >= reviewRounds) return null
   return { note, by, pending: pending === 'board' }
+}
+
+// ── The lead's triage ──────────────────────────────────────────────────────────────────────────────────────────
+
+/** A heading-like line that opens a report's Follow-ups section: `## Follow-ups`, `**Follow-ups**`, `Follow-ups:`, `5. Follow-ups`. */
+const FOLLOW_UPS_HEADING = /^\s*(?:#{1,6}\s*)?(\d+[.)]\s*)?(?:\*\*)?\s*follow[\s-]?ups?\s*(?:\*\*)?\s*:?\s*(?:\*\*)?\s*:?\s*(.*)$/i
+/** A numbered line that reads as the next section of a numbered report ("6. **Questions**", "6. Questions/blockers"). */
+const NUMBERED_SECTION = /^\s{0,3}\d+[.)]\s+(?:\*\*[^*\n]+\*\*:?|[A-Z][\w /&,-]{0,40}:?)\s*$/
+/** What says a section holds nothing: "None", "None.", "N/A", "-", "Nothing", "No follow-ups". */
+const NOTHING = /^(?:none|n\/a|na|nothing|no follow[\s-]?ups?|-|—|–)\s*[.!]?\s*$/i
+
+/**
+ * The items under a report's **Follow-ups** heading (out-of-scope work, risks and ideas), one per list item or per
+ * line. The heading is matched loosely, since agents' own prompts shape their reports; the section ends at the next
+ * heading-like line. "None", "N/A" and "-" are no items.
+ */
+export function followUps(body: string | null | undefined): string[] {
+  const lines = (body ?? '').replace(/\r\n/g, '\n').split('\n')
+  const start = lines.findIndex((line) => {
+    const match = FOLLOW_UPS_HEADING.exec(line)
+    // A heading, not a sentence that starts with the word: nothing after it, or only what follows its colon.
+    return Boolean(match) && (!match?.[2] || /follow[\s-]?ups?\s*(?:\*\*)?\s*:/i.test(line))
+  })
+  if (start < 0) return []
+  const heading = FOLLOW_UPS_HEADING.exec(lines[start]) as RegExpExecArray
+  const numbered = Boolean(heading[1])
+  const items: string[] = []
+  const add = (text: string) => {
+    const clean = text.replace(/^[`*_]+|[`*_]+$/g, '').trim()
+    if (clean && !NOTHING.test(clean)) items.push(text.trim())
+  }
+  if (heading[2]?.trim()) add(heading[2])
+  for (const line of lines.slice(start + 1)) {
+    if (!line.trim()) continue
+    if (/^\s*(?:---+|\*\*\*+)\s*$/.test(line)) break
+    if (ANY_HEADING.test(line) && !LIST_START.test(line)) break
+    if (numbered && NUMBERED_SECTION.test(line)) break
+    if (LIST_START.test(line) || !items.length || !/^\s{2,}/.test(line)) add(line.replace(LIST_START, ''))
+    else items[items.length - 1] = `${items[items.length - 1]} ${line.trim()}`
+  }
+  return items
+}
+
+/** A review's tagged finding: `[spec] high · src/x.ts:42 · <scenario>` (REVIEW_FINDINGS), in a list or not, in backticks or not. */
+const FINDING = /^\s*(?:[-*+]|\d+[.)])?\s*`?\s*\[(?:spec|standards)\]/i
+
+/** The tagged findings of a review, one line each, as the review spec asks for them. */
+export function reviewFindings(body: string | null | undefined): string[] {
+  return (body ?? '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((line) => FINDING.test(line))
+    .map((line) => line.replace(LIST_START, '').replace(/^`|`$/g, '').trim())
+}
+
+/**
+ * What a task leaves over once its review approves: `follow-up` (the worker's or the reviewer's Follow-ups),
+ * `finding` (an approving review's advisory finding), `changes` (what an approve-with-changes review asks for, which
+ * did not go back to the worker by itself).
+ */
+export type LeftOver = { from: 'report' | 'review'; kind: 'follow-up' | 'finding' | 'changes'; text: string }
+
+/**
+ * Everything an approved round leaves over, in the order the triage lists it. An approve-with-changes review's
+ * findings are the changes it asks for (or, with none tagged, the verdict itself is one item); `ranOut` says they did
+ * not go back because the automatic review rounds ran out. A plain approve's findings are advisory.
+ */
+export function leftOvers(input: { report: string | null | undefined; review: { subject: string | null | undefined; body: string | null | undefined }; ranOut: boolean }): LeftOver[] {
+  const verdict = reviewVerdict(input.review.subject)
+  const items: LeftOver[] = followUps(input.report).map((text) => ({ from: 'report', kind: 'follow-up', text }))
+  const findings = reviewFindings(input.review.body)
+  const why = input.ranOut ? ' (they did not go back to the worker: the automatic review rounds ran out)' : ''
+  if (verdict === 'approve-with-changes') {
+    if (findings.length) items.push(...findings.map((text) => ({ from: 'review' as const, kind: 'changes' as const, text: `${text} — asked by the review${why}` })))
+    else items.push({ from: 'review', kind: 'changes', text: `The review approves with changes: ${(input.review.subject ?? '').trim()}${why}` })
+  } else items.push(...findings.map((text) => ({ from: 'review' as const, kind: 'finding' as const, text })))
+  const seen = new Set(items.map((item) => item.text.toLowerCase()))
+  for (const text of followUps(input.review.body)) {
+    if (seen.has(text.toLowerCase()) || FINDING.test(text)) continue
+    seen.add(text.toLowerCase())
+    items.push({ from: 'review', kind: 'follow-up', text })
+  }
+  return items
+}
+
+/** Whether a team's lead triages: the setting is on and the lead is an active agent with a CLI the board can start. */
+export function triageLead(board: Pick<BoardPolicy, 'lead' | 'leadTriage'>, agents: Agent[]): Agent | null {
+  if (!board.leadTriage || !board.lead) return null
+  const lead = agents.find((agent) => agent.id === board.lead)
+  return lead && lead.active && lead.agent ? lead : null
+}
+
+/** Why a team's lead does not triage, for Settings; null when it does, or when the setting is off or there is no lead. */
+export function triageLeadProblem(board: Pick<BoardPolicy, 'lead' | 'leadTriage'>, agents: Agent[]): string | null {
+  if (!board.leadTriage || !board.lead) return null
+  const lead = agents.find((agent) => agent.id === board.lead)
+  if (!lead) return `There is no agent "${board.lead}".`
+  if (!lead.active) return `${lead.name} is inactive, so nothing is triaged: approved cards go straight to you.`
+  if (!lead.agent) return `${lead.name} has no agent CLI, so the board cannot start a triage: approved cards go straight to you.`
+  return null
+}
+
+/** A task's latest report: its last round's (board.item moves the body there), else its own. */
+export function latestReportOf(task: Pick<BoardItem, 'rounds' | 'report'>): BoardItem['report'] | undefined {
+  const last = task.rounds?.at(-1)?.report
+  if (last?.body) return last
+  return task.report?.body ? task.report : (last ?? task.report ?? undefined)
+}
+
+/**
+ * Whether the board starts the lead's triage of a card now, and with which items: a task card in Under Review whose
+ * worker reported, with no verdict of the person's, whose review of this round completed with approve or approve with
+ * changes, with no automatic round pending (automaticSendBack null), and with something left over (leftOvers). Null
+ * otherwise: the card goes to the person as it is. `review` is the card's current review in full.
+ */
+export function triagePlan(
+  item: BoardItem,
+  review: BoardItem | null | undefined,
+  board: Pick<BoardPolicy, 'lead' | 'leadTriage' | 'reviewRounds'>,
+  agents: Agent[],
+  reviewer: { id: string; name: string },
+  /** The worker's saved full report, read for its Follow-ups when the report's body has none. */
+  fullReport?: string | null
+): { lead: Agent; round: number; items: LeftOver[] } | null {
+  const lead = triageLead(board, agents)
+  if (!lead) return null
+  if (item.column !== 'Under Review' || !isTaskCard(item) || item.persona === '-') return null
+  if (item.status !== 'completed' || item.review?.verdict) return null
+  const round = item.taskId ? item.olderTaskIds.length + 1 : 1
+  if (!review || !item.reviewer || item.reviewer.key !== review.key || item.reviewer.round !== round || review.status !== 'completed') return null
+  const subject = latestReportOf(review)?.subject
+  const verdict = reviewVerdict(subject)
+  if (verdict !== 'approve' && verdict !== 'approve-with-changes') return null
+  if (automaticSendBack(item, review, board.reviewRounds, reviewer)) return null
+  const body = latestReportOf(item)?.body
+  const items = leftOvers({
+    report: followUps(body).length || !fullReport ? body : fullReport,
+    review: { subject, body: latestReportOf(review)?.body },
+    ranOut: verdict === 'approve-with-changes' && board.reviewRounds > 0
+  })
+  return items.length ? { lead, round, items } : null
+}
+
+/** The one outcome the lead gives each item (the triage spec's procedure). */
+export type TriageOutcome = 'blocks' | 'ready-for-agent' | 'ready-for-human' | 'needs-info' | 'wontfix'
+export const TRIAGE_OUTCOMES: TriageOutcome[] = ['blocks', 'ready-for-agent', 'ready-for-human', 'needs-info', 'wontfix']
+
+/**
+ * One item of a triage's report: `- [<outcome>] <item> — <reason or detail>`. A ready-for-agent item names the inbox
+ * task it wrote (`— task: <exact title>`); a wontfix the record already held names it (`— rejected before:
+ * out-of-scope/<concept>.md`).
+ */
+export type TriageItem = { outcome: TriageOutcome; text: string; detail: string; task: string | null; rejectedBefore: string | null }
+
+const TRIAGE_LINE = /^\s*(?:[-*+]|\d+[.)])?\s*`?\[([a-z-]+)\]`?\s*(.+?)\s*$/i
+const DETAIL_SEPARATOR = /\s+[—–-]\s+/
+
+/**
+ * The items of a lead's triage report. `items` are the lines in the board's format; `raw` the bracketed lines whose
+ * outcome is none of the five, shown as they are. A body with neither gave nothing the board can act on.
+ */
+export function parseTriage(body: string | null | undefined): { items: TriageItem[]; raw: string[] } {
+  const items: TriageItem[] = []
+  const raw: string[] = []
+  for (const line of (body ?? '').replace(/\r\n/g, '\n').split('\n')) {
+    const match = TRIAGE_LINE.exec(line)
+    if (!match) continue
+    const outcome = match[1].toLowerCase() as TriageOutcome
+    if (!TRIAGE_OUTCOMES.includes(outcome)) {
+      raw.push(line.trim())
+      continue
+    }
+    const rest = match[2]
+    const task = /(?:^|\s[—–-]\s)task:\s*(.+?)\s*$/i.exec(rest)?.[1]?.replace(/^["'`“]+|["'`”.]+$/g, '').trim() || null
+    const rejectedBefore = /rejected before:\s*`?([^\s`]+?)`?\s*(?:$|[—–-]\s)/i.exec(rest)?.[1] ?? null
+    let parts = rest.split(DETAIL_SEPARATOR)
+    if (parts.length === 1) {
+      // "item: reason", unless the colon is a marker's ("task: …").
+      const colon = /^(.+?):\s+(.+)$/.exec(rest)
+      if (colon && !/^(task|rejected before)$/i.test(colon[1].trim())) parts = [colon[1], colon[2]]
+    }
+    items.push({ outcome, text: parts[0].trim(), detail: parts.slice(1).join(' — ').trim(), task, rejectedBefore })
+  }
+  return { items, raw }
+}
+
+/** "3 items: 1 task, 1 wontfix, 1 question" (blocking items first), or "no items in the board's format". */
+export function triageSummary(items: TriageItem[]): string {
+  if (!items.length) return "no items in the board's format"
+  const count = (outcomes: TriageOutcome[]) => items.filter((item) => outcomes.includes(item.outcome)).length
+  const parts: Array<[number, string, string]> = [
+    [count(['blocks']), 'blocker', 'blockers'],
+    [count(['ready-for-agent']), 'task', 'tasks'],
+    [count(['wontfix']), 'wontfix', 'wontfix'],
+    [count(['ready-for-human', 'needs-info']), 'question', 'questions']
+  ]
+  const said = parts.filter(([n]) => n > 0).map(([n, one, many]) => `${n} ${n === 1 ? one : many}`)
+  return `${items.length} ${items.length === 1 ? 'item' : 'items'}: ${said.join(', ')}`
+}
+
+/** The note that sends a card back to its worker with the items its lead's triage says block the merge. */
+export function triageHandbackNote(triage: { lead: string; round: number; blocks: TriageItem[] }): string {
+  const lines = triage.blocks.map((item, index) => `${index + 1}. ${item.text}${item.detail ? ` — ${item.detail}` : ''}`)
+  return [`${triage.lead}'s triage of round ${triage.round}: these items block the merge.`, lines.join('\n')].join('\n\n')
+}
+
+/** The blocking items of a finished triage, in the board's format. */
+function triageBlocks(triage: BoardItem): TriageItem[] {
+  return parseTriage(latestReportOf(triage)?.body).items.filter((entry) => entry.outcome === 'blocks')
+}
+
+/**
+ * Whether the board sends a card back to its worker by itself for what its lead's triage says blocks the merge, and
+ * with which note and author: as automaticSendBack does for a review, within the same automatic rounds (the lines are
+ * signed by the lead, so they count as one). Only a task card in Under Review whose worker completed, with no
+ * verdict of the person's, whose triage of this very round completed with at least one blocking item in the board's
+ * format. `pending`: the lines are written already and only the worker's start is left (sendBackPending); a pending
+ * send back of the person's (Send back with the lead's reasons) is retried whatever the rounds used.
+ */
+export function triageSendBack(
+  item: BoardItem,
+  triage: BoardItem | null | undefined,
+  reviewRounds: number,
+  lead: { id: string; name: string }
+): { note: string; by: string; pending: boolean } | null {
+  if (reviewRounds < 1 || !triage) return null
+  if (item.column !== 'Under Review' || !isTaskCard(item) || item.persona === '-') return null
+  if (item.status !== 'completed' || item.review?.verdict) return null
+  const round = item.taskId ? item.olderTaskIds.length + 1 : 1
+  if (triage.triageRound !== round || triage.status !== 'completed') return null
+  const blocks = triageBlocks(triage)
+  if (!blocks.length) return null
+  const note = triageHandbackNote({ lead: lead.name, round, blocks })
+  const by = boardAuthor(lead)
+  const lines = item.review?.lines ?? []
+  const pending = sendBackPending(lines, note, by)
+  if (pending === 'person') return { note, by: PERSON_AUTHOR, pending: true }
+  if (automaticRounds(lines) - (pending ? 1 : 0) >= reviewRounds) return null
+  return { note, by, pending: pending === 'board' }
+}
+
+/** The card's triage of its current round, the newest when there are several. */
+export function currentTriage(item: BoardItem, triages: BoardItem[] | undefined): BoardItem | null {
+  const round = item.taskId ? item.olderTaskIds.length + 1 : 1
+  return (triages ?? []).filter((entry) => entry.triageRound === round).at(-1) ?? null
+}
+
+/**
+ * What the card's current triage says for the Merge section: still running, or its blocking items with the note
+ * Send back writes. Null when the round has no triage.
+ */
+export type TriageVerdict = {
+  /** The lead is still triaging. */
+  running: boolean
+  /** The triage ended without a report (it failed, or its spec never started): nothing was triaged. */
+  stopped: boolean
+  blocks: TriageItem[]
+  note: string | null
+  /** What the triage changed in the task's worktree, when the board saw a change on its completion. */
+  changed: string | null
+}
+
+export function triageVerdict(item: BoardItem, triages: BoardItem[] | undefined, lead: string): TriageVerdict | null {
+  const triage = currentTriage(item, triages)
+  if (!triage) return null
+  const changed = triage.rounds?.at(-1)?.worktreeChanged ?? null
+  if (triage.status !== 'completed') {
+    const running = Boolean(triage.status) && !countsAsFailed(triage)
+    return { running, stopped: !running, blocks: [], note: null, changed }
+  }
+  const round = item.taskId ? item.olderTaskIds.length + 1 : 1
+  const blocks = triageBlocks(triage)
+  return { running: false, stopped: false, blocks, note: blocks.length ? triageHandbackNote({ lead, round, blocks }) : null, changed }
+}
+
+/** The cards a card's triages wrote: their `**Follow-up of:**` line names its title. */
+export function followUpCards(item: Pick<BoardItem, 'key' | 'title'>, items: BoardItem[]): BoardItem[] {
+  const title = item.title.trim().toLowerCase()
+  return items.filter((entry) => entry.key !== item.key && isTaskCard(entry) && entry.followUpOf?.trim().toLowerCase() === title)
+}
+
+/** A card that only the person's Start starts (`**Start:** manual`, a triage's follow-up), not started yet. */
+export function waitsForStart(item: Pick<BoardItem, 'startManual' | 'taskId' | 'state'>): boolean {
+  return Boolean(item.startManual) && !item.taskId && (item.state === 'not-started' || item.state === 'waiting')
 }
 
 /**
@@ -697,7 +995,7 @@ export function cardsNaming(id: string, items: BoardItem[], agents: Agent[], ren
  * written for the round that no Orca task runs (a start cut off by a reload) still waits: its start reuses that spec.
  */
 export function needsReviewer(item: BoardItem): boolean {
-  if (item.column !== 'Under Review' || !item.specFile || item.reviews || item.consults) return false
+  if (item.column !== 'Under Review' || !isTaskCard(item)) return false
   if (item.state !== 'not-reviewed' || item.status !== 'completed') return false
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
   return !(item.reviewer && item.reviewer.round === round && item.reviewer.status)
@@ -811,7 +1109,7 @@ export function automaticReviewerPick(
 
 /** Cards with no assignee yet, which only a person (or the picker) can give one. */
 export function unassignedCards(items: BoardItem[]): BoardItem[] {
-  return items.filter((item) => item.specFile && !item.reviews && item.persona === '-' && (item.state === 'not-started' || item.state === 'waiting'))
+  return items.filter((item) => isTaskCard(item) && item.persona === '-' && (item.state === 'not-started' || item.state === 'waiting'))
 }
 
 /**
@@ -1124,7 +1422,7 @@ export type StepTone = 'backlog' | 'progress' | 'review' | 'done' | 'danger' | '
  * One History step. `when` is the exact time; a review line written with only a date has `when` null and `date`.
  * `estimated`: the spec was saved again after the task started, so its first save is not known; `when` is the first start.
  */
-export type Step = { title: string; aside: string; when: number | null; date: string | null; by: string | null; detail: string; tone: StepTone; estimated?: boolean; consult?: string }
+export type Step = { title: string; aside: string; when: number | null; date: string | null; by: string | null; detail: string; tone: StepTone; estimated?: boolean; consult?: string; triage?: string }
 
 function lineTone(head: string): StepTone {
   if (/^(Approved|Merged|Closed)/.test(head)) return 'done'
@@ -1137,11 +1435,28 @@ const VERDICT_TONE: Record<ReviewVerdict, StepTone> = { approve: 'done', 'approv
 const DAY_MS = 86_400_000
 const dayStart = (date: string) => Date.parse(`${date}T00:00:00Z`)
 
+/** The name in a `**From:**` line's value ("Budi (budi), through inbox/" → Budi). */
+export function fromName(from: string): string {
+  return from.split(/,| through /)[0].replace(/\s*\([^)]*\)\s*$/, '').trim() || from
+}
+
+/** The name on a brief's `**From:**` line; null without one. */
+export function specFrom(brief: string | undefined): string | null {
+  const from = briefField(brief, 'From')
+  return from ? fromName(from) : null
+}
+
+/** "Follow-up from <lead>'s triage of <task>" for a card a triage wrote; null for any other card. */
+export function followUpLabel(item: Pick<BoardItem, 'followUpOf' | 'followUpFrom'>): string | null {
+  if (!item.followUpOf) return null
+  return `Follow-up from ${item.followUpFrom ? fromName(item.followUpFrom) : 'the lead'}'s triage of "${item.followUpOf}"`
+}
+
 /** Who wrote the spec: its `**From:**` line ("Budi (budi), through inbox/" → Budi), the board for a review, else you. */
 function specAuthor(item: BoardItem): string | null {
-  const from = briefField(item.brief, 'From')
-  if (from) return from.split(/,| through /)[0].replace(/\s*\([^)]*\)\s*$/, '').trim() || from
-  if (item.reviews || item.consults) return 'Orchestra Board'
+  const from = specFrom(item.brief)
+  if (from) return from
+  if (linkOf(item)) return 'Orchestra Board'
   return item.specFile ? 'You' : null
 }
 
@@ -1181,6 +1496,19 @@ export function reportConsults(body: string | null | undefined): ReportConsult[]
     open = true
   }
   return entries.filter((text) => text && !/^(none|no consults?|nobody|-)\.?$/i.test(text)).map((text) => ({ who: consultWho(text), text }))
+}
+
+const OUTCOME_LABEL: Record<TriageOutcome, string> = {
+  blocks: 'Blocks this task',
+  'ready-for-agent': 'Task',
+  'ready-for-human': 'Question for you',
+  'needs-info': 'Needs info',
+  wontfix: 'Wontfix'
+}
+
+/** One triaged item as a History line: its outcome, the item, then its detail (the reason, the task it wrote, or the record that rejected it before). */
+function triageLine(item: TriageItem): string {
+  return `- **${OUTCOME_LABEL[item.outcome]}:** ${item.text}${item.detail ? ` — ${item.detail}` : ''}`
 }
 
 /** The text under a `## <name>` heading of a brief, up to the next heading of that level; '' without one. */
@@ -1310,6 +1638,45 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     const title = `Consulted ${name(consult.persona)} · ${picked ? `${picked} · ` : ''}round ${consult.consultRound ?? 1}`
     const tone: StepTone = failed ? 'danger' : verdict ? VERDICT_TONE[verdict] : 'note'
     timed.push({ key: asked, title, aside: state, when: asked, date: null, by: name(roundAt(rounds, asked)?.persona), detail, tone, consult: consult.key })
+  }
+  // What a report or a review leaves over (its Follow-ups section): a Handoff to the lead's triage, or to you.
+  const handoff = (at: number, round: number, who: string, items: string[], by: string) =>
+    timed.push({ key: at + 0.25, title: `Handoff · ${who}${several || round > 1 ? ` · round ${round}` : ''}`, aside: `${items.length} follow-up${items.length === 1 ? '' : 's'}`, when: at, date: null, by, detail: items.map((text) => `- ${text}`).join('\n'), tone: 'note' })
+  for (const round of rounds) {
+    const reported = parseUtc(round.completedAt)
+    const items = reported === null ? [] : round.followUps ?? followUps(round.report?.body)
+    if (reported !== null && items.length) handoff(reported, round.round, 'from the work', items, name(round.persona))
+  }
+  for (const review of item.reviewTasks ?? []) {
+    const finished = parseUtc(review.completedAt)
+    const items = finished === null ? [] : (review.rounds?.at(-1)?.followUps ?? followUps(latestReportOf(review)?.body))
+    if (finished !== null && items.length) handoff(finished, review.reviewRound ?? 1, 'from the review', items, name(review.persona))
+  }
+  // The lead's triage of an approved round: when it started, then what it made of each item.
+  for (const triage of item.triageTasks ?? []) {
+    const started = parseUtc(triage.createdAt)
+    if (started === null) continue
+    const lead = name(triage.persona)
+    const round = triage.triageRound ?? 1
+    const finished = parseUtc(triage.completedAt)
+    const failed = countsAsFailed(triage)
+    timed.push({ key: started, title: `Triage started · round ${round}`, aside: finished === null && !failed ? 'triaging' : '', when: started, date: null, by: lead, detail: '', tone: 'note', triage: finished === null ? triage.key : undefined })
+    if (failed) {
+      timed.push({ key: (finished ?? started) + 0.1, title: `Triage stopped · round ${round}`, aside: '', when: finished ?? started, date: null, by: lead, detail: 'The lead stopped without a report: nothing was triaged, and the card waits for you.', tone: 'danger' })
+      continue
+    }
+    if (finished === null) continue
+    const report = latestReportOf(triage)
+    const parsed = parseTriage(report?.body)
+    const blocks = parsed.items.some((entry) => entry.outcome === 'blocks')
+    // A triage is read-only: one that changed the task's worktree is said first, since the review never saw that change.
+    const changed = triage.rounds?.at(-1)?.worktreeChanged
+    const warning = changed ? `**The triage changed the task's worktree** (${changed}): the review did not see this change, and nothing goes back by itself.` : ''
+    const detail = parsed.items.length
+      ? [warning, [...parsed.items.map(triageLine), ...parsed.raw.map((line) => `- ${line}`)].join('\n')].filter(Boolean).join('\n\n')
+      : [warning, `The triage gave no items in the board's format, so nothing blocks and the card goes to you.${report?.subject ? ` Its report: **${report.subject}**` : ''}`, ...parsed.raw.map((line) => `- ${line}`)].filter(Boolean).join('\n\n')
+    const aside = changed ? 'changed the worktree' : blocks ? 'blocks the merge' : 'ready to merge'
+    timed.push({ key: finished, title: `${lead} triaged · ${triageSummary(parsed.items)}`, aside, when: finished, date: null, by: lead, detail, tone: blocks || changed ? 'danger' : 'done', triage: triage.key })
   }
   for (const round of rounds) {
     const reported = parseUtc(round.completedAt)

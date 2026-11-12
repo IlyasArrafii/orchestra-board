@@ -6,6 +6,10 @@ import {
   COLUMNS,
   approveWithChanges,
   briefBody,
+  currentTriage,
+  followUpLabel,
+  triageVerdict,
+  waitsForStart,
   countsAsFailed,
   editableBeforeStart,
   formatDuration,
@@ -213,9 +217,11 @@ export function DetailDialog({
   const finished = parseUtc(item.completedAt)
   const brief = briefBody(detail?.brief ?? '')
   // The board's card is the fresher one; the details add the brief, the full reports, the rounds and the reviews.
-  const card: BoardItem = detail ? { ...item, brief: detail.brief, report: detail.report, rounds: detail.rounds, reviewTasks: detail.reviewTasks, consultTasks: detail.consultTasks } : item
+  const card: BoardItem = detail
+    ? { ...item, brief: detail.brief, report: detail.report, rounds: detail.rounds, reviewTasks: detail.reviewTasks, consultTasks: detail.consultTasks, triageTasks: detail.triageTasks, followUps: detail.followUps }
+    : item
   // A review from the Reviewer tab, or a consult from History: both open in the left column until Back.
-  const openReview = openReviewKey ? [...(detail?.reviewTasks ?? []), ...(detail?.consultTasks ?? [])].find((entry) => entry.key === openReviewKey) : undefined
+  const openReview = openReviewKey ? [...(detail?.reviewTasks ?? []), ...(detail?.consultTasks ?? []), ...(detail?.triageTasks ?? [])].find((entry) => entry.key === openReviewKey) : undefined
   const branch = item.branch && item.branch !== 'new' && item.branch !== 'current' ? item.branch : null
   // Only the details of a Done card carry it, while that card still holds sessions (or, Merged, its worktree).
   const cleanup = item.column === 'Done' ? detail?.cleanup : null
@@ -279,8 +285,17 @@ export function DetailDialog({
     review: (() => {
       const shown = approveWithChanges(reviewCard, detail?.reviewTasks)
       return shown && reviewCard ? { reviewer: personaName(reviewCard.persona, agents), ...shown, note: reviewNote, noteMissing: reviewNoteMissing } : null
+    })(),
+    // The lead's triage of this round: running, ready to merge, or what blocks it (with Send back's note).
+    triage: (() => {
+      const triage = currentTriage(item, detail?.triageTasks)
+      const lead = triage ? personaName(triage.persona, agents) : ''
+      const verdict = triage ? triageVerdict(item, detail?.triageTasks, lead) : null
+      return verdict ? { lead, ...verdict } : null
     })()
   }
+  // A follow-up a lead's triage wrote: who wrote it, of which task, and that only Start starts it.
+  const followUpNote = followUpLabel(item)
 
   const run = async (label: string, call: () => Promise<{ key?: string } | unknown>, done: string | ((result: { key?: string; message?: string }) => string)) => {
     setBusy(label)
@@ -352,6 +367,7 @@ export function DetailDialog({
                   onTab={setTab}
                   onOpenReview={(review) => setOpenReviewKey(review.key)}
                   onOpenConsult={(consult) => setOpenReviewKey(consult.key)}
+                  followUp={{ onOpen, onStart: (followUp) => onMove(followUp, 'In Progress'), onChanged: () => onChanged() }}
                   merge={merge}
                 />
               </>
@@ -405,6 +421,13 @@ export function DetailDialog({
                       </Button>
                     )}
                   </div>
+                </Row>
+              )}
+              {followUpNote && (
+                <Row label="Follow-up">
+                  <p className="text-xs leading-snug text-muted-foreground">
+                    {followUpNote}.{waitsForStart(item) ? ` It waits in Backlog until you press Start${item.persona === '-' && item.proposedAssignee ? `, with ${personaName(item.proposedAssignee, agents)} suggested` : ''}.` : ''}
+                  </p>
                 </Row>
               )}
               <Row label="Status">
