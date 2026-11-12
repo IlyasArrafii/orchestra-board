@@ -168,7 +168,7 @@ Settings → Agents → **Export JSON** saves the whole team (agents, teams, pro
 
 **Specs.** A spec is the team prompt, the agent prompt, a line with only `---`, then the brief. A spec with no assignee yet is `tasks/unassigned-<name>.md` and starts with the `---` line. The brief starts with `# Task: <title>` and an optional `**Priority:** P1|P2|P3` line. These lines in the brief are read too: `**Assignee:**` and `**Reviewer:**` (agent IDs or names, the lead's picks), `**Depends on:**` (task titles, `;` between them) and `**Branch:**` (`new`, `current` or a branch). Do not put a line with only `---` in a prompt; use `***`.
 
-**Verdicts.** Reviews are lines under `## Review` at the end of a spec, one per step: `<Verdict> — YYYY-MM-DD HH:MM UTC (who). note` (older lines with only a date still read). The board reads the last line that starts with `Approved`, `Merged`, `Closed`, `Changes requested`, `Interim` or `Rework`. A note over several lines continues on lines indented two spaces, such as a numbered list of findings; an indented line is never read as a verdict.
+**Verdicts.** Reviews are lines under `## Review` at the end of a spec, one per step: `<Verdict> — YYYY-MM-DD HH:MM UTC (who). note` (older lines with only a date still read). The board reads the last line that starts with `Approved`, `Merged`, `Closed`, `Changes requested`, `Interim` or `Rework`; a `Steer` line is never a verdict (see [Steering a running worker](#steering-a-running-worker)). A note over several lines continues on lines indented two spaces, such as a numbered list of findings; an indented line is never read as a verdict.
 
 ## Who picks the agents
 
@@ -206,6 +206,7 @@ orchestra-board task Add the login endpoint       write a task for the board
 orchestra-board assign "Add the login endpoint" agent-a   put Agent A on a card not started
 orchestra-board start "Add the login endpoint"            start it, as Start does
 orchestra-board review "Add the login endpoint" agent-b   Agent B reviews it, as Review does
+orchestra-board steer "Add the login endpoint" "Accept an email too"   its running worker gets the update, as Steer does
 orchestra-board help                              this list
 ```
 
@@ -247,12 +248,24 @@ A task can override it: New task's **Branch** field, or a `**Branch:**` line (`n
 | (the agent dies without a report) | The board stops its dispatch and the card reads "Worker stopped"; Retry starts it again. See [The board's own terminal and Run](#the-boards-own-terminal-and-run). |
 | (Orca leaves the task `blocked`) | With a pending decision gate (`gate-list`), the card stays in In Progress as "Blocked by decision gate". With no gate and a worker that stopped, failed or exited (`worker-list`; Orca leaves a task blocked after `worker-stop` and `worker-abandon`), the card is handled as a failed task: Under Review, "Failed: needs a look", and a review counts as stopped. With no gate and a worker still on it, it reads "Blocked". When Orca cannot list the gates or the workers, every blocked card reads "Blocked by decision gate" as before. |
 | Under Review → In Progress | Your note is written as `Changes requested`, followed by a `Rework` line (amend the task's commit, add no commit), and the same agent goes on: in its last round's session when that terminal is still open, else in a new one. When it reports, the next review round starts. |
+| (you steer a running worker) | The card stays where it is: its worker gets the update in its session and a `Steer` line is written. No round starts. See [Steering a running worker](#steering-a-running-worker). |
 | (a review asks for changes) | With Settings → Decisions → **Automatic review rounds** above 0 and rounds left, the board does Under Review → In Progress by itself, with the review as the note. See [Reviews](#reviews). |
 | Under Review → Done | **Approve & merge** in the Report tab, once the review approves: the checks, then `git merge --no-ff` and `Merged`. See [Approve & merge](#approve--merge). Or you pick the verdict: `Merged`, `Approved` (PR open) or `Closed`. Done is always your call. See [When a card is Done](#when-a-card-is-done). |
 | Backlog → Done | `Closed`. |
 | Anything else | Refused, with the reason (a waiting card says what it waits for). |
 
 Leads and inactive agents are never started. The board never stops a worker that is working, merges anything but an Approve & merge whose checks passed, or pushes.
+
+### Steering a running worker
+
+A task that is right but needs an update while its worker runs is steered, not stopped and replaced, so the worker keeps its progress. Which way to change a task:
+
+- **Not started:** edit the spec.
+- **Its worker runs** (In Progress, working or paused on an idle turn or a usage limit): **Steer** in the card's details (a text box and Send), or `orchestra-board steer <task> "<update>" [agent]` from any CLI, which goes through `requests/` and runs as the button does.
+- **Under review:** Send back with a note (Changes requested, above).
+- **Done:** nothing to steer. Removing or closing a card stays for a task that is wrong.
+
+The board sends the update on the worker's current dispatch, from its own terminal, so it reaches the worker's open session at once and wakes a paused one. The message opens with "An update to your task from <who>: apply it in this round, keep the task as one commit, and say in your report how you applied it." An update too long for Orca's command line is kept in `state/steers/` in the team folder, and the message names that file. The board also writes it under `## Review` as `Steer — <date> UTC (<who>). <update>`, further lines indented, so the review of the round lists it under the person's updates to the task and checks the work against it too. The button signs as you; an agent passes its ID, which signs the line. History shows "Steered · <who>: <first line>", with the rest on opening. A steer starts no round and counts toward no automatic review round, and a `Steer` line is never read as a verdict, so the card's column and round stay as they were. When Orca cannot take the message, no line is written and the board says the steer did not reach the worker. Elsewhere Steer is refused, and the card's details and the command say why and what to do instead.
 
 ### Approve & merge
 

@@ -64,7 +64,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { assigneeChoice, automaticReviewerPick, boardReviewerPick, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer } from './shared/model'
+import { assigneeChoice, automaticReviewerPick, boardReviewerPick, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -119,6 +119,9 @@ import {
   reviewLink,
   reviewsRound,
   sendDispatchNote,
+  steerFile,
+  steerNote,
+  STEER_NOTE_LIMIT,
   roundReviewSpecs,
   launchSession,
   sessionLaunchArgs,
@@ -1606,6 +1609,70 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
 
+  /**
+   * Steers the card's running worker (steerRefusal says when it applies): appends a `Steer` line under `## Review`,
+   * then sends the update on the worker's current dispatch from the board's terminal, which wakes a paused worker.
+   * A note Orca refuses takes the line back (and the file of a long update), so the spec never records an update the
+   * worker did not get; one Orca did not answer for in time keeps them, as it may have gone. `signer`: the agent who asked (orchestra-board steer), else the person. Under the card's lock.
+   */
+  async function steerCard(folder: string, lock: CardLock, item: BoardItem, update: string, signer: Agent | null): Promise<{ message: string }> {
+    const text = update.replace(/\r\n?/g, '\n').trim()
+    if (!text) throw codedError('invalid_params', 'Write the update to send first.')
+    const marks = attention.current(folder)
+    const refusal = steerRefusal(withAttention([item], marks)[0])
+    if (refusal) throw codedError('invalid_params', refusal)
+    const taskId = item.taskId as string
+    const dispatchId = marks[taskId]?.dispatchId ?? (await readRuns(folder)).filter((run) => run.taskId === taskId && run.kind === 'work').pop()?.dispatchId
+    if (!dispatchId) throw codedError('invalid_params', `The board did not start "${item.title}"'s worker, so it has no dispatch to send the update on.`)
+    const home = await readBoardHome(folder)
+    if (!home.runId || !home.terminal) throw codedError('action_failed', 'The board has no Run to send the update from.')
+    const config = await readConfig(folder)
+    const workerName = findAgent(item.persona, config.agents, config.renamed)?.name ?? item.persona
+    const who = signer ? signer.name : 'the user'
+    const by = signer ? boardAuthor({ id: signer.id, name: signer.id }) : PERSON_AUTHOR
+    const { file } = specPathOf(folder, lock.key)
+    const before = await readCardSpec(folder, lock, item)
+    const now = new Date()
+    let kept: string | null = null
+    if (text.length > STEER_NOTE_LIMIT) {
+      kept = steerFile(folder, lock.key, now)
+      await mkdir(dirname(kept), { recursive: true })
+      await writeFile(kept, `# Update to "${item.title}" from ${who}\n\n${text}\n`, 'utf8')
+    }
+    await appendReview(folder, lock.key, STEER_HEAD, text, now, by)
+    try {
+      await sendDispatchNote(childEnv(process.env), { runId: home.runId, terminal: home.terminal }, dispatchId, steerNote(who, text, kept))
+    } catch (error) {
+      // Orca may have delivered a note it did not answer for in time: the line stays, so the spec never lacks an
+      // update the worker may apply, and the board says to check the worker's session before sending it again.
+      if (error instanceof OrcaError && error.timedOut) {
+        throw codedError(
+          'action_failed',
+          `Orca did not answer in time, so the board cannot tell whether ${workerName} got the update on "${item.title}". It stays recorded in the spec as a Steer line${kept ? `, kept whole in ${kept}` : ''}: check ${workerName}'s session before you send it again.`
+        )
+      }
+      const undone = await writeFile(file, before, 'utf8').then(
+        () => true,
+        (undo: unknown) => {
+          orca.log(`The Steer line of "${item.title}" was not taken back: ${errorMessage(undo)}`)
+          return false
+        }
+      )
+      if (kept) await rm(kept, { force: true }).catch(() => undefined)
+      throw codedError(
+        'action_failed',
+        `The steer did not reach ${workerName}: ${errorMessage(error).replace(/\.$/, '')}. ${undone ? 'Nothing was recorded in the spec' : 'Its Steer line could not be taken back from the spec: remove it by hand'}; send it again once Orca answers.`
+      )
+    }
+    return { message: `${workerName} got the update on "${item.title}" in its session (dispatch ${dispatchId})${kept ? `, kept whole in ${kept}` : ''}. It is recorded in the spec as a Steer line.` }
+  }
+
+  /** Steer on the card's details: the person's update to the task its worker runs, signed as the person. */
+  orca.panels.handle('task.steer', async (input) => {
+    const seen = await currentItem(String(input?.key ?? ''))
+    return cardCall(seen, 'steer', (item, lock, folder) => steerCard(folder, lock, item, String(input?.update ?? ''), null))
+  })
+
   orca.panels.handle('watch.status', () => watcher.status)
 
   /** The orca CLI and git, as the cleanup after a Done verdict calls them. */
@@ -2845,6 +2912,11 @@ ${section}` }
           round,
           report: full.report ? { subject: full.report.subject, body: full.report.body, filesModified: full.report.filesModified } : null,
           consults: cardConsults(full, [...fullItems.values()], config.agents, config.renamed),
+          steers: roundSteers(full.review?.lines ?? [], round).map((entry) => ({
+            who: steerAuthor(entry.by, config.agents),
+            date: entry.when !== null ? new Date(entry.when).toISOString().slice(0, 16).replace('T', ' ') : entry.date,
+            note: entry.note
+          })),
           diff: await reviewDiff(folder, item)
         },
         reviewerId
@@ -3729,6 +3801,13 @@ ${section}` }
       const card = findRequestCard(request.task, [...fullItems.values()])
       if ('error' in card) return { ok: false, message: card.error }
       const config = await readConfig(folder)
+      if (request.action === 'steer') {
+        // The agent who asks signs the line: any agent of the team, a lead too, whether or not it has a CLI.
+        const signer = request.agent ? namedAgent(request.agent, config.agents, config.renamed) : null
+        if (request.agent && !signer) return { ok: false, message: `"${request.agent}" is no agent of the team. The agents are: ${config.agents.map((entry) => `${entry.name} (${entry.id})`).join(', ') || 'none'}.` }
+        const { message } = await cardCall(card, 'steer', (item, lock, folder) => steerCard(folder, lock, item, request.update ?? '', signer))
+        return { ok: true, message: `"${card.title}": ${message}` }
+      }
       let agent: Agent | null = null
       if (request.agent) {
         agent = resolveAgentRef(request.agent, config.agents, config.renamed)

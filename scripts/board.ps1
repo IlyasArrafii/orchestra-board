@@ -184,7 +184,8 @@ function Get-ReviewText([string]$Text) {
   if ($heading.Success) { $Text.Substring($heading.Index + $heading.Length) } else { $null }
 }
 
-# The last verdict line under "## Review" decides; lines such as "Rizki — …" or "Follow-up — …" are notes, not verdicts.
+# The last verdict line under "## Review" decides; lines such as "Agent B — …", "Follow-up — …" or "Steer — …" (an update
+# sent to the running worker) are notes, not verdicts, and a Steer line opens no round.
 function Get-Verdict([string]$Text) {
   $review = Get-ReviewText $Text
   if ($null -eq $review) { return $null }

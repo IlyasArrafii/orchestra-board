@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel } from '../protocol'
-import { currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, nextStep, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems } from './model'
+import { currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, nextStep, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, roundSteers, steerAuthor, steerRefusal } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -1316,4 +1316,66 @@ test('Next step says who the card waits for and the action that moves it on, in 
 
   assert.equal(nextStep({ item: card({ reviews: 'tasks/other.md' }), board: auto, agents: team, decision: undefined }), null, 'a review has no step of its own')
   assert.equal(nextStep({ item: card({ specFile: null }), board: auto, agents: team, decision: undefined }), null, 'an inline task')
+})
+
+const STEER = ['Steer — 2026-11-09 09:30 UTC (user via Orchestra Board). Also log the version.', '  Keep the old flag working.']
+const AGENT_STEER = ['Steer — 2026-11-09 10:30 UTC (agent-c via Orchestra Board). Approved by the lead: use the new name.']
+
+test('a Steer line is no verdict and no round: automatic rounds, the last round and a pending hand-back read as without it', () => {
+  assert.equal(automaticRounds([...STEER, ...BOARD_ROUND, ...AGENT_STEER]), 1)
+  assert.equal(lastRoundAutomatic([...BOARD_ROUND, ...AGENT_STEER]), true)
+  const note = "Agent B's review of round 2:\nRequest changes: two findings\n1. Approved later, maybe."
+  assert.equal(sendBackPending([...BOARD_ROUND, ...STEER], note, 'Agent B via Orchestra Board'), 'board', 'a steer sent after the hand-back is no part of it')
+  assert.deepEqual(reviewEntries([...STEER, ...AGENT_STEER]).map((entry) => [entry.head, entry.by, entry.note]), [
+    ['Steer', 'user via Orchestra Board', 'Also log the version.\nKeep the old flag working.'],
+    ['Steer', 'agent-c via Orchestra Board', 'Approved by the lead: use the new name.']
+  ], 'an indented line continues the steer, even one that starts with a verdict word')
+})
+
+test("a round's steers are the Steer lines before the next Rework; their author is you or the agent who signed", () => {
+  const lines = [...STEER, ...PERSON_ROUND, ...AGENT_STEER]
+  assert.deepEqual(roundSteers(lines, 1).map((entry) => entry.note), ['Also log the version.\nKeep the old flag working.'])
+  assert.deepEqual(roundSteers(lines, 2).map((entry) => entry.note), ['Approved by the lead: use the new name.'])
+  assert.deepEqual(roundSteers(lines, 3), [])
+  const agents = [{ id: 'agent-c', name: 'Agent C' }] as Agent[]
+  assert.equal(steerAuthor('user via Orchestra Board', agents), 'You')
+  assert.equal(steerAuthor('agent-c via Orchestra Board', agents), 'Agent C')
+  assert.equal(steerAuthor('agent-x via Orchestra Board', agents), 'agent-x')
+})
+
+test('History shows a steer as "Steered · <who>: <first line>", with the rest of the update on opening', () => {
+  const card = item({ key: 'spec:agent-a-ship-it', column: 'In Progress', state: 'working', specFile: 'tasks/agent-a-ship-it.md', review: { verdict: null, lines: [...STEER, ...AGENT_STEER] } as BoardItem['review'] })
+  const steps = historySteps(card, [{ id: 'agent-c', name: 'Agent C' }] as Agent[]).filter((step) => step.title.startsWith('Steered'))
+  assert.deepEqual(steps.map((step) => [step.title, step.by, step.detail]), [
+    ['Steered · You: Also log the version.', 'You', 'Keep the old flag working.'],
+    ['Steered · Agent C: Approved by the lead: use the new name.', 'Agent C', '']
+  ])
+})
+
+test('a steer whose first line is long is cut in its History title, and opens whole', () => {
+  const long = `Rename ${'every flag '.repeat(20).trim()}.`
+  const card = item({ key: 'spec:agent-a-ship-it', column: 'In Progress', state: 'working', specFile: 'tasks/agent-a-ship-it.md', review: { verdict: null, lines: [`Steer — 2026-11-11 10:00 UTC (user via Orchestra Board). ${long}`] } as BoardItem['review'] })
+  const [step] = historySteps(card).filter((entry) => entry.title.startsWith('Steered'))
+  assert.ok(step.title.endsWith('…'))
+  assert.ok(step.title.length <= 'Steered · You: '.length + 121, step.title)
+  assert.equal(step.detail, long)
+})
+
+test('Steer applies to a task card whose worker runs, working or paused; elsewhere it says why and what to do instead', () => {
+  const running = item({ key: 'spec:agent-a-ship-it', title: 'Ship it', column: 'In Progress', state: 'working', label: 'Working', specFile: 'tasks/agent-a-ship-it.md', taskId: 'task_1' })
+  assert.equal(steerRefusal(running), null)
+  const paused = { kind: 'paused' as const, agent: 'Agent A', text: 'Agent A ended its turn without reporting.', at: '2026-11-09T09:00:00Z', reason: 'idle' as const }
+  assert.equal(steerRefusal({ ...running, state: 'blocked', label: 'Blocked', attention: paused }), null, 'a paused worker wakes with the update')
+  assert.equal(steerRefusal({ ...running, attention: { ...paused, kind: 'escalation' } }), null, 'a worker that escalated waits in its session')
+  assert.equal(steerRefusal({ ...running, column: 'Backlog', state: 'not-started', label: 'Not started', taskId: null }), '"Ship it" has not started: edit its spec instead.')
+  assert.equal(steerRefusal({ ...running, column: 'Backlog', state: 'queued-ready', label: 'Queued: ready to start' }), '"Ship it" waits in Orca\'s queue and its worker has not started: steer it once it works.')
+  assert.equal(steerRefusal({ ...running, column: 'Under Review', state: 'not-reviewed' }), '"Ship it" is under review: its worker has reported. Send it back with a note instead.')
+  assert.equal(steerRefusal({ ...running, column: 'Done', state: 'merged' }), '"Ship it" is done: there is nothing to steer.')
+  assert.equal(steerRefusal({ ...running, label: 'Worker stopped', attention: { ...paused, kind: 'stopped' } }), '"Ship it"\'s worker is not running (Worker stopped): retry it first, then steer it.')
+  assert.equal(
+    steerRefusal({ ...running, state: 'blocked', label: 'Blocked by decision gate' }),
+    '"Ship it"\'s worker waits on a decision gate (Blocked by decision gate): resolve the gate first, then steer it, or put the update in the gate\'s answer.'
+  )
+  assert.equal(steerRefusal({ ...running, state: 'cancelled', label: 'Cancelled' }), '"Ship it"\'s worker is not running (Cancelled), so there is nothing to steer.')
+  assert.match(steerRefusal({ ...running, reviews: 'tasks/agent-a-x.md' }) ?? '', /only a task's own worker is steered, never a review, a consult or a triage/)
 })

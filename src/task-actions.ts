@@ -689,6 +689,19 @@ export async function sendDispatchNote(env: NodeJS.ProcessEnv, home: BoardHome, 
   await runOrca(['orchestration', 'send', '--to', `dispatch:${dispatchId}`, '--type', 'dispatch', '--subject', note.subject, '--body', note.body, '--run', home.runId, '--from', home.terminal], env)
 }
 
+/** Where a steer too long for the note is kept: state/steers/<card spec>-<UTC stamp>.md. */
+export const steerFile = (teamFolder: string, key: string, now: Date) =>
+  join(teamFolder, 'state', 'steers', `${specPathOf(teamFolder, key).name}-${now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}.md`)
+
+/** The first words of every steer note: who sends it and what the worker does with it. */
+export const steerOpening = (who: string) => `An update to your task from ${who}: apply it in this round, keep the task as one commit, and say in your report how you applied it.`
+
+/** The note a steer sends the worker: the opening, then the update itself, or the file that keeps a long one. */
+export function steerNote(who: string, update: string, keptIn: string | null = null): { subject: string; body: string } {
+  const body = keptIn ? `The update is too long for a message, so it is kept whole in \`${keptIn}\`: read all of it before you go on.` : update.trim()
+  return { subject: 'Update to your task', body: `${steerOpening(who)}\n\n${body}` }
+}
+
 /** The Rework line under a Changes requested: the same worker goes on, and the task stays one commit. */
 export const reworkLine = (name: string) => `${name} continues with the changes above: amend the task's commit, add no commit.`
 
@@ -879,6 +892,8 @@ export type ReviewTarget = {
   report: { subject: string | null; body: string; filesModified: string[] } | null
   /** The card's consults through the board, every round, oldest first: the review sees what was settled in them. */
   consults?: CardConsult[]
+  /** The updates sent to the round's worker while it ran (its `Steer` lines), oldest first: the review checks them too. */
+  steers?: Array<{ who: string; date: string | null; note: string }>
   /**
    * The task's branch and the branch it left, so the review names `git diff <base>...<branch>`; null or left out
    * when the board cannot tell (a task in the team's checkout, or Orca names no worktree of the branch).
@@ -914,6 +929,15 @@ const REPORT_EXCERPT = 4000
 export const SETTLED_RULE =
   'Decisions settled in a consult are not reopened, unless the change does not follow the advice or the advice contradicts the spec. Then say which, with the file and line.'
 
+/** The review spec's section of the round's steers. */
+export const STEERS_HEADING = "## Updates to the task (the person's steers)"
+
+/** One steer in a review spec: who sent it and when, then the update as it was sent. */
+function steerItem(steer: NonNullable<ReviewTarget['steers']>[number]): string[] {
+  const [first = '', ...rest] = steer.note.split('\n')
+  return [`- **${steer.who}**${steer.date ? ` (${steer.date} UTC)` : ''}: ${first}`, ...rest.map((line) => `  ${line}`)]
+}
+
 /**
  * A read-only review spec for one round of a card: the reviewer's prompts, then a brief that points
  * at the original spec and quotes the worker's report. `**Reviews:**` links it back to the card.
@@ -928,6 +952,7 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
   const title = `Review — ${target.title}`
   const report = target.report
   const consults = target.consults ?? []
+  const steers = target.steers ?? []
   const body = report?.body ? report.body.slice(0, REPORT_EXCERPT) + (report.body.length > REPORT_EXCERPT ? '\n…' : '') : ''
   // The reviewer starts in the task's worktree, which has no team folder (it is gitignored): the path is absolute.
   const taskSpec = join(teamFolder, target.specFile)
@@ -949,6 +974,15 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
     reviewChangeLine(target.diff),
     ...(consults.length
       ? ['', '## Consults', `${implementer?.name ?? 'The implementer'} consulted teammates during the task. Each consult, who answered and how the board picked them:`, '', ...consults.flatMap(consultItem)]
+      : []),
+    ...(steers.length
+      ? [
+          '',
+          STEERS_HEADING,
+          'While the worker ran, the task got these updates from the person (or an agent on their behalf). They are part of the task: check the change against them as well as against the spec.',
+          '',
+          ...steers.flatMap(steerItem)
+        ]
       : []),
     '',
     '## How to review',
@@ -1324,6 +1358,9 @@ export async function createConsultSpec(
 
 /** The most of a consultant's answer one reply carries: Orca takes it as a command-line argument. */
 export const CONSULT_ANSWER_LIMIT = 20_000
+
+/** The longest update a steer note carries itself, for the same command line: a longer one is kept as a file the note names. */
+export const STEER_NOTE_LIMIT = CONSULT_ANSWER_LIMIT
 
 /** Where a consult's whole answer is kept when a reply cannot carry it: state/consult-answers/<consult spec>.md. */
 export const consultAnswerFile = (teamFolder: string, key: string) => join(teamFolder, 'state', 'consult-answers', `${specPathOf(teamFolder, key).name}.md`)
