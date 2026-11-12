@@ -2,7 +2,7 @@
 // board.ps1 runs for real against a stand-in `orca` that shows no tasks, as the board does right after a start,
 // before it sees the new Orca task. The worker's own orca calls go to an in-memory Orca (setOrcaRunner).
 import { execFileSync, spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -305,6 +305,15 @@ const waitPids = (bin: string) =>
         .map(Number)
     : []
 
+/** The pids of every stand-in `check --wait` process the board spawned, also one whose script has not started yet. */
+const spawnedPids = (bin: string) =>
+  existsSync(join(bin, 'spawned-pids.txt'))
+    ? readFileSync(join(bin, 'spawned-pids.txt'), 'utf8')
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map(Number)
+    : []
+
 /** The arguments of every stand-in `check --wait` process started so far. */
 const waitCalls = (bin: string): string[][] =>
   existsSync(join(bin, 'wait-calls.txt'))
@@ -392,9 +401,12 @@ async function withBoard(
   // The watcher's `check --wait` runs the stand-in script as a process of its own, never the real CLI.
   writeFileSync(join(bin, 'orca-wait.cjs'), WAIT_SCRIPT)
   setWatchTiming(options.timing ?? null)
-  setWaitSpawner((args, env) =>
-    spawn(process.execPath, [join(bin, 'orca-wait.cjs'), ...args], { env: { ...env, ELECTRON_RUN_AS_NODE: '1', FAKE_ORCA_DIR: bin }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
-  )
+  setWaitSpawner((args, env) => {
+    const child = spawn(process.execPath, [join(bin, 'orca-wait.cjs'), ...args], { env: { ...env, ELECTRON_RUN_AS_NODE: '1', FAKE_ORCA_DIR: bin }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    // Kept at spawn, before the script writes wait-pids.txt: a check started just before a deactivate counts too.
+    appendFileSync(join(bin, 'spawned-pids.txt'), `${child.pid}\n`)
+    return child
+  })
   for (const sub of ['agents', 'tasks', 'state']) mkdirSync(join(dir, sub), { recursive: true })
   writeFileSync(
     join(dir, 'team.json'),
@@ -3059,7 +3071,8 @@ test('a question gets its reply and a notice; an escalation a notice and a mark 
 
     // While the plugin is down, a question waits on the Run; the reloaded worker's first check reads it.
     await worker.deactivate()
-    await waitFor(() => (waitPids(bin).every((pid) => !alive(pid)) ? true : undefined), 10_000)
+    // Every check the worker spawned, also one it started just before deactivate, is gone before the mail is sent.
+    await waitFor(() => (spawnedPids(bin).every((pid) => !alive(pid)) ? true : undefined), 10_000)
     sendMail(bin, { type: 'question', body: 'Is main the base branch?', payload: { taskId: 'task_1' } })
     const reloaded = await mountWorker(workerModule, { host: boardHost(dir) })
     try {
