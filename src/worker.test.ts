@@ -11,14 +11,17 @@ import { pathOrca, setBoardOrca } from './board-read'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
 
-async function waitFor<T>(read: () => T | undefined, ms = 45_000): Promise<T> {
+/** Generous, so a loaded machine waits longer instead of failing; a wait returns as soon as its value is there. */
+const WAIT_MS = 120_000
+
+async function waitFor<T>(read: () => T | undefined, ms = WAIT_MS): Promise<T> {
   const end = Date.now() + ms
-  while (Date.now() < end) {
+  for (;;) {
     const value = read()
     if (value) return value
+    if (Date.now() > end) throw new Error(`Timed out waiting for the worker after ${ms / 1000} seconds`)
     await new Promise((resolve) => setTimeout(resolve, 100))
   }
-  throw new Error('Timed out waiting for the worker')
 }
 
 /** A repository with a .orca-team of two agents, a stand-in `orca` on PATH, and the worker on a mock host. */

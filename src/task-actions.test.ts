@@ -863,8 +863,11 @@ function fakeCleanup(options: {
 const cleanUpTask = async (deps: CleanupDeps, input: Parameters<typeof cleanUpTaskResult>[1]) => (await cleanUpTaskResult(deps, input)).message
 
 const CHECKOUT = 'C:/repo'
-/** The team folder whose state/ holds the landing check's patch; only a check with a patch writes to it. */
-const TEAM = join(tmpdir(), 'orchestra-cleanup-team')
+/**
+ * The team folder whose state/ holds the landing check's patch; only a check with a patch writes to it. One per test
+ * process: suites that run at once (a merge check and workers' own) must not remove each other's.
+ */
+const TEAM = join(tmpdir(), `orchestra-cleanup-team-${process.pid}`)
 const teamOf = (teamFolder: string) => ({ teamFolder, saveHistory: async () => undefined })
 const TEAM_INPUT = teamOf(TEAM)
 const TASK_WORKTREES: WorktreeRow[] = [

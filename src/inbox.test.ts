@@ -262,7 +262,8 @@ async function runRequest(dir: string, args: string[], outcome: { ok: boolean; m
   const exited = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)))
   const requests = join(dir, REQUESTS_DIR)
   let request: unknown = null
-  const end = Date.now() + 30_000
+  // pwsh starts slowly on a loaded machine: generous, and the loop ends as soon as the request is there.
+  const end = Date.now() + 120_000
   while (!request && outcome !== 'unclaimed' && Date.now() < end) {
     const name = existsSync(requests) ? readdirSync(requests).find((entry) => entry.endsWith('.json')) : undefined
     if (name) {

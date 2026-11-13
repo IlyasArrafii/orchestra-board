@@ -11,6 +11,8 @@ import {
   closeCheckWorktree,
   conventionalSubject,
   discoverChecks,
+  failingDetail,
+  failingTests,
   interrupted,
   landBranch,
   mergeMessage,
@@ -229,12 +231,100 @@ test('a check runs through the shell: its exit code and the end of its output', 
   const passed = await runCheck('node -e "console.log(42)"', cwd, process.env, 30_000)
   assert.equal(passed.code, 0)
   assert.match(passed.output, /42/)
+  assert.equal(passed.failing, null)
   const failed = await runCheck('node -e "console.error(\'broken\'); process.exit(3)"', cwd, process.env, 30_000)
   assert.equal(failed.code, 3)
   assert.match(failed.output, /broken/)
+  assert.equal(failed.failing, null, 'no failing-tests block: the tail alone, as before')
   const slow = await runCheck('node -e "setTimeout(() => {}, 20000)"', cwd, process.env, 300)
   assert.ok(slow.timedOut)
   assert.notEqual(slow.code, 0)
+})
+
+/** `orca plugin test .` with one failing test, as the node test runner prints it piped on Windows (Node 24). */
+const ONE_FAILING = [
+  '✔ adds one and one (0.5917ms)',
+  '✖ a triage keeps the commit (1.0646ms)',
+  'ℹ tests 2',
+  'ℹ suites 0',
+  'ℹ pass 1',
+  'ℹ fail 1',
+  'ℹ cancelled 0',
+  'ℹ skipped 0',
+  'ℹ todo 0',
+  'ℹ duration_ms 234.1821',
+  '',
+  '✖ failing tests:',
+  '',
+  'test at src\\a.test.ts:5:1',
+  '✖ a triage keeps the commit (1.0646ms)',
+  '  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:',
+  '  + actual - expected',
+  '  ',
+  '  + undefined',
+  "  - 'abc1234'",
+  '  ',
+  '      at TestContext.<anonymous> (C:\\work\\plugin\\src\\a.test.ts:7:10)',
+  '      at Test.runInAsyncScope (node:async_hooks:228:14)',
+  '      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:358:3) {',
+  '    generatedMessage: true,',
+  "    code: 'ERR_ASSERTION',",
+  '    actual: undefined,',
+  "    expected: 'abc1234',",
+  "    operator: 'strictEqual',",
+  "    diff: 'simple'",
+  '  }',
+  'Plugin tests failed (node exited with 1).',
+  ''
+].join('\r\n')
+
+test("the node test runner's failing-tests block: each test's file, line, name and assertion lines, without its stack", () => {
+  const failing = failingTests(ONE_FAILING)
+  assert.ok(failing)
+  assert.deepEqual(failing.tests, [{ file: 'src/a.test.ts', line: 5, name: 'a triage keeps the commit' }])
+  assert.equal(failingDetail(failing), '1 failing test: src/a.test.ts:5 a triage keeps the commit')
+  assert.equal(
+    failing.block,
+    "src/a.test.ts:5 a triage keeps the commit\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  + actual - expected\n\n  + undefined\n  - 'abc1234'"
+  )
+  assert.ok(!failing.block.includes('Plugin tests failed'), "Orca's own line ends the block")
+  assert.equal(failingTests('TAP version 13\nnot ok 1 - a triage keeps the commit\n'), null, 'another reporter: no block')
+  assert.equal(failingTests('ℹ tests 2\nℹ pass 2\n'), null)
+})
+
+test('many failing tests: the detail names the first three, and the block stops at a test boundary and says how many it leaves out', () => {
+  const one = (n: number) => [`test at src/b.test.ts:${n}:1`, `✖ case ${n} (2ms)`, `  AssertionError: ${'x'.repeat(400)}`, '      at frame'].join('\n')
+  const output = ['✖ failing tests:', '', ...Array.from({ length: 40 }, (_, index) => one(index + 1)), 'Plugin tests failed (node exited with 1).'].join('\n')
+  const failing = failingTests(output)
+  assert.ok(failing)
+  assert.equal(failing.tests.length, 40)
+  assert.equal(failingDetail(failing), '40 failing tests: src/b.test.ts:1 case 1; src/b.test.ts:2 case 2; src/b.test.ts:3 case 3 and 37 more')
+  assert.ok(failing.block.length <= 6100, `${failing.block.length} characters`)
+  assert.match(failing.block, /\n\nand \d+ more$/)
+  assert.ok(!failing.block.includes('at frame'))
+})
+
+test("one failing test's long assertion message is capped, the first test's too: the block stays the size of the tail", () => {
+  const long = ['✖ failing tests:', '', 'test at src/c.test.ts:9:1', '✖ compares a big object (3ms)', `  AssertionError: ${'y'.repeat(150_000)}`, ...Array.from({ length: 2000 }, (_, n) => `  + line ${n}`), '      at frame', 'Plugin tests failed (node exited with 1).'].join('\n')
+  const failing = failingTests(long)
+  assert.ok(failing)
+  assert.equal(failingDetail(failing), '1 failing test: src/c.test.ts:9 compares a big object')
+  assert.ok(failing.block.length <= 6000, `${failing.block.length} characters`)
+  assert.ok(failing.block.startsWith('src/c.test.ts:9 compares a big object\n  AssertionError: yyy'))
+  assert.match(failing.block, /…\n {2}… 2001 more lines$/)
+
+  const lines = ['✖ failing tests:', '', 'test at src/c.test.ts:9:1', '✖ first (1ms)', `  Error: ${'z'.repeat(80)}`, ...Array.from({ length: 1000 }, (_, n) => `  + line ${n}`)].join('\n')
+  const many = failingTests(lines)
+  assert.ok(many && many.block.length <= 6000, `${many?.block.length} characters`)
+  assert.match(many.block, /\n {2}… \d+ more lines$/, 'cut at a line when the lines are short')
+})
+
+test('a failure the runner names without a `test at` line counts, by its name alone', () => {
+  const output = ['✖ failing tests:', '', 'test at src/a.test.ts:5:1', '✖ adds one (1ms)', '  AssertionError: 1 !== 2', '✖ src/broken.test.ts (12ms)', "  SyntaxError: Unexpected token '}'", 'Plugin tests failed (node exited with 1).'].join('\n')
+  const failing = failingTests(output)
+  assert.ok(failing)
+  assert.equal(failingDetail(failing), '2 failing tests: src/a.test.ts:5 adds one; src/broken.test.ts')
+  assert.equal(failing.block, "src/a.test.ts:5 adds one\n  AssertionError: 1 !== 2\n\nsrc/broken.test.ts\n  SyntaxError: Unexpected token '}'")
 })
 
 test('three commits land as one with the latest message and author, and --no-ff keeps one merge commit with the why', async () => {

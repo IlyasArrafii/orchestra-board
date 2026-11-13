@@ -93,8 +93,16 @@ function StepRow({ entry, marked, conflicts }: { entry: MergeStep; marked: boole
           ))}
         </ul>
       )}
+      {entry.state === 'failed' && entry.failing && (
+        <pre
+          aria-label="Failing tests"
+          className="mt-1 ml-5.5 max-h-56 overflow-auto rounded-sm border border-destructive/40 bg-destructive/5 p-2 font-mono text-[11px] leading-snug whitespace-pre-wrap [overflow-wrap:anywhere]"
+        >
+          {entry.failing}
+        </pre>
+      )}
       {entry.state === 'failed' && entry.output && (
-        <pre className="mt-1 ml-5.5 max-h-56 overflow-auto rounded-sm border bg-muted/40 p-2 font-mono text-[11px] leading-snug whitespace-pre-wrap [overflow-wrap:anywhere]">{entry.output.trimEnd()}</pre>
+        <pre aria-label="End of the output" className="mt-1 ml-5.5 max-h-56 overflow-auto rounded-sm border bg-muted/40 p-2 font-mono text-[11px] leading-snug whitespace-pre-wrap [overflow-wrap:anywhere]">{entry.output.trimEnd()}</pre>
       )}
     </li>
   )
@@ -207,13 +215,14 @@ function CleanupStep({ id, view, left, busy, onCleanUp }: { id: string; view: Me
   )
 }
 
-/** The note Send back writes: the failing check, its command and the end of its output, or the refusal. */
+/** The note Send back writes: the failing check, its command, its failing tests and the end of its output, or the refusal. */
 function failureNote(view: MergeView): string {
   const failed = view.steps.find((entry) => entry.state === 'failed' && entry.worker)
   if (!failed) return `Approve & merge did not merge: ${view.message ?? 'a check failed'}. Fix it, keep the task one commit, and report again.`
   const output = failed.output.trim().split('\n').slice(-40).join('\n')
   return [
     `Approve & merge did not merge: the check "${failed.name}" failed${failed.command ? ` (\`${failed.command}\`)` : ''}. ${failed.detail}`.trim(),
+    ...(failed.failing ? ['', 'The failing tests:', '', '```', failed.failing, '```'] : []),
     ...(output ? ['', 'The end of its output:', '', '```', output, '```'] : []),
     '',
     'Fix it so the check passes, keep the task one commit (amend), and report again.'
