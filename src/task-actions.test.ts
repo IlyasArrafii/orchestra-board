@@ -230,7 +230,7 @@ test("an agent CLI's own flags for a model and an effort; a CLI without an effor
   assert.deepEqual(launchFlags({ ...bagas, agent: 'codex', effort: 'high' }, 'cli'), ['codex', '--model', 'm', '-c', 'model_reasoning_effort=high'])
   assert.deepEqual(launchFlags({ ...bagas, agent: 'gemini', effort: 'high' }, 'cli'), ['gemini', '--model', 'm'])
   assert.deepEqual(launchFlags({ ...bagas, model: null }, 'cli'), ['claude'])
-  assert.deepEqual(launchFlags({ ...bagas, agent: 'aider', effort: 'high' }, 'cli'), ['aider'], 'a CLI session.ps1 does not know gets no flags')
+  assert.deepEqual(launchFlags({ ...bagas, agent: 'aider', effort: 'high' }, 'cli'), ['aider'], 'a CLI the orchestra-board session does not know gets no flags')
 })
 
 test("Start session launches the agent with its model and effort, in the team's workspace, with the first message", () => {

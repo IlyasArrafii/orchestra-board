@@ -1,5 +1,5 @@
-// Board actions from any CLI. `orchestra-board assign|start|review|steer` (ORCHESTRA.md, through request.ps1) writes one
-// JSON file per request in <team folder>/requests; the worker claims it (requests/processing/), runs it through the
+// Board actions from any CLI. `orchestra-board assign|start|review|steer` and `session --new-tab` (ORCHESTRA.md, through
+// the board's Node CLI, board-cli.ts) write one JSON file per request in <team folder>/requests; the worker claims it (requests/processing/), runs it through the
 // card queue like the board's own button, and writes the outcome to requests/done/<same name>. Node only.
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
@@ -11,11 +11,14 @@ import { isTaskCard } from './shared/model'
 export { REQUESTS_DIR }
 const PROCESSING_DIR = 'processing'
 const DONE_DIR = 'done'
-export const REQUEST_ACTIONS = ['assign', 'start', 'review', 'steer'] as const
+export const REQUEST_ACTIONS = ['assign', 'start', 'review', 'steer', 'session'] as const
 
 export type RequestAction = (typeof REQUEST_ACTIONS)[number]
-/** `update`: a steer's update to the task; its `agent`, when given, signs the Steer line. */
-export type BoardRequest = { action: RequestAction; task: string; agent: string | null; update?: string }
+/** A request on a card. `update`: a steer's update to the task; its `agent`, when given, signs the Steer line. */
+export type CardRequest = { action: Exclude<RequestAction, 'session'>; task: string; agent: string | null; update?: string }
+/** Start session for an agent, in a new Orca tab, with an optional topic. */
+export type SessionRequest = { action: 'session'; agent: string; topic: string }
+export type BoardRequest = CardRequest | SessionRequest
 export type RequestOutcome = { ok: boolean; message: string }
 
 export const INTERRUPTED_MESSAGE =
@@ -23,7 +26,8 @@ export const INTERRUPTED_MESSAGE =
 
 /**
  * One request file: `{ "action": "assign" | "start" | "review" | "steer", "task": "<title or spec file>", "agent": "<name or id>" }`,
- * and for steer `"update": "<the update>"` (its agent is optional: who signs the line).
+ * and for steer `"update": "<the update>"` (its agent is optional: who signs the line); or
+ * `{ "action": "session", "agent": "<name or id>", "topic": "<topic>" }` (the topic is optional).
  */
 export function parseRequest(text: string): BoardRequest | { error: string } {
   let value: unknown
@@ -37,6 +41,12 @@ export function parseRequest(text: string): BoardRequest | { error: string } {
   if (typeof action !== 'string' || !(REQUEST_ACTIONS as readonly string[]).includes(action)) {
     return { error: `"action" must be one of ${REQUEST_ACTIONS.join(', ')}.` }
   }
+  if (action === 'session') {
+    if (typeof agent !== 'string' || !agent.trim()) return { error: 'session needs an agent: orchestra-board session <agent> --new-tab.' }
+    const { topic } = value as Record<string, unknown>
+    if (topic !== undefined && topic !== null && typeof topic !== 'string') return { error: '"topic" must be text.' }
+    return { action, agent: agent.trim(), topic: typeof topic === 'string' ? topic : '' }
+  }
   if (typeof task !== 'string' || !task.trim()) return { error: '"task" must name a card by its title or spec file.' }
   if (agent !== undefined && agent !== null && typeof agent !== 'string') return { error: '"agent" must be an agent name or ID.' }
   const named = typeof agent === 'string' && agent.trim() ? agent.trim() : null
@@ -45,11 +55,11 @@ export function parseRequest(text: string): BoardRequest | { error: string } {
     return { action, task: task.trim(), agent: named, update: update.trim() }
   }
   if (!named && action !== 'start') return { error: `${action} needs an agent: orchestra-board ${action} <task> <agent>.` }
-  return { action: action as RequestAction, task: task.trim(), agent: named }
+  return { action: action as CardRequest['action'], task: task.trim(), agent: named }
 }
 
 /**
- * The request files ready to claim, oldest name first: a file that parses is ready at once (request.ps1 writes it
+ * The request files ready to claim, oldest name first: a file that parses is ready at once (the CLI writes it
  * whole with a rename); one that does not is left for INBOX_QUIET_MS, since a CLI may still be writing it.
  */
 export async function readyRequests(teamFolder: string, now: number = Date.now()): Promise<{ ready: string[]; waiting: number }> {

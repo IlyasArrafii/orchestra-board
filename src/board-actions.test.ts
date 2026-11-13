@@ -2979,7 +2979,7 @@ test('an automatic review whose start fails keeps its card in the decisions bar;
     { board: { picker: 'lead', lead: 'tris' }, agents: [TRIS], failStart: 'Orca could not open a terminal.' }
   ))
 
-test('after an effort change in Settings → Agents, the next task start, review, Start session and session.ps1 run on the new model and effort', () => {
+test("after an effort change in Settings → Agents, the next task start, review, Start session and the orchestra-board command's session run on the new model and effort", () => {
   const shipped = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n\nShip it.\n`
   return withBoard(
     { 'bagas-ship-it.md': shipped, 'unassigned-write-docs.md': '---\n\n# Task: Write docs\n\n**Priority:** P3\n\nDocs.\n' },
@@ -2988,6 +2988,12 @@ test('after an effort change in Settings → Agents, the next task start, review
       fake.tasks.push(round1)
       boardSees(bin, [round1])
       await worker.request('board.load', { force: true })
+      // What `orchestra-board board` and `tasks` print, written after the read.
+      const tasksMd = readFileSync(join(dir, 'state', 'tasks.md'), 'utf8')
+      assert.match(tasksMd, /\| Write docs \| tasks\/unassigned-write-docs\.md$/m)
+      assert.match(tasksMd, /^Under Review \| bagas \| [^|]+ \| Ship it \| tasks\/bagas-ship-it\.md$/m)
+      assert.match(tasksMd, /^## bagas\n\nUnder Review \| bagas \|/m)
+      assert.match(readFileSync(join(dir, 'state', 'board.md'), 'utf8'), /^Under Review \(1\)\n {2}P1  Bagas  ship-it +\S/m)
       const team = (await worker.request('team.load')) as TeamState
       const tris = team.config.agents.find((agent) => agent.id === 'tris') as Agent
       assert.equal(tris.effort, 'max')
@@ -3013,8 +3019,22 @@ test('after an effort change in Settings → Agents, the next task start, review
       assert.equal(fake.launches[0][fake.launches[0].indexOf('--worktree') + 1], 'folder:ws1', 'a folder workspace goes by its id')
       assert.match(fake.launches[0][fake.launches[0].indexOf('--prompt') + 1], /^You are Tris, .* Topic: plan billing$/, 'the first message goes with the launch')
 
-      const printed = JSON.parse(execFileSync('pwsh', ['-NoProfile', '-NonInteractive', '-File', join(dir, 'session.ps1'), 'tris', '-PrintOnly'], { encoding: 'utf8', windowsHide: true })) as string[]
-      assert.deepEqual(printed.slice(0, 5), ['claude', '--model', 'claude-opus-5-5', '--effort', 'xhigh'], 'the orchestra-board command (session.ps1)')
+      const cliEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+      const printed = JSON.parse(execFileSync(process.execPath, [join(dir, 'orchestra-board.mjs'), 'session', 'tris', '--print-only'], { encoding: 'utf8', windowsHide: true, env: cliEnv })) as string[]
+      assert.deepEqual(printed.slice(0, 5), ['claude', '--model', 'claude-opus-5-5', '--effort', 'xhigh'], "the orchestra-board command's session")
+
+      // session --new-tab: the CLI asks the board, which starts the agent as Start session does, with the topic as it is.
+      const tab = spawn(process.execPath, [join(dir, 'orchestra-board.mjs'), 'session', 'Tris', '--new-tab', '--text-file', '-'], { env: cliEnv, windowsHide: true })
+      let printedTab = ''
+      tab.stdout.on('data', (chunk) => (printedTab += String(chunk)))
+      tab.stdin.end('plan billing & 50% | "done" > later\nsecond line')
+      const exited = new Promise<number | null>((resolve) => tab.on('close', resolve))
+      await refreshUntil(worker, () => (tab.exitCode !== null ? true : undefined))
+      assert.equal(await exited, 0)
+      assert.match(printedTab.trim(), /^Tris started in a new claude terminal in /)
+      assert.equal(fake.launches.length, 2)
+      assert.deepEqual(ranWith(fake.launches[1]), expected, 'the new tab runs on Settings too')
+      assert.match(fake.launches[1][fake.launches[1].indexOf('--prompt') + 1], /^You are Tris, .* Topic: plan billing & 50% \| "done" > later second line$/, 'the topic reaches the board unchanged')
 
       const runs = await readRuns(dir)
       assert.deepEqual(
@@ -3792,7 +3812,7 @@ test("Closed closes a brokered consultant's session with the card's others", () 
     { agents: [TRIS], workers: [retained('task_1'), retained('task_2'), retained('task_9')] }
   ))
 
-/** A request as request.ps1 writes it (`orchestra-board assign|start|review`). */
+/** A request as the orchestra-board CLI writes it (`orchestra-board assign|start|review`). */
 function writeRequest(dir: string, name: string, request: Record<string, unknown>): void {
   mkdirSync(join(dir, 'requests'), { recursive: true })
   writeFileSync(join(dir, 'requests', `${name}.tmp`), JSON.stringify(request))

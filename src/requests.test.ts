@@ -10,7 +10,7 @@ test('a request names an action, a task and, except for start, an agent', () => 
   assert.deepEqual(parseRequest('﻿{"action":"start","task":"tasks/bagas-build-the-api.md","agent":null}'), { action: 'start', task: 'tasks/bagas-build-the-api.md', agent: null })
   assert.deepEqual(parseRequest('{"action":"start","task":"x"}'), { action: 'start', task: 'x', agent: null })
   assert.deepEqual(parseRequest('{"action":"review","task":"x","agent":""}'), { error: 'review needs an agent: orchestra-board review <task> <agent>.' })
-  assert.deepEqual(parseRequest('{"action":"merge","task":"x"}'), { error: '"action" must be one of assign, start, review, steer.' })
+  assert.deepEqual(parseRequest('{"action":"merge","task":"x"}'), { error: '"action" must be one of assign, start, review, steer, session.' })
   assert.deepEqual(parseRequest(JSON.stringify({ action: 'steer', task: 'x', agent: null, update: '  Log the version.\nKeep the flag. ' })), { action: 'steer', task: 'x', agent: null, update: 'Log the version.\nKeep the flag.' })
   assert.deepEqual(parseRequest('{"action":"steer","task":"x","agent":"agent-c","update":"Log it."}'), { action: 'steer', task: 'x', agent: 'agent-c', update: 'Log it.' }, 'the agent signs a steer')
   assert.deepEqual(parseRequest('{"action":"steer","task":"x","update":" "}'), { error: 'steer needs the update: orchestra-board steer <task> "<update>".' })
@@ -18,6 +18,14 @@ test('a request names an action, a task and, except for start, an agent', () => 
   assert.deepEqual(parseRequest('{"action":"start","task":"x","agent":3}'), { error: '"agent" must be an agent name or ID.' })
   assert.deepEqual(parseRequest('{"action":"start"'), { error: 'The request is not JSON.' })
   assert.deepEqual(parseRequest('[]'), { error: 'The request is not a JSON object.' })
+})
+
+test('a session request names an agent and, optionally, a topic, kept as it is', () => {
+  const topic = 'Settings -> Board & 50% | "done" ^ !x\nsecond line'
+  assert.deepEqual(parseRequest(JSON.stringify({ action: 'session', agent: ' agent-a ', topic })), { action: 'session', agent: 'agent-a', topic })
+  assert.deepEqual(parseRequest('{"action":"session","agent":"agent-a"}'), { action: 'session', agent: 'agent-a', topic: '' })
+  assert.deepEqual(parseRequest('{"action":"session","agent":" "}'), { error: 'session needs an agent: orchestra-board session <agent> --new-tab.' })
+  assert.deepEqual(parseRequest('{"action":"session","agent":"agent-a","topic":3}'), { error: '"topic" must be text.' })
 })
 
 const card = (fields: Partial<BoardItem>): BoardItem => ({ column: 'Backlog', reviews: null, consults: null, ...fields }) as BoardItem
