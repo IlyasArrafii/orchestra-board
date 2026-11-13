@@ -9,7 +9,7 @@ export function messageOf(error: unknown): string {
 const TIMEOUT_MS = 110_000
 
 /**
- * plugin.request with a long timeout: board.ps1 and Jev calls can take a few seconds. The input goes as JSON, since Orca
+ * plugin.request with a long timeout: board reads and Jev calls can take a few seconds. The input goes as JSON, since Orca
  * refuses one with an undefined field (toJson).
  */
 export const request: typeof orca.plugin.request = ((name: string, input?: unknown) =>

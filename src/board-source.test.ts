@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { childEnv, cleanError, countColumns, emptySnapshot, isTeamFolder, lightItem, parseSnapshot, resolveTeamFolder, statusBarView } from './board-source'
+import { childEnv, countColumns, emptySnapshot, isTeamFolder, lightItem, resolveTeamFolder, statusBarView } from './board-source'
 import type { BoardItem, BoardPolicy, BoardResult } from './protocol'
 
 const BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'board', reviewRounds: 0, leadTriage: false, checks: [], resolver: null }
@@ -25,18 +25,6 @@ test('Windows children get APPDATA and LOCALAPPDATA back', () => {
   assert.equal(env.LOCALAPPDATA, join('C:\\Users\\me', 'AppData', 'Local'))
   assert.equal(childEnv({ APPDATA: 'kept' }, 'win32', 'C:\\Users\\me').APPDATA, 'kept')
   assert.equal(childEnv({}, 'linux', '/home/me').APPDATA, undefined)
-})
-
-test('board.ps1 output parses, with or without a BOM', () => {
-  const json = JSON.stringify({ generatedAt: 'x', teamFolder: 'y', columns: [], items: [] })
-  assert.equal(parseSnapshot(json).teamFolder, 'y')
-  assert.equal(parseSnapshot(`\uFEFF${json}\n`).generatedAt, 'x')
-  assert.throws(() => parseSnapshot('Write-Error: boom'))
-  assert.throws(() => parseSnapshot('{"items": 3}'))
-})
-
-test('errors lose ANSI colours', () => {
-  assert.equal(cleanError('\u001b[31;1mboom\u001b[0m\n'), 'boom')
 })
 
 test('counts and the status bar view', () => {

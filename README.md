@@ -102,25 +102,17 @@ This is the whole path of one task, from writing it to merging it and cleaning u
 ## Requirements
 
 - Orca 1.4.248 or newer, with plugins turned on.
-- PowerShell 7 (`pwsh`) on the PATH, for the fallback and the team's commands. The board reads itself in Node, in the plugin; `scripts/board.ps1` is the fallback (see [How the board reads itself](#how-the-board-reads-itself)).
+- PowerShell 7 (`pwsh`) on the PATH, for the team's commands. The board reads itself in Node, in the plugin, without PowerShell (see [How the board reads itself](#how-the-board-reads-itself)).
 - At least one agent CLI that Orca can start (Claude Code, Codex, …).
 - Optional: a TypeSafe API key for Jev.
 
 ## How the board reads itself
 
-The board builds its columns and cards in Node, in the plugin's own process: the specs in `tasks/` and the board's tasks in Orca, by the column rules below. It follows the same rules as `scripts/board.ps1 -Json` (tests compare the two readers on boards with a card in every column and state), and `board.ps1` stays as the fallback: when a Node read fails, that read uses `board.ps1` instead, the plugin log says `Board read fell back to PowerShell: <reason>`, and **Settings → Board** shows how many reads fell back since the plugin started, with the last reason. A failure that lasts is logged once every ten minutes for the same reason, with how many more reads fell back since; **Settings → Board** counts every one. Actions and worker reports that arrive while a read runs wait for the next read and share it.
+The board reads itself in Node, in the plugin's own process: the specs in `tasks/` and the board's tasks in Orca, by the column rules below (`src/board-read.ts`). It needs nothing beyond Orca. A read that fails is a failed read: the board shows its error, and the next refresh reads again. Actions and worker reports that arrive while a read runs wait for the next read and share it.
 
-The Node reader asks the same `orca` CLI as the board's actions: Orca's bundled CLI first, then the `orca` on the PATH, so it needs no `orca` on the PATH. `board.ps1` asks the `orca` on the PATH.
+The reader asks the same `orca` CLI as the board's actions: Orca's bundled CLI first, then the `orca` on the PATH, so it needs no `orca` on the PATH.
 
-The **Board reader** setting (**Settings → Board**, or the plugin's settings) picks the reader:
-
-| Board reader | What it does |
-|---|---|
-| Node (default) | Node reads the board; `board.ps1` only when a Node read fails. |
-| PowerShell | `board.ps1` reads the board, as before. |
-| Node, compare with PowerShell | The board shows Node's result; `board.ps1` reads the same folder in the background, then Node once more, and the plugin log names the cards where `board.ps1` differs from both Node reads and the first field that does, at most once per ten minutes for the same difference. A card that changed between the reads is no difference. |
-
-About once every ten reads, the plugin log notes how long each reader took.
+About once every ten reads, the plugin log notes how long the read took.
 
 ## Install
 
@@ -443,7 +435,6 @@ A refresh only reads. Everything that changes a card (a start, an assign, a prio
 |---|---|---|
 | Team folder | empty: `.orca-team` in the focused workspace | Optional; see [The team folder](#the-team-folder). Also in the board under Settings → Board. |
 | Auto refresh (seconds) | 60 | The board also refreshes when `tasks/`, `agents/`, `teams/` or `inbox/` change and when an agent's status changes. |
-| Board reader | Node | Node, PowerShell, or Node, compare with PowerShell; see [How the board reads itself](#how-the-board-reads-itself). Also in the board under Settings → Board. |
 | Assess cards with Jev automatically | on | Ask Jev about cards whose brief or agents changed. |
 | Jev model | `jev-latest` | |
 | Desktop notifications | on | One switch for all, and one per kind: finished work and reviews, waits for you, Done, problems. Also in the board under Settings → Board. See [Notifications](#notifications). |
@@ -467,7 +458,7 @@ The plugin is a `trusted-worker`: a Node process with your user's access. Capabi
 
 Adding `notifications:show` changed the plugin's approval fingerprint: the first time you install or load this version, Orca asks you to approve the plugin once more.
 
-It writes only inside the team folder: specs and review specs in `tasks/`, `team.json`, `agents/`, `teams/`, `state/`, `inbox/processed/` and `inbox/rejected/`, `CREATING-TASKS.md`, and `.trash/` for deleted prompts. One exception: Orca opens files of a workspace only, so when the team folder is outside every Orca workspace, **Open board** writes `Orchestra Board.orchestraboard` to `.orca-team` in the focused workspace. It runs `pwsh scripts/board.ps1` (when the Board reader setting asks for it, or as the fallback) and the `orca` CLI (`terminal create`, `terminal list` and `terminal close` for its own terminal, `worktree list` and `worktree create` for a task's own branch and `worktree rm` once it is Merged (after `terminal list` shows no one else's agent in it and no recently active terminal), and `orchestration run-create`, `run-use`, `run-list`, `task-list`, `worker-start`, `check --wait` and `reply` for its own Run, `send` for a note to a worker's dispatch (such as the message to continue after a usage limit), `worker-show`, `terminal show`, `worker-stop` and `worker-abandon` for a worker of its Run that died without a report, `worker-list` and `worker-release` for a Done card's sessions), and `git` (read-only, apart from deleting a Merged task's branch that Orca kept). The landing check writes its patch to a temporary folder in `state/` and removes it after the check. It calls `api.typesafe.ai` only when a Jev key is saved.
+It writes only inside the team folder: specs and review specs in `tasks/`, `team.json`, `agents/`, `teams/`, `state/`, `inbox/processed/` and `inbox/rejected/`, `CREATING-TASKS.md`, and `.trash/` for deleted prompts. One exception: Orca opens files of a workspace only, so when the team folder is outside every Orca workspace, **Open board** writes `Orchestra Board.orchestraboard` to `.orca-team` in the focused workspace. It runs the `orca` CLI (`terminal create`, `terminal list` and `terminal close` for its own terminal, `worktree list` and `worktree create` for a task's own branch and `worktree rm` once it is Merged (after `terminal list` shows no one else's agent in it and no recently active terminal), and `orchestration run-create`, `run-use`, `run-list`, `task-list`, `worker-start`, `check --wait` and `reply` for its own Run, `send` for a note to a worker's dispatch (such as the message to continue after a usage limit), `worker-show`, `terminal show`, `worker-stop` and `worker-abandon` for a worker of its Run that died without a report, `worker-list` and `worker-release` for a Done card's sessions), and `git` (read-only, apart from deleting a Merged task's branch that Orca kept). The landing check writes its patch to a temporary folder in `state/` and removes it after the check. It calls `api.typesafe.ai` only when a Jev key is saved.
 
 ## Development
 
@@ -477,7 +468,7 @@ src/               the worker (loaded as TypeScript, no build) and logic shared 
 editor/            the built editor page; commit it after a UI change
 ui/                the editor's source: React 19, shadcn/ui, Tailwind 4, dnd-kit, sonner
 src/board-read.ts  the column rules, as the board reads them in Node
-scripts/board.ps1  the same rules in PowerShell: the fallback, and what the team's commands read
+scripts/board.ps1  the same rules in PowerShell: what the team's commands read
 inbox.ps1          what runs in the board's terminal
 ```
 

@@ -1,18 +1,14 @@
-// Runs `board.ps1 -Json` and shapes what the worker shows. Node only: never imported by the editor.
-import { execFile } from 'node:child_process'
+// The team folder and the snapshot shapes the worker shows. Node only: never imported by the editor.
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import type { BoardCounts, BoardItem, BoardResult, BoardSnapshot, Column, TaskRound } from './protocol'
 import { cardsNeedingYou, isEmptyTeam, taskItems, type RenameMap } from './shared/model'
 
-/** What board.ps1 -Json prints; the worker adds agents, teams and decisions to make a BoardSnapshot. */
+/** What the Node reader (board-read.ts, readBoard) builds; the worker adds agents, teams and decisions to make a BoardSnapshot. */
 export type ScriptSnapshot = Pick<BoardSnapshot, 'generatedAt' | 'teamFolder' | 'columns' | 'items'>
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
-const BOARD_SCRIPT = 'board.ps1'
-const RUN_TIMEOUT_MS = 90_000
-const ERROR_LIMIT = 2_000
 
 type Exists = (path: string) => boolean
 
@@ -49,42 +45,9 @@ export function childEnv(
   return next
 }
 
-export function pwshCandidates(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
-  const candidates = ['pwsh']
-  if (platform === 'win32') {
-    for (const base of [env.ProgramFiles, env.ProgramW6432, 'C:\\Program Files']) {
-      if (base) {
-        candidates.push(join(base, 'PowerShell', '7', 'pwsh.exe'))
-      }
-    }
-  }
-  return [...new Set(candidates)]
-}
-
-/** PowerShell's error view may carry ANSI colours; the board shows plain text. */
-export function cleanError(text: string): string {
-  const plain = text.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '').trim()
-  return plain.length > ERROR_LIMIT ? `${plain.slice(0, ERROR_LIMIT)}…` : plain
-}
-
-export function parseSnapshot(stdout: string): ScriptSnapshot {
-  const text = stdout.replace(/^\uFEFF/, '').trim()
-  let value: unknown
-  try {
-    value = JSON.parse(text)
-  } catch {
-    throw new Error(`board.ps1 did not print JSON: ${cleanError(text.slice(0, 300))}`)
-  }
-  const snapshot = value as ScriptSnapshot
-  if (!snapshot || !Array.isArray(snapshot.items)) {
-    throw new Error('board.ps1 printed JSON without an items list')
-  }
-  return normalizeSnapshot(snapshot)
-}
-
-/** The board's shape of a snapshot, whichever reader built it (board.ps1, or the Node reader in board-read.ts). */
+/** The board's shape of a snapshot: every list field a list, every optional field null when it is not there. */
 export function normalizeSnapshot(snapshot: ScriptSnapshot): ScriptSnapshot {
-  // PowerShell's JSON can turn a one-item list into a plain string; the board always reads lists.
+  // A one-item list may be a plain value (the reader keeps PowerShell's unrolling, board-read.ts); the board reads lists.
   const list = (entry: unknown): string[] => (Array.isArray(entry) ? entry.map(String) : entry ? [String(entry)] : [])
   for (const item of snapshot.items) {
     item.dependsOn = list(item.dependsOn)
@@ -106,48 +69,6 @@ export function normalizeSnapshot(snapshot: ScriptSnapshot): ScriptSnapshot {
 export function lightItem(item: BoardItem): BoardItem {
   const { brief: _brief, rounds: _rounds, reviewTasks: _reviews, consultTasks: _consults, triageTasks: _triages, followUps: _followUps, ...rest } = item
   return { ...rest, report: item.report ? { ...item.report, body: '' } : null }
-}
-
-type ExecError = Error & { code?: string | number }
-
-function execText(file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string> {
-  return new Promise((resolvePromise, reject) => {
-    execFile(
-      file,
-      args,
-      { cwd, env, signal, encoding: 'utf8', timeout: RUN_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, windowsHide: true },
-      (error, stdout, stderr) => {
-        if (error) {
-          const failure: ExecError = new Error(cleanError(String(stderr ?? '')) || error.message)
-          failure.code = (error as ExecError).code
-          reject(failure)
-          return
-        }
-        resolvePromise(stdout)
-      }
-    )
-  })
-}
-
-/** Runs the plugin's own scripts/board.ps1 against a team folder; a folder with no team yet is an empty board. */
-export async function runBoard(teamFolder: string, script: string, signal?: AbortSignal): Promise<ScriptSnapshot> {
-  if (!isTeamFolder(teamFolder)) return emptySnapshot(teamFolder)
-  if (!existsSync(script)) throw new Error(`The plugin's ${BOARD_SCRIPT} is missing: ${script}`)
-  const env = childEnv(process.env)
-  const args = ['-NoProfile', '-NonInteractive', '-File', script, '-TeamFolder', teamFolder, '-Json']
-  let missing: unknown = null
-  for (const pwsh of pwshCandidates(env, process.platform)) {
-    try {
-      return parseSnapshot(await execText(pwsh, args, dirname(teamFolder), env, signal))
-    } catch (error) {
-      if ((error as ExecError).code === 'ENOENT') {
-        missing = error
-        continue
-      }
-      throw error
-    }
-  }
-  throw new Error(`PowerShell 7 (pwsh) was not found: ${(missing as Error | null)?.message ?? 'no candidate'}`)
 }
 
 /** Tasks per column, as the board shows them: a review counts inside its task, not as a card. */

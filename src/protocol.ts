@@ -1,9 +1,9 @@
 // The worker <-> editor contract, declared once: the worker and every editor module read it.
-// BoardItem mirrors one item of `board.ps1 -Json`; the column rules live in board.ps1 (README, "How cards move").
+// BoardItem is one item of the board's snapshot; the column rules live in src/board-read.ts (README, "How cards move").
 
 export type Column = 'Backlog' | 'In Progress' | 'Under Review' | 'Done'
 
-/** board.ps1's stable state codes; `label` carries the English text for each. */
+/** The reader's stable state codes (board-read.ts); `label` carries the English text for each. */
 export type ItemState =
   | 'not-started'
   | 'waiting'
@@ -69,7 +69,7 @@ export type SavedReportInfo = { path: string; savedAt: string; missing: boolean;
 
 /**
  * The `## Review` lines of a spec, blank lines left out. A line indented with spaces continues the line above
- * (a note written over several lines); board.ps1 keeps that indent, and never reads a verdict from such a line.
+ * (a note written over several lines); the reader keeps that indent, and never reads a verdict from such a line.
  */
 export type BoardReview = { verdict: string | null; lines: string[] }
 
@@ -172,7 +172,7 @@ export type BoardItem = {
   /**
    * Orca says `blocked`, but no decision gate is pending and the task's latest dispatch stopped, failed or exited
    * (Orca leaves a task blocked after worker-stop and worker-abandon): the board handles it as a failed task
-   * (countsAsFailed). False or left out otherwise, and when board.ps1 could not read gate-list or worker-list.
+   * (countsAsFailed). False or left out otherwise, and when the reader could not read gate-list or worker-list.
    */
   workerEnded?: boolean
   deps: string[]
@@ -459,12 +459,6 @@ export type BoardSnapshot = {
   reviewFailed: string[]
 }
 
-/** The Board reader setting: Node with board.ps1 as the fallback (the default), board.ps1 only, or Node with board.ps1 beside it. */
-export type BoardReaderMode = 'node' | 'powershell' | 'node-compare'
-/** The reads that fell back to board.ps1 since the plugin started, and why the last one did. */
-export type ReaderFallbacks = { count: number; lastReason: string | null; lastAt: number | null }
-export type ReaderStatus = { mode: BoardReaderMode; fallbacks: ReaderFallbacks }
-
 /**
  * The board's watch on its Run's mail (Settings → Board): `idle` until the board has a Run, `error` after a failed
  * check (it tries again after a short back-off). Times are epoch milliseconds.
@@ -555,7 +549,7 @@ export type JevStatus = {
 
 declare module 'orca' {
   interface PluginRequests {
-    /** The latest board; `force` runs board.ps1 now instead of answering from the 5 s cache. */
+    /** The latest board; `force` reads the board now instead of answering from the 5 s cache. */
     'board.load': { input: { force?: boolean }; output: BoardResult }
     /** One card with its brief and the full worker report. */
     'board.item': { input: { key: string }; output: { item: BoardItem | null } }
@@ -631,8 +625,6 @@ declare module 'orca' {
     'task.steer': { input: { key: string; update: string }; output: { message: string } }
     /** How the board's watch on its Run's mail is doing. */
     'watch.status': { output: WatchStatus }
-    /** The Board reader setting (saved as the `boardReader` setting) and the reads that fell back to board.ps1. */
-    'board.reader': { output: ReaderStatus }
     /** The card's whole change as a diff; `reason` says why there is none (no branch, no commits, the branch is gone). */
     'task.diff': { input: { key: string }; output: { diff: TaskDiff | null; reason: string | null } }
     /** One file of the card's diff, for a file `task.diff` sent folded (Load diff); `base` and `head` are the open view's. */
@@ -669,8 +661,6 @@ declare module 'orca' {
     'jev.changed': JevStatus
     /** The watch on the board's Run started, read a message, failed or stopped. */
     'watch.changed': WatchStatus
-    /** The Board reader setting changed, or a read fell back to board.ps1. */
-    'reader.changed': ReaderStatus
     /**
      * Something the board did on its own (tasks from inbox/, a task whose dependencies are Done) or heard (a report, a
      * verdict, a card that waits for you): shown as a toast. Orca's desktop notification says the same (notify.ts).

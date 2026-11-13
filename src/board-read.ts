@@ -1,18 +1,18 @@
-// The board snapshot built in Node: the same ScriptSnapshot that scripts/board.ps1 -Json gives through parseSnapshot,
-// rule for rule, from the same team folder and the same Orca answers. Read-only, like board.ps1: it calls run-list,
-// task-list, and for a Run with a blocked task gate-list and worker-list, never `check` (which marks messages as read),
-// and it writes nothing. BoardReader reads the board with the reader the Board reader setting names: Node, with board.ps1
-// as the fallback, or board.ps1 beside it to log where the two differ. Node only: never imported by the editor.
+// The board's snapshot, built in Node from the team folder and Orca's answers: this module holds the column rules
+// (README, "How cards move"). Read-only: it calls run-list, task-list, and for a Run with a blocked task gate-list and
+// worker-list, never `check` (which marks messages as read), and it writes nothing. BoardReader runs the worker's reads.
+// Node only: never imported by the editor.
 //
-// Where board.ps1 leans on PowerShell's own behaviour, this module copies it on purpose: string comparisons ignore case
-// (-eq, -in, -match, switch), regexes use .NET's \s, \w and multiline ^ and $, an `if` that yields one value unrolls
-// lists (parseSnapshot normalises those), and Sort-Object is .NET's unstable introsort (sortLikePowerShell).
+// The rules were first written in PowerShell (scripts/board.ps1), and this module keeps PowerShell's behaviour where
+// they lean on it: string comparisons ignore case (-eq, -in, -match, switch), regexes use .NET's \s, \w and multiline
+// ^ and $, an `if` that yields one value unrolls lists (normalizeSnapshot reads those), and Sort-Object is .NET's
+// unstable introsort (sortLikePowerShell).
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join, resolve } from 'node:path'
-import type { BoardItem, BoardReaderMode, BoardReport, Column, ItemState, Priority, ReaderFallbacks, TaskRound } from './protocol'
+import type { BoardItem, BoardReport, Column, ItemState, Priority, TaskRound } from './protocol'
 import { childEnv, COLUMNS, emptySnapshot, isTeamFolder, normalizeSnapshot, type ScriptSnapshot } from './board-source'
 import { orcaCandidates } from './task-actions'
 
@@ -53,7 +53,7 @@ const STATE_LABELS: Record<string, string> = {
   waiting: 'Waiting for another task'
 }
 
-// ---- PowerShell and .NET behaviour board.ps1 relies on ----
+// ---- PowerShell and .NET behaviour the rules keep ----
 
 /** .NET's regex \s and Char.IsWhiteSpace (JS \s adds U+FEFF and lacks U+0085). */
 const WS_CHARS = '\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'
@@ -112,7 +112,7 @@ function startsWithIgnoreCase(text: string, prefix: string): boolean {
 
 /**
  * Sort-Object as PowerShell 7 runs it: .NET's introsort (ArraySortHelper), which is not stable, so items with the same
- * key keep the order it leaves them in. Rounds with the same created_at come out in board.ps1's order only this way.
+ * key keep the order it leaves them in. Rounds with the same created_at keep their order on the board only this way.
  */
 export function sortLikePowerShell<T>(items: T[], keyOf: (item: T) => string): T[] {
   const keys = items.map((item, index) => ({ item, key: keyOf(item), index }))
@@ -774,9 +774,8 @@ const envValue = (env: NodeJS.ProcessEnv, name: string): string | undefined => {
 }
 
 /**
- * The `orca` board.ps1 runs: the first one on PATH (on Windows in PATHEXT order). pathOrca runs it too, so with pathOrca
- * (as the parity tests read) both readers ask the same CLI; cliOrca, the worker's runner, asks Orca's bundled CLI first.
- * Null when there is none.
+ * The `orca` on PATH: the first one found (on Windows in PATHEXT order). pathOrca runs it, as the tests read through a
+ * stand-in on PATH; cliOrca, the worker's runner, asks Orca's bundled CLI first. Null when there is none.
  */
 export function orcaOnPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform, exists: (path: string) => boolean = existsSync): string | null {
   const windows = platform === 'win32'
@@ -796,7 +795,7 @@ const CMD_UNSAFE = /["%\r\n]/
 /** An argument cmd.exe takes as one word without quotes. */
 const CMD_PLAIN = /^[^\s"&|<>^()%!,;=]+$/
 
-/** One orca call as board.ps1's Invoke-Orca makes it: `--json` added; a non-zero exit or an answer not ok fails. */
+/** One orca call with the `orca` on PATH: `--json` added; a non-zero exit or an answer not ok fails. */
 export function pathOrca(env: NodeJS.ProcessEnv = childEnv(process.env)): OrcaCall {
   const next = withoutRunAsNode(env)
   const file = orcaOnPath(next)
@@ -811,7 +810,7 @@ export type OrcaFileRun = (file: string, env: NodeJS.ProcessEnv, args: string[])
 
 /**
  * The worker's own board reads: the orca CLIs runOrca tries (orcaCandidates: Orca's bundled CLI first, then `orca`,
- * looked up on PATH as board.ps1 does), the first one found, with pathOrca's call contract. So the board reads through
+ * looked up on PATH), the first one found, with pathOrca's call contract. So the board reads through
  * the CLI it acts through and needs no `orca` on PATH.
  */
 export function cliOrca(env: NodeJS.ProcessEnv = childEnv(process.env), candidates: string[] = orcaCandidates(), run: OrcaFileRun = runOrcaFile): OrcaCall {
@@ -851,7 +850,7 @@ const runOrcaFile: OrcaFileRun = (file, env, args) =>
     const script = /\.(cmd|bat)$/i.test(file)
     if (script && full.some((arg) => CMD_UNSAFE.test(arg))) return reject(new Error(`orca ${args.join(' ')}: an argument cmd.exe would change`))
     // A .cmd stand-in (or launcher) only runs through cmd.exe. An argument is quoted only when cmd.exe needs it, as
-    // PowerShell passes them: a script that compares %2 with run-list sees the same words from both readers.
+    // PowerShell passes them (kept from the PowerShell reader), so a stand-in that compares %2 sees plain words.
     const quoted = (arg: string) => (CMD_PLAIN.test(arg) ? arg : `"${arg}"`)
     const [command, argv] = script ? [envValue(env, 'COMSPEC') || 'cmd.exe', ['/d', '/s', '/c', `"${[`"${file}"`, ...full.map(quoted)].join(' ')}"`]] : [file, full]
     execFile(
@@ -873,12 +872,12 @@ const runOrcaFile: OrcaFileRun = (file, env, args) =>
     )
   })
 
-/** The folder as board.ps1 prints it: Resolve-Path writes a drive letter in upper case, path.resolve keeps it as given. */
+/** The folder as the board prints it: a drive letter in upper case (as PowerShell's Resolve-Path wrote it); path.resolve keeps it as given. */
 export function printedFolder(folder: string): string {
   return /^[a-z]:/.test(folder) ? folder[0].toUpperCase() + folder.slice(1) : folder
 }
 
-/** The board of a team folder, as board.ps1 -Json builds it. A folder with no team yet is an empty board. */
+/** The board of a team folder. A folder with no team yet is an empty board. */
 export async function readBoard(teamFolder: string, orca: OrcaCall = boardOrca(), now: Date = new Date()): Promise<ScriptSnapshot> {
   if (!isTeamFolder(teamFolder)) return emptySnapshot(teamFolder, now)
   const folder = resolve(teamFolder)
@@ -913,237 +912,38 @@ export async function readBoard(teamFolder: string, orca: OrcaCall = boardOrca()
   return normalizeSnapshot({ generatedAt, teamFolder: printedFolder(folder), columns: [...COLUMNS], items })
 }
 
-// ---- Choosing the reader, the fallback and the comparison ----
+// ---- The worker's reads ----
 
-/** How often the same difference, error or fallback reason is logged again while it lasts. */
-const REPEAT_MS = 10 * 60_000
-/** Every this many reads, the log notes how long each reader took. */
+/** Every this many reads, the log notes how long the read took. */
 const TIMING_EVERY = 10
-const KEYS_LOGGED = 8
-const VALUE_LIMIT = 120
-
-/** JSON with sorted object keys, so two values compare by content only. */
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`
-  if (value && typeof value === 'object') {
-    const record = value as Record<string, unknown>
-    return `{${Object.keys(record)
-      .filter((key) => record[key] !== undefined)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`)
-      .join(',')}}`
-  }
-  return JSON.stringify(value ?? null)
-}
-
-const shown = (value: unknown) => {
-  const text = value === undefined ? 'missing' : canonical(value)
-  return text.length > VALUE_LIMIT ? `${text.slice(0, VALUE_LIMIT)}…` : text
-}
-
-export type BoardDifference = {
-  /** The cards that differ, each with the first field that does ("only in board.ps1", "only in Node", "order"). */
-  cards: Array<{ key: string; field: string }>
-  /** The first difference with both values, for the log. */
-  first: string
-}
-
-/**
- * Where the Node reader's snapshot differs from board.ps1's, apart from `generatedAt`; null when they agree. With `again`,
- * a second Node read taken after board.ps1's, a card or board field counts only when board.ps1 differs from both Node
- * reads: one that changed while board.ps1 read matches the second. The fields and values named come from `node`.
- */
-export function diffSnapshots(script: ScriptSnapshot, node: ScriptSnapshot, again: ScriptSnapshot = node): BoardDifference | null {
-  const cards: BoardDifference['cards'] = []
-  let first = ''
-  for (const field of ['teamFolder', 'columns'] as const) {
-    const value = canonical(script[field])
-    if (value !== canonical(node[field]) && value !== canonical(again[field])) {
-      cards.push({ key: '(board)', field })
-      first ||= `${field}: board.ps1 ${shown(script[field])}, Node ${shown(node[field])}`
-    }
-  }
-  const nodeByKey = new Map(node.items.map((item) => [item.key, item]))
-  const againByKey = new Map(again.items.map((item) => [item.key, item]))
-  const scriptKeys = new Set(script.items.map((item) => item.key))
-  for (const item of script.items) {
-    const later = againByKey.get(item.key)
-    if (later && canonical(later) === canonical(item)) continue
-    const other = nodeByKey.get(item.key)
-    if (!other) {
-      cards.push({ key: item.key, field: 'only in board.ps1' })
-      first ||= `${item.key}: only in board.ps1`
-      continue
-    }
-    const a = item as unknown as Record<string, unknown>
-    const b = other as unknown as Record<string, unknown>
-    const field = [...new Set([...Object.keys(a), ...Object.keys(b)])].find((name) => canonical(a[name]) !== canonical(b[name]))
-    if (field) {
-      cards.push({ key: item.key, field })
-      first ||= `${item.key} ${field}: board.ps1 ${shown(a[field])}, Node ${shown(b[field])}`
-    }
-  }
-  for (const item of node.items) {
-    if (!scriptKeys.has(item.key) && againByKey.has(item.key)) {
-      cards.push({ key: item.key, field: 'only in Node' })
-      first ||= `${item.key}: only in Node`
-    }
-  }
-  // Over the cards all three reads have: one added or removed between the reads moves no other card.
-  const everywhere = (key: string) => scriptKeys.has(key) && nodeByKey.has(key) && againByKey.has(key)
-  const order = (snapshot: ScriptSnapshot) => canonical(snapshot.items.map((item) => item.key).filter(everywhere))
-  if (!cards.length && order(script) !== order(node) && order(script) !== order(again)) {
-    cards.push({ key: '(board)', field: 'order' })
-    first = 'the cards come in another order'
-  }
-  return cards.length ? { cards, first } : null
-}
-
-export const BOARD_READER_MODES: BoardReaderMode[] = ['node', 'powershell', 'node-compare']
-
-export function readerMode(setting: unknown): BoardReaderMode {
-  return BOARD_READER_MODES.find((mode) => mode === setting) ?? 'node'
-}
 
 export type SnapshotRead = (teamFolder: string) => Promise<ScriptSnapshot>
 
 type ReaderOptions = {
   log: (message: string) => void
-  node: SnapshotRead
-  powershell: SnapshotRead
-  /** A read fell back to board.ps1: Settings → Board shows the count and the last reason. */
-  onFallback?: (fallbacks: ReaderFallbacks) => void
+  read: SnapshotRead
   clock?: () => number
 }
 
-const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
-
 /**
- * Reads the board with the reader the setting names. Node falls back to board.ps1 for a read whose Node read fails, and
- * says so in the log (the same reason once per REPEAT_MS; every fallback counts). With node-compare, board.ps1 also reads
- * the same folder in the background after each Node read, then Node once more, and the log names the cards where board.ps1
- * differs from both Node reads, never changing or delaying what the board shows. About once every ten reads the log notes
- * how long each reader took.
+ * The worker's board reads, with the Node reader. A read that fails is a failed read: its error goes to the caller, and
+ * the next read tries again. About once every ten reads the log notes how long the read took.
  */
 export class BoardReader {
   private reads = 0
-  private comparing = false
-  private readonly fallbackState: ReaderFallbacks = { count: 0, lastReason: null, lastAt: null }
-  /** The last time each difference, error or fallback reason was logged, and how often it came back since. */
-  private readonly seen = new Map<string, { at: number; repeats: number }>()
   private readonly clock: () => number
 
   constructor(private readonly options: ReaderOptions) {
     this.clock = options.clock ?? Date.now
   }
 
-  get fallbacks(): ReaderFallbacks {
-    return { ...this.fallbackState }
-  }
-
-  async read(teamFolder: string, mode: BoardReaderMode): Promise<ScriptSnapshot> {
+  async read(teamFolder: string): Promise<ScriptSnapshot> {
     this.reads += 1
     const read = this.reads
-    const timed = read % TIMING_EVERY === 1
-    if (mode === 'powershell') {
-      const started = this.clock()
-      const snapshot = await this.options.powershell(teamFolder)
-      if (timed) this.options.log(`Board read ${read} (PowerShell): board.ps1 took ${this.since(started)} ms.`)
-      return snapshot
-    }
     const started = this.clock()
-    let snapshot: ScriptSnapshot
-    try {
-      snapshot = await this.options.node(teamFolder)
-    } catch (error) {
-      const nodeMs = this.since(started)
-      const reason = errorText(error)
-      this.fallbackState.count += 1
-      this.fallbackState.lastReason = reason
-      this.fallbackState.lastAt = this.clock()
-      this.report(`fallback:${reason}`, `Board read fell back to PowerShell: ${reason}`)
-      this.options.onFallback?.(this.fallbacks)
-      const fallbackStarted = this.clock()
-      let fallback: ScriptSnapshot
-      try {
-        fallback = await this.options.powershell(teamFolder)
-      } catch (failure) {
-        throw new Error(`The Node reader failed (${reason}), and so did PowerShell: ${errorText(failure)}`)
-      }
-      if (timed) this.options.log(`Board read ${read}: the Node reader failed after ${nodeMs} ms, board.ps1 took ${this.since(fallbackStarted)} ms.`)
-      return fallback
-    }
-    const nodeMs = this.since(started)
-    if (mode === 'node-compare') void this.compare(teamFolder, structuredClone(snapshot), nodeMs, timed ? read : null)
-    else if (timed) this.options.log(`Board read ${read}: the Node reader took ${nodeMs} ms.`)
+    const snapshot = await this.options.read(teamFolder)
+    if (read % TIMING_EVERY === 1) this.options.log(`Board read ${read}: the Node reader took ${Math.round(this.clock() - started)} ms.`)
     return snapshot
-  }
-
-  /**
-   * board.ps1 on the folder Node just read, in the background, then Node once more (for the comparison only); logs a
-   * difference or an error, rate-limited, and on a timed read both readers' times. Never rejects. One that starts while
-   * the last still runs is skipped, so they never pile up.
-   */
-  compare(teamFolder: string, node: ScriptSnapshot, nodeMs: number, timedRead: number | null): Promise<void> {
-    if (this.comparing) {
-      if (timedRead !== null) this.options.log(`Board read ${timedRead}: the Node reader took ${nodeMs} ms (board.ps1 was still busy with the last comparison).`)
-      return Promise.resolve()
-    }
-    this.comparing = true
-    return this.compareOnce(teamFolder, node, nodeMs, timedRead)
-      .catch(() => undefined)
-      .finally(() => {
-        this.comparing = false
-      })
-  }
-
-  private async compareOnce(teamFolder: string, node: ScriptSnapshot, nodeMs: number, timedRead: number | null): Promise<void> {
-    const started = this.clock()
-    const times = (failed: boolean) => {
-      if (timedRead !== null) this.options.log(`Board read ${timedRead}: the Node reader took ${nodeMs} ms, board.ps1 ${this.since(started)} ms${failed ? ' and failed' : ''}.`)
-    }
-    let script: ScriptSnapshot
-    try {
-      script = await this.options.powershell(teamFolder)
-    } catch (error) {
-      times(true)
-      const message = errorText(error)
-      this.report(`error:${message}`, `board.ps1 failed in the comparison (the board shows the Node reader's result): ${message}`)
-      return
-    }
-    times(false)
-    // A card that changed while board.ps1 read shows its new state here too, so it is no difference.
-    let again: ScriptSnapshot
-    try {
-      again = await this.options.node(teamFolder)
-    } catch (error) {
-      const message = errorText(error)
-      this.report(`again:${message}`, `The second Node read failed in the comparison (the board shows the first Node read's result): ${message}`)
-      return
-    }
-    const difference = diffSnapshots(script, node, again)
-    if (!difference) return
-    const listed = difference.cards.slice(0, KEYS_LOGGED).map((card) => `${card.key} (${card.field})`)
-    if (difference.cards.length > KEYS_LOGGED) listed.push(`and ${difference.cards.length - KEYS_LOGGED} more`)
-    const signature = `diff:${difference.cards.map((card) => `${card.key}|${card.field}`).join(',')}`
-    this.report(signature, `The Node board reader differs from board.ps1 on ${difference.cards.length === 1 ? '1 card' : `${difference.cards.length} cards`}: ${listed.join(', ')}. First: ${difference.first}.`)
-  }
-
-  private since(started: number): number {
-    return Math.round(this.clock() - started)
-  }
-
-  /** Logs `line` unless the same difference, error or fallback reason was logged less than REPEAT_MS ago. */
-  private report(signature: string, line: string): void {
-    const now = this.clock()
-    for (const [key, entry] of this.seen) if (now - entry.at >= 2 * REPEAT_MS) this.seen.delete(key)
-    const last = this.seen.get(signature)
-    if (last && now - last.at < REPEAT_MS) {
-      last.repeats += 1
-      return
-    }
-    this.seen.set(signature, { at: now, repeats: 0 })
-    this.options.log(last?.repeats ? `${line} (Again on ${last.repeats} more ${last.repeats === 1 ? 'read' : 'reads'} since it was last logged.)` : line)
   }
 }
 

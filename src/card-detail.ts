@@ -1,4 +1,4 @@
-// What `board.item` sends for one card on top of board.ps1's item: who did each round, the commits of each
+// What `board.item` sends for one card on top of the reader's item (board-read.ts): who did each round, the commits of each
 // round on the task's branch, the card's review tasks in full, and what the card's history file keeps (picks and
 // full reports). Node only.
 import { access, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -119,7 +119,7 @@ export function cardHistoryFor(item: BoardItem, all: BoardItem[], context: { run
 
 /**
  * Every Orca task of a card, in any Run: each round of its work, of each of its reviews, of each brokered consult and
- * of each of the lead's triages (board.ps1 links them by task ID), and the starts the board recorded for those cards
+ * of each of the lead's triages (the reader links them by task ID), and the starts the board recorded for those cards
  * that the board has not linked yet. A triage runs in the card's worktree, so the cleanup closes it with the rest.
  */
 export function cardTaskIds(item: BoardItem, all: BoardItem[], runs: RecordedRun[], renamed: RenameMap = {}): string[] {

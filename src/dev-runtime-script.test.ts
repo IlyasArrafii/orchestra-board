@@ -9,10 +9,20 @@ import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
-import { pwshCandidates } from './board-source'
 
 const SCRIPT = fileURLToPath(new URL('../scripts/dev-runtime.ps1', import.meta.url))
 const FINGERPRINT = 'sha256-standin'
+
+/** `pwsh` on PATH, then PowerShell 7's default install folders on Windows. */
+function pwshCandidates(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const candidates = ['pwsh']
+  if (platform === 'win32') {
+    for (const base of [env.ProgramFiles, env.ProgramW6432, 'C:\\Program Files']) {
+      if (base) candidates.push(join(base, 'PowerShell', '7', 'pwsh.exe'))
+    }
+  }
+  return [...new Set(candidates)]
+}
 
 const STAND_IN = String.raw`
 $ErrorActionPreference = 'Stop'

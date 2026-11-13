@@ -41,7 +41,7 @@ export function parseInboxTask(text: string): InboxTask | { error: string } {
     if (title) rest.push(line)
   }
   if (!title) return { error: 'It has no "# Task: <title>" line.' }
-  // A line that is only `---` would split the spec in two (board.ps1 reads the brief after the first one).
+  // A line that is only `---` would split the spec in two (the reader, src/board-read.ts, reads the brief after the first one).
   const brief = rest.join('\n').replace(/^---\s*$/gm, '***').trim()
   return { title: title.replace(/\s+/g, ' ').slice(0, 200), priority, from, brief }
 }
