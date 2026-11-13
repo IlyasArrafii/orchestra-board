@@ -76,7 +76,7 @@ test('the triage spec holds the items, the reports and reviews, the open cards, 
     assert.match(text, /`— task: <the exact title of the task you wrote>`/)
     assert.match(text, /`— rejected before: out-of-scope\/<concept>\.md`/)
     assert.ok(!/Review the change on two axes|## How to review/.test(text), 'no code review')
-    // The lines a follow-up gets are indented: board.ps1 reads no Follow-up of, Start, Reviews or Consults line from it.
+    // The lines a follow-up gets are indented: the reader reads no Follow-up of, Start, Reviews or Consults line from it.
     assert.ok(!/^\*\*(Follow-up of|Start|Reviews|Consults|Assignee|Reviewer|Depends on):\*\*/m.test(text))
     assert.match(text, /^ {9}\*\*From:\*\* agent-c\n {9}\*\*Start:\*\* manual\n {9}\*\*Follow-up of:\*\* Ship it$/m)
     // The board finds it for its round, and only for it.

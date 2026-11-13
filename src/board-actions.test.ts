@@ -1,5 +1,5 @@
 // Card actions end to end on the mock host: two at once on one card, and a start repeated after it was cut off.
-// board.ps1 runs for real against a stand-in `orca` that shows no tasks, as the board does right after a start,
+// The Node reader reads the board through a stand-in `orca` that shows no tasks, as the board does right after a start,
 // before it sees the new Orca task. The worker's own orca calls go to an in-memory Orca (setOrcaRunner).
 import { execFileSync, spawn } from 'node:child_process'
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
@@ -206,7 +206,7 @@ type BoardOptions = {
   secrets?: Record<string, string>
   /** FakeOrca.holds from the start, for what the worker does right after its first refresh. */
   holds?: Record<string, Promise<void>>
-  /** Orca tasks on the board's Run from the start, which board.ps1 does not see. */
+  /** Orca tasks on the board's Run from the start, which the reader does not see. */
   tasks?: OrcaTaskRow[]
   /** More agents next to Bagas; one with Bagas's id takes his place. */
   agents?: Array<{ id: string; name: string; role: string; agent: string; active: boolean; model?: string; effort?: string }>
@@ -482,7 +482,7 @@ async function withBoard(
     await run({ dir, bin, fake, worker, host })
   } finally {
     rmSync(join(bin, 'fail.flag'), { force: true })
-    // A refresh still running has board.ps1 open in the repository, which Windows will not delete under it.
+    // A refresh still running may have a file open in the repository, which Windows will not delete under it.
     await worker.request('board.load', { force: true }).catch(() => undefined)
     // A test may have stopped the worker itself (a reload).
     await worker.deactivate().catch(() => undefined)
@@ -544,13 +544,13 @@ async function refreshUntil<T>(worker: Awaited<ReturnType<typeof mountWorker>>, 
   }
 }
 
-/** board.ps1 sees these tasks on the board's Run from its next refresh on (through the stand-in orca in `bin`). */
+/** The reader sees these tasks on the board's Run from its next refresh on (through the stand-in orca in `bin`). */
 function boardSees(bin: string, tasks: OrcaTaskRow[]): void {
   writeFileSync(join(bin, 'runs.json'), JSON.stringify({ ok: true, result: { runs: [{ id: 'run_board', objective: 'Orchestra Board' }] } }))
   writeFileSync(join(bin, 'tasks.json'), JSON.stringify({ ok: true, result: { tasks: tasks.map((task) => ({ run_id: 'run_board', ...task })) } }))
 }
 
-/** What board.ps1 reads from `worker-list` (the worker's own Orca calls answer from fake.workers). */
+/** What the reader reads from `worker-list` (the worker's own Orca calls answer from fake.workers). */
 function boardSeesWorkers(bin: string, workers: object[]): void {
   writeFileSync(join(bin, 'workers.json'), JSON.stringify({ ok: true, result: { workers } }))
 }
@@ -568,7 +568,7 @@ test('two Starts of one card at the same moment start one worker; the other says
     assert.equal(fake.starts.length, 1)
     assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1)
     assert.match(reasons(results)[0], /"Build the API" is already (starting|started)/)
-    // The board still shows the card in Backlog (board.ps1 has not seen the task); a third Start is refused all the same.
+    // The board still shows the card in Backlog (the reader has not seen the task); a third Start is refused all the same.
     await assert.rejects(() => worker.request('task.move', move), /"Build the API" is already started: Orca task task_1/)
     assert.equal(fake.starts.length, 1)
   }))
@@ -715,7 +715,7 @@ test('an inbox card someone started first is reported as already started, not as
     {
       board: { picker: 'lead', lead: 'bagas' },
       inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n\nDocs.\n' },
-      // A person's start made this task a moment ago; board.ps1 does not show it yet.
+      // A person's start made this task a moment ago; the reader does not show it yet.
       tasks: [{ id: 'task_9', spec: '# Bagas\nYou build.\n\n---\n\n# Task: Write docs\n\nDocs.\n', status: 'dispatched', task_title: 'Write docs', created_at: new Date().toISOString().slice(0, 19).replace('T', ' ') }]
     }
   ))
@@ -803,7 +803,7 @@ test('a board that cannot be read during the import leaves the next card needing
     async ({ dir, bin, fake, worker }) => {
       await waitFor(() => fake.starts.length === 1 || undefined)
       const other = specArg(fake.starts[0]).includes('docs') ? 'tests' : 'docs'
-      // Nobody touches the other card; Orca's CLI fails for a moment, so board.ps1 cannot read the board.
+      // Nobody touches the other card; Orca's CLI fails for a moment, so the reader cannot read the board.
       writeFileSync(join(bin, 'fail.flag'), '')
       hold.resolve()
       const post = await waitFor(() => worker.posts.find((entry) => entry.event === 'board.notice' && (entry.payload as { message: string }).message.startsWith('New tasks from inbox/.')))
@@ -899,7 +899,7 @@ const TASK_A_KEY = 'spec:agent-a-ship-it'
 const ROUND_1_RUN: RecordedRun = { runId: 'run_board', taskId: 'task_1', dispatchId: 'ctx_task_1', key: TASK_A_KEY, agent: 'agent-a', kind: 'work', startedAt: new Date(Date.now() - 3_600_000).toISOString() }
 const taskA = (id: string): OrcaTaskRow => ({ id, spec: TASK_A, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' })
 const openShow = (taskId: string, terminal: string) => ({ taskId, terminal, terminalState: 'retained', liveness: 'live', state: 'succeeded' })
-/** A worker finishes its Orca task with a report (what board.ps1 reads as the task's result). */
+/** A worker finishes its Orca task with a report (what the reader reads as the task's result). */
 const finish = (task: OrcaTaskRow, subject = 'Done', body = 'All done.') => Object.assign(task, { status: 'completed', result: JSON.stringify({ outcome: 'succeeded', subject, body, filesModified: [] }) })
 const flagOf = (args: string[], name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
 const taskACard = async (worker: Awaited<ReturnType<typeof mountWorker>>) => {
@@ -1493,7 +1493,7 @@ test('the retry leaves alone an inbox card a person closed after the board last 
       // The first pass retries both cards (the lead's pick is clear); the first start is held inside worker-start.
       await waitFor(() => fake.starts.length === 1 || undefined)
       assert.equal(specArg(fake.starts[0]), 'bagas-write-docs.md')
-      // The person closes "Write tests" while board.ps1 cannot read the board, so the board shows it as before.
+      // The person closes "Write tests" while the reader cannot read the board, so the board shows it as before.
       const before = count(fake, 'orchestration task-list')
       fake.holds['orchestration task-list'] = listHold.promise
       const close = worker.request('task.move', { key: 'spec:unassigned-write-tests', to: 'Done', verdict: 'Closed' })
@@ -3051,7 +3051,7 @@ nodeTest('a Team folder setting with a lower-case drive letter keeps the marks o
       boardSees(bin, [working])
       const result = (await worker.request('board.load', { force: true })) as BoardResult
       assert.ok(result.ok)
-      // The reader prints the folder as board.ps1 does; the marks stay under the setting as written.
+      // The reader prints the folder with an upper-case drive letter; the marks stay under the setting as written.
       assert.equal(result.snapshot.teamFolder, `${dir[0].toUpperCase()}${dir.slice(1)}`)
       const card = result.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')
       assert.equal(card?.attention?.kind, 'escalation')
@@ -3511,7 +3511,7 @@ test("by default a Claude Code worker's spec has the brokered paragraph with the
     { agents: [TRIS] }
   ))
 
-/** A consultant's report as Orca keeps it: the task is done, and board.ps1 reads the report from its result. */
+/** A consultant's report as Orca keeps it: the task is done, and the reader reads the report from its result. */
 const answered = (task: OrcaTaskRow, subject: string, body = '') =>
   Object.assign(task, { status: 'completed', completed_at: '2026-11-09 09:00:00', result: JSON.stringify({ outcome: 'succeeded', subject, body, filesModified: [] }) })
 

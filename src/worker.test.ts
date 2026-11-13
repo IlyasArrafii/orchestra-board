@@ -1,4 +1,4 @@
-// The worker end to end on a temporary team folder: board.ps1 runs for real against a stand-in `orca` CLI
+// The worker end to end on a temporary team folder: the Node reader reads the board through a stand-in `orca` CLI
 // (no runs), and Orca's host is the test kit's mock. Nothing here reaches a real Orca or starts an agent.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -76,7 +76,7 @@ async function withWorker(
   try {
     await run({ dir, worker })
   } finally {
-    // A refresh still running has board.ps1 open in the repository, which Windows will not delete under it.
+    // A refresh still running may have a file open in the repository, which Windows will not delete under it.
     await worker.request('board.load', { force: true }).catch(() => undefined)
     await worker.deactivate()
     setBoardOrca(null)

@@ -21,7 +21,7 @@ test('orcaTime reads Orca\'s zone-less UTC times and ISO; junk is null', () => {
   assert.equal(orcaTime('soon'), null)
 })
 
-test('tasksOfSpec links tasks as board.ps1 does: Orca\'s copy starts the file, else the same # Task: line', () => {
+test('tasksOfSpec links tasks as the reader does: Orca\'s copy starts the file, else the same # Task: line', () => {
   const exact: OrcaTaskRow = { id: 'a', spec: SPEC.replace(/\n/g, '\r\n'), status: 'dispatched' }
   const edited: OrcaTaskRow = { id: 'b', spec: SPEC.replace('P1', 'P2'), status: 'completed' }
   const other: OrcaTaskRow = { id: 'c', spec: '# Task: Something else\n', status: 'dispatched' }

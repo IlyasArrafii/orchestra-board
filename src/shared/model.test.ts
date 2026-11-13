@@ -51,7 +51,7 @@ function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
 
 const agent = (id: string, name: string): Agent => ({ id, name, role: 'Engineer', team: 'core', agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' })
 
-test('columns follow board.ps1 order: Done newest first, the rest by priority then age', () => {
+test('columns follow the reader order: Done newest first, the rest by priority then age', () => {
   const groups = groupColumns(
     [
       item({ key: 'b-p3', column: 'Backlog', priority: 'P3', time: '2026-11-01T00:00:00' }),
@@ -130,7 +130,7 @@ test('a failed review stays a card of its own until it is resolved', () => {
   assert.equal(ownerOf(failed, items), null)
   assert.deepEqual(boardCards(items, { persona: 'all', priority: 'all', query: '' }).cards.map((entry) => entry.key), [task.key, failed.key])
   assert.deepEqual(personasOf(taskItems(items)), ['bagas', 'rizki'], 'the reviewer stays in the assignee list while the failed review shows')
-  // Moved to Done with a verdict, board.ps1 reads it as Failed, resolved: it joins its task again.
+  // Moved to Done with a verdict, the reader reads it as Failed, resolved: it joins its task again.
   const resolved = { ...failed, state: 'failed-resolved' as const, column: 'Done' as const }
   assert.equal(ownerOf(resolved, [task, resolved])?.key, task.key)
 })
@@ -414,7 +414,7 @@ test('a task Orca leaves blocked after its worker ended counts as failed; one bl
   assert.equal(countsAsFailed({ status: 'failed' }), true)
   assert.equal(countsAsFailed({ status: 'blocked', workerEnded: true }), true)
   assert.equal(countsAsFailed({ status: 'blocked', workerEnded: false }), false, 'a gate, or a worker still on it')
-  assert.equal(countsAsFailed({ status: 'blocked' }), false, 'board.ps1 could not tell')
+  assert.equal(countsAsFailed({ status: 'blocked' }), false, 'the reader could not tell')
   assert.equal(countsAsFailed({ status: 'dispatched', workerEnded: true }), false, 'started again since')
   assert.equal(countsAsFailed(null), false)
   assert.equal(roundStatus({ status: 'blocked', workerEnded: true, report: null }), 'failed')

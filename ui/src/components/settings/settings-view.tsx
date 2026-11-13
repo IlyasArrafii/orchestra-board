@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { AlertTriangle, Bot, Gauge, Loader2, Minus, Plus, Sparkles, Users } from 'lucide-react'
 import { toast } from 'sonner'
-import { NOTIFY_SETTINGS, type Agent, type BoardPolicy, type DetectedAgent, type JevStatus, type MergeCheckConfig, type NotifyKind, type ReaderStatus, type BoardReaderMode, type Team, type TeamState, type WatchStatus } from '@protocol'
+import { NOTIFY_SETTINGS, type Agent, type BoardPolicy, type DetectedAgent, type JevStatus, type MergeCheckConfig, type NotifyKind, type Team, type TeamState, type WatchStatus } from '@protocol'
 import { nameFromId, relativeTime, renamedFrom, triageLeadProblem } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -690,52 +690,6 @@ function WatchLine() {
   )
 }
 
-const READER_CHOICES: Array<{ mode: BoardReaderMode; title: string; detail: string }> = [
-  { mode: 'node', title: 'Node', detail: 'The board reads itself in the plugin. When a read fails, that read uses PowerShell (board.ps1) instead, and the plugin log says why.' },
-  { mode: 'powershell', title: 'PowerShell', detail: 'The board reads itself with board.ps1, as it did before. Needs PowerShell 7 (pwsh).' },
-  { mode: 'node-compare', title: 'Node, compare with PowerShell', detail: "The board shows Node's result; board.ps1 reads the same folder in the background, and the plugin log names the cards where the two differ." }
-]
-
-/** The Board reader setting, and how many reads fell back to PowerShell since the plugin started (board.reader). */
-function ReaderSection() {
-  const [status, setStatus] = useState<ReaderStatus | null>(null)
-  const [busy, setBusy] = useState(false)
-  useEffect(() => {
-    request('board.reader').then(setStatus).catch(() => undefined)
-    const subscription = orca.plugin.on('reader.changed', (next) => setStatus(next))
-    return () => subscription.dispose()
-  }, [])
-  const pick = (mode: BoardReaderMode) => {
-    setBusy(true)
-    orca.settings
-      .set('boardReader', mode)
-      .then(() => {
-        setStatus((current) => current && { ...current, mode })
-        toast.success('Saved.')
-      })
-      .catch((error) => toast.error(messageOf(error)))
-      .finally(() => setBusy(false))
-  }
-  const fallbacks = status?.fallbacks
-  return (
-    <div className="grid gap-2">
-      <Label id="reader-label">Board reader</Label>
-      <div className="divide-y overflow-hidden rounded-lg border" role="radiogroup" aria-labelledby="reader-label">
-        {READER_CHOICES.map((choice) => (
-          <Choice key={choice.mode} name="reader" value={choice.mode} checked={(status?.mode ?? 'node') === choice.mode} disabled={busy || !status} onPick={() => pick(choice.mode)} title={choice.title} detail={choice.detail} />
-        ))}
-      </div>
-      <p className={cn('text-xs', fallbacks?.count ? 'text-status-review' : 'text-muted-foreground')} role="status">
-        {!fallbacks
-          ? 'Reading the reader…'
-          : fallbacks.count === 0
-            ? 'No read fell back to PowerShell since the plugin started.'
-            : `${fallbacks.count === 1 ? '1 read' : `${fallbacks.count} reads`} fell back to PowerShell since the plugin started. The last${fallbacks.lastAt ? `, ${relativeTime(fallbacks.lastAt, Math.max(Date.now(), fallbacks.lastAt))}` : ''}: ${fallbacks.lastReason ?? 'no reason given'}`}
-      </p>
-    </div>
-  )
-}
-
 const NOTIFY_KINDS: Array<{ kind: NotifyKind; title: string; detail: string }> = [
   { kind: 'results', title: 'Finished work and reviews', detail: 'A worker reported, or a review finished with its verdict.' },
   { kind: 'waits', title: 'Waits for you', detail: 'A card waits for you to pick a reviewer or an assignee, or to start it.' },
@@ -868,7 +822,6 @@ function BoardPanel({ folder, state, onState, onFolderChanged, onResetLayout }: 
           </div>
           <p className="text-[11px] text-muted-foreground">The board also refreshes when tasks/, agents/, teams/ or inbox/ change, and when an agent changes status.</p>
         </div>
-        <ReaderSection />
         <WatchLine />
         <NotificationsSection />
         {state && (

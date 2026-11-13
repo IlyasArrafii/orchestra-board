@@ -1,5 +1,5 @@
 // Has this spec been started already? Asked before every start, and before an assign or priority change, which
-// are only allowed before the start. board.ps1 lags behind Orca (a new task shows up a refresh later), and a
+// are only allowed before the start. The board lags behind Orca (a new task shows up a refresh later), and a
 // request can be cut off after Orca made the task but before the board recorded it, so the answer comes from
 // Orca's task list for the board Run and from state/orchestra-runs.json, not from the card alone.
 import type { BoardItem } from './protocol'
@@ -25,7 +25,7 @@ const normalize = (text: string) => text.replace(/\r\n/g, '\n')
 const isReviewSpec = (text: string) => REVIEWS_LINE.test(aboveReview(text)) || CONSULTS_LINE.test(aboveReview(text))
 
 /**
- * The tasks started on this spec, linked the way board.ps1 links them: Orca's copy is the start of the file
+ * The tasks started on this spec, linked the way the reader (board-read.ts) links them: Orca's copy is the start of the file
  * (only a review is appended later); failing that, Orca's copy has the file's `# Task:` line (an edited spec).
  * A review spec links by its start only: every review of a card has the same `# Task:` line, and nothing edits a
  * review spec after its start.
@@ -51,7 +51,7 @@ export type StartCheck = {
   runs: RecordedRun[]
   /** The board Run's tasks (`orca orchestration task-list --run <board run> --full`). */
   tasks: OrcaTaskRow[]
-  /** Tasks board.ps1 saw blocked with their worker ended and no gate pending (workerEnded): finished, as failed ones are. */
+  /** Tasks the reader saw blocked with their worker ended and no gate pending (workerEnded): finished, as failed ones are. */
   ended?: ReadonlySet<string>
   now: number
 }

@@ -433,12 +433,12 @@ export async function landBranch(
 /** Whether `git merge-base --is-ancestor`: the branch is in the base (for a test of the landing). */
 export const isAncestor = (git: GitCall, repoRoot: string, commit: string, base: string) => gitAsks(git, ['merge-base', '--is-ancestor', commit, base], repoRoot)
 
-/** The resolve brief's line that ties it to its card; board.ps1 shows no card for a task with it (src/worker.ts starts it). */
+/** The resolve brief's line that ties it to its card; the reader (board-read.ts) shows no card for a task with it (src/worker.ts starts it). */
 export const RESOLVES_LINE = '**Resolves:**'
 
 /**
  * The brief of the agent that resolves a conflict, in the task's worktree. It embeds the procedure, since other
- * people and other agent CLIs do not have the skill it comes from. Its heading is not `# Task:`, so board.ps1 never
+ * people and other agent CLIs do not have the skill it comes from. Its heading is not `# Task:`, so the reader never
  * takes it for a round of the card.
  */
 export function resolveBrief(input: {

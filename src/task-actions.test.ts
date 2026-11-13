@@ -1511,7 +1511,7 @@ test("a review names its card's round; after the implementer's rename its old fi
     assert.ok(reviewsRound(review, 'tasks/bagas-ship-it.md', 2))
     assert.ok(!reviewsRound(review, 'tasks/other.md', 1, linked), 'a line under ## Review is not read')
     assert.ok(!reviewsRound('# Task: Ship it\n', 'tasks/bagus-ship-it.md', 1, linked), 'not a review')
-    // While the old file is there, the link is that file, as board.ps1 resolves it.
+    // While the old file is there, the link is that file, as the reader resolves it.
     writeFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), '# Task: Ship it\n')
     assert.ok(!reviewsRound(review, 'tasks/bagus-ship-it.md', 2, linked))
   } finally {

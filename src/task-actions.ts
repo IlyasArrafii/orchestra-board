@@ -1,5 +1,5 @@
 // The specs in tasks/ and the orca calls that start an agent on one. Every spec is written here (New task,
-// tasks from inbox/, review specs); board.ps1 only reads them. A spec is "team prompt + agent prompt + --- +
+// tasks from inbox/, review specs); the reader (board-read.ts) only reads them. A spec is "team prompt + agent prompt + --- +
 // brief"; one with no assignee yet is tasks/unassigned-<name>.md and starts with the `---` line. Node only.
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -381,7 +381,7 @@ export async function setSpecLine(teamFolder: string, key: string, name: SpecLin
   await writeFile(file, joinSpec(head, next), 'utf8')
 }
 
-/** Removes the `**Name:**` lines from a spec's brief (board.ps1 adds up several Depends on lines), when it has any. */
+/** Removes the `**Name:**` lines from a spec's brief (the reader adds up several Depends on lines), when it has any. */
 export async function removeSpecLine(teamFolder: string, key: string, name: SpecLineName): Promise<void> {
   const { file } = specPathOf(teamFolder, key)
   const { head, body } = splitSpec(await readFile(file, 'utf8'))
@@ -844,7 +844,7 @@ export const REVIEWS_LINE = /^\*\*Reviews:\*\*\s*(tasks\/\S+\.md)(?:\s*\(round\s
 export const aboveReview = (text: string) => text.replace(/\r\n/g, '\n').split(/^## Review\s*$/m)[0]
 
 /**
- * Whether a spec text (a file, or Orca's copy of one) is the review of this spec and round, as board.ps1 reads its
+ * Whether a spec text (a file, or Orca's copy of one) is the review of this spec and round, as the reader (board-read.ts) reads its
  * `**Reviews:**` line: above any `## Review`, and no round means round 1. `linked` turns the file the line names
  * into the card's spec file now (reviewLink: a started review keeps naming the implementer's old ID after a rename).
  */
@@ -853,7 +853,7 @@ export function reviewsRound(text: string, specFile: string, round: number, link
   return Boolean(match && linked(match[1]) === specFile && Number(match[2] ?? 1) === round)
 }
 
-/** Where a `**Reviews:**` link leads in the team folder, as board.ps1 resolves it (linkedSpecFile through `renamed`). */
+/** Where a `**Reviews:**` link leads in the team folder, as the reader resolves it (linkedSpecFile through `renamed`). */
 export function reviewLink(teamFolder: string, renamed: RenameMap): (file: string) => string | null {
   return (file) => linkedSpecFile(file, (name) => existsSync(join(teamFolder, name)), renamed)
 }

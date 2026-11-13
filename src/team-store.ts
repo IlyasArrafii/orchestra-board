@@ -1,5 +1,5 @@
 // team.json and the prompt files: agents/<agent>.md and teams/<team>.md. Node only.
-// A spec is team prompt + agent prompt + "---" + brief (src/task-actions.ts), and board.ps1 finds the brief
+// A spec is team prompt + agent prompt + "---" + brief (src/task-actions.ts), and the reader (src/board-read.ts) finds the brief
 // after the first `---` line, so a prompt line that is only `---` is saved as `***` (also a rule).
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -226,7 +226,7 @@ export async function readConfig(teamFolder: string): Promise<TeamConfig> {
   })
 }
 
-/** Rename errors Windows gives for a moment while another process (board.ps1, a virus scan) has the target open. */
+/** Rename errors Windows gives for a moment while another process (a CLI command, a virus scan) has the target open. */
 const BUSY_RENAME = new Set(['EPERM', 'EACCES', 'EBUSY'])
 const RENAME_TRIES = 10
 
@@ -350,7 +350,7 @@ const AGENT_LINE = /^(\*\*(?:Assignee|Reviewer):\*\*[ \t]*)(.*?)([ \t]*)$/gim
  * name) rewritten to the new one. `names` says whether a line's value reached the agent in the team before the
  * save: a name two agents share (an inactive dewi and an active dewi-2, both Dewi) reaches the one the board starts,
  * and that line is left alone when the other is renamed. Only the brief is read (below the first `---`, above
- * `## Review`), as board.ps1 reads these lines; every other byte stays.
+ * `## Review`), as the reader (board-read.ts) reads these lines; every other byte stays.
  */
 export function renameAgentLines(spec: string, from: FormerName, to: AgentName, names: (ref: string) => boolean): string {
   const separator = /^---[ \t]*$/m.exec(spec)
@@ -440,7 +440,7 @@ async function planSpecMoves(teamFolder: string, oldId: string, newId: string, i
  * Moves an agent to a new ID: its specs (`moves`, from planSpecMoves), the `**Reviews:**` links that point at them
  * in the specs not started yet (`notStarted`, by spec name before the move), the board's run records and the cards'
  * state/history/ files. A spec in Orca keeps its text, as renameInSpecs leaves it: its old link still reaches the card
- * through team.json `renamed` (linkedSpecFile, board.ps1). The prompt file is moved by saveAgent.
+ * through team.json `renamed` (linkedSpecFile, board-read.ts). The prompt file is moved by saveAgent.
  * The link rewrite is best effort, as in renameInSpecs: a spec that cannot be read or written is logged and skipped,
  * so the run records still move; its old link keeps reaching the card through `renamed`.
  */

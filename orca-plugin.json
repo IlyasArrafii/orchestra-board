@@ -65,18 +65,6 @@
         "maximum": 3600
       },
       {
-        "key": "boardReader",
-        "title": "Board reader",
-        "description": "How the board reads itself. node: in the plugin, with PowerShell (scripts/board.ps1) as the fallback when a read fails. powershell: board.ps1 only. node-compare: Node, and board.ps1 runs beside it so the plugin log shows where the two differ. You can also change it in the board, under Settings → Board.",
-        "type": "string",
-        "enum": [
-          "node",
-          "powershell",
-          "node-compare"
-        ],
-        "default": "node"
-      },
-      {
         "key": "notifications",
         "title": "Desktop notifications",
         "description": "Orca desktop notifications when work finishes, a review gives its verdict, a card waits for you, a card is Done, or a worker has a problem. Each kind has its own switch below and in the board's Settings → Board.",

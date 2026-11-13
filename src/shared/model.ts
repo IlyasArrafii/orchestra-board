@@ -83,7 +83,7 @@ export function renamedSpecFile(file: string, renamed: RenameMap = {}): string |
 }
 
 /**
- * The spec file a `**Reviews:**` or `**Depends on:**` link reaches, as board.ps1 resolves it: the file it names
+ * The spec file a `**Reviews:**` or `**Depends on:**` link reaches, as the reader (board-read.ts) resolves it: the file it names
  * while `has` it, else that file under its agent's new ID (renamedSpecFile); null when `has` neither.
  */
 export function linkedSpecFile(file: string, has: (file: string) => boolean, renamed: RenameMap = {}): string | null {
@@ -94,7 +94,7 @@ export function linkedSpecFile(file: string, has: (file: string) => boolean, ren
 
 /**
  * The task a review or a consult belongs to, when that task is on the board: the card whose spec its `**Reviews:**`
- * (or `**Consults:**`) line names (or that spec after its agent was renamed, through `renamed`), as board.ps1 and
+ * (or `**Consults:**`) line names (or that spec after its agent was renamed, through `renamed`), as the reader and
  * the details link them. Null for a task, and for one whose task is gone (its spec was removed), which stays a card
  * of its own. A failed one also stays a card until it is resolved, so its red "Failed: needs a look" shows on the board;
  * `evenFailed` links it anyway, for what belongs to its task whatever its state (the card's history).
@@ -148,7 +148,7 @@ export function boardCards(items: BoardItem[], filters: Filters, renamed: Rename
   return { cards, foundBy }
 }
 
-/** Same order as board.ps1: Done newest first, the rest by priority then oldest first. */
+/** Same order as the reader (board-read.ts): Done newest first, the rest by priority then oldest first. */
 export function groupColumns(items: BoardItem[], showAllDone: boolean): ColumnGroup[] {
   return COLUMNS.map((column) => {
     const inColumn = items.filter((item) => item.column === column)
@@ -230,7 +230,7 @@ export function parseReviewLine(line: string): { head: string; date: string | nu
 /** One `## Review` entry: a line and the indented lines under it, which continue its note. */
 export type ReviewEntry = { head: string; date: string | null; when: number | null; by: string | null; note: string }
 
-/** The words board.ps1 reads as a review line's verdict (scripts/board.ps1, Get-Verdict). */
+/** The words the reader reads as a review line's verdict (board-read.ts, verdictOf). */
 const REVIEW_HEAD = /^(Approved|Merged|Closed|Changes requested|Interim|Rework)\b/
 /** A list item ("- …", "* …", "2. …", "2) …"): a finding under the line above, never a review line of its own. */
 const LIST_ITEM = /^(?:[-*+]|\d+[.)])\s/
@@ -374,7 +374,7 @@ export function lastRoundAutomatic(lines: string[]): boolean {
 
 /**
  * A `Steer` line under `## Review`: an update to the task sent to its running worker (task.steer). It is neither a
- * verdict nor a round: board.ps1's Get-Verdict does not read it, and it counts toward no review round.
+ * verdict nor a round: the reader's verdictOf (board-read.ts) does not read it, and it counts toward no review round.
  */
 export const STEER_HEAD = 'Steer'
 
@@ -441,7 +441,7 @@ export function sendBackPending(lines: string[], note: string, by: string): 'boa
 
 /**
  * The agent who reviewed a round of a card: its review card of that round, a started one before one not started,
- * then the later spec name (as board.ps1 links a card's review).
+ * then the later spec name (as the reader links a card's review).
  */
 export function roundReviewerId(item: BoardItem, items: Iterable<BoardItem>, round: number): string | null {
   if (!item.specFile) return null
@@ -902,7 +902,7 @@ function refProblem(ref: string, agents: Agent[], renamed: RenameMap): string {
 }
 
 /**
- * The other card a `**Depends on:**` entry (a title or a spec file) names, as board.ps1 matches it: a spec file named
+ * The other card a `**Depends on:**` entry (a title or a spec file) names, as the reader (board-read.ts) matches it: a spec file named
  * by an agent's old ID reaches the card under the new one (team.json `renamed`). Null when none.
  */
 export function dependencyCard(ref: string, item: BoardItem, items: BoardItem[], renamed: RenameMap = {}): BoardItem | null {
@@ -927,7 +927,7 @@ export type LinkedCard = { item: BoardItem; waited: boolean }
  */
 export type LinkedCards = { blockedBy: LinkedCard[]; blocks: LinkedCard[]; missing: string[]; waiting: boolean }
 
-/** A card waits to start as board.ps1 decides: not started and something it depends on is not Done or not on the board. */
+/** A card waits to start as the reader (board-read.ts) decides: not started and something it depends on is not Done or not on the board. */
 function waitsToStart(item: BoardItem): boolean {
   return item.state === 'waiting' && item.waitingFor.length > 0
 }
@@ -1723,7 +1723,7 @@ export function briefField(brief: string | undefined, name: string): string | nu
 
 /**
  * Whether the board handles an Orca task as failed: Orca says `failed`, or `blocked` while its worker ended with no
- * decision gate pending (board.ps1's `workerEnded`). A review that does counts as stopped.
+ * decision gate pending (the reader's `workerEnded`, board-read.ts). A review that does counts as stopped.
  */
 export function countsAsFailed(task: { status: string | null; workerEnded?: boolean } | null | undefined): boolean {
   return task?.status === 'failed' || (task?.status === 'blocked' && task.workerEnded === true)
