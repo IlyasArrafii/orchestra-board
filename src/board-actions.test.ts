@@ -10,6 +10,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
+import { pathOrca, setBoardOrca } from './board-read'
 import { setWaitSpawner, setWatchTiming, type AttentionEntry, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
 import type { Agent, BoardItem, BoardResult, CleanupResult, MergeView, TeamState, WatchStatus } from './protocol'
@@ -404,6 +405,8 @@ async function withBoard(
     chmodSync(join(bin, 'orca'), 0o755)
   }
   process.env.PATH = `${bin}${delimiter}${savedPath ?? ''}`
+  // The worker's board reads ask the stand-in on PATH, never an orca CLI next to the test runner.
+  setBoardOrca(pathOrca())
   // The watcher's `check --wait` runs the stand-in script as a process of its own, never the real CLI.
   writeFileSync(join(bin, 'orca-wait.cjs'), WAIT_SCRIPT)
   setWatchTiming(options.timing ?? null)
@@ -484,6 +487,7 @@ async function withBoard(
     // A test may have stopped the worker itself (a reload).
     await worker.deactivate().catch(() => undefined)
     setOrcaRunner(null)
+    setBoardOrca(null)
     setWaitSpawner(null)
     setWatchTiming(null)
     // The watcher's last check process ends with the worker; wait for it before removing its folder.

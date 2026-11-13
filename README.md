@@ -110,6 +110,8 @@ This is the whole path of one task, from writing it to merging it and cleaning u
 
 The board builds its columns and cards in Node, in the plugin's own process: the specs in `tasks/` and the board's tasks in Orca, by the column rules below. It follows the same rules as `scripts/board.ps1 -Json` (tests compare the two readers on boards with a card in every column and state), and `board.ps1` stays as the fallback: when a Node read fails, that read uses `board.ps1` instead, the plugin log says `Board read fell back to PowerShell: <reason>`, and **Settings → Board** shows how many reads fell back since the plugin started, with the last reason. A failure that lasts is logged once every ten minutes for the same reason, with how many more reads fell back since; **Settings → Board** counts every one. Actions and worker reports that arrive while a read runs wait for the next read and share it.
 
+The Node reader asks the same `orca` CLI as the board's actions: Orca's bundled CLI first, then the `orca` on the PATH, so it needs no `orca` on the PATH. `board.ps1` asks the `orca` on the PATH.
+
 The **Board reader** setting (**Settings → Board**, or the plugin's settings) picks the reader:
 
 | Board reader | What it does |
