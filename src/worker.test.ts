@@ -7,6 +7,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
 import { SKILL_MARKER } from './inbox'
 import { setOrcaRunner } from './task-actions'
+import { pathOrca, setBoardOrca } from './board-read'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
 
@@ -39,6 +40,8 @@ async function withWorker(
     chmodSync(join(bin, 'orca'), 0o755)
   }
   process.env.PATH = `${bin}${delimiter}${savedPath ?? ''}`
+  // The worker's board reads ask the stand-in on PATH, never an orca CLI next to the test runner.
+  setBoardOrca(pathOrca())
   writeFileSync(
     join(dir, 'team.json'),
     JSON.stringify({
@@ -76,6 +79,7 @@ async function withWorker(
     // A refresh still running has board.ps1 open in the repository, which Windows will not delete under it.
     await worker.request('board.load', { force: true }).catch(() => undefined)
     await worker.deactivate()
+    setBoardOrca(null)
     process.env.PATH = savedPath
     await removeDir(repo)
     await removeDir(bin)

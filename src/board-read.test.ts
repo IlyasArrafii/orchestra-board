@@ -1,5 +1,5 @@
 // The Node board reader against board.ps1: both read the same fixture team folders through the same stand-in `orca`
-// on PATH, and their snapshots must be equal apart from generatedAt. Also: what the Node reader asks Orca (no
+// on PATH (pathOrca), and their snapshots must be equal apart from generatedAt. Also: what the Node reader asks Orca (no
 // `check`, no write, task-lists at once), and the reader that picks Node or board.ps1, falls back and compares the two.
 import { spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
@@ -8,7 +8,8 @@ import { delimiter, join } from 'node:path'
 import { test as nodeTest } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
-import { BoardReader, diffSnapshots, orcaOnPath, printedFolder, readBoard, readerMode, SharedReads, sortLikePowerShell, type OrcaCall } from './board-read'
+import { BoardReader, cliOrca, diffSnapshots, orcaOnPath, pathOrca, printedFolder, readBoard, readerMode, SharedReads, sortLikePowerShell, type OrcaCall, type OrcaFileRun } from './board-read'
+import { orcaCandidates } from './task-actions'
 import { childEnv, pwshCandidates, runBoard, type ScriptSnapshot } from './board-source'
 import type { BoardItem } from './protocol'
 
@@ -83,7 +84,7 @@ const withoutTime = ({ generatedAt: _generatedAt, ...rest }: ScriptSnapshot) => 
 async function assertParity(team: string, bin: string, answers: Answers): Promise<ScriptSnapshot> {
   standInOrca(bin, answers)
   const script = await runBoard(team, SCRIPT)
-  const node = await readBoard(team)
+  const node = await readBoard(team, pathOrca())
   assert.equal(diffSnapshots(script, node)?.first, undefined, 'the first difference between board.ps1 and the Node reader')
   assert.deepEqual(withoutTime(node), withoutTime(script))
   assert.match(node.generatedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/)
@@ -286,7 +287,7 @@ test('the Node reader asks Orca only run-list, task-list, gate-list and worker-l
     standInOrca(bin, mainFixture(team))
     const filesBefore = (dir: string) => Object.fromEntries(readdirSync(dir, { recursive: true }).map(String).map((name) => [name, statSync(join(dir, name)).mtimeMs]))
     const before = filesBefore(team)
-    const snapshot = await readBoard(team)
+    const snapshot = await readBoard(team, pathOrca())
     assert.ok(snapshot.items.length > 40)
     const made = calls(bin)
     assert.ok(made.length > 0)
@@ -359,6 +360,75 @@ test('orcaOnPath finds the orca board.ps1 runs: the first PATH folder that has o
   assert.equal(orcaOnPath({ PATH: ['/usr/local/bin', '/usr/bin'].join(delimiter) }, 'linux', exists), join('/usr/bin', 'orca'))
   assert.equal(orcaOnPath({ PATH: '' }, 'linux', exists), null)
 })
+
+/** A folder that stands for the one Orca runs from: resources/bin holds a bundled CLI when `bundled` says so. */
+function withApp(bundled: boolean, run: (paths: { exec: string; cli: string }) => Promise<void>): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), 'orchestra-app-'))
+  const cli = join(root, 'resources', 'bin', process.platform === 'win32' ? 'orca.exe' : 'orca')
+  if (bundled) {
+    mkdirSync(join(root, 'resources', 'bin'), { recursive: true })
+    writeFileSync(cli, '')
+  }
+  return run({ exec: join(root, 'Orca.exe'), cli }).finally(() => rmSync(root, { recursive: true, force: true }))
+}
+
+/** Every file the runner was asked to run, each answering run-list with no Runs. */
+function recordingRun(): { run: OrcaFileRun; files: string[] } {
+  const files: string[] = []
+  return { files, run: async (file) => (files.push(file), { runs: [] }) }
+}
+
+test("cliOrca runs Orca's bundled CLI next to the app before the orca on PATH, without ELECTRON_RUN_AS_NODE", () =>
+  withFolder(({ bin }) =>
+    withApp(true, async ({ exec, cli }) => {
+      standInOrca(bin, { replies: {} })
+      const { run, files } = recordingRun()
+      let env: NodeJS.ProcessEnv = {}
+      const call = cliOrca({ ...childEnv(process.env), ELECTRON_RUN_AS_NODE: '1' }, orcaCandidates(exec), async (file, given, args) => ((env = given), run(file, given, args)))
+      assert.deepEqual(await call(['orchestration', 'run-list']), { runs: [] })
+      assert.deepEqual(files, [cli])
+      assert.equal(env.ELECTRON_RUN_AS_NODE, undefined)
+      assert.ok(!files.includes(orcaOnPath(childEnv(process.env)) ?? ''), 'the orca on PATH is not run')
+    })
+  )
+)
+
+test('cliOrca without a bundled CLI runs the orca on PATH, and moves past a bundled CLI that is not there (ENOENT)', () =>
+  withFolder(({ bin }) =>
+    withApp(false, async ({ exec, cli }) => {
+      standInOrca(bin, { replies: { 'run-list': { runs: [{ id: 'run_1' }] } } })
+      const onPath = orcaOnPath(childEnv(process.env))
+      const { run, files } = recordingRun()
+      await cliOrca(childEnv(process.env), orcaCandidates(exec), run)(['orchestration', 'run-list'])
+      assert.deepEqual(files, [onPath])
+      // A bundled candidate gone since the lookup: the real run fails with ENOENT and the orca on PATH answers.
+      const call = cliOrca(childEnv(process.env), [cli, 'orca'])
+      assert.deepEqual(await call(['orchestration', 'run-list']), { runs: [{ id: 'run_1' }] })
+      assert.deepEqual(calls(bin), ['orchestration run-list --json'])
+    })
+  )
+)
+
+test('cliOrca with no orca CLI fails the read, and in node mode that read falls back to board.ps1', () =>
+  withApp(false, async ({ exec }) => {
+    const none = cliOrca({ ...childEnv(process.env), PATH: '', Path: '' }, orcaCandidates(exec))
+    await assert.rejects(() => none(['orchestration', 'run-list']), /The orca CLI was not found\.$/)
+    const root = mkdtempSync(join(tmpdir(), 'orchestra-read-'))
+    try {
+      mkdirSync(join(root, 'tasks'))
+      const lines: string[] = []
+      const reader = new BoardReader({
+        log: (line) => lines.push(line),
+        node: (folder) => readBoard(folder, none),
+        powershell: async () => snapshotOf([{ key: 'spec:a', label: 'from PowerShell' }])
+      })
+      assert.equal((await reader.read(root, 'node')).items[0].label, 'from PowerShell')
+      assert.equal(lines[0], 'Board read fell back to PowerShell: The orca CLI was not found.')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+)
 
 function snapshotOf(items: Array<Partial<BoardItem> & { key: string }>): ScriptSnapshot {
   return { generatedAt: '2026-11-12T10:00:00Z', teamFolder: 'C:\\team', columns: ['Backlog', 'In Progress', 'Under Review', 'Done'], items: items as BoardItem[] }

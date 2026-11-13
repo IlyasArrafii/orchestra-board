@@ -11,9 +11,10 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { delimiter, join, resolve } from 'node:path'
+import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import type { BoardItem, BoardReaderMode, BoardReport, Column, ItemState, Priority, ReaderFallbacks, TaskRound } from './protocol'
 import { childEnv, COLUMNS, emptySnapshot, isTeamFolder, normalizeSnapshot, type ScriptSnapshot } from './board-source'
+import { orcaCandidates } from './task-actions'
 
 /** One orca CLI call (`--json` is added by the runner); resolves with the answer's `result`, rejects on a failed call. */
 export type OrcaCall = (args: string[]) => Promise<unknown>
@@ -773,8 +774,9 @@ const envValue = (env: NodeJS.ProcessEnv, name: string): string | undefined => {
 }
 
 /**
- * The `orca` board.ps1 runs: the first one on PATH (on Windows in PATHEXT order), so both readers ask the same CLI,
- * the real one or a test's stand-in. Null when there is none.
+ * The `orca` board.ps1 runs: the first one on PATH (on Windows in PATHEXT order). pathOrca runs it too, so with pathOrca
+ * (as the parity tests read) both readers ask the same CLI; cliOrca, the worker's runner, asks Orca's bundled CLI first.
+ * Null when there is none.
  */
 export function orcaOnPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform, exists: (path: string) => boolean = existsSync): string | null {
   const windows = platform === 'win32'
@@ -796,38 +798,80 @@ const CMD_PLAIN = /^[^\s"&|<>^()%!,;=]+$/
 
 /** One orca call as board.ps1's Invoke-Orca makes it: `--json` added; a non-zero exit or an answer not ok fails. */
 export function pathOrca(env: NodeJS.ProcessEnv = childEnv(process.env)): OrcaCall {
+  const next = withoutRunAsNode(env)
+  const file = orcaOnPath(next)
+  return async (args) => {
+    if (!file) throw new Error('The orca CLI was not found on PATH.')
+    return runOrcaFile(file, next, args)
+  }
+}
+
+/** Runs one orca CLI file with one call. A file that is not there rejects with an error whose code is ENOENT. */
+export type OrcaFileRun = (file: string, env: NodeJS.ProcessEnv, args: string[]) => Promise<unknown>
+
+/**
+ * The worker's own board reads: the orca CLIs runOrca tries (orcaCandidates: Orca's bundled CLI first, then `orca`,
+ * looked up on PATH as board.ps1 does), the first one found, with pathOrca's call contract. So the board reads through
+ * the CLI it acts through and needs no `orca` on PATH.
+ */
+export function cliOrca(env: NodeJS.ProcessEnv = childEnv(process.env), candidates: string[] = orcaCandidates(), run: OrcaFileRun = runOrcaFile): OrcaCall {
+  const next = withoutRunAsNode(env)
+  const files = candidates.map((candidate) => (isAbsolute(candidate) ? candidate : orcaOnPath(next))).filter((file): file is string => Boolean(file))
+  return async (args) => {
+    for (const file of files) {
+      try {
+        return await run(file, next, args)
+      } catch (error) {
+        // A candidate that went missing since the lookup: the next one, as runOrca does.
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+    }
+    throw new Error('The orca CLI was not found.')
+  }
+}
+
+let boardStandIn: OrcaCall | null = null
+
+/** Tests answer the worker's board reads with a stand-in; null goes back to cliOrca. */
+export function setBoardOrca(call: OrcaCall | null): void {
+  boardStandIn = call
+}
+
+const boardOrca = (): OrcaCall => boardStandIn ?? cliOrca()
+
+function withoutRunAsNode(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const next = { ...env }
   delete next.ELECTRON_RUN_AS_NODE
-  const file = orcaOnPath(next)
-  return (args) =>
-    new Promise((resolvePromise, reject) => {
-      if (!file) return reject(new Error('The orca CLI was not found on PATH.'))
-      const full = [...args, '--json']
-      const script = /\.(cmd|bat)$/i.test(file)
-      if (script && full.some((arg) => CMD_UNSAFE.test(arg))) return reject(new Error(`orca ${args.join(' ')}: an argument cmd.exe would change`))
-      // A .cmd stand-in (or launcher) only runs through cmd.exe. An argument is quoted only when cmd.exe needs it, as
-      // PowerShell passes them: a script that compares %2 with run-list sees the same words from both readers.
-      const quoted = (arg: string) => (CMD_PLAIN.test(arg) ? arg : `"${arg}"`)
-      const [command, argv] = script ? [envValue(next, 'COMSPEC') || 'cmd.exe', ['/d', '/s', '/c', `"${[`"${file}"`, ...full.map(quoted)].join(' ')}"`]] : [file, full]
-      execFile(
-        command,
-        argv,
-        { env: next, cwd: tmpdir(), timeout: ORCA_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, windowsHide: true, windowsVerbatimArguments: script, encoding: 'utf8' },
-        (error, stdout, stderr) => {
-          const what = `orca ${args.join(' ')}`
-          if (error) return reject(new Error(`${what} failed: ${String(stderr).trim() || error.message}`))
-          let parsed: { ok?: unknown; result?: unknown }
-          try {
-            parsed = JSON.parse(String(stdout).replace(/^﻿/, ''))
-          } catch {
-            return reject(new Error(`${what} did not answer JSON: ${String(stdout).slice(0, 200)}`))
-          }
-          if (!parsed?.ok) return reject(new Error(`${what} did not answer ok: ${String(stdout).slice(0, 200)}`))
-          resolvePromise(parsed.result)
-        }
-      )
-    })
+  return next
 }
+
+const runOrcaFile: OrcaFileRun = (file, env, args) =>
+  new Promise((resolvePromise, reject) => {
+    const full = [...args, '--json']
+    const script = /\.(cmd|bat)$/i.test(file)
+    if (script && full.some((arg) => CMD_UNSAFE.test(arg))) return reject(new Error(`orca ${args.join(' ')}: an argument cmd.exe would change`))
+    // A .cmd stand-in (or launcher) only runs through cmd.exe. An argument is quoted only when cmd.exe needs it, as
+    // PowerShell passes them: a script that compares %2 with run-list sees the same words from both readers.
+    const quoted = (arg: string) => (CMD_PLAIN.test(arg) ? arg : `"${arg}"`)
+    const [command, argv] = script ? [envValue(env, 'COMSPEC') || 'cmd.exe', ['/d', '/s', '/c', `"${[`"${file}"`, ...full.map(quoted)].join(' ')}"`]] : [file, full]
+    execFile(
+      command,
+      argv,
+      { env, cwd: tmpdir(), timeout: ORCA_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, windowsHide: true, windowsVerbatimArguments: script, encoding: 'utf8' },
+      (error, stdout, stderr) => {
+        const what = `orca ${args.join(' ')}`
+        if (error) return reject(Object.assign(new Error(`${what} failed: ${String(stderr).trim() || error.message}`), { code: (error as NodeJS.ErrnoException).code }))
+        let parsed: { ok?: unknown; result?: unknown }
+        try {
+          parsed = JSON.parse(String(stdout).replace(/^\uFEFF/, ''))
+        } catch {
+          return reject(new Error(`${what} did not answer JSON: ${String(stdout).slice(0, 200)}`))
+        }
+        if (!parsed?.ok) return reject(new Error(`${what} did not answer ok: ${String(stdout).slice(0, 200)}`))
+        resolvePromise(parsed.result)
+      }
+    )
+  })
 
 /** The folder as board.ps1 prints it: Resolve-Path writes a drive letter in upper case, path.resolve keeps it as given. */
 export function printedFolder(folder: string): string {
@@ -835,7 +879,7 @@ export function printedFolder(folder: string): string {
 }
 
 /** The board of a team folder, as board.ps1 -Json builds it. A folder with no team yet is an empty board. */
-export async function readBoard(teamFolder: string, orca: OrcaCall = pathOrca(), now: Date = new Date()): Promise<ScriptSnapshot> {
+export async function readBoard(teamFolder: string, orca: OrcaCall = boardOrca(), now: Date = new Date()): Promise<ScriptSnapshot> {
   if (!isTeamFolder(teamFolder)) return emptySnapshot(teamFolder, now)
   const folder = resolve(teamFolder)
   const team = await readTeam(folder)
