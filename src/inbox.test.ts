@@ -1,10 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { execFile, spawn } from 'node:child_process'
-import { join } from 'node:path'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUEST_SCRIPT, REQUESTS_DIR, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, START_RULE, TASKS_SCRIPT } from './inbox'
-import type { Agent } from './protocol'
+import { BOARD_STATE_FILE, boardText, CLI_SCRIPT, cliCommand, cliScriptText, LEGACY_SCRIPTS, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState } from './board-cli'
+import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, START_RULE, TEXT_RULE } from './inbox'
+import { ensureLauncher, launcherName, launcherText } from './node-launcher'
+import type { Agent, BoardItem } from './protocol'
 
 const ana: Agent = { id: 'ana', name: 'Ana', role: 'Project Manager', team: 'core', agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' }
 
@@ -150,7 +152,52 @@ test('a session prompt is one line: who the agent is, where its prompts are, and
   assert.match(noTopic, /asking what we are working on\.$/)
 })
 
-test('sessions/<id>.md and session.ps1 start the same session in any terminal; -PrintOnly shows the command', async () => {
+type Ran = { code: number | null; stdout: string; stderr: string }
+
+/** Runs `file args` (the CLI on Orca's Node, or cmd with a launcher) in `cwd`, with `input` on stdin. */
+function runProcess(file: string, args: string[], options: { cwd?: string; input?: string; env?: NodeJS.ProcessEnv; verbatim?: boolean } = {}): { child: ChildProcess; done: Promise<Ran> } {
+  const child = spawn(file, args, { cwd: options.cwd, env: options.env ?? process.env, windowsHide: true, windowsVerbatimArguments: options.verbatim })
+  let stdout = ''
+  let stderr = ''
+  child.stdout?.on('data', (chunk) => (stdout += String(chunk)))
+  child.stderr?.on('data', (chunk) => (stderr += String(chunk)))
+  child.stdin?.end(options.input ?? '')
+  const done = new Promise<Ran>((resolve) => child.on('close', (code) => resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() })))
+  return { child, done }
+}
+
+const nodeEnv = () => ({ ...process.env, ELECTRON_RUN_AS_NODE: '1' })
+
+/** The team folder's CLI, run on this runtime's Node as its launcher does. */
+const cli = (dir: string, args: string[], options: { cwd?: string; input?: string } = {}) => runProcess(process.execPath, [join(dir, CLI_SCRIPT), ...args], { ...options, env: nodeEnv() })
+
+/** The Windows launcher, run by cmd from a command line as a shell runs it: cmd parses the line once, the launcher never again. */
+const viaLauncher = (dir: string, line: string, options: { cwd?: string; input?: string } = {}) =>
+  runProcess(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `""${join(dir, launcherName(CLI_SCRIPT, 'windows'))}" ${line}"`], { ...options, verbatim: true })
+
+/**
+ * Orca's own executable, found next to the orca CLI on PATH (<app>/resources/bin), so the launcher tests run the CLI
+ * on Orca itself, as a team does; this test runner's Node when Orca is not installed.
+ */
+function orcaApp(): string {
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (basename(dir) !== 'bin' || basename(dirname(dir)) !== 'resources') continue
+    const root = dirname(dirname(dir))
+    const app = process.platform === 'win32' ? join(root, 'Orca.exe') : process.platform === 'darwin' ? join(root, 'MacOS', 'Orca') : join(root, 'orca')
+    if (existsSync(app)) return app
+  }
+  return process.execPath
+}
+
+const run = async (dir: string, ...args: string[]) => {
+  const ran = await cli(dir, args).done
+  if (ran.code !== 0) throw new Error(ran.stderr || ran.stdout)
+  return ran.stdout
+}
+
+const SPECIAL = 'Settings -> Board & 50% | "done" ^ !x'
+
+test("sessions/<id>.md and the CLI's session start the same session in any terminal; --print-only shows the command", async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-session-'))
   try {
     const lead: Agent = { ...ana, id: 'lena', name: 'Lena', role: 'Lead', agent: null, team: null }
@@ -163,41 +210,90 @@ test('sessions/<id>.md and session.ps1 start the same session in any terminal; -
     const brief = readFileSync(join(dir, 'sessions', 'ana.md'), 'utf8')
     assert.equal(brief, `${sessionBrief({ agent: team.agents[0], teamFolder: dir, hasTeamPrompt: false, picksAgents: true })}\n`)
     assert.match(brief, /You pick the worker and the reviewer/)
-    const script = readFileSync(join(dir, 'session.ps1'), 'utf8')
-    assert.ok(script.includes('param('))
-    assert.ok(script.includes("gemini takes no effort flag, so it starts on the agent's model without its effort."), 'the help says which CLI starts without the effort')
-    const runBoth = (...args: string[]) =>
-      new Promise<{ stdout: string; stderr: string }>((resolve, reject) =>
-        execFile('pwsh', ['-NoProfile', '-NonInteractive', '-File', join(dir, 'session.ps1'), ...args], { windowsHide: true }, (error, stdout, stderr) =>
-          error ? reject(new Error(String(stderr || error.message))) : resolve({ stdout: String(stdout).trim(), stderr: String(stderr).trim() })
-        )
-      )
-    const run = async (...args: string[]) => (await runBoth(...args)).stdout
-    const own = JSON.parse(await run('ana', 'plan  the billing page', '-PrintOnly')) as string[]
+    assert.ok((await run(dir, 'help')).includes("gemini takes no effort flag, so it starts on the agent's model without its effort."), 'the help says which CLI starts without the effort')
+    const printed = async (...args: string[]) => JSON.parse(await run(dir, 'session', ...args, '--print-only')) as string[]
+    const own = await printed('ana', 'plan  the billing page')
     assert.deepEqual(own.slice(0, 5), ['claude', '--model', 'claude-opus-5-5', '--effort', 'high'], "the agent's model and effort from team.json")
     assert.equal(own.length, 6)
     assert.equal(own[5], sessionPrompt({ agent: team.agents[0], teamFolder: dir, hasTeamPrompt: false, picksAgents: true, topic: 'plan the billing page' }), 'the same first message as Start session')
-    const other = JSON.parse(await run('Ana', '-Cli', 'codex', '-PrintOnly')) as string[]
+    const other = await printed('Ana', '--cli', 'codex')
     assert.equal(other[0], 'codex')
     assert.ok(!other.includes('--model') && !other.includes('-c'), "another CLI starts on its own default model and effort, not the agent's")
-    const chosen = JSON.parse(await run('ana', '-Model', 'claude-sonnet-5-5', '-PrintOnly')) as string[]
+    const chosen = await printed('ana', '--model', 'claude-sonnet-5-5')
     assert.deepEqual(chosen.slice(0, 3), ['claude', '--model', 'claude-sonnet-5-5'], "another model leaves out the agent's effort")
     assert.ok(!chosen.includes('--effort'))
-    const codex = JSON.parse(await run('ana', '-Cli', 'codex', '-Model', 'gpt-6', '-Effort', 'xhigh', '-PrintOnly')) as string[]
-    assert.deepEqual(codex.slice(0, 5), ['codex', '--model', 'gpt-6', '-c', 'model_reasoning_effort=xhigh'], 'codex takes its effort as a setting')
-    const gemini = JSON.parse(await run('ana', '-Cli', 'gemini', '-Model', 'gemini-3', '-Effort', 'high', '-PrintOnly')) as string[]
-    assert.deepEqual(gemini.slice(0, 4), ['gemini', '--model', 'gemini-3', '-i'], 'gemini has no effort flag')
-    const noModel = await runBoth('ana', '-Cli', 'codex', '-Effort', 'high', '-PrintOnly')
+    assert.deepEqual((await printed('ana', '--cli', 'codex', '--model', 'gpt-6', '--effort', 'xhigh')).slice(0, 5), ['codex', '--model', 'gpt-6', '-c', 'model_reasoning_effort=xhigh'], 'codex takes its effort as a setting')
+    assert.deepEqual((await printed('ana', '--cli', 'gemini', '--model', 'gemini-3', '--effort', 'high')).slice(0, 4), ['gemini', '--model', 'gemini-3', '-i'], 'gemini has no effort flag')
+    const noModel = await cli(dir, ['session', 'ana', '--cli', 'codex', '--effort', 'high', '--print-only']).done
     assert.deepEqual((JSON.parse(noModel.stdout) as string[]).slice(0, 1), ['codex'])
     assert.ok(!noModel.stdout.includes('model_reasoning_effort'), 'no effort without a model')
-    assert.match(noModel.stderr, /-Effort goes with a model, and codex has none here, so it starts without the effort\. Pass -Model as well\./, 'and the script says so')
-    assert.equal((await runBoth('ana', '-PrintOnly')).stderr, '', "the agent's own model and effort start without a warning")
+    assert.match(noModel.stderr, /--effort goes with a model, and codex has none here, so it starts without the effort\. Pass --model as well\./, 'and the CLI says so')
+    assert.equal((await cli(dir, ['session', 'ana', '--print-only']).done).stderr, '', "the agent's own model and effort start without a warning")
     assert.match(other[1], /Start by asking what we are working on\.$/)
-    await assert.rejects(() => run('lena', '-PrintOnly'), /Lena has no Agent CLI/)
-    assert.deepEqual(JSON.parse(await run('lena', '-Cli', 'gemini', '-PrintOnly')).slice(0, 2), ['gemini', '-i'])
-    await assert.rejects(() => run('nobody', '-PrintOnly'), /There is no agent 'nobody'/)
+    const topicFile = join(dir, 'topic.txt')
+    writeFileSync(topicFile, `${SPECIAL}\nand more`)
+    assert.match((await printed('ana', '--text-file', topicFile))[5], new RegExp(`Topic: ${SPECIAL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} and more$`), 'a topic from a file')
+    const noCli = await cli(dir, ['session', 'lena', '--print-only']).done
+    assert.deepEqual([noCli.code, noCli.stderr], [1, 'Lena has no Agent CLI. Pass one, for example --cli claude.'])
+    assert.deepEqual((await printed('lena', '--cli', 'gemini')).slice(0, 2), ['gemini', '-i'])
+    const nobody = await cli(dir, ['session', 'nobody', '--print-only']).done
+    assert.deepEqual([nobody.code, nobody.stderr], [1, "There is no agent 'nobody'. The agents are: ana, bagas, lena."])
+    const overrides = await cli(dir, ['session', 'ana', '--new-tab', '--model', 'x']).done
+    assert.equal(overrides.code, 1)
+    assert.match(overrides.stderr, /--new-tab starts the agent through the board, on the CLI, model and effort set for it/, 'a new tab runs on Settings, as Start session does')
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, roles: [], teams: [], agents: [{ ...team.agents[0], effort: 'max' }], board: team.board }))
-    assert.deepEqual((JSON.parse(await run('ana', '-PrintOnly')) as string[]).slice(0, 5), ['claude', '--model', 'claude-opus-5-5', '--effort', 'max'], 'a change to team.json applies to the next start')
+    assert.deepEqual((await printed('ana')).slice(0, 5), ['claude', '--model', 'claude-opus-5-5', '--effort', 'max'], 'a change to team.json applies to the next start')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("session starts the agent's CLI in this terminal with its model, effort and first message, through an npm-style .cmd shim too, and no file appears", async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-session-run-'))
+  try {
+    const team = { ...jevTeam, agents: [{ ...ana, model: 'claude-opus-5-5', effort: 'high' }] }
+    writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, roles: [], teams: [], agents: team.agents, board: team.board }))
+    await ensureGuide(dir, team)
+    // A stand-in claude on PATH that records the arguments it got. On Windows it is a .cmd that passes them on with
+    // %*, as npm's shims do, so cmd parses the line once more.
+    const bin = join(dir, 'bin')
+    mkdirSync(bin)
+    const record = join(dir, 'args.json')
+    writeFileSync(join(bin, 'record.cjs'), `require('fs').writeFileSync(${JSON.stringify(record)}, JSON.stringify({ args: process.argv.slice(2), console: Boolean(process.stdin.isTTY) }))\n`)
+    if (process.platform === 'win32') {
+      writeFileSync(join(bin, 'claude.cmd'), `@echo off\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"${process.execPath}" "%~dp0record.cjs" %*\r\n`)
+    } else {
+      writeFileSync(join(bin, 'claude'), `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec '${process.execPath}' "$(dirname "$0")/record.cjs" "$@"\n`)
+      chmodSync(join(bin, 'claude'), 0o755)
+    }
+    const topicFile = join(dir, 'topic.txt')
+    writeFileSync(topicFile, SPECIAL)
+    const cwd = join(dir, 'cwd')
+    mkdirSync(cwd)
+    const env: NodeJS.ProcessEnv = nodeEnv()
+    const pathKey = Object.keys(env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH'
+    env[pathKey] = `${bin}${delimiter}${env[pathKey] ?? ''}`
+    // On Orca's own executable, as the launcher runs it.
+    const ran = await runProcess(orcaApp(), [join(dir, CLI_SCRIPT), 'session', 'ana', '--text-file', topicFile], { cwd, env }).done
+    assert.equal(ran.code, 0, ran.stderr)
+    const expected = ['--model', 'claude-opus-5-5', '--effort', 'high', sessionPrompt({ agent: team.agents[0], teamFolder: dir, hasTeamPrompt: false, picksAgents: false, topic: SPECIAL })]
+    const recorded = JSON.parse(readFileSync(record, 'utf8')) as { args: string[]; console: boolean }
+    assert.deepEqual(recorded.args, expected, 'every argument reached the CLI as it is')
+    assert.deepEqual(readdirSync(cwd), [], 'no file appears in the folder the command ran in')
+    if (process.platform !== 'win32') return
+    // In a console of its own, as a person's terminal: Orca as Node has no console input (its stdin is NUL), and the
+    // agent's CLI still gets the keyboard. start opens the console minimized; cmd runs the launcher in it.
+    rmSync(record)
+    const comspec = process.env.ComSpec || 'cmd.exe'
+    const script = join(dir, 'in-console.cmd')
+    writeFileSync(script, `@echo off\r\nset "PATH=${bin};%PATH%"\r\ncall "${join(dir, launcherName(CLI_SCRIPT, 'windows'))}" session ana\r\n`)
+    await ensureLauncher(dir, CLI_SCRIPT, orcaApp())
+    const inConsole = runProcess(comspec, ['/d', '/s', '/c', `"start "" /wait /min "${comspec}" /d /c "${script}""`], { cwd, verbatim: true })
+    const guard = setTimeout(() => inConsole.child.kill(), 60_000)
+    await inConsole.done
+    clearTimeout(guard)
+    assert.equal((JSON.parse(readFileSync(record, 'utf8')) as { console: boolean }).console, true, "the agent CLI's stdin is the console")
+    assert.deepEqual(readdirSync(cwd), [], 'and no file appears')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -208,37 +304,44 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
   try {
     const team = join(repo, '.orca-team')
     mkdirSync(team)
-    const on = { board: { picker: 'jev' as const, lead: null, branch: 'new' as const, commands: true, reviews: 'auto' as const, consults: 'board' as const, reviewRounds: 0, leadTriage: false, checks: [], resolver: null }, agents: [ana], boardScript: join('C:', 'plugin', 'scripts', 'board.ps1') }
+    const on = { board: { picker: 'jev' as const, lead: null, branch: 'new' as const, commands: true, reviews: 'auto' as const, consults: 'board' as const, reviewRounds: 0, leadTriage: false, checks: [], resolver: null }, agents: [ana] }
     await ensureGuide(team, on)
     const manual = readFileSync(join(team, COMMANDS_FILE), 'utf8')
+    const command = cliCommand(team)
+    assert.equal(command, process.platform === 'win32' ? `"${join(team, 'orchestra-board.cmd')}"` : `sh "${join(team, 'orchestra-board.sh')}"`)
+    assert.ok(manual.includes(`- The board's command line: \`${command}\`. It runs ${join(team, CLI_SCRIPT)} on the Node inside Orca`), 'ORCHESTRA.md names the launcher')
+    assert.ok(!/\.ps1|pwsh -NoLogo|-File /.test(manual), 'no command runs PowerShell')
     assert.ok(manual.includes('orchestra-board agent <name> [topic] --new'))
     assert.ok(manual.includes(`Starting agents: ${START_RULE}`), 'ORCHESTRA.md tells agents never to type the flags')
-    assert.ok(manual.includes('Do not add -Cli, -Model or -Effort'))
+    assert.ok(manual.includes('Do not add --cli, --model or --effort'))
     assert.ok(manual.includes('This session keeps the CLI, model and effort it already runs on, not the ones set for the agent in Settings → Agents.'), "in-session agent keeps this session's model")
     assert.ok(manual.includes("use `agent <name> [topic] --new` instead"), "--new runs on the agent's own")
-    assert.ok(manual.includes(`pwsh -NoLogo -NoProfile -File "${join(team, 'session.ps1')}" <id> "<topic>" -NewTab`))
-    assert.ok(manual.includes(`-File "${on.boardScript}" -TeamFolder "${team}"`), 'board shows the columns with the plugin\'s own board.ps1')
+    assert.ok(manual.includes(`    ${command} session <id> --new-tab\n`))
+    assert.ok(manual.includes(`    ${command} session <id> --new-tab --text-file "<file>"\n`))
+    assert.ok(manual.includes(`## board\n\nRun this and show its output as it is:\n\n    ${command} board\n`), 'board prints the columns the board wrote')
     for (const line of ['orchestra-board tasks ', 'orchestra-board assign <task> <agent> ', 'orchestra-board start <task> [agent] ', 'orchestra-board review <task> <agent> ', 'orchestra-board steer <task> "<update>" ']) {
       assert.ok(manual.includes(`    ${line}`), `help lists ${line.trim()}`)
     }
-    for (const action of ['assign "<task>" "<agent>"', 'start "<task>" "<agent>"', 'review "<task>" "<agent>"', 'steer "<task>" "<update>" "<your id>"']) {
-      assert.ok(manual.includes(`pwsh -NoLogo -NoProfile -File "${join(team, REQUEST_SCRIPT)}" ${action}`), `${action.split(' ')[0]} runs request.ps1`)
+    for (const action of ['assign "<task>" "<agent>"', 'start "<task>" "<agent>"', 'review "<task>" "<agent>"', 'steer "<task>" --text-file "<file>" "<your id>"']) {
+      assert.ok(manual.includes(`    ${command} ${action}\n`), `${action.split(' ')[0]} runs the CLI`)
     }
+    assert.ok(manual.includes(TEXT_RULE), 'text with shell characters goes through --text-file')
+    assert.match(TEXT_RULE, /> < \| & \^ % ! ` \$ and quotes[^]*--text-file "<file>"[^]*--text-file -/)
+    assert.match(manual, /The file way is always safe, whatever the text holds, because no shell reads it: write that JSON yourself/)
     assert.match(manual, /## steer <task> "<update>"[\s\S]*A running task you wrote that only needs an update is steered, never replaced or removed\./, 'agents steer their running tasks instead of replacing them')
     assert.match(manual, /refuses a card that has not started \(edit its spec instead\), one under review \(send it back with a note instead\) and one that is done/)
-    const tasks = `pwsh -NoLogo -NoProfile -File "${join(team, TASKS_SCRIPT)}"`
-    assert.ok(manual.includes(`## tasks\n\nRun this and show its output as it is:\n\n    ${tasks}\n`), 'tasks runs tasks.ps1, not the whole board JSON')
+    assert.ok(manual.includes(`## tasks\n\nRun this and show its output as it is:\n\n    ${command} tasks\n`), 'tasks prints what the board keeps current')
     assert.ok(!manual.includes('-Json'), 'no command reads the raw board JSON')
     assert.ok(manual.includes(`Chat sessions: ${CHAT_SESSION_RULE}`), 'agent sessions start, assign and review only through these commands')
-    assert.match(manual, /Open with the agent's own work: run this with the agent's ID[^\n]*\n\n {4}[^\n]*tasks\.ps1" -Agent <id>\n\n[^\n]*When it prints "No open cards\.", say "No open cards for <name>\."/)
+    assert.match(manual, /Open with the agent's own work: run this with the agent's ID[^\n]*\n\n {4}[^\n]* tasks --agent <id>\n\n[^\n]*When it prints "No open cards\.", say "No open cards for <name>\."/)
     assert.match(manual, /Before the session ends[^\n]*run the same command again/)
     assert.ok(existsSync(join(team, REQUESTS_DIR)), 'requests/ is there to watch')
-    assert.ok(existsSync(join(team, REQUEST_SCRIPT)))
-    assert.ok(readFileSync(join(team, TASKS_SCRIPT), 'utf8').includes(`& '${on.boardScript}' -TeamFolder $PSScriptRoot -Json`), "tasks.ps1 runs the plugin's board.ps1")
+    assert.ok(existsSync(join(team, CLI_SCRIPT)) && existsSync(join(team, launcherName(CLI_SCRIPT))), 'the CLI and its launcher')
     const skill = readFileSync(skillPath(repo), 'utf8')
     assert.match(skill, /^---\nname: orchestra-board\n/)
     assert.ok(skill.includes(SKILL_MARKER))
     assert.ok(skill.includes('.orca-team/ORCHESTRA.md'), 'the skill points to the manual by a path inside the repository')
+    assert.ok(skill.includes(`.orca-team/${launcherName(CLI_SCRIPT)}`) && !/\.ps1|pwsh/.test(skill), 'and names the Node launcher, no PowerShell')
     await ensureGuide(team, { ...on, board: { ...on.board, commands: false } })
     assert.ok(!existsSync(skillPath(repo)), 'turning commands off removes our skill')
     assert.ok(existsSync(join(team, COMMANDS_FILE)), 'the manual stays for other CLIs')
@@ -251,19 +354,88 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
   }
 })
 
+test('the board stops writing tasks.ps1, request.ps1 and session.ps1 and removes the copies it wrote before', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-legacy-'))
+  try {
+    for (const name of LEGACY_SCRIPTS) writeFileSync(join(dir, name), 'param()')
+    writeFileSync(join(dir, 'board.ps1'), 'not the board\'s')
+    await ensureGuide(dir, jevTeam)
+    assert.deepEqual(LEGACY_SCRIPTS, ['tasks.ps1', 'request.ps1', 'session.ps1'])
+    for (const name of LEGACY_SCRIPTS) assert.ok(!existsSync(join(dir, name)), `${name} is removed`)
+    assert.ok(existsSync(join(dir, 'board.ps1')), 'a file the board never wrote stays')
+    assert.equal(readdirSync(dir).filter((name) => name.endsWith('.ps1')).length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the launchers run the CLI on Orca\'s executable with ELECTRON_RUN_AS_NODE, and are rewritten when its path changes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-launcher-'))
+  try {
+    const sh = launcherText('/Applications/Orca It\'s.app/Contents/MacOS/Orca', CLI_SCRIPT, 'posix')
+    assert.ok(sh.startsWith('#!/bin/sh\n'))
+    assert.ok(sh.includes(`ELECTRON_RUN_AS_NODE=1 exec '/Applications/Orca It'\\''s.app/Contents/MacOS/Orca' "$(dirname "$0")/orchestra-board.mjs" "$@"\n`), 'macOS and Linux: exec Orca as Node, every argument passed on as it is')
+    const cmd = launcherText('C:\\Program Files\\Orca 100%\\Orca.exe', CLI_SCRIPT, 'windows')
+    assert.ok(cmd.includes('>nul 2>&1 chcp 65001\r\nset "ORCHESTRA_EXE=C:\\Program Files\\Orca 100%%\\Orca.exe"\r\n'), "Windows: Orca's path, a % in it doubled, read while UTF-8 is the code page")
+    assert.ok(cmd.includes('set "ELECTRON_RUN_AS_NODE=1"\r\n"%ORCHESTRA_EXE%" "%~dp0orchestra-board.mjs"\r\n'), 'run as Node')
+    assert.ok(cmd.includes('@for %%\u0001 in (1) do rem * #%*#'), 'the arguments are echoed in a REM line, which cmd does not parse, with a loop variable no text holds')
+    assert.equal(cmd.split('%*').length, 2, 'and passed on nowhere else')
+    assert.equal(launcherName(CLI_SCRIPT, 'windows'), 'orchestra-board.cmd')
+    assert.equal(launcherName(CLI_SCRIPT, 'posix'), 'orchestra-board.sh')
+    const file = await ensureLauncher(dir, CLI_SCRIPT, 'C:\\old\\Orca.exe')
+    assert.ok(readFileSync(file, 'utf8').includes('old'))
+    await ensureLauncher(dir, CLI_SCRIPT, process.execPath)
+    assert.equal(readFileSync(file, 'utf8'), launcherText(process.execPath, CLI_SCRIPT), 'a new Orca path is written in')
+    await ensureGuide(dir, jevTeam)
+    assert.equal(readFileSync(join(dir, CLI_SCRIPT), 'utf8'), cliScriptText(), 'the CLI with the board\'s settings')
+    await ensureLauncher(dir, CLI_SCRIPT, orcaApp())
+    assert.match(cliScriptText(), /^const BOARD = \{"flags":\{"claude":\{"model":\["--model","\{model\}"\],"effort":\["--model","\{model\}","--effort","\{effort\}"\]\}/m, 'the flags come from launchFlags')
+    if (process.platform !== 'win32') return
+    // Run it as a shell does: cmd parses the line once; the launcher hands the arguments over untouched.
+    const cwd = join(dir, 'cwd')
+    mkdirSync(cwd)
+    writeFileSync(join(dir, 'team.json'), JSON.stringify({ agents: jevTeam.agents }))
+    // cmd hands the launcher no>body&x|y: a launcher that passed it on with %* would write a file named body and run x.
+    const ran = await viaLauncher(dir, 'session no^>body^&x^|y --print-only', { cwd }).done
+    assert.equal(ran.stderr, "There is no agent 'no>body&x|y'. The agents are: ana, bagas.")
+    assert.equal(ran.code, 1, 'the exit code comes back through the launcher')
+    const temp = () => readdirSync(tmpdir()).filter((name) => name.startsWith('orchestra-board-'))
+    const tempBefore = new Set(temp())
+    const help = await viaLauncher(dir, 'help', { cwd }).done
+    assert.deepEqual([help.code, help.stdout.split('\n')[0]], [0, 'Usage: orchestra-board <command>'], 'the CLI runs on Orca with no other runtime')
+    for (const name of ['100%about', 'x%ay', '%~fa']) {
+      const percent = await viaLauncher(dir, `session ${name} --print-only`, { cwd }).done
+      assert.equal(percent.stderr, `There is no agent '${name}'. The agents are: ana, bagas.`, `${name} is not taken for a FOR variable`)
+    }
+    const asksHelp = await viaLauncher(dir, '/?', { cwd }).done
+    assert.equal(asksHelp.code, 1)
+    assert.match(asksHelp.stderr, /^There is no command '\/\?'\.\n\nUsage: orchestra-board <command>/, '/? reaches the CLI, not REM')
+    // Launchers started in the same second each read their own arguments.
+    const together = await Promise.all([0, 1, 2, 3, 4, 5].map((index) => viaLauncher(dir, `session mine-${index} --print-only`, { cwd }).done))
+    assert.deepEqual(together.map((each) => each.stderr), [0, 1, 2, 3, 4, 5].map((index) => `There is no agent 'mine-${index}'. The agents are: ana, bagas.`))
+    // Orca under a profile folder with a letter outside the old code page.
+    const app = orcaApp()
+    const link = join(dir, 'Orcä ï')
+    symlinkSync(dirname(app), link, 'junction')
+    await ensureLauncher(dir, CLI_SCRIPT, join(link, basename(app)))
+    const accented = await viaLauncher(dir, 'help', { cwd }).done
+    assert.deepEqual([accented.code, accented.stdout.split('\n')[0]], [0, 'Usage: orchestra-board <command>'], 'a non-ASCII path to Orca')
+    rmSync(link)
+    assert.deepEqual(temp().filter((name) => !tempBefore.has(name)), [], 'each launcher removes its arguments folder')
+    assert.deepEqual(readdirSync(cwd), [], 'no file appears in the folder the command ran in')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 /**
- * Runs request.ps1 in `dir` and answers its request with `outcome` as the worker does: null claims it and never
+ * Runs a request command and answers its request with `outcome` as the worker does: null claims it and never
  * answers, 'unclaimed' leaves it where it is (no board running).
  */
-async function runRequest(dir: string, args: string[], outcome: { ok: boolean; message: string } | null | 'unclaimed'): Promise<{ code: number | null; stdout: string; request: unknown }> {
-  const child = spawn('pwsh', ['-NoProfile', '-NonInteractive', '-File', join(dir, REQUEST_SCRIPT), ...args], { windowsHide: true })
-  let stdout = ''
-  child.stdout.on('data', (chunk) => (stdout += String(chunk)))
-  const exited = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)))
+async function answer(dir: string, started: { child: ChildProcess; done: Promise<Ran> }, outcome: { ok: boolean; message: string } | null | 'unclaimed'): Promise<Ran & { request: unknown }> {
   const requests = join(dir, REQUESTS_DIR)
   let request: unknown = null
-  // pwsh starts slowly on a loaded machine: generous, and the loop ends as soon as the request is there.
-  const end = Date.now() + 120_000
+  const end = Date.now() + 60_000
   while (!request && outcome !== 'unclaimed' && Date.now() < end) {
     const name = existsSync(requests) ? readdirSync(requests).find((entry) => entry.endsWith('.json')) : undefined
     if (name) {
@@ -273,21 +445,26 @@ async function runRequest(dir: string, args: string[], outcome: { ok: boolean; m
         mkdirSync(join(requests, 'done'), { recursive: true })
         writeFileSync(join(requests, 'done', name), JSON.stringify(outcome))
       }
-    } else if (child.exitCode !== null) break
+    } else if (started.child.exitCode !== null) break
     else await new Promise((resolve) => setTimeout(resolve, 50))
   }
-  return { code: await exited, stdout: stdout.trim(), request }
+  return { ...(await started.done), request }
 }
 
-test('request.ps1 writes one JSON request, prints the outcome, removes it, and exits 0, 1 or 2', async () => {
+const runRequest = (dir: string, args: string[], outcome: { ok: boolean; message: string } | null | 'unclaimed', input?: string) => answer(dir, cli(dir, args, { input }), outcome)
+
+test('assign, start, review and steer write one JSON request, print the outcome, remove it, and exit 0, 1 or 2', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-request-'))
   try {
     await ensureGuide(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, leadTriage: false, checks: [], resolver: null }, agents: [ana] })
+    writeFileSync(join(dir, 'team.json'), JSON.stringify({ agents: [ana] }))
     const title = 'Fix "quotes" and \'apostrophes\' in $HOME'
     const done = await runRequest(dir, ['start', title], { ok: true, message: 'Ana started on it (Orca task task_1).' })
     assert.deepEqual(done.request, { action: 'start', task: title, agent: null })
     assert.deepEqual([done.code, done.stdout], [0, 'Ana started on it (Orca task task_1).'])
     assert.deepEqual(readdirSync(join(dir, REQUESTS_DIR, 'done')), [], 'the outcome is removed once read')
+    const assigned = await runRequest(dir, ['assign', 'Ship it', 'ana'], { ok: true, message: '"Ship it" is assigned to Ana.' })
+    assert.deepEqual([assigned.code, assigned.request], [0, { action: 'assign', task: 'Ship it', agent: 'ana' }])
     const refused = await runRequest(dir, ['review', 'tasks/ana-x.md', 'Ana'], { ok: false, message: 'The implementer cannot review their own work.' })
     assert.deepEqual(refused.request, { action: 'review', task: 'tasks/ana-x.md', agent: 'Ana' })
     assert.deepEqual([refused.code, refused.stdout], [1, 'The implementer cannot review their own work.'])
@@ -298,65 +475,134 @@ test('request.ps1 writes one JSON request, prints the outcome, removes it, and e
     assert.deepEqual(unsigned.request, { action: 'steer', task: 'Ship it', agent: null, update: 'Log the version too' }, "no agent: the person's line")
     assert.deepEqual([unsigned.code, unsigned.stdout], [1, '"Ship it" is under review: its worker has reported. Send it back with a note instead.'])
     const noUpdate = await runRequest(dir, ['steer', 'Ship it'], null)
-    assert.deepEqual([noUpdate.code, noUpdate.stdout, noUpdate.request], [1, 'steer needs the update: orchestra-board steer <task> "<update>".', null], 'no request without its update')
+    assert.deepEqual([noUpdate.code, noUpdate.stderr, noUpdate.request], [1, 'steer needs the update: orchestra-board steer <task> "<update>".', null], 'no request without its update')
     const noAgent = await runRequest(dir, ['assign', 'x'], null)
-    assert.deepEqual([noAgent.code, noAgent.stdout, noAgent.request], [1, 'assign needs an agent: orchestra-board assign <task> <agent>.', null], 'no request without its agent')
+    assert.deepEqual([noAgent.code, noAgent.stderr, noAgent.request], [1, 'assign needs an agent: orchestra-board assign <task> <agent>.', null], 'no request without its agent')
     const extra = await runRequest(dir, ['assign', 'x', 'Ana', 'more'], null)
-    assert.deepEqual([extra.code, extra.stdout, extra.request], [1, 'assign takes a task and an agent, nothing after them: orchestra-board assign <task> <agent>.', null], 'a stray value is refused, not dropped')
-    const working = await runRequest(dir, ['start', 'x', '-TimeoutSeconds', '1'], null)
+    assert.deepEqual([extra.code, extra.stderr, extra.request], [1, 'assign takes a task and an agent, nothing after them: orchestra-board assign <task> <agent>.', null], 'a stray value is refused, not dropped')
+    const working = await runRequest(dir, ['start', 'x', '--timeout', '1'], null)
     assert.deepEqual([working.code, working.stdout], [2, 'The board is still working on it: check with orchestra-board tasks.'], 'a claimed request is left to the board')
-    const off = await runRequest(dir, ['start', 'x', '-TimeoutSeconds', '1'], 'unclaimed')
+    const off = await runRequest(dir, ['start', 'x', '--timeout', '1'], 'unclaimed')
     assert.deepEqual([off.code, off.stdout], [2, 'The board is not running in Orca: the request was withdrawn, nothing changed.'])
     assert.deepEqual(readdirSync(join(dir, REQUESTS_DIR)).filter((entry) => entry.endsWith('.json')), [], 'a withdrawn request never runs when the board next starts')
+    const tab = await runRequest(dir, ['session', 'Ana', 'plan billing', '--new-tab'], { ok: true, message: 'Ana started in a new claude terminal in repo.' })
+    assert.deepEqual([tab.code, tab.stdout, tab.request], [0, 'Ana started in a new claude terminal in repo.', { action: 'session', agent: 'ana', topic: 'plan billing' }], '--new-tab asks the board for Start session')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-/** Runs tasks.ps1 in `dir` with `args`. */
-async function runTasks(dir: string, args: string[] = []): Promise<{ code: number | null; stdout: string }> {
-  const child = spawn('pwsh', ['-NoProfile', '-NonInteractive', '-File', join(dir, TASKS_SCRIPT), ...args], { windowsHide: true })
-  let stdout = ''
-  child.stdout.on('data', (chunk) => (stdout += String(chunk)))
-  const code = await new Promise<number | null>((resolve) => child.on('exit', (exit) => resolve(exit)))
-  return { code, stdout: stdout.trim() }
-}
+test('a steer update and a topic with shell characters and a line break reach the board unchanged, through --text-file, stdin and the Windows launcher', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-text-'))
+  try {
+    await ensureGuide(dir, jevTeam)
+    await ensureLauncher(dir, CLI_SCRIPT, orcaApp())
+    writeFileSync(join(dir, 'team.json'), JSON.stringify({ agents: jevTeam.agents }))
+    const text = `${SPECIAL}\nsecond line`
+    const file = join(dir, 'update.txt')
+    writeFileSync(file, text)
+    const cwd = join(dir, 'cwd')
+    mkdirSync(cwd)
+    const ok = { ok: true, message: 'Done.' }
+    const steer = { action: 'steer', task: 'Ship it', agent: 'agent-c', update: text }
+    assert.deepEqual((await answer(dir, cli(dir, ['steer', 'Ship it', '--text-file', file, 'agent-c'], { cwd }), ok)).request, steer, 'through --text-file')
+    assert.deepEqual((await answer(dir, cli(dir, ['steer', 'Ship it', '--text-file', '-', 'agent-c'], { cwd, input: text }), ok)).request, steer, 'through stdin')
+    const topic = { action: 'session', agent: 'ana', topic: text }
+    assert.deepEqual((await answer(dir, cli(dir, ['session', 'ana', '--new-tab', '--text-file', file], { cwd }), ok)).request, topic, 'a topic through --text-file')
+    assert.deepEqual((await answer(dir, cli(dir, ['session', 'ana', '--new-tab', '--text-file', '-'], { cwd, input: text }), ok)).request, topic, 'a topic through stdin')
+    if (process.platform === 'win32') {
+      const viaFile = await answer(dir, viaLauncher(dir, `steer "Ship it" --text-file "${file}" agent-c`, { cwd }), ok)
+      assert.deepEqual([viaFile.code, viaFile.stdout, viaFile.request], [0, 'Done.', steer], 'through the launcher and --text-file')
+      assert.deepEqual((await answer(dir, viaLauncher(dir, 'steer "Ship it" --text-file - agent-c', { cwd, input: text }), ok)).request, steer, 'through the launcher and stdin')
+      assert.deepEqual((await answer(dir, viaLauncher(dir, `session ana --new-tab --text-file "${file}"`, { cwd }), ok)).request, topic, 'a topic through the launcher')
+      const quoted = await answer(dir, viaLauncher(dir, `steer "a > b" "${SPECIAL.replace(/"/g, '')}" agent^>c`, { cwd }), ok)
+      assert.deepEqual(quoted.request, { action: 'steer', task: 'a > b', agent: 'agent>c', update: SPECIAL.replace(/"/g, '') }, 'arguments the shell handed over reach the board as they are')
+    }
+    assert.deepEqual(readdirSync(cwd), [], 'no file appears in the folder the command ran in')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
-test('tasks.ps1 prints one short line per open card, past every Done card, and -Agent keeps that agent\'s work and reviews', async () => {
+test('state/board.md and state/tasks.md hold what board and tasks print, rewritten only when their text changes; the CLI prints them with the time', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-tasks-'))
   try {
-    const card = (fields: Record<string, unknown>) => ({ column: 'Done', label: 'Approved', persona: '-', priority: 'P2', time: '2026-11-01T00:00:00Z', specFile: null, reviews: null, consults: null, reviewer: null, brief: '', report: null, ...fields })
-    const done = Array.from({ length: 4 }, (_, index) => card({ title: `Old work ${index}`, persona: 'agent-a', specFile: `tasks/agent-a-old-${index}.md`, brief: 'x'.repeat(20_000) }))
+    const card = (fields: Partial<BoardItem>): BoardItem => ({ key: `spec:${String(fields.title)}`, column: 'Done', label: 'Approved', persona: '-', priority: 'P2', time: '2026-11-01T00:00:00Z', name: String(fields.title), specFile: null, reviews: null, consults: null, triages: null, reviewer: null, taskId: null, ...fields }) as BoardItem
+    const done = Array.from({ length: 7 }, (_, index) => card({ title: `Old work ${index}`, persona: 'agent-a', time: `2026-11-0${index + 1}T00:00:00Z`, specFile: `tasks/agent-a-old-${index}.md`, taskId: `task_${index}` }))
     const items = [
       ...done,
-      card({ column: 'Under Review', label: 'Review not started: Agent B', persona: 'agent-a', title: 'Add the login endpoint', specFile: 'tasks/agent-a-add-the-login-endpoint.md', brief: 'y'.repeat(20_000), reviewer: { persona: 'agent-b', round: 1 } }),
-      card({ column: 'Backlog', label: 'Not started', persona: 'agent-b', priority: 'P1', title: 'Fix the footer', specFile: 'tasks/agent-b-fix-the-footer.md' }),
-      card({ column: 'Backlog', label: 'Not started', persona: 'agent-b', title: 'Review: Add the login endpoint', specFile: 'tasks/agent-b-review.md', reviews: 'agent-a-add-the-login-endpoint' }),
-      card({ column: 'In Progress', label: 'Working', persona: 'agent-a', title: 'Consult: how', specFile: 'tasks/agent-a-consult.md', consults: 'agent-b-fix-the-footer' }),
+      card({ column: 'Under Review', label: 'Review not started: Agent B', persona: 'agent-a', title: 'Add the login endpoint', name: 'add-the-login-endpoint', specFile: 'tasks/agent-a-add-the-login-endpoint.md', reviewer: { key: 'spec:r', persona: 'agent-b', round: 1, status: null }, taskId: 'task_9' }),
+      card({ column: 'Backlog', label: 'Not started', persona: 'agent-b', priority: 'P1', title: 'Fix the footer', name: 'fix-the-footer', specFile: 'tasks/agent-b-fix-the-footer.md' }),
+      card({ column: 'Backlog', label: 'Not started', persona: 'agent-b', priority: 'P3', title: 'A title much longer than the forty-four characters a name may take', name: 'a-title-much-longer-than-the-forty-four-characters-a-name-may-take', specFile: 'tasks/agent-b-long.md', time: '2026-10-01T00:00:00Z' }),
+      card({ column: 'Backlog', label: 'Not started', persona: 'agent-b', title: 'Review: Add the login endpoint', name: 'review', specFile: 'tasks/agent-b-review.md', reviews: 'tasks/agent-a-add-the-login-endpoint.md' }),
+      card({ column: 'In Progress', label: 'Working', persona: 'agent-a', title: 'Consult: how', name: 'consult', specFile: 'tasks/agent-a-consult.md', consults: 'tasks/agent-b-fix-the-footer.md' })
     ]
-    const boardFile = join(dir, 'board.json')
-    writeFileSync(boardFile, JSON.stringify({ columns: ['Backlog', 'In Progress', 'Under Review', 'Done'], items }))
-    assert.ok(JSON.stringify(items).indexOf('Add the login endpoint') > 30_000, 'the first open card sits past where a CLI cuts output')
-    const boardScript = join(dir, 'fake-board.ps1')
-    writeFileSync(boardScript, `param([string]$TeamFolder, [switch]$Json)\nGet-Content -Raw -LiteralPath '${boardFile}'\n`)
-    const agentB: Agent = { ...ana, id: 'agent-b', name: 'Agent B' }
-    const agentC: Agent = { ...ana, id: 'agent-c', name: 'Agent C' }
-    await ensureGuide(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, leadTriage: false, checks: [], resolver: null }, agents: [agentB, agentC], boardScript })
-    writeFileSync(join(dir, 'team.json'), JSON.stringify({ agents: [agentB, agentC] }))
+    const agents = [{ id: 'agent-a' }, { id: 'agent-b' }, { id: 'agent-c' }]
     const footer = 'Backlog | agent-b | Not started | Fix the footer | tasks/agent-b-fix-the-footer.md'
+    const long = 'Backlog | agent-b | Not started | A title much longer than the forty-four characters a name may take | tasks/agent-b-long.md'
     const login = 'Under Review | agent-a | Review not started: Agent B | Add the login endpoint | tasks/agent-a-add-the-login-endpoint.md | reviewer agent-b'
-    const all = await runTasks(dir)
-    assert.deepEqual([all.code, all.stdout.split(/\r?\n/)], [0, [footer, login]], 'open cards by column, no Done, review or consult item')
-    assert.ok(all.stdout.length < 400, 'a few hundred bytes, not the board')
-    const forA = await runTasks(dir, ['-Agent', 'agent-a'])
-    assert.deepEqual(forA.stdout.split(/\r?\n/), [login], 'the card agent-a does')
-    const forB = await runTasks(dir, ['-Agent', 'Agent B'])
-    assert.deepEqual(forB.stdout.split(/\r?\n/), [footer, login], 'by name: its card and the review it owes')
-    assert.deepEqual(await runTasks(dir, ['-Agent', 'agent-c']), { code: 0, stdout: 'No open cards.' })
-    await ensureGuide(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, leadTriage: false, checks: [], resolver: null }, agents: [agentB] })
-    const unopened = await runTasks(dir)
-    assert.equal(unopened.code, 1)
-    assert.match(unopened.stdout, /^This needs the board: open it once in Orca/)
+    assert.equal(
+      tasksText(items, agents),
+      [footer, long, login, '', '## agent-a', '', login, '', '## agent-b', '', footer, long, login, '', '## agent-c', '', 'No open cards.', ''].join('\n'),
+      'open cards by column and priority, no Done, review or consult item; then each agent\'s work and reviews'
+    )
+    assert.equal(
+      boardText(items),
+      [
+        'Backlog (3)',
+        `  P1  Agent-B${'fix-the-footer'.padEnd(44)} Not started`,
+        `  P2  Agent-B${'review'.padEnd(44)} Not started`,
+        `  P3  Agent-B${'a-title-much-longer-than-the-forty-four-c...'} Not started`,
+        '',
+        'In Progress (1)',
+        `  P2  Agent-A${'consult'.padEnd(44)} Working`,
+        '',
+        'Under Review (1)',
+        `  P2  Agent-A${'add-the-login-endpoint'.padEnd(44)} Review not started: Agent B  task_9`,
+        '',
+        'Done (7)  5 newest',
+        ...[6, 5, 4, 3, 2].map((index) => `  P2  Agent-A${`Old work ${index}`.padEnd(44)} Approved  task_${index}`),
+        '',
+        ''
+      ].join('\n'),
+      "the columns as board.ps1 printed them; Done keeps its five newest"
+    )
+    assert.ok(boardText([]).startsWith('Backlog (0)\n  (empty)\n\nIn Progress (0)\n  (empty)\n'))
+
+    await ensureGuide(dir, jevTeam)
+    const missing = await cli(dir, ['tasks']).done
+    assert.equal(missing.code, 1)
+    assert.match(missing.stderr, /^The board has not written state\/tasks\.md yet: open it in Orca/)
+    await writeBoardState(dir, items, agents)
+    const boardFile = join(dir, STATE_DIR, BOARD_STATE_FILE)
+    const tasksFile = join(dir, STATE_DIR, TASKS_STATE_FILE)
+    assert.equal(readFileSync(boardFile, 'utf8'), boardText(items))
+    assert.equal(readFileSync(tasksFile, 'utf8'), tasksText(items, agents))
+    const old = new Date(Date.now() - 3_600_000)
+    utimesSync(boardFile, old, old)
+    utimesSync(tasksFile, old, old)
+    await writeBoardState(dir, items, agents)
+    assert.equal(statSync(boardFile).mtimeMs, old.getTime(), 'the same board leaves board.md as it was')
+    assert.equal(statSync(tasksFile).mtimeMs, old.getTime(), 'and tasks.md')
+    await writeBoardState(dir, items.slice(1), agents)
+    assert.notEqual(statSync(boardFile).mtimeMs, old.getTime(), 'a change rewrites board.md')
+    assert.equal(statSync(tasksFile).mtimeMs, old.getTime(), 'but not tasks.md, whose text is the same')
+    await writeBoardState(dir, items, agents)
+
+    const stamp = /^As the board wrote it at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d; it rewrites this whenever the board changes while it runs in Orca\.\n\n/
+    const all = await cli(dir, ['tasks']).done
+    assert.equal(all.code, 0)
+    assert.match(all.stdout, stamp)
+    assert.equal(all.stdout.replace(stamp, ''), [footer, long, login].join('\n'))
+    const forA = await cli(dir, ['tasks', '--agent', 'agent-a']).done
+    assert.equal(forA.stdout.replace(stamp, ''), login, 'the card agent-a does')
+    writeFileSync(join(dir, 'team.json'), JSON.stringify({ agents: [{ id: 'agent-b', name: 'Agent B' }, { id: 'agent-c', name: 'Agent C' }] }))
+    assert.equal((await cli(dir, ['tasks', '--agent', 'Agent B']).done).stdout.replace(stamp, ''), [footer, long, login].join('\n'), 'by name: its cards and the review it owes')
+    assert.equal((await cli(dir, ['tasks', '--agent', 'agent-c']).done).stdout.replace(stamp, ''), 'No open cards.')
+    assert.equal((await cli(dir, ['tasks', '--agent', 'nobody']).done).stdout.replace(stamp, ''), 'No open cards.')
+    const columns = await cli(dir, ['board']).done
+    assert.equal(columns.code, 0)
+    assert.equal(columns.stdout.replace(stamp, ''), boardText(items).trimEnd())
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

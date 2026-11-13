@@ -2,9 +2,10 @@
 // in <team folder>/inbox; the worker turns each into a spec, Jev picks the worker that fits, and the board
 // starts it when Jev is sure. CREATING-TASKS.md tells agents how. Node only: never imported by the editor.
 import { existsSync } from 'node:fs'
-import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, rm, rmdir, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
-import { CLIS_WITHOUT_EFFORT, launchFlags, SCRIPT_CLIS } from './launch'
+import { CLI_SCRIPT, cliCommand, ensureCli, REQUEST_WAIT_SECONDS, writeIfChanged } from './board-cli'
+import { launcherName } from './node-launcher'
 import type { Agent, BoardPolicy, Priority } from './protocol'
 import { DEFAULT_BRIEF } from './shared/brief'
 
@@ -89,8 +90,7 @@ const indent = (text: string) =>
     .map((line) => (line ? `    ${line}` : ''))
     .join('\n')
 
-/** `boardScript`: the plugin's board.ps1, for `orchestra-board board` (its path changes with the plugin, so the board writes it). */
-export type GuideTeam = { board: BoardPolicy; agents: Agent[]; template: string | null; boardScript?: string | null }
+export type GuideTeam = { board: BoardPolicy; agents: Agent[]; template: string | null }
 
 /**
  * CREATING-TASKS.md: where agents put tasks, the brief to fill in (the team's templates/task-brief.md when it
@@ -160,7 +160,10 @@ ${askingSteps()}
 `
 }
 
-/** Writes inbox/, requests/, CREATING-TASKS.md, sessions/<id>.md, session.ps1, request.ps1 and tasks.ps1 when they are missing or out of date. */
+/**
+ * Writes inbox/, requests/, CREATING-TASKS.md, sessions/<id>.md, ORCHESTRA.md and the Node CLI with its launcher
+ * when they are missing or out of date, and removes the PowerShell scripts earlier boards wrote (board-cli.ts).
+ */
 export async function ensureGuide(teamFolder: string, team: Omit<GuideTeam, 'template'>): Promise<void> {
   await mkdir(join(teamFolder, INBOX_DIR), { recursive: true })
   // requests/ exists from the start, so the worker watches it and a request is served within seconds.
@@ -169,6 +172,7 @@ export async function ensureGuide(teamFolder: string, team: Omit<GuideTeam, 'tem
   const template = existsSync(templateFile) ? await readFile(templateFile, 'utf8') : null
   await writeIfChanged(join(teamFolder, GUIDE_FILE), guideText(teamFolder, { ...team, template }))
   await ensureSessions(teamFolder, team)
+  await ensureCli(teamFolder)
   await ensureCommands(teamFolder, team)
 }
 
@@ -180,24 +184,24 @@ export const skillPath = (repoRoot: string) => join(repoRoot, '.claude', 'skills
 /**
  * ORCHESTRA.md: the `orchestra-board` command. A CLI agent (Claude Code through the skill, any other CLI when told
  * to read this file) does what the person typed after `orchestra-board`. Nothing is installed: the commands run
- * `orca`, pwsh and the team folder's own scripts.
+ * `orca` and the board's Node CLI in the team folder, on the Node inside Orca (board-cli.ts).
  */
-export function commandsText(teamFolder: string, team: Omit<GuideTeam, 'template'>): string {
+export function commandsText(teamFolder: string): string {
   const repo = dirname(teamFolder)
-  const session = join(teamFolder, SESSION_SCRIPT)
-  const board = team.boardScript ? `pwsh -NoLogo -NoProfile -File "${team.boardScript}" -TeamFolder "${teamFolder}"` : null
-  const tasks = `pwsh -NoLogo -NoProfile -File "${join(teamFolder, TASKS_SCRIPT)}"`
-  const request = (args: string) => `pwsh -NoLogo -NoProfile -File "${join(teamFolder, REQUEST_SCRIPT)}" ${args}`
+  const cli = cliCommand(teamFolder)
   return `# orchestra-board commands
 
 Written by the Orchestra Board plugin; it rewrites this file. When the person types \`orchestra-board <command>\` (or \`/orchestra-board <command>\`), do what that command says below, and nothing more. With no command, do \`help\`.
 
 - Team folder: ${teamFolder}
 - Repository: ${repo}
+- The board's command line: \`${cli}\`. It runs ${join(teamFolder, CLI_SCRIPT)} on the Node inside Orca, so it needs nothing else installed. Run each command below as it is written, in this session's shell; in PowerShell, put \`& \` before it.
 
 Starting agents: ${START_RULE}
 
 Chat sessions: ${CHAT_SESSION_RULE}
+
+${TEXT_RULE}
 
 ## help
 
@@ -228,7 +232,7 @@ Check each item without changing anything, then answer with a checklist (done or
 2. The team: ${join(teamFolder, 'team.json')} has at least one active agent with an Agent CLI ("agent" not null). Fix: Orchestra Board → Settings → Agents → Add agent.
 3. Who picks the agents (team.json "board.picker"): jev needs a TypeSafe key, which only the board can see (Settings → Decisions says whether one is saved); lead needs "board.lead"; me needs nothing.
 4. Where tasks run (team.json "board.branch"): for "new", \`orca worktree list\` must show ${repo}. Fix: add the repository to Orca, or choose "The current checkout" in Settings → Board.
-5. The board's files: ${join(teamFolder, GUIDE_FILE)}, ${join(teamFolder, SESSIONS_DIR)} and ${session} exist (the board writes them when it opens).
+5. The board's files: ${join(teamFolder, GUIDE_FILE)}, ${join(teamFolder, SESSIONS_DIR)}, ${join(teamFolder, CLI_SCRIPT)} and ${join(teamFolder, launcherName(CLI_SCRIPT))} exist (the board writes them when it opens), and \`${cli} help\` prints the commands.
 6. PowerShell 7: \`pwsh -v\` works.
 
 ## agents
@@ -241,7 +245,7 @@ Find the agent by name or ID in team.json. Read ${join(teamFolder, SESSIONS_DIR)
 
 Open with the agent's own work: run this with the agent's ID and list the lines it prints, the cards assigned to the agent and the cards whose review it owes (those end with "reviewer <id>"):
 
-    ${tasks} -Agent <id>
+    ${cli} tasks --agent <id>
 
 Say which need the agent now: those labeled "Not started" or "Changes requested", and those it reviews labeled "Review not started". A card in progress runs in a worker session of its own: list it, do not work on it here. When it prints "No open cards.", say "No open cards for <name>." Then start on the topic if there is one; otherwise ask what we are working on.
 
@@ -251,53 +255,65 @@ This session keeps the CLI, model and effort it already runs on, not the ones se
 
 ## agent <name> [topic] --new
 
-Find the agent's ID in team.json, then run exactly this one command (leave out any " \` $ % in the topic):
+Find the agent's ID in team.json, then run exactly one command. With no topic:
 
-    pwsh -NoLogo -NoProfile -File "${session}" <id> "<topic>" -NewTab
+    ${cli} session <id> --new-tab
 
-Do not add -Cli, -Model or -Effort: the script reads the agent's CLI, model and effort from Settings. Then say in one line that the agent started in a new tab. Do not do that agent's work in this session.
+With a topic, write it to a text file (see "Text in a file" above) and run:
+
+    ${cli} session <id> --new-tab --text-file "<file>"
+
+Do not add --cli, --model or --effort: the board starts the agent through its own Start session, with the CLI, model and effort set for it in Settings. Show the line the command prints (its exit codes are as in "How assign, start, review and steer run"), and say in one line that the agent started in a new tab. Do not do that agent's work in this session.
 
 ## board
 
-${board ? `Run this and show its output as it is:\n\n    ${board}` : 'Open the board in Orca: the palette command "Orchestra Board: Open board".'}
+Run this and show its output as it is:
+
+    ${cli} board
+
+It prints the board's columns as the board wrote them after its last read, and says when that was: the board rewrites them whenever they change while it runs in Orca.
 
 ## tasks
 
 Run this and show its output as it is:
 
-    ${tasks}
+    ${cli} tasks
 
-It prints one line per open card: column | assignee (- for none) | label | title | spec file, then "reviewer <id>" on a card that has a reviewer. Done cards, consults, triages and review tasks are left out: a review shows on the card it reviews. With no open card it prints "No open cards."
+It prints one line per open card: column | assignee (- for none) | label | title | spec file, then "reviewer <id>" on a card that has a reviewer. Done cards, consults, triages and review tasks are left out: a review shows on the card it reviews. With no open card it prints "No open cards." Its first line says when the board wrote the list. \`--agent <name or id>\` keeps the cards that agent works on or reviews.
 
 ## assign <task> <agent>
 
-Run exactly this one command, with the task and the agent as the person typed them (leave out any " \` $ % in them):
+Run exactly this one command, with the task and the agent as the person typed them (leave out any " \` $ % in them, or name the card by its spec file):
 
-    ${request('assign "<task>" "<agent>"')}
+    ${cli} assign "<task>" "<agent>"
 
 ## start <task> [agent]
 
 Run exactly this one command (leave out "<agent>" when the person named none: the card's assignee starts, or the team's picker chooses):
 
-    ${request('start "<task>" "<agent>"')}
+    ${cli} start "<task>" "<agent>"
 
 ## review <task> <agent>
 
 Run exactly this one command:
 
-    ${request('review "<task>" "<agent>"')}
+    ${cli} review "<task>" "<agent>"
 
 ## steer <task> "<update>"
 
-Run exactly this one command, with the update as the person gave it (leave out any " \` $ % in it). When this session is an agent of the team (\`agent <name>\`), put that agent's ID last, so the Steer line names it; otherwise leave out "<your id>", and the line is the person's:
+Write the update, as the person gave it, to a text file (see "Text in a file" above), then run exactly this one command. When this session is an agent of the team (\`agent <name>\`), put that agent's ID last, so the Steer line names it; otherwise leave out "<your id>", and the line is the person's:
 
-    ${request('steer "<task>" "<update>" "<your id>"')}
+    ${cli} steer "<task>" --text-file "<file>" "<your id>"
+
+An update of plain words only (letters, digits, spaces and . , : ; ? -) may go on the command line instead: \`${cli} steer "<task>" "<update>" "<your id>"\`.
 
 Steer a card whose worker runs (In Progress, working or paused) when its task is right but needs an update: the worker gets the update at once in its own session and applies it in the same round, and the board records it in the spec as a \`Steer\` line under \`## Review\`, which the review checks too. A running task you wrote that only needs an update is steered, never replaced or removed. The board refuses a card that has not started (edit its spec instead), one under review (send it back with a note instead) and one that is done (there is nothing to steer).
 
 ### How assign, start, review and steer run
 
-The command writes one request file to ${join(teamFolder, REQUESTS_DIR)}, \`{ "action": "assign" | "start" | "review" | "steer", "task": "<title or spec file>", "agent": "<name or id>" }\` (a steer adds \`"update"\`, and its agent is the one who signs it), and waits up to ${REQUEST_WAIT_SECONDS} seconds for the board's outcome in requests/done/. The board runs it exactly as its own button (Assign or Start in a card's details, Review on an Under Review card, or Steer on a running card) and refuses what the button refuses. Show the line the command prints, as it is. Exit code 0: done. 1: the board refused, and the line says why. 2: no outcome within ${REQUEST_WAIT_SECONDS} seconds, and the line says which case it is: the board is not running in Orca, so the command withdrew the request and nothing changed (send it again once the board runs); or the board is still working on it (check with \`tasks\`, and do not send it again).
+The command writes one request file to ${join(teamFolder, REQUESTS_DIR)}, \`{ "action": "assign" | "start" | "review" | "steer", "task": "<title or spec file>", "agent": "<name or id>" }\` (a steer adds \`"update"\`, and its agent is the one who signs it; \`session --new-tab\` writes \`{ "action": "session", "agent": "<id>", "topic": "<topic>" }\`), and waits up to ${REQUEST_WAIT_SECONDS} seconds for the board's outcome in requests/done/. The board runs it exactly as its own button (Assign or Start in a card's details, Review on an Under Review card, Steer on a running card, or Start session) and refuses what the button refuses. Show the line the command prints, as it is. Exit code 0: done. 1: the board refused, and the line says why. 2: no outcome within ${REQUEST_WAIT_SECONDS} seconds, and the line says which case it is: the board is not running in Orca, so the command withdrew the request and nothing changed (send it again once the board runs); or the board is still working on it (check with \`tasks\`, and do not send it again).
+
+The file way is always safe, whatever the text holds, because no shell reads it: write that JSON yourself with your file tool to requests/<any name>.tmp, rename it to the same name ending in .json, wait for requests/done/<that name> (\`{ "ok": true | false, "message": "<what the board did>" }\`), show its message and remove it.
 
 ## task <title>
 
@@ -317,13 +333,20 @@ description: Orchestra Board commands for this repository's agent team. Use when
 ---
 <!-- ${SKILL_MARKER}: written by the Orchestra Board plugin; it rewrites this file. Turn it off in Settings → Board. -->
 
-Do the \`orchestra-board\` command the user typed, as ${folder}/${COMMANDS_FILE} (at the repository root) describes. With no command, do \`help\`.
+Do the \`orchestra-board\` command the user typed, as ${folder}/${COMMANDS_FILE} (at the repository root) describes. With no command, do \`help\`. Its commands run the board's command line, ${folder}/${launcherName(CLI_SCRIPT)}, on the Node inside Orca; text with special characters goes in a file, through \`--text-file\`, as that file says.
 `
 }
 
+/**
+ * Text on a command line: a shell acts on these characters, and in a Windows shell a `>` writes a stray file into the
+ * folder the command runs in (one in the team's checkout blocks Approve & merge). So text goes through a file.
+ */
+export const TEXT_RULE =
+  'Text in a file: a shell acts on > < | & ^ % ! ` $ and quotes on a command line, and a line break ends the command; in a Windows shell a `>` even writes a stray file into the folder the command runs in. So put any update or topic that holds one of them, or more than one line, in a text file, written with your file tool outside the repository (in the system\'s temp folder), and pass `--text-file "<file>"` instead of the text, or `--text-file -` with the text on stdin. The command reads the text from the file as it is and writes the request itself. Remove the file afterwards.'
+
 /** ORCHESTRA.md always; the skill while `board.commands` is on, and never over a skill that is not ours. */
 async function ensureCommands(teamFolder: string, team: Omit<GuideTeam, 'template'>): Promise<void> {
-  await writeIfChanged(join(teamFolder, COMMANDS_FILE), commandsText(teamFolder, team))
+  await writeIfChanged(join(teamFolder, COMMANDS_FILE), commandsText(teamFolder))
   const file = skillPath(dirname(teamFolder))
   const ours = existsSync(file) && (await readFile(file, 'utf8')).includes(SKILL_MARKER)
   if (!team.board.commands) {
@@ -386,7 +409,7 @@ export type SessionAgent = { agent: Agent; teamFolder: string; hasTeamPrompt: bo
 
 /**
  * Who the agent is in a session and how it hands work to the board, on one line. It is the start of what
- * Start session types into the agent's terminal, and the whole of sessions/<id>.md, which session.ps1 and
+ * Start session types into the agent's terminal, and the whole of sessions/<id>.md, which the CLI's `session` and
  * any CLI already running read.
  */
 export function sessionBrief(input: SessionAgent): string {
@@ -407,7 +430,7 @@ export function sessionBrief(input: SessionAgent): string {
   ].join(' ')
 }
 
-/** The end of a session's first message; session.ps1 adds the same sentence. */
+/** The end of a session's first message; the CLI's `session` adds the same sentence. */
 export function topicLine(topic: string): string {
   const text = topic.replace(/\s+/g, ' ').trim()
   return text ? `Topic: ${text}` : 'Start by asking what we are working on.'
@@ -419,260 +442,12 @@ export function sessionPrompt(input: SessionAgent & { topic: string }): string {
 }
 
 export const SESSIONS_DIR = 'sessions'
-export const SESSION_SCRIPT = 'session.ps1'
 /** Where `orchestra-board assign|start|review|steer` leaves its requests for the worker (requests.ts). */
 export const REQUESTS_DIR = 'requests'
-export const REQUEST_SCRIPT = 'request.ps1'
-/** `orchestra-board tasks`: the open cards, one short line each, from board.ps1 -Json (about 1 MB on a real board). */
-export const TASKS_SCRIPT = 'tasks.ps1'
-/** How long request.ps1 waits for the board's outcome. */
-export const REQUEST_WAIT_SECONDS = 60
-
-/** A PowerShell string literal: single quotes, a quote inside doubled. */
-const psString = (text: string) => `'${text.replace(/'/g, "''")}'`
 
 /**
- * session.ps1's flags for each CLI it starts, built by launchFlags (the one source of every start's flags) with
- * {model} and {effort} in place of the values, which the script fills in from team.json when it runs. So a change
- * in Settings → Agents applies to the next session at once, before the board rewrites any file.
- */
-function scriptFlagTable(): string {
-  const rows = SCRIPT_CLIS.map((cli) => {
-    const model = launchFlags({ name: cli, agent: cli, model: '{model}', effort: null }, 'cli').slice(1)
-    const effort = launchFlags({ name: cli, agent: cli, model: '{model}', effort: '{effort}' }, 'cli').slice(1)
-    const list = (flags: string[]) => `@(${flags.map(psString).join(', ')})`
-    return `  ${psString(cli)} = @{ model = ${list(model)}; effort = ${list(effort)} }`
-  })
-  return `$launchFlags = @{\n${rows.join('\n')}\n}`
-}
-
-/** The help's line on CLIs with no effort flag, from the same table. */
-const noEffortHelp = CLIS_WITHOUT_EFFORT.length
-  ? `\n${CLIS_WITHOUT_EFFORT.join(' and ')} take${CLIS_WITHOUT_EFFORT.length === 1 ? 's' : ''} no effort flag, so ${CLIS_WITHOUT_EFFORT.length === 1 ? 'it starts' : 'they start'} on the agent's model without its effort.`
-  : ''
-
-/**
- * session.ps1: a session in the terminal you are in, as Start session does in a new tab. It reads the agent's
- * CLI, model and effort from team.json and its brief from sessions/<id>.md, so the brief has one source
- * (sessionBrief), and builds the flags from the table launchFlags made (scriptFlagTable).
- */
-export const SESSION_SCRIPT_TEXT = `<#
-Starts a working session with an Orchestra Board agent in this terminal, as Start session on the board does
-in a new tab: the agent's CLI (claude, codex or gemini), model and effort from the board's agent settings, with its brief
-from sessions/<agent>.md as the first message. Written by the Orchestra Board plugin; it rewrites this file.${noEffortHelp}
-
-  pwsh .orca-team/session.ps1 agent-a                         the agent's CLI, model and effort, in this terminal
-  pwsh .orca-team/session.ps1 agent-a "plan the billing page"
-  pwsh .orca-team/session.ps1 agent-a "plan billing" -NewTab  in a new Orca tab
-  pwsh .orca-team/session.ps1 agent-a -Cli codex              another CLI, on its default model and effort
-  pwsh .orca-team/session.ps1 agent-a -Model m -Effort high   another model (and effort) on the agent's CLI
-                                                              (-Effort needs a model: with -Cli, pass -Model too)
-  pwsh .orca-team/session.ps1 agent-a -PrintOnly              print the command instead of running it
-
-Inside a CLI agent, \`orchestra-board agent agent-a\` does this for you (ORCHESTRA.md).
-#>
-param(
-  [Parameter(Mandatory, Position = 0)][string]$Agent,
-  [Parameter(Position = 1)][string]$Topic = '',
-  [string]$Cli = '',
-  [string]$Model = '',
-  [string]$Effort = '',
-  [switch]$NewTab,
-  [switch]$PrintOnly
-)
-$ErrorActionPreference = 'Stop'
-$team = Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot 'team.json') | ConvertFrom-Json
-$entry = @($team.agents) | Where-Object { $_.id -eq $Agent -or $_.name -eq $Agent } | Select-Object -First 1
-if (-not $entry -and $team.renamed) {
-  # An agent renamed in Settings: its old ID leads to the new one (team.json renamed).
-  $renamedTo = @($team.renamed.PSObject.Properties) | Where-Object { $_.Name -eq $Agent.ToLower() } | Select-Object -First 1
-  if ($renamedTo) { $entry = @($team.agents) | Where-Object { $_.id -eq $renamedTo.Value } | Select-Object -First 1 }
-}
-if (-not $entry) { throw "There is no agent '$Agent'. The agents are: $((@($team.agents) | ForEach-Object { $_.id }) -join ', ')." }
-if ($NewTab -and -not $PrintOnly) {
-  # The new tab's shell may be cmd or PowerShell: double quotes, and no characters either one reads.
-  $quote = { param($text) '"' + ("$text" -replace '["\`$%]', '') + '"' }
-  $rest = @($entry.id)
-  if ($Topic) { $rest += $Topic }
-  if ($Cli) { $rest += @('-Cli', $Cli) }
-  if ($Model) { $rest += @('-Model', $Model) }
-  if ($Effort) { $rest += @('-Effort', $Effort) }
-  $line = "pwsh -NoLogo -NoProfile -File $(& $quote $PSCommandPath) " + (($rest | ForEach-Object { & $quote $_ }) -join ' ')
-  $repo = (Split-Path -Parent $PSScriptRoot) -replace '\\\\', '/'
-  & orca terminal create --worktree "path:$repo" --title "Agent: $($entry.name)" --command $line --focus | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw 'Orca did not open the tab. Is Orca running?' }
-  Write-Output "$($entry.name) started in a new Orca tab."
-  return
-}
-$briefFile = Join-Path $PSScriptRoot "sessions/$($entry.id).md"
-if (-not (Test-Path -LiteralPath $briefFile)) { throw "There is no session brief at $briefFile yet. Open the board once and it writes one." }
-$prompt = ((Get-Content -Raw -Encoding utf8 $briefFile) -replace '\\s+', ' ').Trim()
-$topicText = ($Topic -replace '\\s+', ' ').Trim()
-$prompt += if ($topicText) { " Topic: $topicText" } else { ' Start by asking what we are working on.' }
-$command = if ($Cli) { $Cli } elseif ($entry.agent) { "$($entry.agent)" } else { throw "$($entry.name) has no Agent CLI. Pass one, for example -Cli claude." }
-$useModel = if ($Model) { $Model } elseif (-not $Cli -and $entry.model) { "$($entry.model)" } else { '' }
-# The agent's effort goes with the agent's own model; -Effort sets one for -Model. Without a model there is no effort.
-$useEffort = if ($Effort) { $Effort } elseif (-not $Cli -and -not $Model -and $entry.effort) { "$($entry.effort)" } else { '' }
-if ($useEffort -and -not $useModel) {
-  # On stderr: -PrintOnly prints the command on stdout.
-  [Console]::Error.WriteLine("Warning: -Effort goes with a model, and $command has none here, so it starts without the effort. Pass -Model as well.")
-  $useEffort = ''
-}
-${scriptFlagTable()}
-$flags = $launchFlags[$command]
-if ($null -eq $flags) {
-  Write-Host "Orchestra Board cannot start '$command' with a first message. Start it yourself and paste this:"
-  Write-Host ''
-  Write-Host $prompt
-  return
-}
-$template = if ($useModel -and $useEffort) { $flags.effort } elseif ($useModel) { $flags.model } else { @() }
-$cliArgs = @($template | ForEach-Object { $_.Replace('{model}', $useModel).Replace('{effort}', $useEffort) })
-$arguments = if ($command -eq 'gemini') { $cliArgs + @('-i', $prompt) } else { $cliArgs + @($prompt) }
-if ($PrintOnly) {
-  ConvertTo-Json -Compress -InputObject @(@($command) + $arguments)
-  return
-}
-& $command @arguments
-`
-
-/**
- * request.ps1: `orchestra-board assign|start|review|steer` for any CLI. It writes one request to requests/ (whole, by a
- * rename, with ConvertTo-Json so any title is valid JSON), waits for requests/done/<same name>, prints its message
- * and removes it. Exit 0 when the board did it, 1 when the board refused, 2 when no outcome came in time.
- */
-export const REQUEST_SCRIPT_TEXT = `<#
-Asks the Orchestra Board to assign, start, review or steer a card, as its buttons do, and prints what the board did.
-Written by the Orchestra Board plugin; it rewrites this file. The board must be running in Orca.
-
-  pwsh .orca-team/request.ps1 assign "Add the login endpoint" agent-a
-  pwsh .orca-team/request.ps1 start "Add the login endpoint"              its assignee, or the team's picker
-  pwsh .orca-team/request.ps1 start tasks/agent-a-add-the-login-endpoint.md agent-a
-  pwsh .orca-team/request.ps1 review "Add the login endpoint" agent-b
-  pwsh .orca-team/request.ps1 steer "Add the login endpoint" "Accept an email as the login name too"
-  pwsh .orca-team/request.ps1 steer "Add the login endpoint" "Accept an email too" agent-c    signed by agent-c
-
-For steer, the value after the task is the update, and the one after it (optional) the agent who signs it; the
-other actions take nothing after the agent.
-Exit code 0: done. 1: the board refused (the message says why). 2: no outcome within -TimeoutSeconds; a request
-the board has not picked up by then is withdrawn, so it never runs later, unasked.
-Inside a CLI agent, \`orchestra-board assign|start|review|steer\` runs this for you (ORCHESTRA.md).
-#>
-param(
-  [Parameter(Mandatory, Position = 0)][ValidateSet('assign', 'start', 'review', 'steer')][string]$Action,
-  [Parameter(Mandatory, Position = 1)][string]$Task,
-  [Parameter(Position = 2)][string]$Agent = '',
-  [Parameter(Position = 3)][string]$By = '',
-  [int]$TimeoutSeconds = ${REQUEST_WAIT_SECONDS}
-)
-$ErrorActionPreference = 'Stop'
-$update = $null
-if ($Action -eq 'steer') {
-  # steer <task> "<update>" [agent]: the update comes where the other actions take their agent.
-  $update = $Agent.Trim()
-  $Agent = $By
-  if (-not $update) {
-    Write-Output 'steer needs the update: orchestra-board steer <task> "<update>".'
-    exit 1
-  }
-} elseif ($Action -ne 'start' -and -not $Agent.Trim()) {
-  Write-Output "$Action needs an agent: orchestra-board $Action <task> <agent>."
-  exit 1
-} elseif ($By.Trim()) {
-  Write-Output "$Action takes a task and an agent, nothing after them: orchestra-board $Action <task> <agent>."
-  exit 1
-}
-$dir = Join-Path $PSScriptRoot '${REQUESTS_DIR}'
-New-Item -ItemType Directory -Force -Path $dir | Out-Null
-$stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfff')
-$name = "$stamp-$Action-$([guid]::NewGuid().ToString('N').Substring(0, 8)).json"
-$agentValue = if ($Agent.Trim()) { $Agent.Trim() } else { $null }
-$fields = [ordered]@{ action = $Action; task = $Task.Trim(); agent = $agentValue }
-if ($null -ne $update) { $fields.update = $update }
-$body = $fields | ConvertTo-Json -Compress
-$temp = Join-Path $dir "$name.tmp"
-[System.IO.File]::WriteAllText($temp, $body, [System.Text.UTF8Encoding]::new($false))
-Move-Item -LiteralPath $temp -Destination (Join-Path $dir $name)
-$done = Join-Path (Join-Path $dir 'done') $name
-function Write-Outcome {
-  $outcome = Get-Content -Raw -Encoding utf8 -LiteralPath $done | ConvertFrom-Json
-  Remove-Item -LiteralPath $done -Force -ErrorAction SilentlyContinue
-  Write-Output $outcome.message
-  if ($outcome.ok) { exit 0 } else { exit 1 }
-}
-$end = (Get-Date).AddSeconds($TimeoutSeconds)
-while ((Get-Date) -lt $end) {
-  if (Test-Path -LiteralPath $done) { Write-Outcome }
-  Start-Sleep -Milliseconds 250
-}
-# Withdraw it. Removing the file and the board's claim (a rename) cannot both succeed: either it never runs, or
-# the board has it already.
-try {
-  Remove-Item -LiteralPath (Join-Path $dir $name) -ErrorAction Stop
-  Write-Output 'The board is not running in Orca: the request was withdrawn, nothing changed.'
-} catch {
-  if (Test-Path -LiteralPath $done) { Write-Outcome }
-  Write-Output 'The board is still working on it: check with orchestra-board tasks.'
-}
-exit 2
-`
-
-/**
- * tasks.ps1: `orchestra-board tasks` for any CLI. board.ps1 -Json carries every item with its brief and report, about
- * 1 MB on a real board with the first open card far into it, and a CLI that cuts long output would read "no open
- * cards". This prints only the open cards, one short line each. The board's script path changes with the plugin, so
- * the board writes it in; before the board has opened, the script says so.
- */
-export function tasksScriptText(boardScript: string | null): string {
-  const head = `<#
-Lists the Orchestra Board's open cards, one line each: column | assignee | label | title | spec file, then
-"reviewer <id>" on a card that has a reviewer. Done cards, consults, triages and review tasks are left out: a review shows
-on the card it reviews. Written by the Orchestra Board plugin; it rewrites this file.
-
-  pwsh .orca-team/tasks.ps1                  every open card
-  pwsh .orca-team/tasks.ps1 -Agent agent-a   the cards agent-a works on or reviews (an ID or a name)
-
-Inside a CLI agent, \`orchestra-board tasks\` runs this for you (ORCHESTRA.md).
-#>
-param([string]$Agent = '')
-$ErrorActionPreference = 'Stop'
-`
-  if (!boardScript) {
-    return `${head}Write-Output 'This needs the board: open it once in Orca (the palette command "Orchestra Board: Open board"), and it writes the path of its script here.'
-exit 1
-`
-  }
-  return `${head}$board = (& ${psString(boardScript)} -TeamFolder $PSScriptRoot -Json | Out-String) | ConvertFrom-Json
-$id = $Agent.Trim().ToLower()
-$teamFile = Join-Path $PSScriptRoot 'team.json'
-if ($id -and (Test-Path -LiteralPath $teamFile)) {
-  $team = Get-Content -Raw -Encoding utf8 -LiteralPath $teamFile | ConvertFrom-Json
-  $entry = @($team.agents) | Where-Object { "$($_.id)".ToLower() -eq $id -or "$($_.name)".ToLower() -eq $id } | Select-Object -First 1
-  if ($entry) { $id = "$($entry.id)".ToLower() }
-}
-$cards = @($board.items | Where-Object { $_.column -ne 'Done' -and -not $_.consults -and -not $_.reviews -and -not $_.triages })
-if ($id) {
-  $cards = @($cards | Where-Object { "$($_.persona)".ToLower() -eq $id -or ($_.reviewer -and "$($_.reviewer.persona)".ToLower() -eq $id) })
-}
-if (-not $cards.Count) {
-  Write-Output 'No open cards.'
-  return
-}
-$columns = @{ 'Backlog' = 0; 'In Progress' = 1; 'Under Review' = 2 }
-$priorities = @{ P1 = 1; P2 = 2; P3 = 3 }
-foreach ($card in @($cards | Sort-Object { $columns[$_.column] ?? 9 }, { $priorities[$_.priority] ?? 9 }, time)) {
-  $persona = if ($card.persona) { $card.persona } else { '-' }
-  $spec = if ($card.specFile) { $card.specFile } else { '-' }
-  $line = "$($card.column) | $persona | $($card.label) | $($card.title) | $spec"
-  if ($card.reviewer) { $line += " | reviewer $($card.reviewer.persona)" }
-  Write-Output $line
-}
-`
-}
-
-/**
- * sessions/<id>.md for every agent (and none for agents that are gone) and session.ps1, rewritten only when they
- * change, so a session in any terminal starts from the same brief as Start session.
+ * sessions/<id>.md for every agent (and none for agents that are gone), rewritten only when they change, so a session
+ * in any terminal (the CLI's `session`) starts from the same brief as Start session.
  */
 async function ensureSessions(teamFolder: string, team: Omit<GuideTeam, 'template'>): Promise<void> {
   const dir = join(teamFolder, SESSIONS_DIR)
@@ -688,12 +463,4 @@ async function ensureSessions(teamFolder: string, team: Omit<GuideTeam, 'templat
     if (name.endsWith('.md') && !wanted.has(name)) await rm(join(dir, name), { force: true })
   }
   for (const [name, text] of wanted) await writeIfChanged(join(dir, name), text)
-  await writeIfChanged(join(teamFolder, SESSION_SCRIPT), SESSION_SCRIPT_TEXT)
-  await writeIfChanged(join(teamFolder, REQUEST_SCRIPT), REQUEST_SCRIPT_TEXT)
-  await writeIfChanged(join(teamFolder, TASKS_SCRIPT), tasksScriptText(team.boardScript ?? null))
-}
-
-async function writeIfChanged(file: string, text: string): Promise<void> {
-  if (existsSync(file) && (await readFile(file, 'utf8')) === text) return
-  await writeFile(file, text, 'utf8')
 }

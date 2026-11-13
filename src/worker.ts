@@ -56,6 +56,7 @@ import { BoardReader, readBoard, SharedReads } from './board-read'
 import { awaitingPick, awaitingWorker, CheckoutWait, PickWait, ReviewWait, reviewWaits, roundOf, unstarted, type PendingReview } from './card-wait'
 import { DecisionEngine } from './decisions'
 import { safeBranch } from './git-history'
+import { writeBoardState } from './board-cli'
 import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt, startsManually } from './inbox'
 import { claimRequest, finishRequest, findRequestCard, readyRequests, recoverRequests, REQUESTS_DIR, type BoardRequest, type RequestOutcome } from './requests'
 import { DEFAULT_MODEL } from './jev'
@@ -261,11 +262,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   const sent = new SentLog(orca.storage as never, (message) => orca.log(message))
 
   /**
-   * The files the team folder keeps for agents: CREATING-TASKS.md, sessions/, session.ps1, ORCHESTRA.md (the
-   * orchestra-board command, which names this plugin's board.ps1) and its Claude Code skill in the repository.
+   * The files the team folder keeps for agents: CREATING-TASKS.md, sessions/, ORCHESTRA.md (the orchestra-board
+   * command), the board's Node CLI with its launcher, and the Claude Code skill in the repository.
    */
   function writeTeamFiles(folder: string, config: TeamConfig): Promise<void> {
-    return ensureGuide(folder, { board: config.board, agents: config.agents, boardScript: join(pluginRoot, 'scripts', 'board.ps1') })
+    return ensureGuide(folder, { board: config.board, agents: config.agents })
   }
 
   // Work still in flight when the worker stops (a dev reload, Orca quitting) must not start timers or watchers
@@ -425,6 +426,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const [script, state] = folder ? await Promise.all([reader.read(folder), readTeamState(folder)]) : [emptySnapshot(null), NO_TEAM]
       fullItems = new Map(script.items.map((item) => [item.key, item]))
       teamState = state
+      // What `orchestra-board board` and `tasks` print: a terminal never reads the board itself.
+      if (folder) await writeBoardState(folder, script.items, state.config.agents).catch((error) => orca.log(`state/board.md and state/tasks.md were not written: ${errorMessage(error)}`))
       // The marks of tasks that reported, settled or left the board go (the board's memory, not a card change).
       if (folder) await attention.settle(folder, script.items)
       await engine.setContext(script.items, state.config.agents, state.prompts.agents)
@@ -3645,14 +3648,14 @@ ${section}` }
   // (launchFlags, as every start) and types the first message; the host's agent.launch takes neither.
   // It writes no file: every refresh and team edit keeps the team files current, and a write here would make
   // Orca reload a development plugin whose folder holds the team, in the middle of this request.
-  orca.panels.handle('session.start', async (input) => {
+  // The orchestra-board command's `session --new-tab` asks for it through requests/ (runRequest), by an agent's ID or name.
+  async function startSession(ref: string, topic: string): Promise<{ message: string }> {
     const timer = stepTimer()
     try {
       const folder = await timer.step('folder', () => ensureFolder())
       const config = await timer.step('config', () => readConfig(folder))
-      const id = String(input?.agent ?? '')
-      const agent = findAgent(id, config.agents, config.renamed)
-      if (!agent) throw codedError('invalid_params', `There is no agent "${id}".`)
+      const agent = findAgent(ref, config.agents, config.renamed) ?? namedAgent(ref, config.agents, config.renamed)
+      if (!agent) throw codedError('invalid_params', `There is no agent "${ref}".`)
       if (!agent.agent) throw codedError('invalid_params', `${agent.name} has no Agent CLI (a lead). Give it one in Settings → Agents to start a session.`)
       if (!agent.active) throw codedError('invalid_params', `${agent.name} is inactive. Activate the agent in Settings first.`)
       const repo = dirname(folder)
@@ -3661,7 +3664,7 @@ ${section}` }
       if (!owner) throw codedError('action_failed', `No Orca workspace holds ${repo}, where the team works. Add it to Orca, or move the team folder in Settings → Board.`)
       const hasTeamPrompt = Boolean(agent.team && existsSync(join(folder, 'teams', `${agent.team}.md`)))
       const picksAgents = config.board.picker === 'lead' && config.board.lead === agent.id
-      const prompt = sessionPrompt({ agent, teamFolder: folder, hasTeamPrompt, topic: String(input?.topic ?? ''), picksAgents })
+      const prompt = sessionPrompt({ agent, teamFolder: folder, hasTeamPrompt, topic, picksAgents })
       const cli = agent.agent
       const { retried } = await timer.step('agent launch', () => launchSession(childEnv(process.env), `${agent.id}@${owner.id}`, sessionLaunchArgs(agent, owner, prompt)))
       orca.log(`Session ${retried ? 'resumed' : 'started'}: ${agent.name} (${launchFlags(agent).join(' ')}) in ${owner.path} (${timer.summary()})`)
@@ -3670,7 +3673,8 @@ ${section}` }
       orca.log(`Session not started: ${errorMessage(error)} (${timer.summary()})`)
       throw asHostError(error)
     }
-  })
+  }
+  orca.panels.handle('session.start', (input) => startSession(String(input?.agent ?? ''), String(input?.topic ?? '')))
 
   // A Done card's details offer Clean up while it still holds sessions, or a Merged card its worktree: cards done
   // before the board cleaned up, a review still running when the card was Closed, and a cleanup that failed. Only
@@ -3820,12 +3824,13 @@ ${section}` }
     } catch (error) {
       orca.log(`The outcome of request ${name} was not written: ${errorMessage(error)}`)
     }
-    const what = 'error' in request ? `request ${name}` : `${request.action} "${request.task}"${request.agent ? ` ${request.agent}` : ''}`
+    const what = 'error' in request ? `request ${name}` : request.action === 'session' ? `session ${request.agent}` : `${request.action} "${request.task}"${request.agent ? ` ${request.agent}` : ''}`
     notice(`orchestra-board ${what}: ${outcome.message}`, outcome.ok ? 'success' : 'warning')
   }
 
   async function runRequest(folder: string, request: BoardRequest): Promise<RequestOutcome> {
     try {
+      if (request.action === 'session') return { ok: true, ...(await startSession(request.agent, request.topic)) }
       const board = await freshLoad()
       if (!board.ok) return { ok: false, message: 'The board could not be read, so nothing changed. The plugin log has the error.' }
       const card = findRequestCard(request.task, [...fullItems.values()])
