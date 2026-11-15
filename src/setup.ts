@@ -127,7 +127,7 @@ export function checkTeamFolder(input: string, exists: (path: string) => boolean
 
 /** What Settings → Board says when the team folder lies inside the board's own plugin folder (README, "Developing the board"). */
 export const PLUGIN_FOLDER_WARNING =
-  "The team folder is inside the board's own plugin folder. In Orca's dev mode every write here reloads the board. Run scripts/dev-runtime.ps1 setup."
+  "The team folder is inside the board's own plugin folder. In Orca's dev mode every write here reloads the board. Run node scripts/dev-runtime.mjs setup."
 
 /**
  * The warning for a team folder inside `pluginRoot`, the folder the board runs from, else null. Orca's dev mode reloads
