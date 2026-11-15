@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { AlertTriangle, Bot, Gauge, Loader2, Minus, Plus, Sparkles, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { NOTIFY_SETTINGS, type Agent, type BoardPolicy, type DetectedAgent, type JevStatus, type MergeCheckConfig, type NotifyKind, type Team, type TeamState, type WatchStatus } from '@protocol'
-import { MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, nameFromId, relativeTime, renamedFrom, reviewRoundsFlow, triageLeadProblem } from '@shared/model'
+import { MAX_MAX_WORKERS, MAX_REVIEW_ROUNDS, MIN_MAX_WORKERS, MIN_REVIEW_ROUNDS, nameFromId, relativeTime, renamedFrom, reviewRoundsFlow, triageLeadProblem } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -221,6 +221,34 @@ function ReviewRoundsRow({ rounds, busy, onChange }: { rounds: number; busy: boo
   )
 }
 
+/** Settings → Decisions → Max concurrent workers: a − / + stepper from MIN_MAX_WORKERS to MAX_MAX_WORKERS, like ReviewRoundsRow. */
+function MaxWorkersRow({ workers, busy, onChange }: { workers: number; busy: boolean; onChange: (workers: number) => void }) {
+  return (
+    <div className="mt-2 rounded-md border px-3 py-2.5">
+      <div className="flex items-center justify-between gap-4">
+        <div>
+          <Label id="max-workers-label">Max concurrent workers</Label>
+          <p className="text-[11px] text-muted-foreground">
+            How many cards the board's agents may work on at the same time. New cards wait in Backlog and start as slots free up. Higher is faster but heavier on CPU, usage and
+            provider rate limits. Your own Start never waits.
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-1" role="group" aria-labelledby="max-workers-label">
+          <Button variant="outline" size="icon-xs" aria-label="Fewer workers" disabled={busy || workers <= MIN_MAX_WORKERS} onClick={() => onChange(workers - 1)}>
+            <Minus />
+          </Button>
+          <output className="w-6 text-center text-sm tabular-nums" aria-live="polite">
+            {workers}
+          </output>
+          <Button variant="outline" size="icon-xs" aria-label="More workers" disabled={busy || workers >= MAX_MAX_WORKERS} onClick={() => onChange(workers + 1)}>
+            <Plus />
+          </Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 const NO_LEAD = '__none'
 
 /**
@@ -310,6 +338,7 @@ function PickerSection({ state, onState, jevReady }: { state: TeamState; onState
         />
       </div>
       <p className="text-[11px] text-muted-foreground">CREATING-TASKS.md tells session agents which lines to write.</p>
+      <MaxWorkersRow workers={board.maxWorkers} busy={busy} onChange={(maxWorkers) => void save({ maxWorkers })} />
       <Label id="reviews-label" className="mt-4">
         Start reviews
       </Label>
@@ -861,6 +890,7 @@ function BoardPanel({ folder, state, onState, onFolderChanged, onResetLayout }: 
             <li>Tasks from agents: a session (Start session, or any CLI that follows CREATING-TASKS.md) writes one file per task to inbox/. Each becomes a card; the picker in Decisions chooses its worker and the board starts it. Without a clear choice, the board asks you.</li>
             <li>Backlog → In Progress starts the assignee in Orca. With no assignee, you pick one, with a suggestion.</li>
             <li>A task with **Depends on:** waits in Backlog and starts by itself once what it waits for is Done.</li>
+            <li>The board's own starts wait for a free worker slot (Decisions → Max concurrent workers): a new card waits in Backlog, queued by priority, and starts as a slot frees up. Your Start never waits.</li>
             <li>When the agent reports, the card goes to Under Review and its review starts with the picker's reviewer (or the board asks you who reviews it: Decisions → Start reviews), never the implementer.</li>
             <li>Once the review approves, Approve &amp; merge at the end of the Report tab runs the checks on the merge with the base and merges it (or Done → Approved or Closed); or send it back to In Progress with changes or with the review.</li>
           </ul>

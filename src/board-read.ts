@@ -754,6 +754,8 @@ function waitForDependencies(items: BoardItem[], team: Team, removed: RemovedCar
   for (const item of items.filter((entry) => ieq(entry.state, 'not-started') && entry.dependsOn.length)) {
     const waiting: string[] = []
     const waitingRemoved: string[] = []
+    // The cards on the board it waits for, by key: the worker-slot queue gives them this card's priority.
+    const waitsOn: string[] = []
     for (const dependency of item.dependsOn) {
       const ref = trim(psStr(dependency))
       const file = ref.replace(/^tasks\//i, '').replace(/\.md$/i, '')
@@ -762,7 +764,10 @@ function waitForDependencies(items: BoardItem[], team: Team, removed: RemovedCar
         items.find((entry) => !ieq(entry.key, item.key) && (ieq(entry.title, ref) || ieq(entry.specFile, specFile))) ??
         findSpecItem(items, specFile, team, item.key)
       if (match) {
-        if (!ieq(match.column, 'Done')) waiting.push(match.title)
+        if (!ieq(match.column, 'Done')) {
+          waiting.push(match.title)
+          if (!waitsOn.includes(match.key)) waitsOn.push(match.key)
+        }
         continue
       }
       const gone = removed.find((card) => ieq(card.title, ref) || (card.specFile && ieq(card.specFile, specFile)))
@@ -771,6 +776,7 @@ function waitForDependencies(items: BoardItem[], team: Team, removed: RemovedCar
     }
     if (waitingRemoved.length) item.waitingForRemoved = waitingRemoved
     if (waiting.length) {
+      if (waitsOn.length) item.waitsOn = waitsOn
       item.waitingFor = waiting
       item.state = 'waiting'
       item.label = `Waiting for: ${waiting.join('; ')}`

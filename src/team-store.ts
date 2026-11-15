@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Agent, BoardPolicy, BranchMode, ConsultMode, MergeCheckConfig, Picker, ReviewMode, Team, TeamConfig, TeamExport, TeamState } from './protocol'
-import { idFromName, namesAgent, nextAgentId, renamedFrom, reviewRoundsOf, specOwner } from './shared/model'
+import { DEFAULT_MAX_WORKERS, idFromName, maxWorkersOf, namesAgent, nextAgentId, renamedFrom, reviewRoundsOf, specOwner } from './shared/model'
 import { renameCardHistories } from './card-detail'
 import { readRuns, renameRunRecords } from './task-actions'
 
@@ -137,9 +137,22 @@ export const DEFAULT_REVIEW_ROUNDS = 1
 
 /**
  * Jev picks, every task gets its own branch, reviews start by themselves, consults go through the board, one review
- * round (a review and its rework) runs by itself, and the repository has the orchestra-board command, until Settings says otherwise.
+ * round (a review and its rework) runs by itself, the board's agents work on at most 3 cards at once, and the
+ * repository has the orchestra-board command, until Settings says otherwise.
  */
-export const DEFAULT_BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'board', reviewRounds: DEFAULT_REVIEW_ROUNDS, leadTriage: true, checks: [], resolver: null }
+export const DEFAULT_BOARD: BoardPolicy = {
+  picker: 'jev',
+  lead: null,
+  branch: 'new',
+  commands: true,
+  reviews: 'auto',
+  consults: 'board',
+  reviewRounds: DEFAULT_REVIEW_ROUNDS,
+  maxWorkers: DEFAULT_MAX_WORKERS,
+  leadTriage: true,
+  checks: [],
+  resolver: null
+}
 
 /** At most this many merge checks; a command up to MAX_CHECK_COMMAND characters. */
 const MAX_CHECKS = 20
@@ -175,6 +188,8 @@ export function normalizeBoard(input: unknown): BoardPolicy {
     reviews,
     consults,
     reviewRounds,
+    // 1 to 10; missing, out of range or no whole number reads as 3 (maxWorkersOf).
+    maxWorkers: maxWorkersOf(value.maxWorkers),
     // On unless switched off: it only acts once the team has a lead.
     leadTriage: value.leadTriage !== false,
     checks: normalizeChecks(value.checks),

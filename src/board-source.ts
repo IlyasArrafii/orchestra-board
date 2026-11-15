@@ -53,6 +53,7 @@ export function normalizeSnapshot(snapshot: ScriptSnapshot): ScriptSnapshot {
     item.dependsOn = list(item.dependsOn)
     item.waitingFor = list(item.waitingFor)
     if (item.waitingForRemoved !== undefined) item.waitingForRemoved = list(item.waitingForRemoved)
+    if (item.waitsOn !== undefined) item.waitsOn = list(item.waitsOn)
     item.proposedAssignee ??= null
     item.proposedReviewer ??= null
     item.branch ??= null

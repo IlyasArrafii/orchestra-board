@@ -58,7 +58,8 @@ import { diffRange, insideFolder, readDiff, readDiffFile, readLines, safeTreePat
 import { runGit } from './git-history'
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, statusBarView } from './board-source'
 import { BoardReader, readBoard, SharedReads } from './board-read'
-import { awaitingPick, awaitingWorker, CheckoutWait, PickWait, ReviewWait, reviewWaits, roundOf, unstarted, type PendingReview } from './card-wait'
+import { awaitingPick, awaitingWorker, CheckoutWait, PickWait, ReadySince, ReviewWait, reviewWaits, roundOf, unstarted, type PendingReview } from './card-wait'
+import { busyCards, SLOT_LABEL, slotMarks, slotPlan, startsNow, type SlotPlan } from './worker-slots'
 import { DecisionEngine } from './decisions'
 import { safeBranch } from './git-history'
 import { writeBoardState } from './board-cli'
@@ -70,9 +71,9 @@ import { AttentionStore, settleFailedStop, dispatchHealth, workerEnded, hiddenMa
 import { boardEvents, classifyEscalation, clock, CONTINUE_NOTE, pauseTiming, reviewerWaits, roundNumber, SentLog, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
-import { NOTIFY_SETTINGS, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
+import { NOTIFY_SETTINGS, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { assigneeChoice, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold } from './shared/model'
+import { assigneeChoice, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -265,6 +266,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   const pickWait = new PickWait(orca.storage as never, (message) => orca.log(message))
   /** Reviews picked whose reviewer has not started yet (see startReview), kept across reloads. */
   const reviewWait = new ReviewWait(orca.storage as never, (message) => orca.log(message))
+  /** When each card the board starts by itself became ready: the worker-slot queue's order, kept across reloads. */
+  const readySince = new ReadySince(orca.storage as never, (message) => orca.log(message))
+  /** Cards with a start under way (a launch running), by key, how many at once: they hold a worker slot (worker-slots.ts). */
+  const starting = new Map<string, number>()
+  /** What each card that waits for a worker slot shows, from the last refresh (slotMarks). */
+  let slotView = new Map<string, WorkerSlot>()
+  /**
+   * Cards an assign renamed since the board's last read: new name → name before. A start that assigns its card is
+   * recorded under the new name, and holds its slot under the name the read still lists (busyCards).
+   */
+  const renamedSinceRead = new Map<string, string>()
   /**
    * The last error each card's automatic review reported (see startReviews): a review that fails the same way every
    * pass says so once, and the card waits for you in the decisions bar (the snapshot's reviewFailed).
@@ -384,7 +396,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const items = [...fullItems.values()]
     return {
       ...base,
-      items: withResolverMarks(withAttention(items, attention.current(folder)), folder).map(lightItem),
+      items: withSlots(withResolverMarks(withAttention(items, attention.current(folder)), folder)).map(lightItem),
       agents: state.config.agents,
       teams: state.config.teams,
       board: state.config.board,
@@ -405,6 +417,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     return items.map((item) => (item.attention || !waiting.has(item.key) ? item : { ...item, attention: waiting.get(item.key) }))
   }
 
+  /** A card that waits for a free worker slot reads "Queued for a worker slot", with its place (WorkerSlot). */
+  function withSlots(items: BoardItem[]): BoardItem[] {
+    if (!slotView.size) return items
+    return items.map((item) => {
+      const slot = slotView.get(item.key)
+      return slot && !item.attention ? { ...item, label: SLOT_LABEL, slot } : item
+    })
+  }
+
   /** The team with how many cards name each agent, for Settings' warning before a rename or a delete. */
   function withCardCounts(state: TeamState): TeamState {
     if (!cache?.ok) return state
@@ -421,7 +442,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   function post(result: BoardResult): void {
     const next = result.ok
-      ? `${result.snapshot.teamFolder}\n${boardSignature(result.snapshot.items)}\n${JSON.stringify(result.snapshot.decisions)}\n${JSON.stringify(result.snapshot.agents)}\n${JSON.stringify(result.snapshot.board)}\n${JSON.stringify(result.snapshot.renamed)}\n${JSON.stringify(result.snapshot.problems)}\n${JSON.stringify(result.snapshot.reviewFailed)}\n${JSON.stringify(result.snapshot.items.map((item) => item.attention ?? null))}`
+      ? `${result.snapshot.teamFolder}\n${boardSignature(result.snapshot.items)}\n${JSON.stringify(result.snapshot.decisions)}\n${JSON.stringify(result.snapshot.agents)}\n${JSON.stringify(result.snapshot.board)}\n${JSON.stringify(result.snapshot.renamed)}\n${JSON.stringify(result.snapshot.problems)}\n${JSON.stringify(result.snapshot.reviewFailed)}\n${JSON.stringify(result.snapshot.items.map((item) => item.attention ?? null))}
+${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
       : `error:${result.error}`
     if (next === signature) return
     signature = next
@@ -449,12 +471,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       // No team folder yet: an empty board, which points to Settings.
       const [script, state] = folder ? await Promise.all([reader.read(folder), readTeamState(folder)]) : [emptySnapshot(null), NO_TEAM]
       fullItems = new Map(script.items.map((item) => [item.key, item]))
+      // A rename the read shows is over; one it does not show yet (the read raced the assign) stays.
+      for (const next of [...renamedSinceRead.keys()]) if (fullItems.has(next)) renamedSinceRead.delete(next)
       teamState = state
       // What `orchestra-board board` and `tasks` print: a terminal never reads the board itself.
       if (folder) await writeBoardState(folder, script.items, state.config.agents).catch((error) => orca.log(`state/board.md and state/tasks.md were not written: ${errorMessage(error)}`))
       // The marks of tasks that reported, settled or left the board go (the board's memory, not a card change).
       if (folder) await attention.settle(folder, script.items)
       await engine.setContext(script.items, state.config.agents, state.prompts.agents)
+      slotView = folder ? await queueView(folder, state.config) : new Map()
       result = { ok: true, snapshot: snapshotFrom(script, state, folder), loadedAt: Date.now() }
       watchFolder(folder)
     } catch (error) {
@@ -535,7 +560,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         const folder = await teamFolder()
         if (!folder || stopped) return
+        // The checkout's state is read again by the pass's first start that needs it.
+        dirtyReads.clear()
         await notifyBoard(folder)
+        await settleQueue(folder)
         await sweepChecks(folder)
         await finishOutsideMerges(folder)
         await importInbox(folder)
@@ -822,7 +850,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('team.saveTeam', (input) => teamCall((folder) => saveTeam(folder, input.team, String(input.prompt ?? ''), Boolean(input.create))))
   orca.panels.handle('team.deleteTeam', (input) => teamCall((folder) => deleteTeam(folder, String(input.id))))
   // teamCall rewrites CREATING-TASKS.md and the session briefs, which say who picks the agents.
-  orca.panels.handle('team.saveBoard', (input) => teamCall((folder) => saveBoard(folder, input.board ?? {})))
+  orca.panels.handle('team.saveBoard', async (input) => {
+    const before = teamState?.config.board.maxWorkers
+    const state = await teamCall((folder) => saveBoard(folder, input.board ?? {}))
+    // A new worker limit applies from the next pass, which runs now: a higher one starts queued cards at once.
+    if (state.config.board.maxWorkers !== before) void load(true)
+    return state
+  })
   orca.panels.handle('team.export', async () => {
     try {
       return await exportTeam(await requireFolder())
@@ -1343,6 +1377,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       await attention.set(folder, entry)
     })
     await republish()
+    // A worker that waits for the person, or paused, frees its slot.
+    slotFreed()
   }
 
   const continueKey = (taskId: string, resetAt: string) => `continue:${taskId}:${resetAt}`
@@ -1370,7 +1406,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (stopped) return
         if (view.phase === 'resolving' && view.resolver) changed = (await resolverCheck(folder, view)) || changed
       }
-      if (changed) await republish()
+      if (changed) {
+        await republish()
+        slotFreed()
+      }
     } catch (error) {
       orca.log(`The board's paused workers were not checked: ${errorMessage(error)}`)
     } finally {
@@ -1617,6 +1656,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!name) return
     await notify(folder, { key: `silent:${taskId}:${run.dispatchId}`, kind: 'problems', title: 'Worker not answering', body: `Worker not answering: ${name} on "${card.title}". Its details have Stop and retry.`, tone: 'warning' })
     await republish()
+    slotFreed()
   }
 
   /**
@@ -1649,13 +1689,19 @@ export default function activate(orca: OrcaWorkerApi): void {
           throw codedError('action_failed', `${agent.name}'s dispatch could not be stopped, so nothing was started: ${errorMessage(error)}`)
         }
       }
-      const started = await retryWorker(childEnv(process.env), { agent, taskId, retryOf: stoppedMark.dispatchId, worktree, home })
-      await attention.delete(folder, taskId)
-      // The task may fail again: that is news again.
-      await sent.forget(folder, [`failed:${taskId}`])
-      const { model, effort } = launchSettings(agent)
-      await recordRun(folder, { ...started, key: run?.key ?? ran.key, agent: agent.id, kind: run?.kind ?? (ran.reviews ? 'review' : ran.triages ? 'triage' : 'work'), worktree, model, effort })
-      return { message: `${agent.name} ${stoppedMark.kind === 'silent' ? 'was stopped and ' : ''}started again on "${ran.title}" (Orca task ${started.taskId}).` }
+      const retryOf = stoppedMark.dispatchId
+      const started = await whileStarting(lock.key, async () => {
+        const again = await retryWorker(childEnv(process.env), { agent, taskId, retryOf, worktree, home })
+        await attention.delete(folder, taskId)
+        // The task may fail again: that is news again.
+        await sent.forget(folder, [`failed:${taskId}`])
+        const { model, effort } = launchSettings(agent)
+        await recordRun(folder, { ...again, key: run?.key ?? ran.key, agent: agent.id, kind: run?.kind ?? (ran.reviews ? 'review' : ran.triages ? 'triage' : 'work'), worktree, model, effort })
+        return again
+      })
+      // The person's Retry never waits for a worker slot; beyond the limit it says so.
+      const beyond = await beyondLimit(folder, lock)
+      return { message: `${agent.name} ${stoppedMark.kind === 'silent' ? 'was stopped and ' : ''}started again on "${ran.title}" (Orca task ${started.taskId})${beyond}.` }
     })
   })
 
@@ -2191,9 +2237,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       const home = await boardHome(folder)
       refuseIfStopped(item.title)
       const worktree = worktreeSelector(branch, repoRoot)
-      const started = await startWorker(childEnv(process.env), { agent, specPath, title: `Resolve conflicts — ${item.title}`, worktree, home })
-      const { model, effort } = launchSettings(agent)
-      await recordRun(folder, { ...started, key: lock.key, agent: agent.id, kind: 'resolve', worktree, model, effort })
+      const started = await whileStarting(lock.key, async () => {
+        const run = await startWorker(childEnv(process.env), { agent, specPath, title: `Resolve conflicts — ${item.title}`, worktree, home })
+        const { model, effort } = launchSettings(agent)
+        await recordRun(folder, { ...run, key: lock.key, agent: agent.id, kind: 'resolve', worktree, model, effort })
+        return run
+      })
       const resolver = { agent: agent.id, name: agent.name, taskId: started.taskId, dispatchId: started.dispatchId, startedAt: new Date().toISOString(), report: null, restored }
       const view: MergeView = { ...stored, phase: 'resolving', message: null, resolver }
       publishMerge(folder, view)
@@ -2320,6 +2369,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.log(`${name} ended a turn without reporting while resolving the conflicts of "${title}"; the Merge section shows it paused.`)
     if (read.kind !== 'idle') notice(`${name} needs you while resolving the conflicts of "${title}": ${clip((message.subject || '').trim() || 'needs you', 200)}`, 'warning')
     publishMerge(folder, { ...view, resolver: { ...view.resolver, pausedAt: new Date(clock.now()).toISOString(), activeAt: null, waiting: read.kind !== 'idle' } })
+    slotFreed()
     return true
   }
 
@@ -2565,7 +2615,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     lock.renamed(next)
     if (picked !== undefined) await keepAssignment(folder, before, next, picked)
     if (before === next) return
+    renamedSinceRead.set(next, before)
     await checkoutWait.rename(folder, before, next)
+    await readySince.rename(folder, before, next)
     await pickWait.delete(folder, before)
   }
 
@@ -2679,7 +2731,13 @@ ${section}` }
    * decides), and records it in state/orchestra-runs.json. Card starts come through startCard; `start` says whether
    * the card starts for the first time or again after a review (the default is a first start).
    */
-  async function launch(
+  function launch(...args: Parameters<typeof launchNow>): ReturnType<typeof launchNow> {
+    const [, , key, , , options] = args
+    return whileStarting(options?.picked?.card ?? key, () => launchNow(...args))
+  }
+
+  /** launch's work; its card holds a worker slot while it runs (whileStarting). */
+  async function launchNow(
     folder: string,
     agentId: string,
     key: string,
@@ -2807,9 +2865,12 @@ ${section}` }
 
   /**
    * After each refresh: inbox/ files become cards. The team's picker chooses each worker; with a clear choice the
-   * board assigns it and starts it at once (In Progress), unless the card waits for another task. Without one,
-   * the card waits in Backlog and the board asks you. When Jev or the lead picks, it asks the picker again later
-   * (retryPicks); when you pick, the card is yours from the start.
+   * board assigns it, and starts it (In Progress) once a worker slot is its own (Settings → Decisions → Max
+   * concurrent workers), unless the card waits for another task. The picks and assigns of the whole import come
+   * first, then the starts in the queue's order, so a P1 card later in the import is not overtaken by an earlier one.
+   * Without a clear choice the card waits in Backlog and the board asks you. When Jev or the lead picks, it asks the
+   * picker again later (retryPicks); when you pick, the card is yours from the start. A card that waits for a slot
+   * stays on pickWait, assigned, and retryPicks starts it when its turn comes.
    */
   async function importInbox(folder: string): Promise<void> {
     try {
@@ -2830,19 +2891,45 @@ ${section}` }
         const manual = startsManually(task.brief)
         const spec = await createSpec(folder, config, { title: task.title, priority: task.priority, agentId: null, brief: inboxBrief(task, config.agents) })
         // Before the pick: an import cut off from here on (a reload) leaves the card to retryPicks. A card that waits
-        // for the person's Start (a triage's follow-up) is never the picker's.
-        if (config.board.picker !== 'me' && !manual) await pickWait.add(folder, spec.key)
+        // for the person's Start (a triage's follow-up) is never the picker's. The card is ready from its import.
+        if (config.board.picker !== 'me' && !manual) {
+          await pickWait.add(folder, spec.key)
+          await readySince.add(folder, spec.key)
+        }
         await archiveInboxFile(folder, entry, 'processed')
         created.push({ key: spec.key, title: task.title, manual })
       }
       const started: string[] = []
       const queued: string[] = []
+      const held: string[] = []
       const parked: string[] = []
       const already: string[] = []
       const changed: string[] = []
       const notStarted: string[] = []
       const notLaunched: string[] = []
       const followUps: string[] = []
+      /** A pick or start that went wrong: a person got to the card first, the checkout is not clean, or the launch failed. */
+      const failed = (error: unknown, title: string, key: string) => {
+        const flags = error as PickFailure
+        const text = errorMessage(error)
+        if (flags.changed) {
+          orca.log(text)
+          changed.push(`"${title}"`)
+        } else if (flags.started) {
+          orca.log(text)
+          already.push(`"${title}"`)
+        } else if (flags.uncommitted) notStarted.push(`"${title}" (${text.replace(/\.$/, '')})`)
+        else {
+          // Said once, here: retryPicks tries the card from the next refresh on and toasts only another error.
+          const now = flags.assigned?.key ?? key
+          pickTried.add(now)
+          pickErrors.set(now, text)
+          if (flags.assigned) notLaunched.push(`"${title}" for ${flags.assigned.name} (${text.replace(/\.$/, '')})`)
+          else parked.push(`"${title}" (${text})`)
+        }
+      }
+      /** Cards picked and assigned, to start once a worker slot is theirs: under the key the assign gave them. */
+      const toStart: Array<{ key: string; title: string; name: string }> = []
       if (created.length) {
         // The picker reads the new cards from the board (Jev's request, the lead's **Assignee:** line, what each waits for).
         await load(true)
@@ -2867,35 +2954,45 @@ ${section}` }
                 await notify(folder, { key: waitKey('assign', lock.key), kind: 'waits', title: 'Waits for you', body: `${task.title}: no clear assignee (${choice.why}); pick one.`, tone: 'warning' }, false)
                 return { list: parked, line: `"${task.title}" (${choice.why})` }
               }
-              const done = await applyPick(folder, config, lock, item, agentId, choice.how)
-              return done.waits ? { list: queued, line: `"${task.title}" for ${done.name}, after ${item.waitingFor.join('; ')}` } : { list: started, line: `"${task.title}" by ${done.name}` }
+              // Assigned only: the starts follow, in the queue's order.
+              const done = await applyPick(folder, config, lock, item, agentId, choice.how, async () => false)
+              if (done.waits) return { list: queued, line: `"${task.title}" for ${done.name}, after ${item.waitingFor.join('; ')}` }
+              toStart.push({ key: lock.key, title: task.title, name: done.name })
+              return null
+            })
+            if (outcome) outcome.list.push(outcome.line)
+          } catch (error) {
+            failed(error, task.title, task.key)
+          }
+        }
+        // The starts read every new card assigned.
+        if (toStart.length) await load(true)
+        for (const task of toStart) {
+          if (stopped) break
+          try {
+            // A card the queue holds back costs nothing: no lock, no read of Orca's task list.
+            if (await queuedBehind(folder, config, task.key)) {
+              await readySince.hold(folder, task.key)
+              held.push(`"${task.title}" for ${task.name}`)
+              continue
+            }
+            const outcome = await onCard(task.key, AUTOMATIC, undefined, async (item, lock) => {
+              if (!awaitingWorker(item) || !unstarted(item) || item.persona === '-') return { list: changed, line: `"${task.title}"` }
+              const done = await applyPick(folder, config, lock, item, item.persona, undefined, () => slotFree(folder, config, lock, item))
+              if (!done.queued) return { list: started, line: `"${task.title}" by ${done.name}` }
+              await readySince.hold(folder, lock.key)
+              return { list: held, line: `"${task.title}" for ${done.name}` }
             })
             outcome.list.push(outcome.line)
           } catch (error) {
-            // A person got to the card first: it is theirs now, not one that needs an assignee.
-            const flags = error as PickFailure
-            const text = errorMessage(error)
-            if (flags.changed) {
-              orca.log(text)
-              changed.push(`"${task.title}"`)
-            } else if (flags.started) {
-              orca.log(text)
-              already.push(`"${task.title}"`)
-            } else if (flags.uncommitted) notStarted.push(`"${task.title}" (${text.replace(/\.$/, '')})`)
-            else {
-              // Said once, here: retryPicks tries the card from the next refresh on and toasts only another error.
-              const key = flags.assigned?.key ?? task.key
-              pickTried.add(key)
-              pickErrors.set(key, text)
-              if (flags.assigned) notLaunched.push(`"${task.title}" for ${flags.assigned.name} (${text.replace(/\.$/, '')})`)
-              else parked.push(`"${task.title}" (${text})`)
-            }
+            failed(error, task.title, task.key)
           }
         }
         await load(true)
       }
       const parts = [
         started.length ? `Started ${started.join(', ')}.` : '',
+        held.length ? `Assigned and queued (${await slotsBusy(folder, config)}): ${held.join(', ')}.` : '',
         queued.length ? `Assigned and waiting: ${queued.join(', ')}.` : '',
         already.length ? `Already started: ${already.join(', ')}.` : '',
         changed.length ? `Changed on the board meanwhile: ${changed.join(', ')}.` : '',
@@ -2913,17 +3010,31 @@ ${section}` }
 
   /**
    * Puts the picker's choice on an inbox card, under the card's lock: assigns it and starts it, or only assigns it
-   * when it waits for another task (`waits`). Until its worker starts, the card stays on pickWait under its new
-   * name, so a launch that fails after the assign is tried again by a later pass; the error then names the agent
-   * and the card (`assigned`). A refusal for uncommitted work leaves the card to CheckoutWait instead.
+   * when it waits for another task (`waits`) or for a worker slot (`queued`: `slot` says none is its own). Until its
+   * worker starts, the card stays on pickWait under its new name, so a later pass starts it when a slot is its own, or
+   * tries again a launch that failed after the assign; the error then names the agent and the card (`assigned`). A
+   * refusal for uncommitted work leaves the card to CheckoutWait instead.
    */
-  async function applyPick(folder: string, config: TeamConfig, lock: CardLock, item: BoardItem, agentId: string, how?: PickHow): Promise<{ name: string; waits: boolean }> {
+  async function applyPick(
+    folder: string,
+    config: TeamConfig,
+    lock: CardLock,
+    item: BoardItem,
+    agentId: string,
+    how: PickHow | undefined,
+    slot: () => Promise<boolean>
+  ): Promise<{ name: string; waits: boolean; queued: boolean }> {
     const name = config.agents.find((agent) => agent.id === agentId)?.name ?? agentId
     if (item.state === 'waiting') {
       await refuseEditAfterStart(folder, lock, item)
       await assignCard(folder, config, lock, item, agentId, how)
       await pickWait.delete(folder, lock.key)
-      return { name, waits: true }
+      return { name, waits: true, queued: false }
+    }
+    if (!(await slot())) {
+      await assignHeld(folder, config, lock, item, agentId, how)
+      await pickWait.add(folder, lock.key)
+      return { name, waits: false, queued: true }
     }
     let assigned = false
     try {
@@ -2933,7 +3044,7 @@ ${section}` }
         assigned = true
       })
       await pickWait.delete(folder, lock.key)
-      return { name: run.name, waits: false }
+      return { name: run.name, waits: false, queued: false }
     } catch (error) {
       if ((error as PickFailure).uncommitted) {
         await pickWait.delete(folder, lock.key)
@@ -2958,10 +3069,11 @@ ${section}` }
   /**
    * Each pass: the inbox cards that still have no worker (pickWait) get it once the team's picker has a clear
    * choice: Jev's current decision or the lead's `**Assignee:**` line. When Jev picks, a card it has no decision for
-   * is queued for Jev, also with automatic assessment off. The board then assigns and starts the card as the import
-   * does; a card the picker assigned whose launch failed is started again. The retry never waits for Jev. A card a
-   * person assigned, started or closed meanwhile, or whose spec is gone, leaves the list. Cards made with New task
-   * are never on it: the person decides those.
+   * is queued for Jev, also with automatic assessment off. The board then assigns the card as the import does, and
+   * starts it once a worker slot is its own: an assigned card that waits for a slot is left as it is until then; one
+   * whose launch failed after the picker's assign is started again. The retry never waits for Jev. A card a person
+   * assigned, started or closed meanwhile, or whose spec is gone, leaves the list. Cards made with New task are never
+   * on it: the person decides those.
    */
   async function retryPicks(folder: string): Promise<void> {
     await pickWait.settle(folder, fullItems)
@@ -2969,9 +3081,12 @@ ${section}` }
     for (const key of [...pickErrors.keys()]) if (!keys.includes(key)) pickErrors.delete(key)
     if (!keys.length) return
     const config = await readConfig(folder)
+    const name = (id: string) => config.agents.find((agent) => agent.id === id)?.name ?? id
     const decided = engine.current()
     const ask: string[] = []
     const started: string[] = []
+    const freed: string[] = []
+    const held: string[] = []
     const queued: string[] = []
     for (const key of keys) {
       if (stopped) break
@@ -2979,12 +3094,19 @@ ${section}` }
       // Not on the board yet (made since its last read), tried in this run of passes, or a person's Start is queued
       // on it: a later pass.
       if (!seen || pickTried.has(key) || cards.busy(key, 'start')) continue
+      // Started already under another name (an assign), and the board's read does not show it yet.
+      if ((await busyNow(folder, config)).has(key)) continue
       // No clear choice yet: the card is not locked for nothing.
       if (!(await pickedWorker(seen, config)).agent) {
         if (config.board.picker === 'jev' && !decided[key]) ask.push(key)
         continue
       }
       try {
+        // An assigned card that waits for a worker slot stays as it is: no lock, no read of Orca's task list.
+        if (seen.persona !== '-' && (await queuedBehind(folder, config, key))) {
+          if (await readySince.hold(folder, key)) held.push(`"${seen.title}" for ${name(seen.persona)}`)
+          continue
+        }
         // The card is read again under its lock: a person may have closed, assigned or started it since that read.
         const done = await onCard(key, AUTOMATIC, undefined, async (item, lock) => {
           if (!awaitingWorker(item)) {
@@ -2992,12 +3114,18 @@ ${section}` }
             return null
           }
           const choice = await pickedWorker(item, config)
-          return choice.agent ? { ...(await applyPick(folder, config, lock, item, choice.agent, choice.how)), after: item.waitingFor } : null
+          const agentId = choice.agent
+          if (!agentId) return null
+          const wasHeld = (await readySince.entries(folder))[lock.key]?.held === true
+          const picked = await applyPick(folder, config, lock, item, agentId, choice.how, () => slotFree(folder, config, lock, { ...item, persona: agentId }))
+          return { ...picked, after: item.waitingFor, wasHeld, key: lock.key }
         })
         if (!done) continue
         pickErrors.delete(key)
         if (done.waits) queued.push(`"${seen.title}" for ${done.name}, after ${done.after.join('; ')}`)
-        else started.push(`"${seen.title}" by ${done.name}`)
+        else if (done.queued) {
+          if (await readySince.hold(folder, done.key)) held.push(`"${seen.title}" for ${done.name}`)
+        } else (done.wasHeld ? freed : started).push(`"${seen.title}" by ${done.name}`)
       } catch (error) {
         const flags = error as PickFailure
         const text = errorMessage(error)
@@ -3015,10 +3143,14 @@ ${section}` }
       }
     }
     if (ask.length) void engine.enqueueKeys(ask)
-    const parts = [started.length ? `Started ${started.join(', ')}.` : '', queued.length ? `Assigned and waiting: ${queued.join(', ')}.` : ''].filter(Boolean)
-    if (!parts.length) return
-    notice(`Tasks from inbox/ have their worker. ${parts.join(' ')}`, 'success')
-    void load(true)
+    if (freed.length) notice(`A worker slot freed up. Started ${freed.join(', ')}.`, 'success')
+    const parts = [
+      started.length ? `Started ${started.join(', ')}.` : '',
+      held.length ? `Assigned and queued (${await slotsBusy(folder, config)}): ${held.join(', ')}.` : '',
+      queued.length ? `Assigned and waiting: ${queued.join(', ')}.` : ''
+    ].filter(Boolean)
+    if (parts.length) notice(`Tasks from inbox/ have their worker. ${parts.join(' ')}`, 'success')
+    if (parts.length || freed.length) void load(true)
   }
 
   /**
@@ -3647,7 +3779,8 @@ ${section}` }
 
   /**
    * After each refresh: a card whose dependencies are all Done (the board no longer marks it waiting) starts by
-   * itself. Its assignee does it; without one the team's picker decides, and when it cannot, a person picks.
+   * itself once a worker slot is its own (worker-slots.ts); until then it gets its worker and waits in the queue. Its
+   * assignee does it; without one the team's picker decides, and when it cannot, a person picks.
    * Reviews start after this, in their own pass (startReviews).
    * An automatic start refused for uncommitted work in the team's checkout (an inbox card's or a ready card's) is
    * tried again after each refresh, once the checkout is clean or the card runs in the current checkout. The board
@@ -3656,6 +3789,173 @@ ${section}` }
   const readyTried = new Set<string>()
   // A follow-up a triage wrote (`**Start:** manual`) is never started by a dependency: only by the person's Start.
   const readyToStart = (item: BoardItem) => unstarted(item) && item.dependsOn.length > 0 && !item.startManual
+
+  /** Whether the team's checkout has uncommitted work, by team folder: git runs once a pass (boardPass clears it); a failed read counts as not clean. */
+  const dirtyReads = new Map<string, Promise<boolean>>()
+  function checkoutDirty(folder: string): Promise<boolean> {
+    let read = dirtyReads.get(folder)
+    if (!read) {
+      read = uncommittedFiles(dirname(folder), folder).then(
+        (files) => files.length > 0,
+        (error: unknown) => {
+          orca.log(errorMessage(error))
+          return true
+        }
+      )
+      dirtyReads.set(folder, read)
+    }
+    return read
+  }
+
+  /**
+   * The worker-slot queue's cards: those a start site would start by itself now if a slot were free, by the sites' own
+   * tests. An inbox card on pickWait with its worker, not started, whose launch did not fail in this run of passes
+   * (retryPicks); a card not on pickWait whose dependencies are Done, with its worker, not tried yet (startReady); a card
+   * on CheckoutWait that would not be refused again (stillWaits). A card a person's Start waits on is busy, not queued.
+   * A card that waits for its dependencies or removed cards, a manual card, a card with no worker yet, and a task Orca
+   * queues on its own dependencies are never in it.
+   */
+  async function queueCandidates(folder: string, config: TeamConfig): Promise<string[]> {
+    const picking = new Set(await pickWait.keys(folder))
+    const waiting = new Set(await checkoutWait.keys(folder))
+    const found: string[] = []
+    for (const item of fullItems.values()) {
+      const key = item.key
+      if (cards.busy(key, 'start') || removing.keys.has(key)) continue
+      if (picking.has(key)) {
+        if (awaitingWorker(item) && unstarted(item) && item.persona !== '-' && !pickTried.has(key)) found.push(key)
+      } else if (waiting.has(key)) {
+        const refused = await stillWaits(folder, key, config, () => checkoutDirty(folder)).catch(() => false)
+        if (unstarted(item) && !item.startManual && !refused) found.push(key)
+      } else if (readyToStart(item) && item.persona !== '-' && !readyTried.has(key)) found.push(key)
+    }
+    return found
+  }
+
+  /**
+   * The slots taken now and the queue (worker-slots.ts), from the board's last read, the marks, the Merge sections, the
+   * run records and the starts under way. `extra`: the card a start site holds under its lock, as it is now (its worker
+   * picked, not on the board read yet), ranked as one of the queue.
+   */
+  async function slotState(folder: string, config: TeamConfig, extra?: { key: string; item: BoardItem }): Promise<{ plan: SlotPlan; busy: Set<string> }> {
+    const items = [...fullItems.values()]
+    const resolving = (await mergeViews.all(folder))
+      .filter((view) => view.phase === 'resolving' && view.resolver && !view.resolver.waiting && !(view.resolver.pausedAt && !view.resolver.activeAt))
+      .map((view) => view.key)
+    const startingKeys = [...starting.keys(), ...items.filter((item) => cards.busy(item.key, 'start')).map((item) => item.key)]
+    const busy = busyCards({
+      items,
+      renamed: config.renamed,
+      marks: attention.current(folder),
+      resolving,
+      runs: await readRuns(folder),
+      now: Date.now(),
+      starting: startingKeys,
+      removing: removing.keys,
+      aliases: Object.fromEntries(renamedSinceRead)
+    })
+    // A card that holds a slot already (a person started it, and the board's read does not show it yet) is not queued.
+    const candidates = (await queueCandidates(folder, config)).filter((key) => !busy.has(key))
+    const listed = extra ? [...items.filter((item) => item.key !== extra.key), { ...extra.item, key: extra.key }] : items
+    if (extra) candidates.push(extra.key)
+    const plan = slotPlan({ items: listed, candidates, readySince: await readySince.entries(folder), busy: busy.size, max: maxWorkersOf(config.board.maxWorkers) })
+    return { plan, busy }
+  }
+
+  /**
+   * Whether a card may start now by itself: it is among the first free slots of the queue. A card that holds a slot
+   * already (started under another name since the board's read) is let through: its start is refused as started.
+   */
+  async function slotFree(folder: string, config: TeamConfig, lock: CardLock, item?: BoardItem): Promise<boolean> {
+    const { plan, busy } = await slotState(folder, config, item ? { key: lock.key, item } : undefined)
+    return lock.names.some((name) => busy.has(name)) || startsNow(plan, lock.key)
+  }
+
+  /** The cards that hold a slot now, by the names the board's read lists. */
+  async function busyNow(folder: string, config: TeamConfig): Promise<Set<string>> {
+    return (await slotState(folder, config)).busy
+  }
+
+  /**
+   * A card the gate holds back gets its worker now, as a start would, after the same check (a spec Orca has a task
+   * for is never renamed), and starts once a slot is its own.
+   */
+  async function assignHeld(folder: string, config: TeamConfig, lock: CardLock, item: BoardItem, agentId: string, how: PickHow | undefined): Promise<void> {
+    if (item.persona === agentId && !how) return
+    await refuseEditAfterStart(folder, lock, item)
+    await assignCard(folder, config, lock, item, agentId, how)
+  }
+
+  /**
+   * Whether a card stays queued this pass, read before its lock: it is in the queue, behind the free slots. A card the
+   * board's read does not show queued (changed meanwhile, or not on it yet) goes to its lock, where the start site reads
+   * it again and checks the slot once more.
+   */
+  async function queuedBehind(folder: string, config: TeamConfig, key: string): Promise<boolean> {
+    const { plan } = await slotState(folder, config)
+    const card = plan.queue.find((entry) => entry.key === key)
+    return Boolean(card && card.rank >= plan.free)
+  }
+
+  /** What the cards that wait for a slot show, for the snapshot; nothing when the queue cannot be read. */
+  async function queueView(folder: string, config: TeamConfig): Promise<Map<string, WorkerSlot>> {
+    try {
+      return slotMarks((await slotState(folder, config)).plan)
+    } catch (error) {
+      orca.log(`The queue for worker slots was not read: ${errorMessage(error)}`)
+      return new Map()
+    }
+  }
+
+  /** "3 of 3 workers busy": the slots taken now, for a toast. */
+  async function slotsBusy(folder: string, config: TeamConfig): Promise<string> {
+    const { plan } = await slotState(folder, config)
+    return `${plan.busy} of ${plan.max} workers busy`
+  }
+
+  /**
+   * Once a pass, before the sites: the cards that wait to be started by the board keep when they became ready, and a
+   * card seen ready for the first time is ready from now. A card that waits again (a dependency not Done), became
+   * manual, started, closed or was removed loses its place. An inbox card keeps its import's stamp while it waits for
+   * the picker or for a clean checkout.
+   */
+  async function settleQueue(folder: string): Promise<void> {
+    const picking = new Set(await pickWait.keys(folder))
+    const waiting = new Set(await checkoutWait.keys(folder))
+    const keep = [...fullItems.values()]
+      .filter((item) => (picking.has(item.key) ? awaitingWorker(item) && item.state !== 'waiting' : waiting.has(item.key) ? unstarted(item) && !item.startManual : readyToStart(item)))
+      .map((item) => item.key)
+    await readySince.stamp(folder, keep, (key) => fullItems.has(key), (key) => existsSync(specPathOf(folder, key).file))
+  }
+
+  /** Runs a launch with its card counted as holding a worker slot until the run record shows it (busyCards). */
+  async function whileStarting<T>(key: string, job: () => Promise<T>): Promise<T> {
+    starting.set(key, (starting.get(key) ?? 0) + 1)
+    try {
+      return await job()
+    } finally {
+      const left = (starting.get(key) ?? 1) - 1
+      if (left > 0) starting.set(key, left)
+      else starting.delete(key)
+    }
+  }
+
+  /** Something freed a worker slot without a board read (a mark, a resolver that pauses): with cards queued, a pass starts the next. */
+  function slotFreed(): void {
+    if (slotView.size) boardPass()
+  }
+
+  /** "(4 of 3 workers)" after a person's start that took the board beyond its limit; '' within it. */
+  async function beyondLimit(folder: string, lock: CardLock): Promise<string> {
+    try {
+      const { plan, busy } = await slotState(folder, await readConfig(folder))
+      // The card counts under whichever name the board's read lists it.
+      const count = plan.busy + (lock.names.some((name) => busy.has(name)) ? 0 : 1)
+      return count > plan.max ? ` (${count} of ${plan.max} workers)` : ''
+    } catch {
+      return ''
+    }
+  }
 
   /** Notes an automatic start refused for the checkout's uncommitted work, so startReady tries it again. */
   async function waitForCheckout(error: unknown, folder: string, key: string): Promise<unknown> {
@@ -3671,17 +3971,12 @@ ${section}` }
   async function startReady(folder: string): Promise<void> {
     const started: string[] = []
     const restarted: string[] = []
+    const freed: string[] = []
+    const held: string[] = []
     const config = await readConfig(folder)
-    let checked: Promise<boolean> | null = null
+    const name = (id: string) => config.agents.find((agent) => agent.id === id)?.name ?? id
     // Git runs once a pass, and only for a card that waits; a check that fails counts as not clean.
-    const dirty = () =>
-      (checked ??= uncommittedFiles(dirname(folder), folder).then(
-        (files) => files.length > 0,
-        (error: unknown) => {
-          orca.log(errorMessage(error))
-          return true
-        }
-      ))
+    const dirty = () => checkoutDirty(folder)
     await checkoutWait.settle(folder, fullItems)
     const waiting = new Set(await checkoutWait.keys(folder))
     // An inbox card that waits for the picker is retryPicks' to start, also once its dependencies are Done: a launch
@@ -3691,6 +3986,8 @@ ${section}` }
       const retry = waiting.has(seen.key)
       // A person's start already queued on the card decides; this pass leaves the card to it.
       if ((!retry && (!readyToStart(seen) || readyTried.has(seen.key) || picking.has(seen.key))) || cards.busy(seen.key, 'start')) continue
+      // Started already under another name (an assign), and the board's read does not show it yet: not ready again.
+      if ((await busyNow(folder, config)).has(seen.key)) continue
       try {
         // A check that fails lets the start run once: its refusal, if any, says what is wrong.
         const waits =
@@ -3700,22 +3997,49 @@ ${section}` }
             return false
           }))
         if (waits) continue
-        readyTried.add(seen.key)
-        await checkoutWait.delete(folder, seen.key)
-        const name = await onCard(seen.key, AUTOMATIC, seen, async (item, lock) => {
-          if (!(retry ? unstarted(item) : readyToStart(item))) return null
+        // A card with its worker that waits for a worker slot stays where it is: no lock, no read of Orca's task list.
+        if (seen.persona !== '-' && (await queuedBehind(folder, config, seen.key))) {
+          if (await readySince.hold(folder, seen.key)) held.push(`"${seen.title}" for ${name(seen.persona)}`)
+          continue
+        }
+        const outcome = await onCard(seen.key, AUTOMATIC, seen, async (item, lock) => {
+          // A card a person made manual (or that waits again) while it waited for the checkout leaves the queue too.
+          if (!(retry ? unstarted(item) && !item.startManual : readyToStart(item))) {
+            readyTried.add(seen.key)
+            return null
+          }
+          // Under every name the card has: an assign renames it before the board reads it again.
+          const tried = () => {
+            readyTried.add(seen.key)
+            readyTried.add(lock.key)
+          }
           const choice: WorkerChoice = item.persona !== '-' ? { agent: item.persona, why: '' } : await chooseWorker(item, config)
           const agentId = choice.agent
           if (!agentId) {
+            tried()
             await notify(folder, { key: waitKey('assign', lock.key), kind: 'waits', title: 'Waits for you', body: `"${item.title}" is ready (its dependencies are Done) but has no assignee: ${choice.why}.`, tone: 'warning' })
             return null
           }
-          const run = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId, choice.how)).catch(async (error: unknown) => {
-            throw await waitForCheckout(error, folder, lock.key)
-          })
-          return run.name
+          const wasHeld = (await readySince.entries(folder))[lock.key]?.held === true
+          if (!(await slotFree(folder, config, lock, { ...item, persona: agentId }))) {
+            await assignHeld(folder, config, lock, item, agentId, choice.how)
+            return { queued: true, name: name(agentId), key: lock.key, wasHeld }
+          }
+          // Tried from here on: a start that fails is not tried again by itself (a refusal for the checkout is).
+          await checkoutWait.delete(folder, lock.key)
+          const run = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId, choice.how))
+            .catch(async (error: unknown) => {
+              throw await waitForCheckout(error, folder, lock.key)
+            })
+            .finally(tried)
+          return { queued: false, name: run.name, key: lock.key, wasHeld }
         })
-        if (name) (retry ? restarted : started).push(`"${seen.title}" by ${name}`)
+        if (!outcome) continue
+        if (outcome.queued) {
+          if (await readySince.hold(folder, outcome.key)) held.push(`"${seen.title}" for ${outcome.name}`)
+          continue
+        }
+        ;(outcome.wasHeld ? freed : retry ? restarted : started).push(`"${seen.title}" by ${outcome.name}`)
       } catch (error) {
         const flags = error as { started?: boolean; uncommitted?: boolean }
         // A card already refused was told about once; trying it again in a race with a new change only logs.
@@ -3726,7 +4050,9 @@ ${section}` }
     }
     if (started.length) notice(`Dependencies done. Started ${started.join(', ')}.`, 'success')
     if (restarted.length) notice(`The team's checkout is ready. Started ${restarted.join(', ')}.`, 'success')
-    if (started.length || restarted.length) void load(true)
+    if (freed.length) notice(`A worker slot freed up. Started ${freed.join(', ')}.`, 'success')
+    if (held.length) notice(`Ready, and queued for a worker slot (${await slotsBusy(folder, config)}): ${held.join(', ')}.`, 'success')
+    if (started.length || restarted.length || freed.length || held.length) void load(true)
   }
 
   /** A line for the board's toast and the plugin log. */
@@ -4080,6 +4406,7 @@ ${section}` }
         await checkoutWait.delete(folder, key)
         await pickWait.delete(folder, key)
         await reviewWait.delete(folder, key)
+        await readySince.delete(folder, key)
         reviewErrors.delete(key)
       }
       for (const taskId of taskIds) await attention.delete(folder, taskId)
@@ -4124,6 +4451,9 @@ ${section}` }
         const config = await readConfig(folder)
         const { agent: agentId, how } = await pickAssignee(item, config, input.agent ? String(input.agent) : undefined)
         const started = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId, how))
+        // The person's Start never waits for a worker slot; beyond the limit it says so.
+        const beyond = await beyondLimit(folder, lock)
+        if (beyond) return { message: `Started "${item.title}" by ${started.name}${beyond}. Orca task ${started.taskId}.`, started: true }
         return { message: `${started.name} started on it (Orca task ${started.taskId}).`, started: true }
       }
       if (plan.action === 'verdict') {
@@ -4235,13 +4565,14 @@ ${section}` }
         await assignAction({ key: card.key, agent: agent.id })
         // A card that waits for its Depends on cannot be started: the board starts it once those tasks are Done.
         const next = card.state === 'waiting' && card.waitingFor.length
-          ? `It waits for ${card.waitingFor.join('; ')} and starts by itself once that is Done.`
+          ? `It waits for ${card.waitingFor.join('; ')} and starts by itself once that is Done and a worker slot is free.`
           : 'It has not started: `orchestra-board start` starts it.'
         return { ok: true, message: `"${card.title}" is assigned to ${agent.name}. ${next}` }
       }
       if (request.action === 'start') {
         const { message } = await moveAction({ key: card.key, to: 'In Progress', ...(agent ? { agent: agent.id } : {}) }, true)
-        return { ok: true, message: `"${card.title}": ${message}` }
+        // A start beyond the worker limit names the card already ("Started "<title>" by ...").
+        return { ok: true, message: message.startsWith(`Started "${card.title}"`) ? message : `"${card.title}": ${message}` }
       }
       const { message } = await reviewAction({ key: card.key, ...(agent ? { reviewer: agent.id } : {}) })
       return { ok: true, message: `"${card.title}": ${message}` }

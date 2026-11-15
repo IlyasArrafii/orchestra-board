@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { Agent } from './protocol'
-import { agentIdAfterSave, DEFAULT_BOARD, normalizeBoard, deleteAgent, deleteTeam, followRename, idFromName, normalizePrompt, normalizeRenamed, PRESET_ROLES, readConfig, readTeamState, renameAgentLines, renamePromptHeading, saveAgent, saveTeam } from './team-store'
+import { agentIdAfterSave, DEFAULT_BOARD, normalizeBoard, deleteAgent, deleteTeam, followRename, idFromName, normalizePrompt, normalizeRenamed, PRESET_ROLES, readConfig, readTeamState, renameAgentLines, renamePromptHeading, saveAgent, saveBoard, saveTeam } from './team-store'
 
 function folder(): string {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-team-'))
@@ -327,3 +327,16 @@ test('review rounds are a whole number from 1 to 5, 1 by default; anything else 
   assert.equal(normalizeBoard({ reviewRounds: 5 }).reviewRounds, 5)
   assert.equal(normalizeBoard({ reviewRounds: 7 }).reviewRounds, 5)
 })
+
+test('max concurrent workers is a whole number from 1 to 10, 3 by default; anything else reads as 3, and a save writes it to team.json', () =>
+  withFolder(async (dir) => {
+    assert.equal(DEFAULT_BOARD.maxWorkers, 3)
+    assert.equal(normalizeBoard({}).maxWorkers, 3, 'a team.json written before the setting gets the limit of 3')
+    for (const value of [0, 11, 2.5, -1, 'x', '4', null]) assert.equal(normalizeBoard({ maxWorkers: value as unknown as number }).maxWorkers, 3, `${String(value)} reads as 3`)
+    for (const value of [1, 5, 10]) assert.equal(normalizeBoard({ maxWorkers: value }).maxWorkers, value)
+    writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, agents: [], board: { picker: 'me', maxWorkers: 11 } }))
+    assert.equal((await readConfig(dir)).board.maxWorkers, 3, 'a value outside 1 to 10 in team.json reads as 3')
+    const state = await saveBoard(dir, { maxWorkers: 5 })
+    assert.equal(state.config.board.maxWorkers, 5)
+    assert.equal(JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8')).board.maxWorkers, 5, 'saved as board.maxWorkers')
+  }))

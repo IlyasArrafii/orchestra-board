@@ -1,6 +1,6 @@
 import { CircleDot } from 'lucide-react'
 import type { Agent, BoardItem, Decision } from '@protocol'
-import { activityTime, followUpLabel, markNeedsYou, relativeTime, stateTone, waitsForStart } from '@shared/model'
+import { activityTime, followUpLabel, markNeedsYou, ordinal, relativeTime, stateTone, waitsForStart } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
 import { AgentAvatar, PriorityIcon, StatusIcon } from './icons'
@@ -23,8 +23,13 @@ const TONE_CLASS: Record<string, string> = {
  */
 export function StateBadge({ item, className }: { item: BoardItem; className?: string }) {
   return (
-    <Badge variant="outline" className={cn('h-5 max-w-full truncate rounded-full px-2 text-[11px] font-normal', TONE_CLASS[markNeedsYou(item.attention) ? 'danger' : item.attention ? '' : stateTone(item.state)], className)}>
+    <Badge
+      variant="outline"
+      className={cn('h-5 max-w-full truncate rounded-full px-2 text-[11px] font-normal', TONE_CLASS[markNeedsYou(item.attention) ? 'danger' : item.attention ? '' : item.slot ? 'queue' : stateTone(item.state)], className)}
+      title={item.slot ? `${item.label}: ${ordinal(item.slot.place)} in line, ${item.slot.busy} of ${item.slot.max} slots taken` : undefined}
+    >
       {item.label}
+      {item.slot && <span className="ml-1 tabular-nums">· {ordinal(item.slot.place)} in line</span>}
     </Badge>
   )
 }
