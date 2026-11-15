@@ -6,11 +6,11 @@ import { assert, test } from 'orca/testing'
 import type { TeamConfig } from './protocol'
 import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import { cleanupLines } from './shared/merge-steps'
+import { BOARD_TERMINAL_TITLE } from './board-terminal'
 import {
   appendReview,
   applyErrorPaths,
   assignSpec,
-  BOARD_TERMINAL_TITLE,
   branchLanding,
   briefTemplate,
   cleanUpTaskResult,
@@ -471,7 +471,7 @@ async function withHomeOrca(
 
 const commands = (state: HomeOrca) => state.calls.map((args) => args.slice(0, 2).join(' '))
 const closed = (state: HomeOrca) => state.calls.filter((args) => args[0] === 'terminal' && args[1] === 'close').map((args) => args[args.indexOf('--terminal') + 1])
-const homeInput = (dir: string) => ({ teamFolder: dir, repoRoot: REPO, inboxScript: 'C:\\plugin\\inbox.ps1' })
+const homeInput = (dir: string) => ({ teamFolder: dir, repoRoot: REPO, executable: 'C:\\Orca\\Orca.exe', platform: 'windows' as const })
 
 test('after Orca issues new handles, the board adopts its terminal left in the checkout and moves its Run there; no tab opens', () =>
   withHomeOrca(
@@ -566,9 +566,30 @@ test('without a board terminal the board opens one without focus, titled Orchest
       assert.equal(create[create.indexOf('--title') + 1], 'Orchestra Board')
       assert.equal(create[create.indexOf('--worktree') + 1], 'path:C:/code/app')
       assert.ok(!create.includes('--focus'), 'the tab opens without taking focus')
+      assert.equal(create[create.indexOf('--shell') + 1], 'cmd.exe', 'on Windows the tab runs cmd, which runs the .cmd it is given')
+      assert.equal(create[create.indexOf('--command') + 1], `"${join(dir, 'board-terminal.cmd')}"`, "the board's Node program, through its launcher")
+      assert.ok(!create.some((arg) => /pwsh|powershell|\.ps1/i.test(arg)), 'no PowerShell')
+      assert.ok(existsSync(join(dir, 'board-terminal.mjs')) && existsSync(join(dir, 'board-terminal.cmd')), 'the program and its launcher are in the team folder')
       assert.deepEqual(state.calls.find((args) => args[1] === 'run-use')?.slice(-2), ['--from', 'term_new'])
     }
   ))
+
+test('on macOS and Linux the board opens its terminal on board-terminal.sh, in the login shell', () =>
+  withHomeOrca({ terminals: [], runs: [{ id: 'run_board', coordinator_handle: 'term_gone' }] }, async (dir, state) => {
+    await ensureBoardHome({}, { ...homeInput(dir), executable: '/opt/Orca/orca', platform: 'posix' })
+    const create = state.calls.find((args) => args[1] === 'create') ?? []
+    assert.ok(!create.includes('--shell'), 'Orca starts the login shell there')
+    assert.equal(create[create.indexOf('--command') + 1], `sh "${join(dir, 'board-terminal.sh')}"`)
+    assert.ok(!create.some((arg) => /pwsh|powershell|\.ps1/i.test(arg)), 'no PowerShell')
+  }))
+
+test('a board terminal left in the checkout is reused whatever program it runs, and nothing is written for a new one', () =>
+  withHomeOrca({ terminals: [boardTab('term_inbox_ps1')], runs: [{ id: 'run_board', coordinator_handle: 'term_inbox_ps1' }] }, async (dir, state) => {
+    assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_inbox_ps1', runId: 'run_board' })
+    assert.ok(!commands(state).includes('terminal create'), 'no new tab')
+    assert.deepEqual(closed(state), [], 'and the old tab stays open')
+    assert.ok(!existsSync(join(dir, 'board-terminal.mjs')), 'the program is written only when a tab opens on it')
+  }))
 
 test('an agent session titled Orchestra Board is neither adopted nor closed', () =>
   withHomeOrca(

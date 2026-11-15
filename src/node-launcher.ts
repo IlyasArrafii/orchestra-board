@@ -35,8 +35,6 @@ export function launcherName(script: string, platform: LauncherPlatform = launch
  * - %TEMP% never appears inside a parenthesized block: a ")" in the profile path would end the block.
  */
 function windowsLauncher(executable: string, script: string): string {
-  // In a batch file a % starts a variable, so a % in the path is doubled.
-  const exe = executable.replace(/%/g, '%%')
   return [
     '@echo off',
     `rem Runs ${script} on Orca's own Node. Written by the Orchestra Board plugin; it rewrites this file.`,
@@ -48,20 +46,14 @@ function windowsLauncher(executable: string, script: string): string {
     'set "ORCHESTRA_ARGS_DIR=%TEMP%\\orchestra-board-%RANDOM%%RANDOM%"',
     '2>nul md "%ORCHESTRA_ARGS_DIR%" || goto folder',
     `set "${ARGS_FILE_ENV}=%ORCHESTRA_ARGS_DIR%\\args"`,
-    'set "ORCHESTRA_CP="',
-    `for /f "tokens=2 delims=:" %%c in ('chcp') do set "ORCHESTRA_CP=%%c"`,
-    '>nul 2>&1 chcp 65001',
-    `set "ORCHESTRA_EXE=${exe}"`,
+    ...readExecutable(executable),
     'set "prompt=#"',
     '(',
     '  @echo on',
     '  @for %%\u0001 in (1) do rem * #%*#',
     '  @echo off',
     `) >"%${ARGS_FILE_ENV}%"`,
-    'if not defined ORCHESTRA_CP goto run',
-    'set "ORCHESTRA_CP=%ORCHESTRA_CP: =%"',
-    '>nul 2>&1 chcp %ORCHESTRA_CP:.=%',
-    ':run',
+    ...RESTORE_CODE_PAGE,
     'set "ELECTRON_RUN_AS_NODE=1"',
     `"%ORCHESTRA_EXE%" "%~dp0${script}"`,
     'set "ORCHESTRA_EXIT=%ERRORLEVEL%"',
@@ -71,6 +63,36 @@ function windowsLauncher(executable: string, script: string): string {
     ':nofolder',
     '>&2 echo orchestra-board: the launcher could not make a folder for its arguments in %TEMP%.',
     'exit /b 1',
+    ''
+  ].join('\r\n')
+}
+
+/** Keeps the active code page and reads Orca's path into ORCHESTRA_EXE while 65001 (UTF-8) is active. */
+function readExecutable(executable: string): string[] {
+  return [
+    'set "ORCHESTRA_CP="',
+    `for /f "tokens=2 delims=:" %%c in ('chcp') do set "ORCHESTRA_CP=%%c"`,
+    '>nul 2>&1 chcp 65001',
+    // In a batch file a % starts a variable, so a % in the path is doubled.
+    `set "ORCHESTRA_EXE=${executable.replace(/%/g, '%%')}"`
+  ]
+}
+
+const RESTORE_CODE_PAGE = ['if not defined ORCHESTRA_CP goto run', 'set "ORCHESTRA_CP=%ORCHESTRA_CP: =%"', '>nul 2>&1 chcp %ORCHESTRA_CP:.=%', ':run']
+
+/**
+ * The .cmd of a script that takes no arguments, such as the board's terminal: it hands none over, so it makes no
+ * folder under %TEMP% for them, which a program that runs until its tab closes would leave behind.
+ */
+function windowsLauncherWithoutArgs(executable: string, script: string): string {
+  return [
+    '@echo off',
+    `rem Runs ${script} on Orca's own Node. Written by the Orchestra Board plugin; it rewrites this file.`,
+    'setlocal DisableDelayedExpansion',
+    ...readExecutable(executable),
+    ...RESTORE_CODE_PAGE,
+    'set "ELECTRON_RUN_AS_NODE=1"',
+    `"%ORCHESTRA_EXE%" "%~dp0${script}"`,
     ''
   ].join('\r\n')
 }
@@ -88,23 +110,36 @@ function posixLauncher(executable: string, script: string): string {
   ].join('\n')
 }
 
-export function launcherText(executable: string, script: string, platform: LauncherPlatform = launcherPlatform()): string {
-  return platform === 'windows' ? windowsLauncher(executable, script) : posixLauncher(executable, script)
+/** `args: false` for a script that takes no arguments: its Windows launcher hands none over. */
+export type LauncherOptions = { args?: boolean }
+
+export function launcherText(executable: string, script: string, platform: LauncherPlatform = launcherPlatform(), options: LauncherOptions = {}): string {
+  if (platform === 'posix') return posixLauncher(executable, script)
+  return options.args === false ? windowsLauncherWithoutArgs(executable, script) : windowsLauncher(executable, script)
 }
 
 /**
  * Writes the launcher of `folder/<script>` for this platform when it is missing or differs (a new Orca path, say),
  * and returns its path. `executable` is Orca's: the worker runs inside it, so process.execPath.
  */
-export async function ensureLauncher(folder: string, script: string, executable: string = process.execPath, platform: LauncherPlatform = launcherPlatform()): Promise<string> {
+export async function ensureLauncher(
+  folder: string,
+  script: string,
+  executable: string = process.execPath,
+  platform: LauncherPlatform = launcherPlatform(),
+  options: LauncherOptions = {}
+): Promise<string> {
   const file = join(folder, launcherName(script, platform))
-  const text = launcherText(executable, script, platform)
+  const text = launcherText(executable, script, platform, options)
   if (!existsSync(file) || (await readFile(file, 'utf8')) !== text) await writeFile(file, text, 'utf8')
   if (platform === 'posix') await chmod(file, 0o755)
   return file
 }
 
-/** The command line that runs a launcher from any shell: the .cmd by its path, the .sh through sh. */
+/**
+ * The command line that runs a launcher: the .cmd by its quoted path, which runs in cmd (PowerShell only prints a
+ * quoted path), and the .sh through sh, in any POSIX shell.
+ */
 export function launcherCommand(file: string, platform: LauncherPlatform = launcherPlatform()): string {
   return platform === 'windows' ? `"${file}"` : `sh "${file}"`
 }

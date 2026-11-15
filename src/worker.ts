@@ -884,7 +884,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** The board's own terminal and Run (state/orchestra-board.json), one setup at a time. */
   let homeChain: Promise<unknown> = Promise.resolve()
   function boardHome(folder: string): Promise<BoardHome> {
-    const next = homeChain.catch(() => undefined).then(() => ensureBoardHome(childEnv(process.env), { teamFolder: folder, repoRoot: dirname(folder), inboxScript: join(pluginRoot, 'inbox.ps1') }))
+    const next = homeChain.catch(() => undefined).then(() => ensureBoardHome(childEnv(process.env), { teamFolder: folder, repoRoot: dirname(folder) }))
     homeChain = next
     // A start that moved the board's Run to another terminal (or made the Run): the watch follows it.
     void next.then((home) => watcher.homeChanged(home), () => undefined)

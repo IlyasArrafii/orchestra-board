@@ -13,6 +13,8 @@ import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import type { WorkspaceEntry } from './setup'
 import { briefSection, currentAgentId, isTaskCard, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwner, type ConsultLink, type LeftOver, type RenameMap, type ReviewVerdict } from './shared/model'
 import { GUIDE_FILE, INBOX_DIR } from './inbox'
+import { BOARD_TERMINAL_TITLE, boardTerminalCreateArgs, ensureBoardTerminal } from './board-terminal'
+import type { LauncherPlatform } from './node-launcher'
 
 export const UNASSIGNED = 'unassigned'
 const SPEC_KEY = /^spec:([a-z0-9][a-z0-9-]*)$/
@@ -230,9 +232,6 @@ async function writeBoardHome(teamFolder: string, home: BoardHome): Promise<void
 export type TerminalRow = { handle?: string; connected?: boolean; orphaned?: boolean; title?: string; worktreePath?: string; lastOutputAt?: number; agentIdentity?: string }
 type RunRow = { id?: string; coordinator_handle?: string | null }
 
-/** The title of the board's terminal tab, which is how the board finds it again after Orca issues new handles. */
-export const BOARD_TERMINAL_TITLE = 'Orchestra Board'
-
 const isLive = (row: TerminalRow) => Boolean(row.connected) && !row.orphaned
 
 /**
@@ -303,19 +302,19 @@ export function extraBoardTerminals(rows: TerminalRow[], repoRoot: string, keep:
  * never takes a Run from anyone else. Other board terminals that coordinate no Run are closed, leaving one; they
  * are closed only when every page of `run-list` was read.
  */
-export async function ensureBoardHome(env: NodeJS.ProcessEnv, input: { teamFolder: string; repoRoot: string; inboxScript: string }): Promise<BoardHome> {
+export async function ensureBoardHome(
+  env: NodeJS.ProcessEnv,
+  input: { teamFolder: string; repoRoot: string; executable?: string; platform?: LauncherPlatform }
+): Promise<BoardHome> {
   const saved = await readBoardHome(input.teamFolder)
   const terminals = ((await runOrca(['terminal', 'list'], env)) as { terminals?: TerminalRow[] }).terminals ?? []
   const { runs, complete } = await readAllRuns((args) => runOrca(args, env))
   const run = saved.runId ? runs.find((row) => row.id === saved.runId) : undefined
   let terminal = pickBoardTerminal(terminals, input.repoRoot, saved, runs)
   if (!terminal) {
-    // Without --focus: Orca opens the tab without switching to it. The host API's terminal.create opens a tab as
-    // well (and drops its title), so it would not keep the terminal out of the tab bar either.
-    const created = (await runOrca(
-      ['terminal', 'create', '--worktree', `path:${input.repoRoot.replace(/\\/g, '/')}`, '--title', BOARD_TERMINAL_TITLE, '--command', `pwsh -NoLogo -NoProfile -File "${input.inboxScript}"`],
-      env
-    )) as { terminal?: { handle?: string } }
+    // board-terminal.mjs on Orca's own Node, through its launcher: it reads what is typed into the tab and runs none of it.
+    const command = await ensureBoardTerminal(input.teamFolder, input.executable, input.platform)
+    const created = (await runOrca(boardTerminalCreateArgs(input.repoRoot, command, input.platform), env)) as { terminal?: { handle?: string } }
     terminal = created.terminal?.handle
     if (!terminal) throw new Error('Orca did not open a terminal for the board.')
   }
