@@ -188,6 +188,11 @@ export type BoardItem = {
   /** Titles of `dependsOn` tasks that are not Done yet (or not found); the card waits in Backlog until it is empty. */
   waitingFor: string[]
   /**
+   * The keys of the cards in `waitingFor` that are on the board (the reader's own match of each `**Depends on:**`
+   * entry), for the worker-slot queue's order. Left out when the card waits for no card on the board.
+   */
+  waitsOn?: string[]
+  /**
    * The entries of `waitingFor` that name a removed card (state/removed-tasks.json): only a person's Start, or an edit of
    * the `**Depends on:**` line, ends that wait. Left out on an older board.
    */
@@ -245,7 +250,17 @@ export type BoardItem = {
    * On a task card it also shows its current review's mark. Left out when there is none.
    */
   attention?: ItemAttention | null
+  /** The board's worker-slot queue: set on a card that waits in Backlog for a free worker slot. Left out otherwise. */
+  slot?: WorkerSlot | null
 }
+
+/**
+ * A card that waits for a free worker slot (Settings → Decisions → Max concurrent workers). `place`: its place in line
+ * (1 = next); `busy` of `max` slots are taken. `as`: the priority it queues at, taken from a card that waits for it
+ * (directly or through a chain), with that card's title; null when it queues at its own. `waiting`: how many unfinished
+ * cards wait for it; `ahead`: that number put it ahead of a card of its priority that was ready earlier.
+ */
+export type WorkerSlot = { place: number; busy: number; max: number; as: { priority: Priority; title: string } | null; waiting: number; ahead: boolean }
 
 /**
  * A worker that needs the person: `escalation` (it said so), `stopped` (it died without a report; the board stopped
@@ -359,6 +374,11 @@ export type BoardPolicy = {
   consults: ConsultMode
   /** Settings → Decisions → Review rounds: how many review ↔ rework rounds the board runs by itself (1 to 5). */
   reviewRounds: number
+  /**
+   * Settings → Decisions → Max concurrent workers (1 to 10, default 3): how many cards the board's agents may work on
+   * at once. Only a new card's automatic first start waits for a free slot; see src/worker-slots.ts.
+   */
+  maxWorkers: number
   /**
    * Settings → Decisions, "The lead triages what a task leaves over": after an approving review, the lead (`lead`)
    * turns follow-ups and advisory findings into tasks, records, questions or blockers. On by default; does nothing without a lead.

@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, Column, DiffFile, Decision, FitScore, ItemState, JevPick, PickHow, RoundPick, TaskRound, Verdict } from '../protocol'
+import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, Column, DiffFile, Decision, FitScore, ItemState, JevPick, PickHow, RoundPick, TaskRound, Verdict, WorkerSlot } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -449,6 +449,34 @@ export const MAX_REVIEW_ROUNDS = 5
 export function reviewRoundsOf(value: unknown, fallback = MIN_REVIEW_ROUNDS): number {
   const rounds = value === undefined || value === null || value === '' ? Number.NaN : Number(value)
   return Math.min(MAX_REVIEW_ROUNDS, Math.max(MIN_REVIEW_ROUNDS, Number.isInteger(rounds) ? rounds : fallback))
+}
+
+/** Settings → Decisions → Max concurrent workers: the fewest, the most, and what a team that never set it gets. */
+export const MIN_MAX_WORKERS = 1
+export const MAX_MAX_WORKERS = 10
+export const DEFAULT_MAX_WORKERS = 3
+
+/**
+ * A Max concurrent workers value as the board uses it: a whole number from 1 to 10; anything else (missing, 0, 11, 2.5,
+ * text) reads as the default, 3, so a team.json written before the setting gets the limit without doing anything.
+ */
+export function maxWorkersOf(value: unknown): number {
+  const workers = typeof value === 'number' ? value : Number.NaN
+  return Number.isInteger(workers) && workers >= MIN_MAX_WORKERS && workers <= MAX_MAX_WORKERS ? workers : DEFAULT_MAX_WORKERS
+}
+
+/** "1st", "2nd", "3rd", "11th": a place in the worker-slot queue. */
+export function ordinal(place: number): string {
+  const tens = place % 100
+  const suffix = tens >= 11 && tens <= 13 ? 'th' : (['th', 'st', 'nd', 'rd'][place % 10] ?? 'th')
+  return `${place}${suffix}`
+}
+
+/** Why a queued card stands where it does, as its Next step says it; null when it queues at its own priority and age. */
+export function slotReason(slot: WorkerSlot): string | null {
+  if (slot.as) return `Queued as ${slot.as.priority}: ${slot.as.title} waits for it.`
+  if (slot.ahead) return `Ahead in line: ${slot.waiting} ${slot.waiting === 1 ? 'card waits' : 'cards wait'} for it.`
+  return null
 }
 
 /** What a Review rounds number runs, as Settings says it: "2: review → rework → review → rework → waits for you." */
@@ -1457,6 +1485,7 @@ export type NextAction =
 export type NextCase =
   | 'waits-for-tasks'
   | 'queued'
+  | 'slot'
   | 'start'
   | 'pick-assignee'
   | 'working'
@@ -1560,7 +1589,18 @@ export function nextStep(input: NextStepInput): NextStep | null {
 
   if (item.column === 'Backlog') {
     if (item.state === 'waiting' && item.waitingFor.length) {
-      return { case: 'waits-for-tasks', waiter: 'board', text: `Waits for ${listed(item.waitingFor)} to be Done, then starts by itself.`, actions: [], waitsFor: item.waitingFor }
+      return { case: 'waits-for-tasks', waiter: 'board', text: `Waits for ${listed(item.waitingFor)} to be Done, then starts by itself once a worker slot is free.`, actions: [], waitsFor: item.waitingFor }
+    }
+    // The board starts it by itself as soon as a worker slot frees up; Start runs it now, beyond the limit.
+    const slot = item.slot
+    if (slot) {
+      const reason = slotReason(slot)
+      return {
+        case: 'slot',
+        waiter: 'board',
+        text: `Waits for a free worker slot: ${slot.busy} of ${slot.max} ${slot.max === 1 ? 'slot is' : 'slots are'} taken, and it is ${ordinal(slot.place)} in line. ${worker} starts on it by itself once a slot frees up; Start runs it now.${reason ? ` ${reason}` : ''}`,
+        actions: [{ kind: 'start' }, ...done()]
+      }
     }
     if (item.state === 'queued-deps' || item.state === 'queued-ready') {
       return { case: 'queued', waiter: 'board', text: 'Queued in Orca: its Run starts it when its dependencies finish.', actions: [] }

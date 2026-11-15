@@ -841,6 +841,9 @@
         "Idle",
         "tasks/missing.md (no such task)"
       ],
+      "waitsOn": [
+        "spec:bagas-idle"
+      ],
       "branch": null,
       "specModified": "2026-11-01T10:00:00Z",
       "taskId": null,
@@ -1543,6 +1546,9 @@
       ],
       "waitingFor": [
         "Old name"
+      ],
+      "waitsOn": [
+        "spec:bagas-oldname"
       ],
       "branch": null,
       "specModified": "2026-11-01T10:00:00Z",

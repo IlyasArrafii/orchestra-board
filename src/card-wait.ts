@@ -253,3 +253,122 @@ function parseReviews(stored: unknown): Record<string, Record<string, PendingRev
   }
   return result
 }
+
+/**
+ * When a card the board starts by itself became ready, for the worker-slot queue's order (milliseconds), and `held`:
+ * the card has waited for a free slot at least once, so its start later says a slot freed up.
+ */
+export type ReadyEntry = { at: number; held?: boolean }
+
+/**
+ * When each card that waits to be started by the board became ready, by team folder and card key, kept across reloads
+ * so the queue for worker slots keeps its order (src/worker-slots.ts). An inbox card is stamped at its import, any other
+ * card on the first board pass that finds it ready; `stamp` (once a pass) drops the cards that no longer wait, so a card
+ * that waits again is ready from a new moment when it is ready again. Two stamps never share a moment, so cards stamped
+ * together keep the order they were stamped in.
+ */
+export class ReadySince {
+  private byFolder: Record<string, Record<string, ReadyEntry>> = {}
+  private readonly loaded: Promise<void>
+  private saving: Promise<void> = Promise.resolve()
+  private last = 0
+
+  constructor(
+    private readonly storage: Storage,
+    private readonly log: (message: string) => void,
+    private readonly clock: () => number = Date.now
+  ) {
+    this.loaded = storage.get('readySince').then(
+      (stored) => {
+        this.byFolder = parseReady(stored)
+      },
+      (error: unknown) => log(`When the waiting cards became ready could not be read: ${message(error)}`)
+    )
+  }
+
+  async entries(folder: string): Promise<Record<string, ReadyEntry>> {
+    await this.loaded
+    return { ...(this.byFolder[folder] ?? {}) }
+  }
+
+  /** A moment after every earlier stamp. */
+  private now(): number {
+    this.last = Math.max(this.clock(), this.last + 1)
+    return this.last
+  }
+
+  /** Stamps `key` ready now, unless it has a stamp already. */
+  async add(folder: string, key: string): Promise<void> {
+    await this.loaded
+    const entries = this.byFolder[folder] ?? {}
+    if (!entries[key]) await this.write(folder, { ...entries, [key]: { at: this.now() } })
+  }
+
+  /**
+   * After a board read, once a pass: every key in `waiting` keeps its stamp or gets one now; every other key goes,
+   * except one the read does not list (`listed`) whose spec is there (`exists`): an import or an assign made it since.
+   */
+  async stamp(folder: string, waiting: Iterable<string>, listed: (key: string) => boolean, exists: (key: string) => boolean): Promise<void> {
+    await this.loaded
+    const keep = new Set(waiting)
+    const before = this.byFolder[folder] ?? {}
+    const next: Record<string, ReadyEntry> = {}
+    for (const [key, entry] of Object.entries(before)) {
+      if (keep.has(key) || (!listed(key) && exists(key))) next[key] = entry
+    }
+    for (const key of keep) next[key] ??= { at: this.now() }
+    if (JSON.stringify(next) !== JSON.stringify(before)) await this.write(folder, next)
+  }
+
+  /** The card waited for a free slot: true the first time, when the board says so. */
+  async hold(folder: string, key: string): Promise<boolean> {
+    await this.loaded
+    const entries = this.byFolder[folder] ?? {}
+    const entry = entries[key] ?? { at: this.now() }
+    if (entry.held) return false
+    await this.write(folder, { ...entries, [key]: { ...entry, held: true } })
+    return true
+  }
+
+  /** The card's spec was renamed (an assign): it keeps its place under its new key. */
+  async rename(folder: string, from: string, to: string): Promise<void> {
+    await this.loaded
+    const entries = this.byFolder[folder] ?? {}
+    if (from === to || !entries[from]) return
+    const { [from]: entry, ...rest } = entries
+    await this.write(folder, { ...rest, [to]: entry })
+  }
+
+  async delete(folder: string, key: string): Promise<void> {
+    await this.loaded
+    const entries = this.byFolder[folder] ?? {}
+    if (!entries[key]) return
+    const { [key]: _gone, ...rest } = entries
+    await this.write(folder, rest)
+  }
+
+  private write(folder: string, entries: Record<string, ReadyEntry>): Promise<void> {
+    const snapshot = { ...this.byFolder, [folder]: entries }
+    if (!Object.keys(entries).length) delete snapshot[folder]
+    this.byFolder = snapshot
+    this.saving = this.saving
+      .then(() => this.storage.set('readySince', snapshot as never))
+      .catch((error: unknown) => this.log(`When the waiting cards became ready could not be saved: ${message(error)}`))
+    return this.saving
+  }
+}
+
+function parseReady(stored: unknown): Record<string, Record<string, ReadyEntry>> {
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {}
+  const result: Record<string, Record<string, ReadyEntry>> = {}
+  for (const [folder, entries] of Object.entries(stored)) {
+    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) continue
+    const valid: Record<string, ReadyEntry> = {}
+    for (const [key, value] of Object.entries(entries as Record<string, unknown>)) {
+      const entry = value as Partial<ReadyEntry> | null
+      if (entry && typeof entry.at === 'number' && Number.isFinite(entry.at)) valid[key] = { at: entry.at, ...(entry.held === true ? { held: true } : {}) }
+    }
+    if (Object.keys(valid).length) result[folder] = valid
+  }
+  return result
+}

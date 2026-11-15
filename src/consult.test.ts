@@ -62,7 +62,7 @@ const dewi = agent('dewi', 'Dewi', { active: false })
 const budi = agent('budi', 'Budi', { role: 'Lead', agent: null })
 const cody = agent('cody', 'Cody', { agent: 'codex' })
 const agents = [bagas, tris, dewi, budi]
-const config: TeamConfig = { version: 1, roles: [], teams: [], agents, board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, leadTriage: false, checks: [], resolver: null }, renamed: {} }
+const config: TeamConfig = { version: 1, roles: [], teams: [], agents, board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, renamed: {} }
 
 function withTeam(run: (dir: string) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-consult-'))

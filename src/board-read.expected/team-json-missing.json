@@ -163,6 +163,9 @@
       "waitingFor": [
         "One"
       ],
+      "waitsOn": [
+        "spec:bagas-one"
+      ],
       "branch": null,
       "specModified": "<clock>",
       "taskId": null,

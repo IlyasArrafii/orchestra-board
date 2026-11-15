@@ -1022,7 +1022,7 @@ test('a held card waits for you, and is not one that waits for a reviewer', () =
   const held = reported(2, boardRound(1), { proposedReviewer: 'b' })
   const snapshot = (rounds: number) => ({
     items: [held],
-    board: { picker: 'lead' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'board' as const, leadTriage: false, reviewRounds: rounds, checks: [], resolver: null },
+    board: { picker: 'lead' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'board' as const, leadTriage: false, reviewRounds: rounds, maxWorkers: 3, checks: [], resolver: null },
     agents: [{ id: 'a', name: 'Agent A' }, { id: 'b', name: 'Agent B' }] as never,
     decisions: {},
     renamed: {},
@@ -1279,7 +1279,7 @@ test('Next step says who the card waits for and the action that moves it on, in 
 
   const waits = step({ column: 'Backlog', state: 'waiting', waitingFor: ['First', 'Second'] })
   assert.equal(waits.case, 'waits-for-tasks')
-  assert.equal(waits.text, 'Waits for First and Second to be Done, then starts by itself.')
+  assert.equal(waits.text, 'Waits for First and Second to be Done, then starts by itself once a worker slot is free.')
   assert.deepEqual(waits.waitsFor, ['First', 'Second'])
   assert.deepEqual(kinds(waits), [])
 
