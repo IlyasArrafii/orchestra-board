@@ -67,7 +67,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { assigneeChoice, automaticReviewerPick, boardReviewerPick, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD } from './shared/model'
+import { assigneeChoice, automaticReviewerPick, boardReviewerPick, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -1820,6 +1820,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** The review of the card's current round, as the board last read it (its report subject holds the verdict). */
   const roundReview = (item: BoardItem) => (item.reviewer ? (fullItems.get(item.reviewer.key) ?? null) : null)
+  /** Settings → Decisions → Review rounds, as the board last read team.json. */
+  const reviewRounds = () => teamState?.config.board.reviewRounds ?? DEFAULT_BOARD.reviewRounds
+  /** Why the card is not ready for Approve & merge, or null (mergeBlocker), with the team's review rounds. */
+  const mergeBlockerOf = (item: BoardItem) => mergeBlocker(item, roundReview(item), reviewRounds())
 
   /**
    * A card's Merge section. A Merged card shows what Approve & merge saved in its history. A final card (mergeBlocker)
@@ -1833,7 +1837,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return (await readCardHistory(folder, item.key))?.landing ?? (stored?.phase === 'merged' ? stored : null)
     }
     if (stored?.phase === 'merged') return stored
-    if (mergeBlocker(item, roundReview(item))) return null
+    if (mergeBlockerOf(item)) return null
     const repoRoot = dirname(folder)
     const branch = item.branch as string
     const view = emptyView(item.key, branch)
@@ -1878,7 +1882,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const folder = await requireFolder()
     const id = `${folder}|${seen.key}`
     if (merging.has(id)) throw codedError('invalid_params', `Approve & merge of "${seen.title}" is running already.`)
-    const blocker = mergeBlocker(seen, roundReview(seen))
+    const blocker = mergeBlockerOf(seen)
     if (blocker) throw codedError('invalid_params', `"${seen.title}" is not ready to merge. ${blocker}`)
     const stored = await mergeViews.get(folder, seen.key)
     if (stored?.phase === 'resolving' && (await resolverRuns(folder, stored))) {
@@ -2032,7 +2036,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     land.state = 'running'
     publishMerge(folder, view)
     const done = await onCard(seen.key, 'merge', undefined, async (item, lock) => {
-      const blocker = mergeBlocker(item, roundReview(item))
+      const blocker = mergeBlockerOf(item)
       if (blocker || item.branch !== branch) throw new Error(`"${item.title}" changed while the checks ran. ${blocker ?? ''}`.trim())
       const dirty = await uncommittedFiles(repoRoot, folder)
       if (dirty.length) throw new Error(`the team's checkout has uncommitted changes now (${dirty.slice(0, 5).join(', ')}).`)
@@ -2081,7 +2085,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** What the merge commit's body says: the task, the first lines of its latest report, the review's verdict. */
   function mergeReason(item: BoardItem): MergeReason {
-    const review = roundReview(item)
+    // A rework the board did not review again (roundsUsedHold) lands with no review: the last one was of the round before.
+    const review = item.reviewer?.round === roundNumber(item) ? roundReview(item) : null
     const verdict = reviewVerdict(review?.report?.subject)
     const agents = teamState?.config.agents ?? []
     return {
@@ -2101,7 +2106,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return cardCall(seen, 'resolve', async (item, lock, folder) => {
       const stored = await mergeViews.get(folder, item.key)
       if (stored?.phase !== 'conflict') throw codedError('invalid_params', `Approve & merge found no conflict on "${item.title}" to resolve. Click Approve & merge first.`)
-      const blocker = mergeBlocker(item, roundReview(item))
+      const blocker = mergeBlockerOf(item)
       if (blocker) throw codedError('invalid_params', `"${item.title}" is not ready to merge. ${blocker}`)
       const config = await readConfig(folder)
       const agentId = config.board.resolver ?? item.persona
@@ -2984,8 +2989,9 @@ ${section}` }
   const reviewTried = new Set<string>()
 
   /**
-   * The reviewer the board starts by itself for a card, and how: after a round the board sent back by itself, the
-   * reviewer who asked for it, whatever the setting; else by the team's rules and Jev's current decision (see
+   * The reviewer the board starts by itself for a card, and how: none for the rework of the last review round
+   * (roundsUsedHold); after another round the board sent back by itself, the reviewer who asked for it, whatever the
+   * setting; else by the team's rules and Jev's current decision (see
    * automaticReviewerPick).
    */
   function boardReviewer(item: BoardItem, config: TeamConfig, decided: Record<string, Decision>): ReviewerChoice | null {
@@ -2996,15 +3002,15 @@ ${section}` }
   const sendBackTried = new Set<string>()
 
   /**
-   * After each refresh, with Settings → Decisions → Automatic review rounds above 0: a card whose review asks for
-   * changes goes back to its worker by itself, as Changes requested does, with the review as the note, until the
-   * card has had that many automatic rounds (see automaticSendBack). The next review then starts by itself with
-   * the same reviewer (boardReviewer). Approve, an unclear verdict and used-up rounds wait for the person.
+   * After each refresh (Settings → Decisions → Review rounds): a card whose review asks for changes goes back to its
+   * worker by itself, as Changes requested does, with the review as the note, until the card has had that many
+   * automatic rounds (see automaticSendBack). The next review then starts by itself with the same reviewer
+   * (boardReviewer), except after the last round: that rework waits for the person (roundsUsedHold). Approve, an
+   * unclear verdict and used-up rounds wait for the person.
    */
   async function sendBackReviews(folder: string): Promise<void> {
     const config = await readConfig(folder)
     const rounds = config.board.reviewRounds
-    if (!rounds) return
     const reviewerOf = (item: BoardItem) => {
       const id = item.reviewer?.persona ?? ''
       return { id, name: config.agents.find((agent) => agent.id === id)?.name ?? id }
@@ -3026,7 +3032,9 @@ ${section}` }
         })
         if (started) (started.person ? finished : sent).push(`"${seen.title}": ${reworkMessage(started)}`)
       } catch (error) {
-        if (stopped || (error as { changed?: boolean }).changed) {
+        // Changed since this pass read it, or started already (a read older than the board's own start of it).
+        const flags = error as { changed?: boolean; started?: boolean }
+        if (stopped || flags.changed || flags.started) {
           orca.log(errorMessage(error))
           continue
         }
@@ -3067,6 +3075,8 @@ ${section}` }
       // A person's review already queued on the card decides; this pass leaves the card to it.
       if (!(entry || needsReviewer(seen)) || reviewTried.has(tried) || cards.busy(seen.key, 'review')) continue
       if (!entry && !boardReviewer(seen, config, decided)) {
+        // Review rounds used up: the person decides; Jev is not asked for a reviewer.
+        if (roundsUsedHold(seen, config.board.reviewRounds)) continue
         if (config.board.reviews === 'auto' && config.board.picker === 'jev' && !decided[seen.key]) ask.push(seen.key)
         continue
       }
@@ -3301,7 +3311,7 @@ ${section}` }
   const triageSendTried = new Set<string>()
 
   /**
-   * After each refresh, within the automatic review rounds: a card whose triage of this round says an item blocks the
+   * After each refresh, within the review rounds: a card whose triage of this round says an item blocks the
    * merge goes back to its worker by itself with the lead's reasons (triageSendBack), unless the triage changed the
    * task's worktree: then the card waits for the person. Without rounds left the card waits, and its Merge section
    * offers Send back with the lead's reasons.
@@ -3309,7 +3319,6 @@ ${section}` }
   async function sendBackTriages(folder: string): Promise<void> {
     const config = await readConfig(folder)
     const rounds = config.board.reviewRounds
-    if (!rounds) return
     const all = () => [...fullItems.values()]
     const plan = (item: BoardItem) => {
       const triage = currentTriage(item, triageTasksOf(item, all(), config.renamed))
@@ -3537,6 +3546,7 @@ ${section}` }
           const reviewer = { id, name: name(id) }
           return Boolean(triagePlan(card, card.reviewer ? fullItems.get(card.reviewer.key) : null, config.board, config.agents, reviewer))
         },
+        roundsUsed: (item) => roundsUsedHold(item, config.board.reviewRounds),
         // Its review runs or the board starts it in this pass: a reviewer of this round, a start cut off, or a clear pick.
         reviewStarts: (item) =>
           Boolean(item.reviewer && item.reviewer.round === roundNumber(item)) ||

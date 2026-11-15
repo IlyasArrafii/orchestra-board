@@ -15,7 +15,7 @@ import { setWaitSpawner, setWatchTiming, type AttentionEntry, type WatchTiming }
 import { setClock, setPauseTiming } from './notify'
 import type { Agent, BoardItem, BoardResult, CleanupResult, MergeView, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
-import { historySteps, reviewHandbackNote, roundsOf } from './shared/model'
+import { cardsNeedingYou, historySteps, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
 
@@ -576,6 +576,12 @@ const notices = (worker: { posts: readonly { event: string; payload?: unknown }[
 
 const reasons = (results: PromiseSettledResult<unknown>[]) => results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map((result) => String(result.reason?.message ?? result.reason))
 const specArg = (args: string[]) => basename(args[args.indexOf('--spec-file') + 1])
+/** The desktop notifications the worker asked Orca to show, in order. */
+const shown = (host: ReturnType<typeof boardHost>) => host.callsOf('notifications.show') as Array<{ title: string; body: string }>
+const shownBodies = (host: ReturnType<typeof boardHost>) => shown(host).map((entry) => entry.body)
+/** The board recorded what it shows as told: from now on a change is news. */
+const seeded = (host: ReturnType<typeof boardHost>, dir: string) =>
+  waitFor(() => ((host.data().storage.notified as Record<string, { seeded?: boolean }> | undefined)?.[dir]?.seeded ? true : undefined))
 
 test('two Starts of one card at the same moment start one worker; the other says it is already starting', () =>
   withBoard({ 'bagas-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` }, async ({ fake, worker }) => {
@@ -997,30 +1003,67 @@ test('when Orca refuses the open terminal and makes no task, a new worker starts
     { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask' }, runs: [ROUND_1_RUN] }
   ))
 
-test('with automatic review rounds at 0, a review that requests changes waits for the person', () =>
+test("with Review rounds 1, a review that asks for changes goes back once and the rework waits for the person without another review; the person's Send back is reviewed and not counted", () =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
-    async ({ dir, bin, fake, worker }) => {
+    async ({ dir, bin, fake, worker, host }) => {
+      const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
       fake.tasks.push(taskA('task_1'))
       boardSees(bin, fake.tasks)
-      // Waits for the task Orca made, not the start: the stand-in counts a start before it makes its task.
+      // Round 1 reported: its review starts by itself (Start reviews: automatically, the spec names Agent B).
       await refreshUntil(worker, () => fake.tasks.length === 2 || undefined)
       await startRecorded(dir, fake.tasks[1].id)
+      assert.equal(specArg(fake.starts[0]), 'agent-b-review-ship-it.md')
+      await seeded(host, dir)
+
+      // The review asks for changes: round 1's rework goes back to Agent A by itself.
       finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.')
       boardSees(bin, fake.tasks)
-      for (let pass = 0; pass < 3; pass += 1) {
-        await worker.request('board.load', { force: true })
-        await new Promise((resolve) => setTimeout(resolve, 700))
-      }
-      assert.equal(fake.starts.length, 1, 'only the review')
-      assert.deepEqual(sendBackNotices(worker), [])
-      assert.ok(!readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8').includes('## Review'))
+      await refreshUntil(worker, () => fake.tasks.length === 3 || undefined)
+      await startRecorded(dir, fake.tasks[2].id)
+      assert.equal(specArg(fake.starts[1]), 'agent-a-ship-it.md')
+
+      // Agent A reports round 2: the rounds are used, so no review starts and the card waits for the person.
+      finish(fake.tasks[2])
+      boardSees(bin, fake.tasks)
+      await settle(worker)
+      assert.equal(fake.starts.length, 2, 'the review and the rework, nothing more')
+      const said = 'Ship it: Agent A finished round 2; review rounds used (1 of 1), it waits for you'
+      await waitFor(() => shownBodies(host).find((body) => body === said))
+      assert.ok(notices(worker).includes(said), 'the toast says it too')
+      const result = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.ok(result.ok)
+      const held = result.snapshot.items.find((item) => item.key === TASK_A_KEY)
+      assert.ok(held)
+      const hold = roundsUsedHold(held, result.snapshot.board.reviewRounds)
+      assert.ok(hold, 'the card is held')
+      assert.equal(roundsHoldText(hold), "Reworked after Agent B's review of round 1; not reviewed again (Review rounds: 1)")
+      assert.ok(cardsNeedingYou(result.snapshot).some((entry) => entry.item.key === TASK_A_KEY), 'it counts as waiting for you')
+      // Approve & merge may run: the card has a Merge section.
+      const merge = (await worker.request('task.mergeStatus', { key: TASK_A_KEY })) as { view: MergeView | null }
+      assert.ok(merge.view, 'the Merge section shows')
+
+      // The person sends it back: the board reviews that rework as Start reviews says, and the round is not counted.
+      await worker.request('task.move', { key: TASK_A_KEY, to: 'In Progress', note: 'Polish the copy.' })
+      assert.equal(fake.starts.length, 3)
+      finish(fake.tasks[3])
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => fake.tasks.length === 5 || undefined)
+      await startRecorded(dir, fake.tasks[4].id)
+      assert.equal(specArg(fake.starts[3]), 'agent-b-review-ship-it-r3.md', 'round 2 was not reviewed while it went back')
+      // That review asks for changes: the rounds are used up, so the card waits for the person.
+      finish(fake.tasks[4], 'Request changes: one more thing', '1. One more thing.')
+      boardSees(bin, fake.tasks)
+      await settle(worker)
+      assert.equal(fake.starts.length, 4)
+      assert.equal((spec().match(/^Changes requested — .+ \(Agent B via Orchestra Board\)/gm) ?? []).length, 1)
+      assert.equal(sendBackNotices(worker).length, 1)
       assert.equal((await taskACard(worker))?.column, 'Under Review')
     },
-    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviewRounds: 0 }, runs: [ROUND_1_RUN] }
+    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
   ))
 
-test('with automatic review rounds at 2, requested changes go back to the worker with the review and a new review follows, twice; then the card waits for the person', () =>
+test('with Review rounds 2, the card gets two reviews and two reworks by itself, then waits for the person without a third review', () =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
     async ({ dir, bin, fake, worker }) => {
@@ -1028,11 +1071,10 @@ test('with automatic review rounds at 2, requested changes go back to the worker
       fake.tasks.push(taskA('task_1'))
       boardSees(bin, fake.tasks)
       fake.shows.ctx_task_1 = openShow('task_1', 'term_agent_a')
-      await worker.request('board.load', { force: true })
-      // Reviews start only when asked (reviews: ask): the person starts the first one.
-      await worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
-      assert.equal(specArg(fake.starts[0]), 'agent-b-review-ship-it.md')
       fake.shows.ctx_task_2 = openShow('task_2', 'term_agent_b')
+      // Round 1 reported: its review starts by itself.
+      await refreshUntil(worker, () => fake.tasks.length === 2 || undefined)
+      assert.equal(specArg(fake.starts[0]), 'agent-b-review-ship-it.md')
 
       // Round 1's review asks for changes: Agent A gets them in its open session.
       finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.\n2. Add a test.')
@@ -1065,28 +1107,54 @@ test('with automatic review rounds at 2, requested changes go back to the worker
       await refreshUntil(worker, () => fake.tasks.length === 5 || undefined)
       await startRecorded(dir, fake.tasks[4].id)
       assert.equal(specArg(fake.starts[3]), 'agent-a-ship-it.md')
+
+      // Round 3 reports the second rework: the two rounds are used up, so no third review starts and the card waits.
       finish(fake.tasks[4])
       boardSees(bin, fake.tasks)
-      await refreshUntil(worker, () => fake.tasks.length === 6 || undefined)
-      await startRecorded(dir, fake.tasks[5].id)
-      assert.match(fake.tasks[5].spec ?? '', /\(round 3\)/)
-
-      // Round 3's review asks for changes again, and the two rounds are used up: the card waits for the person.
-      finish(fake.tasks[5], 'Request changes: still wraps', 'The header still wraps.')
-      boardSees(bin, fake.tasks)
-      for (let pass = 0; pass < 3; pass += 1) {
-        await worker.request('board.load', { force: true })
-        await new Promise((resolve) => setTimeout(resolve, 700))
-      }
-      assert.equal(fake.starts.length, 5)
+      await settle(worker)
+      assert.equal(fake.starts.length, 4, 'two reviews and two reworks')
       assert.equal((spec().match(/^Changes requested — .+ \(Agent B via Orchestra Board\)/gm) ?? []).length, 2)
       assert.equal((spec().match(/^Rework — /gm) ?? []).length, 2)
       assert.ok(!/^(Merged|Approved) — /m.test(spec()), 'no round writes a verdict')
       const card = await taskACard(worker)
       assert.equal(card?.column, 'Under Review')
-      assert.equal(card?.reviewer?.round, 3)
+      assert.notEqual(card?.reviewer?.round, 3, 'round 3 has no review')
+      const hold = card ? roundsUsedHold(card, 2) : null
+      assert.ok(hold)
+      assert.equal(roundsHoldText(hold), "Reworked after Agent B's review of round 2; not reviewed again (Review rounds: 2)")
     },
-    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask', reviewRounds: 2 }, runs: [ROUND_1_RUN] }
+    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviewRounds: 2 }, runs: [ROUND_1_RUN] }
+  ))
+
+test("a review the board sent back is not sent back again by a read older than the rework's start, even once Orca shows the rework finished", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => fake.tasks.length === 2 || undefined)
+      await startRecorded(dir, fake.tasks[1].id)
+      finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.')
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => fake.tasks.length === 3 || undefined)
+      await startRecorded(dir, fake.tasks[2].id)
+      assert.equal(specArg(fake.starts[1]), 'agent-a-ship-it.md')
+
+      // Orca shows round 2 finished, but the board's reads do not show round 2 yet: each still has round 1, its
+      // review and the hand-back's lines, as a read made before the start does. Refreshes retry what they tried.
+      finish(fake.tasks[2])
+      await settle(worker)
+      assert.equal(fake.starts.length, 2, 'the rework started once')
+      assert.equal((spec().match(/^Rework — /gm) ?? []).length, 1)
+      assert.ok(!notices(worker).some((message) => message.startsWith('The review of "Ship it" did not go back')), 'nothing to warn about')
+
+      // Once the board sees round 2, it waits for the person (Review rounds 1).
+      boardSees(bin, fake.tasks)
+      await settle(worker)
+      assert.equal(fake.starts.length, 2)
+    },
+    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
   ))
 
 test('an automatic round whose start Orca could not make is tried again with no second pair of lines and no round used', () =>
@@ -1109,6 +1177,8 @@ test('an automatic round whose start Orca could not make is tried again with no 
       await worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
       finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.')
       boardSees(bin, fake.tasks)
+      // One pass that sees the review, without waiting for the board's timer: a second would start Agent A already.
+      await worker.request('board.load', { force: true })
       await waitFor(() => notices(worker).find((message) => message.includes('did not go back to its worker')))
       assert.equal(fake.starts.length, 1, 'only the review: the start failed')
       assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 1)
@@ -3911,12 +3981,6 @@ test('a request cut off by a restart is marked interrupted by the next worker an
   )
 })
 
-/** The desktop notifications the worker asked Orca to show, in order. */
-const shown = (host: ReturnType<typeof boardHost>) => host.callsOf('notifications.show') as Array<{ title: string; body: string }>
-const shownBodies = (host: ReturnType<typeof boardHost>) => shown(host).map((entry) => entry.body)
-/** The board recorded what it shows as told: from now on a change is news. */
-const seeded = (host: ReturnType<typeof boardHost>, dir: string) =>
-  waitFor(() => ((host.data().storage.notified as Record<string, { seeded?: boolean }> | undefined)?.[dir]?.seeded ? true : undefined))
 const withResult = (task: OrcaTaskRow, subject: string): OrcaTaskRow => Object.assign(task, { status: 'completed', result: JSON.stringify({ outcome: 'succeeded', subject, body: '', filesModified: [] }) })
 
 test('a report, a verdict, a card that waits for you and a Done card each give one desktop notification, with the toast; none comes again on a refresh or after a reload', () =>
@@ -4545,7 +4609,7 @@ test('without a lead, or with the triage off, an approving review with follow-up
   await noTriage({ lead: 'agent-c', leadTriage: false }, TWO_FOLLOW_UPS, 'Fine.\n\n- [standards] low · src/x.ts:1 · a name')
 })
 
-test("a blocking item goes back to the worker with the lead's reasons within the automatic rounds; with none left, the card waits", async () => {
+test("a blocking item goes back to the worker with the lead's reasons within the review rounds; 0 in team.json reads as one round, and that round's rework waits for you as the lead's", async () => {
   const blocked = (rounds: number) =>
     withBoard(
       { 'agent-a-ship-it.md': TASK_A },
@@ -4557,22 +4621,27 @@ test("a blocking item goes back to the worker with the lead's reasons within the
         await startRecorded(dir, fake.tasks[2].id)
         finish(fake.tasks[2], 'Triaged: 1 blocker, 1 task', '- [blocks] Retry on timeout — bug: the upload hangs, AC 3 fails\n- [ready-for-agent] Cache the list — task: Cache the agent list')
         boardSees(bin, fake.tasks)
-        if (rounds) {
-          await refreshUntil(worker, () => fake.tasks.length === 4 || undefined)
-          await startRecorded(dir, fake.tasks[3].id)
-          assert.equal(specArg(fake.starts.at(-1) as string[]), 'agent-a-ship-it.md')
-          assert.match(spec(), /\nChanges requested — .+ \(Agent C via Orchestra Board\)\. Agent C's triage of round 1: these items block the merge\.\n {2}1\. Retry on timeout — bug: the upload hangs, AC 3 fails\nRework — .+ \(Agent C via Orchestra Board\)\. Agent A continues/)
-          await waitFor(() => notices(worker).find((message) => message.startsWith("Sent back for what the lead's triage says blocks the merge")))
-        } else {
-          await settle(worker)
-          assert.equal(fake.starts.length, 2, 'the review and the triage; nothing goes back by itself')
-          assert.ok(!/Changes requested/.test(spec()))
-          assert.equal((await taskACard(worker))?.column, 'Under Review')
-        }
+        await refreshUntil(worker, () => fake.tasks.length === 4 || undefined)
+        await startRecorded(dir, fake.tasks[3].id)
+        assert.equal(specArg(fake.starts.at(-1) as string[]), 'agent-a-ship-it.md')
+        assert.match(spec(), /\nChanges requested — .+ \(Agent C via Orchestra Board\)\. Agent C's triage of round 1: these items block the merge\.\n {2}1\. Retry on timeout — bug: the upload hangs, AC 3 fails\nRework — .+ \(Agent C via Orchestra Board\)\. Agent A continues/)
+        await waitFor(() => notices(worker).find((message) => message.startsWith("Sent back for what the lead's triage says blocks the merge")))
+        if (rounds > 1) return
+        // The triage's send-back used the one round: the rework starts no review and is held as the lead's ask.
+        finish(fake.tasks[3])
+        boardSees(bin, fake.tasks)
+        await settle(worker)
+        assert.equal(fake.starts.length, 3, 'the review, the triage and the rework, nothing more')
+        const result = (await worker.request('board.load', { force: true })) as BoardResult
+        assert.ok(result.ok)
+        const held = result.snapshot.items.find((item) => item.key === TASK_A_KEY)
+        const hold = held ? roundsUsedHold(held, result.snapshot.board.reviewRounds) : null
+        assert.ok(hold, 'the card is held')
+        assert.equal(roundsHoldText(hold), "Reworked after Agent C's review of round 1; not reviewed again (Review rounds: 1)")
       },
       { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: rounds }, runs: [ROUND_1_RUN] }
     )
-  await blocked(1)
+  await blocked(2)
   await blocked(0)
 })
 

@@ -151,6 +151,10 @@ test('a report says whether the review starts or waits for a reviewer; a review 
   )
   assert.deepEqual(events[0].also, [waitKey('review', 'task_1')], 'the report is the wait for a reviewer too')
   assert.equal(boardEvents([reported], ctx(true))[0].body, 'Build it: Ana finished round 2; the review starts')
+  // The rework of the last review round: the board starts no review, and the card waits for you.
+  const held = boardEvents([reported], { ...ctx(true), roundsUsed: () => ({ round: 2, reviewed: 1, reviewer: 'Ben', rounds: 2 }) })[0]
+  assert.equal(held.body, 'Build it: Ana finished round 2; review rounds used (2 of 2), it waits for you')
+  assert.deepEqual(held.also, [], 'no reviewer to pick')
   // A failed task a verdict closed is over.
   assert.deepEqual(boardEvents([card({ status: 'failed', column: 'Done', state: 'failed-resolved' })], ctx(true)), [])
   assert.deepEqual(

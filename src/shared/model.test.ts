@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel } from '../protocol'
-import { currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, nextStep, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, roundSteers, steerAuthor, steerRefusal } from './model'
+import { cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -810,12 +810,14 @@ const BOARD_ROUND = [
   '  1. Approved later, maybe.',
   "Rework — 2026-11-09 10:00 UTC (Agent B via Orchestra Board). Agent A continues with the changes above: amend the task's commit, add no commit."
 ]
+/** BOARD_ROUND for another round: each board hand-back names the round its review was of. */
+const boardRoundOf = (n: number) => BOARD_ROUND.map((line) => line.replace('round 2', `round ${n}`))
 
 test("automatic rounds are the Changes requested lines a reviewer wrote through the board; the person's do not count", () => {
   assert.equal(automaticRounds([]), 0)
   assert.equal(automaticRounds(PERSON_ROUND), 0)
   assert.equal(automaticRounds([...PERSON_ROUND, ...BOARD_ROUND]), 1)
-  assert.equal(automaticRounds([...BOARD_ROUND, ...BOARD_ROUND]), 2)
+  assert.equal(automaticRounds([...boardRoundOf(1), ...BOARD_ROUND]), 2)
   assert.equal(lastRoundAutomatic(PERSON_ROUND), false)
   assert.equal(lastRoundAutomatic([...PERSON_ROUND, ...BOARD_ROUND]), true)
   assert.equal(lastRoundAutomatic([...BOARD_ROUND, ...PERSON_ROUND]), false, "the last round was the person's")
@@ -897,12 +899,12 @@ test('a review goes back by itself only on request changes or approve with chang
   const sent = automaticSendBack(card(), changes, 2, B)
   assert.deepEqual(sent, { note: "Agent B's review of round 2:\n\nRequest changes: two findings\n\nThe findings.", by: 'Agent B via Orchestra Board', pending: false })
   assert.ok(automaticSendBack(card(), review('APPROVE WITH CHANGES — nits'), 2, B))
-  assert.equal(automaticSendBack(card(), changes, 0, B), null, '0: the board asks you each time')
+  assert.ok(automaticSendBack(card(), changes, 0, B), '0 reads as 1: no setting turns the send-back off')
   assert.equal(automaticSendBack(card(), review('Approve: clean'), 2, B), null, 'an approve never goes back')
   assert.equal(automaticSendBack(card(), review('Looked at it'), 2, B), null, 'an unclear verdict waits for the person')
   assert.equal(automaticSendBack(card(), review('Request changes', 'dispatched'), 2, B), null, 'the review is still running')
   assert.ok(automaticSendBack(card(BOARD_ROUND), changes, 2, B), 'one automatic round of two')
-  assert.equal(automaticSendBack(card([...BOARD_ROUND, ...BOARD_ROUND]), changes, 2, B), null, 'the rounds are used up')
+  assert.equal(automaticSendBack(card([...boardRoundOf(1), ...BOARD_ROUND]), changes, 2, B), null, 'the rounds are used up')
   assert.ok(automaticSendBack(card([...PERSON_ROUND, ...PERSON_ROUND]), changes, 1, B), "the person's rounds do not count")
   assert.equal(automaticSendBack(card([], { review: { verdict: 'Approved', lines: ['Approved — 2026-11-09 (user via Orchestra Board).'] } }), changes, 2, B), null, "the person's verdict stands")
   assert.equal(automaticSendBack(card([], { reviewer: { key: 'spec:b-review-x', persona: 'b', round: 1, status: 'completed' } }), changes, 2, B), null, "an earlier round's review")
@@ -921,12 +923,114 @@ test('a review goes back by itself only on request changes or approve with chang
   const note = "Agent B's review of round 2:\n\nRequest changes: two findings\n\nThe findings."
   const personSent = [`Changes requested — 2026-11-09 10:00 UTC (${PERSON_AUTHOR}). ${note.split('\n\n').join('\n  ')}`, `Rework — 2026-11-09 10:00 UTC (${PERSON_AUTHOR}). Agent A continues with the changes above: amend the task's commit, add no commit.`]
   assert.deepEqual(automaticSendBack(card(personSent), changes, 1, B), { note, by: PERSON_AUTHOR, pending: true })
-  assert.deepEqual(automaticSendBack(card([...BOARD_ROUND, ...personSent]), changes, 1, B), { note, by: PERSON_AUTHOR, pending: true }, 'rounds used up')
+  assert.deepEqual(automaticSendBack(card([...boardRoundOf(1), ...personSent]), changes, 1, B), { note, by: PERSON_AUTHOR, pending: true }, 'rounds used up')
   const approved = review('Approve: clean')
   const approvedNote = "Agent B's review of round 2:\n\nApprove: clean\n\nThe findings."
   const approvedSent = personSent.map((line) => line.replace('Request changes: two findings', 'Approve: clean'))
   assert.deepEqual(automaticSendBack(card(approvedSent), approved, 1, B), { note: approvedNote, by: PERSON_AUTHOR, pending: true }, 'the person sent an approve back')
-  assert.equal(automaticSendBack(card(personSent), changes, 0, B), null, '0: nothing by itself')
+  assert.equal(automaticSendBack(card([...boardRoundOf(1), ...personSent, ...boardRoundOf(3).map((line) => line.replace('10:00', '11:00'))]), changes, 1, B), null, 'used up after a send back of the person\'s')
+})
+
+/** A board round: the review of round `n` asked for changes, and the board sent it back by itself. */
+const boardRound = (n: number, reviewer = 'Agent B') => [
+  `Changes requested — 2026-11-09 1${n}:00 UTC (${reviewer} via Orchestra Board). ${reviewer}'s review of round ${n}:`,
+  '  Request changes: fix it',
+  `Rework — 2026-11-09 1${n}:00 UTC (${reviewer} via Orchestra Board). Agent A continues with the changes above: amend the task's commit, add no commit.`
+]
+const personRound = (n: number) => [
+  `Changes requested — 2026-11-09 1${n}:30 UTC (user via Orchestra Board). Polish it.`,
+  `Rework — 2026-11-09 1${n}:30 UTC (user via Orchestra Board). Agent A continues with the changes above: amend the task's commit, add no commit.`
+]
+/** A card whose worker reported round `round`, with these `## Review` lines and no review of that round yet. */
+const reported = (round: number, lines: string[], patch: Partial<BoardItem> = {}) =>
+  item({
+    key: 'spec:a-x',
+    column: 'Under Review',
+    state: 'not-reviewed',
+    persona: 'a',
+    specFile: 'tasks/a-x.md',
+    taskId: `task_${round}`,
+    olderTaskIds: Array.from({ length: round - 1 }, (_, index) => `task_old_${index}`),
+    status: 'completed',
+    review: lines.length ? { verdict: null, lines } : null,
+    reviewer: round > 1 ? { key: `spec:b-review-x-r${round - 1}`, persona: 'b', round: round - 1, status: 'completed' } : null,
+    ...patch
+  })
+
+test('review rounds read as 1 to 5, and the setting spells out what a number runs', () => {
+  assert.equal(MIN_REVIEW_ROUNDS, 1)
+  assert.equal(MAX_REVIEW_ROUNDS, 5)
+  for (const [value, read] of [[0, 1], [-1, 1], ['x', 1], [undefined, 1], [null, 1], [1.5, 1], [3, 3], ['4', 4], [7, 5]] as const) assert.equal(reviewRoundsOf(value), read, String(value))
+  assert.equal(reviewRoundsFlow(1), '1: review → rework → waits for you.')
+  assert.equal(reviewRoundsFlow(2), '2: review → rework → review → rework → waits for you.')
+  assert.equal(reviewRoundsFlow(5), `5: ${Array(5).fill('review → rework').join(' → ')} → waits for you.`)
+})
+
+test("the rework of the last review round is held: with 1, 2 and 5 rounds, after an approve, and after the person's Send back", () => {
+  // 1 round: the first report is reviewed; the rework of round 1's review is held.
+  assert.equal(roundsUsedHold(reported(1, []), 1), null, 'the first report is reviewed')
+  assert.deepEqual(roundsUsedHold(reported(2, boardRound(1)), 1), { round: 2, reviewed: 1, reviewer: 'Agent B', rounds: 1 })
+  assert.equal(roundsHoldText(roundsUsedHold(reported(2, boardRound(1)), 1)!), "Reworked after Agent B's review of round 1; not reviewed again (Review rounds: 1)")
+  // 2 rounds: the first rework is reviewed again, the second is held.
+  assert.equal(roundsUsedHold(reported(2, boardRound(1)), 2), null)
+  assert.deepEqual(roundsUsedHold(reported(3, [...boardRound(1), ...boardRound(2)]), 2), { round: 3, reviewed: 2, reviewer: 'Agent B', rounds: 2 })
+  // 5 rounds: held after the fifth rework only.
+  const five = [1, 2, 3, 4, 5].flatMap((n) => boardRound(n))
+  assert.equal(roundsUsedHold(reported(5, five.slice(0, 12)), 5), null)
+  assert.deepEqual(roundsUsedHold(reported(6, five), 5), { round: 6, reviewed: 5, reviewer: 'Agent B', rounds: 5 })
+  // 0 in team.json reads as 1.
+  assert.ok(roundsUsedHold(reported(2, boardRound(1)), 0))
+  // An approve sends nothing back, whatever the round: nothing to hold, and the card is final (mergeBlocker).
+  const approved = reported(2, boardRound(1), { state: 'reviewed', reviewer: { key: 'spec:b-review-x-r2', persona: 'b', round: 2, status: 'completed' } })
+  assert.equal(roundsUsedHold(approved, 1), null, 'a reviewed round is not held')
+  assert.equal(automaticSendBack(approved, item({ key: 'spec:b-review-x-r2', status: 'completed', report: { outcome: 'succeeded', subject: 'Approve', body: '', filesModified: [] } }), 5, { id: 'b', name: 'Agent B' }), null)
+  // The person's Send back is never counted: its rework is reviewed as Start reviews says.
+  assert.equal(roundsUsedHold(reported(3, [...boardRound(1), ...personRound(2)]), 1), null, "the person's Send back is reviewed")
+  assert.equal(roundsUsedHold(reported(2, personRound(1)), 1), null)
+  // The person's Send back of the held card, whose round the board does not see yet: the round it shows stays held.
+  assert.ok(roundsUsedHold(reported(2, [...boardRound(1), ...personRound(2)]), 1), 'no review of the round being sent back')
+  // The person's Send back of the same review, after the board's hand-back could not start: that one started round 2.
+  const personSame = [
+    `Changes requested — 2026-11-09 11:30 UTC (user via Orchestra Board). Agent B's review of round 1:`,
+    '  Request changes: fix it',
+    `Rework — 2026-11-09 11:30 UTC (user via Orchestra Board). Agent A continues with the changes above: amend the task's commit, add no commit.`
+  ]
+  assert.equal(roundsUsedHold(reported(2, [...boardRound(1), ...personSame]), 1), null, "the person's retry is not counted")
+  assert.equal(automaticRounds([...boardRound(1), ...personSame]), 0, 'the send-back count drops the hand-back that did not start too')
+  assert.ok(roundsUsedHold(reported(3, [...boardRound(1), ...personSame, ...boardRound(2)]), 1), "the board's next round counts as the first")
+  // The hold and the board's own send-back read one count: with 2 rounds, when the person resends round 1's review
+  // (its automatic review of round 2 did not start), the board's next send-back is its second round either way.
+  const resent = [...boardRound(1), ...personSame, ...boardRound(3)]
+  assert.equal(automaticRounds(resent), 1)
+  assert.equal(roundsUsedHold(reported(4, resent), 2), null, 'a round is left: the rework is reviewed')
+  const round4 = reported(4, resent, { reviewer: { key: 'spec:b-review-x-r4', persona: 'b', round: 4, status: 'completed' } })
+  const changes4 = item({ key: 'spec:b-review-x-r4', status: 'completed', report: { outcome: 'succeeded', subject: 'Request changes: again', body: '', filesModified: [] } })
+  assert.ok(automaticSendBack(round4, changes4, 2, { id: 'b', name: 'Agent B' }), 'so its review that asks for changes goes back by itself')
+  assert.ok(roundsUsedHold(reported(5, [...resent, ...boardRound(4)]), 2), 'and that rework is held')
+  // A hold the lead's triage caused names the lead, who asked for the rework, not the round's reviewer.
+  const triaged = [
+    `Changes requested — 2026-11-09 11:00 UTC (Agent C via Orchestra Board). Agent C's triage of round 1: these items block the merge.`,
+    '  1. Retry on timeout',
+    `Rework — 2026-11-09 11:00 UTC (Agent C via Orchestra Board). Agent A continues with the changes above: amend the task's commit, add no commit.`
+  ]
+  assert.equal(roundsHoldText(roundsUsedHold(reported(2, triaged), 1)!), "Reworked after Agent C's review of round 1; not reviewed again (Review rounds: 1)")
+  // A review of the held round that started (the person's Review) ends the hold.
+  assert.equal(roundsUsedHold(reported(2, boardRound(1), { reviewer: { key: 'spec:c-review-x-r2', persona: 'c', round: 2, status: 'dispatched' } }), 1), null)
+})
+
+test('a held card waits for you, and is not one that waits for a reviewer', () => {
+  const held = reported(2, boardRound(1), { proposedReviewer: 'b' })
+  const snapshot = (rounds: number) => ({
+    items: [held],
+    board: { picker: 'lead' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'board' as const, leadTriage: false, reviewRounds: rounds, checks: [], resolver: null },
+    agents: [{ id: 'a', name: 'Agent A' }, { id: 'b', name: 'Agent B' }] as never,
+    decisions: {},
+    renamed: {},
+    reviewFailed: []
+  })
+  assert.deepEqual(cardsNeedingReviewer(snapshot(1)), [])
+  assert.deepEqual(cardsNeedingYou(snapshot(1)).map((entry) => entry.why), ['review rounds used: review once more, merge or send back'])
+  assert.ok(!cardsNeedingYou(snapshot(2)).some((entry) => entry.why.startsWith('review rounds used')), 'a round is left: the card is not held')
 })
 
 test('follow-ups are read from a report under a loosely matched heading, and "None" is no item', () => {
@@ -947,7 +1051,7 @@ test('what an approved round leaves over: follow-ups, advisory findings, and the
   )
   const withChanges = leftOvers({ report: '', review: { subject: 'Approve with changes', body: '- [spec] low · a.ts:1 · nit' }, ranOut: true })
   assert.equal(withChanges.length, 1, 'the findings are the items; the verdict is not one more')
-  assert.match(withChanges[0].text, /asked by the review .*rounds ran out/)
+  assert.match(withChanges[0].text, /asked by the review .*review rounds are used up/)
   assert.match(leftOvers({ report: '', review: { subject: 'Approve with changes: rename it', body: 'Rename it.' }, ranOut: false })[0].text, /^The review approves with changes: /)
   assert.deepEqual(leftOvers({ report: 'Follow-ups: None.', review: { subject: 'Approve', body: 'Looks good.\n\nFollow-ups: None.' }, ranOut: false }), [])
 })
@@ -1025,7 +1129,7 @@ test("a triage report reads one item per line, and only blocking items in the bo
   assert.equal(triageSendBack(card(), triage(body, 1), 2, L), null, "an earlier round's triage is stale")
   assert.equal(triageSendBack(card(), triage(body, 2, 'dispatched'), 2, L), null, 'the triage still runs')
   assert.equal(triageSendBack(card([], { column: 'In Progress', status: 'dispatched' }), triage(body), 2, L), null, 'the person sent it back first')
-  assert.equal(triageSendBack(card(), triage(body), 0, L), null, '0 rounds: the person decides')
+  assert.ok(triageSendBack(card(), triage(body), 0, L), '0 reads as 1 round')
   const note = (sent as { note: string }).note
   const written = (by: string) => [`Changes requested — 2026-11-09 10:00 UTC (${by}). ${note.split('\n\n').join('\n  ')}`, `Rework — 2026-11-09 10:00 UTC (${by}). Agent A continues with the changes above: amend the task's commit, add no commit.`]
   assert.deepEqual(triageSendBack(card(written('Lead via Orchestra Board')), triage(body), 1, L), { ...(sent as object), pending: true }, 'its lines are written and only the start is left')
@@ -1153,7 +1257,7 @@ test('the verdict reads from the start of a review subject, in any case, the lon
 
 test('Next step says who the card waits for and the action that moves it on, in every case', () => {
   const team = [agent('worker', 'Worker'), agent('reviewer', 'Reviewer'), agent('other', 'Other')]
-  const auto = { picker: 'jev' as const, reviews: 'auto' as const, reviewRounds: 0 }
+  const auto = { picker: 'jev' as const, reviews: 'auto' as const, reviewRounds: 1 }
   const fit = (score: number) => ({ level: score >= 1.5 ? ('Good fit' as const) : ('Poor fit' as const), score, confidence: 0.8 })
   const jev = (reviewer: { probability: number; anyFits: number } | null, fits: Record<string, number> = {}, suggested = { agent: 'worker', probability: 0.9, anyFits: 0.9 }) => ({
     model: 'm',
@@ -1258,11 +1362,18 @@ test('Next step says who the card waits for and the action that moves it on, in 
   // After a round the board sent back by itself, the next review goes to that round's reviewer, whatever the setting.
   const sentBack = { ...reported, taskId: 't2', olderTaskIds: ['t1'], review: { verdict: null, lines: ["Changes requested — 2026-11-12 10:00 UTC (Reviewer via Orchestra Board). Reviewer's review of round 1: fix it"] } }
   const roundOne = item({ key: 'spec:review-r1', reviews: 'tasks/task.md', reviewRound: 1, persona: 'reviewer', taskId: 'r1' })
-  const again = step(sentBack, { board: { ...auto, reviews: 'ask', reviewRounds: 1 }, items: [roundOne] })
+  const again = step(sentBack, { board: { ...auto, reviews: 'ask', reviewRounds: 2 }, items: [roundOne] })
   assert.equal(again.case, 'review-starts')
   assert.equal(again.text, "The board starts Reviewer's review.")
   assert.deepEqual(again.suggested, { agent: 'reviewer', from: 'reviewed the round it sent back' })
-  assert.equal(step(sentBack, { board: { ...auto, reviews: 'ask', reviewRounds: 1 }, items: [] }).case, 'pick-reviewer', "without that round's review card the rules decide")
+  assert.equal(step(sentBack, { board: { ...auto, reviews: 'ask', reviewRounds: 2 }, items: [] }).case, 'pick-reviewer', "without that round's review card the rules decide")
+  // The rework of the last review round: the board starts no review, and the card waits for you.
+  const held = step(sentBack, { board: { ...auto, reviews: 'auto', reviewRounds: 1 }, items: [roundOne] })
+  assert.equal(held.case, 'rounds-used')
+  assert.equal(held.waiter, 'you')
+  assert.equal(held.text, "Reworked after Reviewer's review of round 1; not reviewed again (Review rounds: 1). Review it once more, merge it, or send it back to Worker.")
+  assert.deepEqual(kinds(held), ['review', 'merge', 'send-back'])
+  assert.equal(held.suggested, undefined, 'the board says it starts no review')
 
   const named = step({ ...reported, proposedReviewer: 'reviewer' }, { board: { ...auto, reviews: 'ask' } })
   assert.deepEqual(named.suggested, { agent: 'reviewer', from: "the task's Reviewer line" })
@@ -1280,14 +1391,22 @@ test('Next step says who the card waits for and the action that moves it on, in 
 
   const review = (subject: string) => item({ key: 'spec:review', column: 'Done', state: 'review-done', persona: 'reviewer', status: 'completed', report: { outcome: 'succeeded', subject, body: '', filesModified: [] } })
   const done = { ...reported, state: 'reviewed' as const, ...reviewer('completed') }
+  // A review that asks for changes once the review rounds are used up (the person's Send back of round 1 here) waits for you.
+  const usedUp = {
+    ...done,
+    taskId: 't2',
+    olderTaskIds: ['t1'],
+    review: { verdict: null, lines: ["Changes requested — 2026-11-12 10:00 UTC (Reviewer via Orchestra Board). Reviewer's review of round 1: fix it", 'Changes requested — 2026-11-12 11:00 UTC (user via Orchestra Board). Polish it.'] },
+    reviewer: { key: 'spec:review', persona: 'reviewer', round: 2, status: 'completed' }
+  }
   for (const subject of ['Request changes: two findings', 'approve with changes: a nit']) {
-    const changes = step(done, { review: review(subject) })
+    const changes = step(usedUp, { review: review(subject) })
     assert.equal(changes.case, 'changes', subject)
     assert.deepEqual(kinds(changes), ['send-back', 'done'], 'Send back first, then Done')
     assert.deepEqual(changes.actions[1], { kind: 'done', options: ['Merged', 'Approved', 'Closed'] })
   }
-  assert.equal(step(done, { review: review('Request changes: two findings') }).text, 'Reviewer: Request changes. Send it back to Worker with the review, or decide it is Done as it is.')
-  const sends = step(done, { review: review('Request changes: two findings'), board: { ...auto, reviewRounds: 1 } })
+  assert.equal(step(usedUp, { review: review('Request changes: two findings') }).text, 'Reviewer: Request changes. Send it back to Worker with the review, or decide it is Done as it is.')
+  const sends = step(done, { review: review('Request changes: two findings') })
   assert.equal(sends.case, 'sends-back', 'automatic review rounds: the board sends it back by itself')
   assert.equal(sends.waiter, 'board')
 

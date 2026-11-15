@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { AlertTriangle, Bot, Gauge, Loader2, Minus, Plus, Sparkles, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { NOTIFY_SETTINGS, type Agent, type BoardPolicy, type DetectedAgent, type JevStatus, type MergeCheckConfig, type NotifyKind, type Team, type TeamState, type WatchStatus } from '@protocol'
-import { nameFromId, relativeTime, renamedFrom, triageLeadProblem } from '@shared/model'
+import { MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, nameFromId, relativeTime, renamedFrom, reviewRoundsFlow, triageLeadProblem } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -192,28 +192,31 @@ function MergeSettings({ state, policy }: { state: TeamState; policy: ReturnType
   )
 }
 
-/** The most review rounds the board runs by itself (team-store.ts MAX_REVIEW_ROUNDS). */
-const MAX_REVIEW_ROUNDS = 5
-
-/** Settings → Decisions → Automatic review rounds: a − / + stepper from 0 to MAX_REVIEW_ROUNDS. */
+/** Settings → Decisions → Review rounds: a − / + stepper from MIN_REVIEW_ROUNDS to MAX_REVIEW_ROUNDS, with what the number runs. */
 function ReviewRoundsRow({ rounds, busy, onChange }: { rounds: number; busy: boolean; onChange: (rounds: number) => void }) {
   return (
-    <div className="mt-2 flex items-center justify-between gap-4 rounded-md border px-3 py-2.5">
-      <div>
-        <Label id="review-rounds-label">Automatic review rounds</Label>
-        <p className="text-[11px] text-muted-foreground">How many times a reviewer's requested changes go back to the worker by themselves. 0: the board asks you each time. Default: 1.</p>
+    <div className="mt-2 rounded-md border px-3 py-2.5">
+      <div className="flex items-center justify-between gap-4">
+        <div>
+          <Label id="review-rounds-label">Review rounds</Label>
+          <p className="text-[11px] text-muted-foreground">
+            Max review ↔ rework rounds: the reviewer reviews the work, then the worker reworks what the review asks for. It stops earlier once the reviewer approves.
+            Higher means more polish but slower. After the last round's rework, the card waits for you without another review.
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-1" role="group" aria-labelledby="review-rounds-label">
+          <Button variant="outline" size="icon-xs" aria-label="Fewer rounds" disabled={busy || rounds <= MIN_REVIEW_ROUNDS} onClick={() => onChange(rounds - 1)}>
+            <Minus />
+          </Button>
+          <output className="w-6 text-center text-sm tabular-nums" aria-live="polite">
+            {rounds}
+          </output>
+          <Button variant="outline" size="icon-xs" aria-label="More rounds" disabled={busy || rounds >= MAX_REVIEW_ROUNDS} onClick={() => onChange(rounds + 1)}>
+            <Plus />
+          </Button>
+        </div>
       </div>
-      <div className="flex shrink-0 items-center gap-1" role="group" aria-labelledby="review-rounds-label">
-        <Button variant="outline" size="icon-xs" aria-label="Fewer rounds" disabled={busy || rounds <= 0} onClick={() => onChange(rounds - 1)}>
-          <Minus />
-        </Button>
-        <output className="w-6 text-center text-sm tabular-nums" aria-live="polite">
-          {rounds}
-        </output>
-        <Button variant="outline" size="icon-xs" aria-label="More rounds" disabled={busy || rounds >= MAX_REVIEW_ROUNDS} onClick={() => onChange(rounds + 1)}>
-          <Plus />
-        </Button>
-      </div>
+      <p className="mt-1.5 text-xs">{reviewRoundsFlow(rounds)}</p>
     </div>
   )
 }

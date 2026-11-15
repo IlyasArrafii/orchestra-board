@@ -26,7 +26,7 @@ import {
   trialMerge
 } from './merge'
 import type { BoardItem, MergeView } from './protocol'
-import { approveWithChanges, mergeBlocker, recordedMerge } from './shared/model'
+import { approveWithChanges, mergeBlocker, recordedMerge, roundsHoldMergeText, roundsUsedHold } from './shared/model'
 import { gitCall } from './task-actions'
 import { normalizeBoard, validateBoard } from './team-store'
 
@@ -416,14 +416,44 @@ test('the Merge section shows only on a final card: its own branch, the latest r
     reviewer: { key: 'spec:tris-review', persona: 'tris', round: 2, status: 'completed' }
   } as unknown as BoardItem
   const review = (subject: string) => ({ report: { outcome: 'succeeded', subject, body: '', filesModified: [] } })
-  assert.equal(mergeBlocker(card, review('Approve')), null)
-  assert.equal(mergeBlocker(card, review('Approve with changes: two nits')), null)
-  assert.match(mergeBlocker(card, review('Request changes: the typecheck fails')) ?? '', /asks for changes/)
-  assert.match(mergeBlocker(card, review('Looks fine')) ?? '', /gave no verdict/)
-  assert.match(mergeBlocker({ ...card, reviewer: { ...card.reviewer!, status: 'dispatched' } }, review('Approve')) ?? '', /has not finished/)
-  assert.match(mergeBlocker({ ...card, reviewer: { ...card.reviewer!, round: 1 } }, review('Approve')) ?? '', /Round 2 has no review yet/, "an earlier round's review does not count")
-  assert.match(mergeBlocker({ ...card, branch: 'main' }, review('Approve')) ?? '', /branch of its own/)
-  assert.match(mergeBlocker({ ...card, column: 'In Progress' }, review('Approve')) ?? '', /Under Review/)
+  assert.equal(mergeBlocker(card, review('Approve'), 1), null)
+  assert.equal(mergeBlocker(card, review('Approve with changes: two nits'), 1), null)
+  assert.match(mergeBlocker(card, review('Request changes: the typecheck fails'), 1) ?? '', /asks for changes/)
+  assert.match(mergeBlocker(card, review('Looks fine'), 1) ?? '', /gave no verdict/)
+  assert.match(mergeBlocker({ ...card, reviewer: { ...card.reviewer!, status: 'dispatched' } }, review('Approve'), 1) ?? '', /has not finished/)
+  assert.match(mergeBlocker({ ...card, reviewer: { ...card.reviewer!, round: 1 } }, review('Approve'), 1) ?? '', /Round 2 has no review yet/, "an earlier round's review does not count")
+  assert.match(mergeBlocker({ ...card, branch: 'main' }, review('Approve'), 1) ?? '', /branch of its own/)
+  assert.match(mergeBlocker({ ...card, column: 'In Progress' }, review('Approve'), 1) ?? '', /Under Review/)
+})
+
+test('Approve & merge runs on a rework the board does not review again, and the Merge section says so', () => {
+  const asked = (n: number) => [
+    `Changes requested — 2026-11-09 10:0${n} UTC (Agent B via Orchestra Board). Agent B's review of round ${n}:`,
+    '  Request changes: fix it',
+    `Rework — 2026-11-09 10:0${n} UTC (Agent B via Orchestra Board). Agent A continues with the changes above: amend the task's commit, add no commit.`
+  ]
+  const held = {
+    column: 'Under Review',
+    state: 'not-reviewed',
+    specFile: 'tasks/agent-a-ship-it.md',
+    reviews: null,
+    consults: null,
+    branch: BRANCH,
+    status: 'completed',
+    taskId: 'task_3',
+    olderTaskIds: ['task_1'],
+    review: { verdict: null, lines: asked(1) },
+    // The review of round 1, which asked for the rework of round 2.
+    reviewer: { key: 'spec:agent-b-review', persona: 'agent-b', round: 1, status: 'completed' }
+  } as unknown as BoardItem
+  const changes = { report: { outcome: 'succeeded', subject: 'Request changes: fix it', body: '', filesModified: [] } } as Pick<BoardItem, 'report'>
+  assert.equal(mergeBlocker(held, changes, 1), null, 'the rounds are used: the person may merge')
+  assert.match(mergeBlocker(held, changes, 2) ?? '', /Round 2 has no review yet/, 'a round is left: the board reviews it')
+  assert.match(mergeBlocker({ ...held, status: 'dispatched' } as BoardItem, changes, 1) ?? '', /has not reported/)
+  assert.match(mergeBlocker({ ...held, branch: 'main' } as BoardItem, changes, 1) ?? '', /branch of its own/)
+  const hold = roundsUsedHold(held, 1)
+  assert.ok(hold)
+  assert.equal(roundsHoldMergeText(hold), "Round 2 reworked Agent B's review of round 1 and was not reviewed again (Review rounds: 1)")
 })
 
 test('"Approve with changes" shows its subject and first findings from the card details; the snapshot has no body', () => {
