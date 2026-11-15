@@ -226,6 +226,8 @@ type BoardOptions = {
   reviewWait?: Record<string, { round: number; reviewer: string; since?: string }>
   /** The watcher's timing for the test (see setWatchTiming). */
   timing?: Partial<WatchTiming>
+  /** Merge sections the plugin's storage holds from the start, by card key. */
+  mergeViews?: Record<string, MergeView>
   /** state/orchestra-runs.json from the start: the starts the board recorded. */
   runs?: RecordedRun[]
   /** The Team folder setting as written, from the team folder (the setting is the folder itself otherwise). */
@@ -347,7 +349,8 @@ function boardHost(dir: string, options: BoardOptions = {}) {
     storage: {
       ...(options.attention ? { attention: { [options.teamFolderAs?.(dir) ?? dir]: options.attention } } : {}),
       ...(options.pickWait ? { pickWait: { [dir]: options.pickWait } } : {}),
-      ...(options.reviewWait ? { reviewWait: { [dir]: options.reviewWait } } : {})
+      ...(options.reviewWait ? { reviewWait: { [dir]: options.reviewWait } } : {}),
+      ...(options.mergeViews ? { mergeViews: { [dir]: options.mergeViews } } : {})
     },
     results: {
       'workspace.list': { workspaces: [{ id: 'ws1', kind: 'folder', name: 'repo', path: dirname(dir), branch: null, hostId: null }], truncated: false },
@@ -2316,13 +2319,8 @@ test('a conflict merges nothing and goes to the resolver in the task worktree; a
       const board = (await worker.request('board.load', { force: true })) as BoardResult
       assert.ok(board.ok && !board.snapshot.items.some((item) => item.key === 'task:task_3'))
       const status = async () => ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
-      assert.equal((await status()).resolver?.ended, undefined, 'a resolver Orca does not say exited is still resolving')
-      // Orca says the resolver's worker exited before it reported: the section shows it stopped, with no spinner.
-      fake.shows = { ctx_task_3: { runId: 'run_board', taskId: 'task_3', terminal: 'term_gone', liveness: 'exited', state: 'ready' } }
-      const stopped = await status()
-      assert.equal(stopped.phase, 'resolving')
-      assert.equal(stopped.resolver?.ended, true)
-      fake.shows = {}
+      assert.equal((await status()).phase, 'resolving', 'a resolver Orca does not say exited is still resolving')
+      for (const part of ['If a check runs in the background, wait for it to finish', 'Finish the rebase and report with worker_done before you end a turn']) assert.ok(spec.includes(part), part)
 
       // The resolver rebases and reports: the card is ready to merge again.
       git(wt, 'reset', '-q', '--hard', 'main')
@@ -2347,6 +2345,236 @@ test('a conflict merges nothing and goes to the resolver in the task worktree; a
       const checks = mergeGroups(second.steps).find((group) => group.id === 'checks')
       assert.deepEqual([checks?.state, checks?.open, checks?.failed], ['failed', true, 0], 'the Checks group is open with its conflict marked')
       assert.equal(String(git(repo, 'log', '--merges', '--format=%s', 'main')), '', 'nothing was merged')
+    },
+    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+/** main moves on README.md after Ship it's branch left it; Approve & merge then finds the conflict. Returns the task's worktree. */
+async function shipConflict(repo: string, bin: string, fake: FakeOrca, worker: Awaited<ReturnType<typeof mountWorker>>): Promise<string> {
+  const wt = shipCommits(repo, fake, 1)
+  writeFileSync(join(repo, 'README.md'), '# Repo, elsewhere\n')
+  git(repo, 'commit', '-q', '-am', 'feat: elsewhere')
+  const tasks = approvedShip()
+  fake.tasks.push(...tasks)
+  boardSees(bin, tasks)
+  await worker.request('board.load', { force: true })
+  const before = mergePosts(worker).length
+  await worker.request('task.merge', { key: SHIP_KEY })
+  const conflict = await mergeEnd(worker, before)
+  assert.equal(conflict.phase, 'conflict')
+  return wt
+}
+
+/** The resolver's rebase, stopped at its conflict in the task's worktree. */
+function halfRebased(wt: string): void {
+  assert.throws(() => git(wt, 'rebase', 'main'))
+  assert.match(String(git(wt, 'status')), /rebase in progress/)
+}
+
+/** The task's worktree back at the reviewed commit, with nothing in the middle and nothing uncommitted. */
+function atReviewed(wt: string, reviewed: string): void {
+  assert.equal(String(git(wt, 'rev-parse', 'HEAD')).trim(), reviewed)
+  assert.equal(String(git(wt, 'status', '--porcelain')), '')
+  assert.ok(!/rebase in progress/.test(String(git(wt, 'status'))), 'no rebase in progress')
+}
+
+const resolveStatus = async (worker: Awaited<ReturnType<typeof mountWorker>>) => ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
+
+test("Stop, a failed report and a dead resolver each abort the rebase the resolver left in the task's worktree, back at the reviewed commit, and say so", () => {
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = await shipConflict(repo, bin, fake, worker)
+      const reviewed = String(git(wt, 'rev-parse', 'HEAD')).trim()
+      const aborted = /The board aborted a rebase it left in the task's worktree, so the worktree is back at the reviewed commit\./
+
+      // Stop: its dispatch is stopped, then its rebase aborted.
+      await worker.request('task.resolve', { key: SHIP_KEY })
+      halfRebased(wt)
+      const stopped = (await worker.request('task.stopResolve', { key: SHIP_KEY })) as { message: string; view: MergeView }
+      assert.deepEqual(fake.stops, ['ctx_task_3'])
+      assert.equal(stopped.view.phase, 'conflict')
+      assert.match(stopped.view.message ?? '', /^Tris was stopped before it reported\. /)
+      assert.match(stopped.view.message ?? '', aborted)
+      atReviewed(wt, reviewed)
+
+      // A failed report.
+      await worker.request('task.resolve', { key: SHIP_KEY })
+      halfRebased(wt)
+      sendMail(bin, { type: 'worker_done', subject: 'Cannot tell which README wins', payload: { taskId: 'task_4', dispatchId: 'ctx_task_4', outcome: 'failed' } })
+      const failed = await waitFor(() => mergePosts(worker).find((view) => view.phase === 'conflict' && view.resolver?.taskId === 'task_4'), 30_000)
+      assert.match(failed.message ?? '', /^Tris could not resolve the conflicts: Cannot tell which README wins /)
+      assert.match(failed.message ?? '', aborted)
+      atReviewed(wt, reviewed)
+
+      // A resolver whose worker Orca says exited without a report.
+      await worker.request('task.resolve', { key: SHIP_KEY })
+      halfRebased(wt)
+      fake.shows.ctx_task_5 = { runId: 'run_board', taskId: 'task_5', terminal: 'term_gone', liveness: 'exited', state: 'ready' }
+      const gone = await resolveStatus(worker)
+      assert.equal(gone.phase, 'conflict')
+      assert.match(gone.message ?? '', /^Tris stopped without reporting\. /)
+      assert.match(gone.message ?? '', aborted)
+      atReviewed(wt, reviewed)
+    },
+    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test("a resolver whose task Orca shows blocked while its worker lives (a decision gate) still runs: its rebase is left alone until its worker stops", () => {
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = await shipConflict(repo, bin, fake, worker)
+      const reviewed = String(git(wt, 'rev-parse', 'HEAD')).trim()
+      await worker.request('task.resolve', { key: SHIP_KEY })
+      halfRebased(wt)
+      const resolverTask = fake.tasks.find((task) => task.id === 'task_3') as OrcaTaskRow
+      resolverTask.status = 'blocked'
+      fake.shows.ctx_task_3 = { runId: 'run_board', taskId: 'task_3', liveness: 'live', state: 'ready', activity: 'idle' }
+      const waiting = await resolveStatus(worker)
+      assert.equal(waiting.phase, 'resolving')
+      assert.match(String(git(wt, 'status')), /rebase in progress/)
+
+      // Its worker settles stopped: now it is gone, and its rebase is aborted.
+      fake.shows.ctx_task_3 = { ...fake.shows.ctx_task_3, state: 'stopped' }
+      const gone = await resolveStatus(worker)
+      assert.equal(gone.phase, 'conflict')
+      assert.match(gone.message ?? '', /The board aborted a rebase it left in the task's worktree/)
+      atReviewed(wt, reviewed)
+    },
+    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test('a resolver that ends its turn without reporting shows paused with Continue and Stop; Continue writes on its dispatch from the board terminal; work clears it; 15 quiet minutes make the card need you', () =>
+  withPauseClock('2026-11-11T10:00:00Z', (clock) => {
+    let wt = ''
+    return withBoard(
+      { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+      async ({ dir, bin, fake, worker, host }) => {
+        const repo = dirname(dir)
+        wt = await shipConflict(repo, bin, fake, worker)
+        await seeded(host, dir)
+        await worker.request('task.resolve', { key: SHIP_KEY })
+        fake.shows.ctx_task_3 = { runId: 'run_board', taskId: 'task_3', liveness: 'live', state: 'ready', activity: 'idle' }
+        const idle = { ...idleTurn, payload: { taskId: 'task_3', dispatchId: 'ctx_task_3', stopReason: 'finished' } }
+
+        // It ends its turn without worker_done: the section shows it paused; the card does not need you yet.
+        sendMail(bin, idle)
+        const paused = await waitFor(() => mergePosts(worker).find((view) => view.phase === 'resolving' && view.resolver?.pausedAt), 15_000)
+        assert.equal(paused.resolver?.pausedAt, '2026-11-11T10:00:00.000Z')
+        assert.equal((await shipItCard(worker))?.attention ?? null, null)
+
+        // Continue: the note goes on the resolver's dispatch, from the board's terminal.
+        const home = await readBoardHome(dir)
+        const continued = (await worker.request('task.continueResolve', { key: SHIP_KEY })) as { message: string; view: MergeView }
+        assert.equal(continued.message, 'Tris was told to finish resolving the conflicts of "Ship it" and report.')
+        assert.equal(continued.view.resolver?.pausedAt, null)
+        const note = fake.sent.at(-1) as string[]
+        assert.deepEqual([argOf(note, '--to'), argOf(note, '--from'), argOf(note, '--run'), argOf(note, '--subject')], ['dispatch:ctx_task_3', home.terminal, home.runId, 'Continue'])
+        assert.match(argOf(note, '--body'), /Finish the rebase in the task's worktree .*finish with worker_done/)
+        await assert.rejects(() => worker.request('task.continueResolve', { key: SHIP_KEY }), /No resolver of "Ship it" is paused/)
+
+        // It pauses again, then Orca shows it working (a check it waits for): it is resolving again.
+        clock.set('2026-11-11T10:05:00Z')
+        sendMail(bin, idle)
+        await waitFor(() => mergePosts(worker).find((view) => view.resolver?.pausedAt === '2026-11-11T10:05:00.000Z'), 15_000)
+        fake.shows.ctx_task_3 = { ...fake.shows.ctx_task_3, activity: 'working' }
+        clock.set('2026-11-11T10:07:00Z')
+        const working = await waitFor(() => mergePosts(worker).find((view) => view.resolver?.activeAt === '2026-11-11T10:07:00.000Z'), 15_000)
+        assert.equal(working.resolver?.waiting, false)
+
+        // Then it goes quiet: 15 minutes after the work last seen, the card needs you, told once.
+        fake.shows.ctx_task_3 = { ...fake.shows.ctx_task_3, activity: 'idle' }
+        clock.set('2026-11-11T10:21:00Z')
+        await sleep(800)
+        assert.equal((await shipItCard(worker))?.attention ?? null, null)
+        clock.set('2026-11-11T10:23:00Z')
+        const needs = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
+        assert.match(needs.attention?.text ?? '', /^Tris paused without reporting while resolving the conflicts/)
+        await waitFor(() => (shown(host).some((entry) => entry.title === 'Tris needs you') ? true : undefined), 5_000)
+        assert.equal((await resolveStatus(worker)).resolver?.waiting, true)
+        await sleep(800)
+        assert.equal(shown(host).filter((entry) => entry.title === 'Tris needs you').length, 1)
+
+        // Stop ends it, and the card no longer needs you.
+        await worker.request('task.stopResolve', { key: SHIP_KEY })
+        await waitForCard(worker, (item) => !item.attention)
+      },
+      { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
+    ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  }))
+
+test("a task's worktree left mid-rebase by an earlier resolver is never touched while it runs and is restored when Resolve conflicts starts after it ended; a rebase with no resolver recorded is refused", () => {
+  let wt = ''
+  const view = (resolver: MergeView['resolver']): MergeView => ({
+    key: SHIP_KEY,
+    phase: resolver ? 'resolving' : 'conflict',
+    base: 'main',
+    branch: 'orchestra/bagas-ship-it',
+    commit: null,
+    totals: null,
+    steps: [],
+    conflicts: ['README.md'],
+    message: null,
+    merge: null,
+    cleanup: null,
+    cleanupLeft: false,
+    resolver,
+    updatedAt: '2026-11-09T11:00:00Z'
+  })
+  const older = view({ agent: 'tris', name: 'Tris', taskId: 'task_old', dispatchId: 'ctx_old', startedAt: '2026-11-09T11:00:00Z', report: null })
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipCommits(repo, fake, 1)
+      const reviewed = String(git(wt, 'rev-parse', 'HEAD')).trim()
+      writeFileSync(join(repo, 'README.md'), '# Repo, elsewhere\n')
+      git(repo, 'commit', '-q', '-am', 'feat: elsewhere')
+      const tasks = approvedShip()
+      fake.tasks.push(...tasks, { id: 'task_old', spec: '# Resolve merge conflicts: Ship it\n', status: 'dispatched', task_title: 'Tris: Resolve conflicts — Ship it', created_at: '2026-11-09 11:00:00' })
+      fake.shows.ctx_old = { runId: 'run_board', taskId: 'task_old', liveness: 'live', state: 'ready', activity: 'working' }
+      boardSees(bin, tasks)
+      await worker.request('board.load', { force: true })
+      halfRebased(wt)
+
+      // While it runs, nothing touches the worktree: Resolve conflicts and Approve & merge are refused.
+      assert.equal((await resolveStatus(worker)).phase, 'resolving')
+      await assert.rejects(() => worker.request('task.resolve', { key: SHIP_KEY }), /found no conflict on "Ship it" to resolve/)
+      await assert.rejects(() => worker.request('task.merge', { key: SHIP_KEY }), /Tris is resolving the conflicts of "Ship it"/)
+      assert.match(String(git(wt, 'status')), /rebase in progress/)
+
+      // It exits without a report: the card is back at its conflict. A leftover rebase of it is aborted when Resolve conflicts starts.
+      fake.shows.ctx_old = { ...fake.shows.ctx_old, liveness: 'exited', state: 'stopped' }
+      assert.equal((await resolveStatus(worker)).phase, 'conflict')
+      atReviewed(wt, reviewed)
+      halfRebased(wt)
+      const resolved = (await worker.request('task.resolve', { key: SHIP_KEY })) as { message: string; view: MergeView }
+      assert.match(resolved.view.resolver?.restored ?? '', /^The task's worktree was left in the middle of a rebase by an earlier resolver that no longer runs: the board aborted it/)
+      assert.ok(resolved.message.includes(resolved.view.resolver?.restored ?? '-'), resolved.message)
+      atReviewed(wt, reviewed)
+    },
+    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' }, mergeViews: { [SHIP_KEY]: older } }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test("Resolve conflicts refuses, and leaves alone, a rebase in the task's worktree that no resolver of the card left", () => {
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      wt = await shipConflict(dirname(dir), bin, fake, worker)
+      halfRebased(wt)
+      await assert.rejects(() => worker.request('task.resolve', { key: SHIP_KEY }), /The task's worktree is in the middle of a rebase: finish or abort it first\./)
+      assert.match(String(git(wt, 'status')), /rebase in progress/)
+      assert.equal(fake.starts.length, 0, 'no resolver started')
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
   ).finally(() => rmSync(wt, { recursive: true, force: true }))

@@ -4,8 +4,8 @@
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
-import type { MergeCheckConfig, MergeStep, MergeTotals, MergeView } from './protocol'
+import { basename, dirname, isAbsolute, join } from 'node:path'
+import type { ItemAttention, MergeCheckConfig, MergeStep, MergeTotals, MergeView } from './protocol'
 import { porcelainPaths, type GitCall } from './task-actions'
 
 /** The folder name every temporary worktree of the checks starts with: the sweep at start removes only these. */
@@ -558,6 +558,59 @@ export const isAncestor = (git: GitCall, repoRoot: string, commit: string, base:
 /** The resolve brief's line that ties it to its card; the reader (board-read.ts) shows no card for a task with it (src/worker.ts starts it). */
 export const RESOLVES_LINE = '**Resolves:**'
 
+/** The git operations a worktree can be left in the middle of, by the file or folder git keeps for each. */
+const OPERATIONS: Array<{ name: string; marker: string; abort: string[] }> = [
+  { name: 'a rebase', marker: 'rebase-merge', abort: ['rebase', '--abort'] },
+  { name: 'a rebase', marker: 'rebase-apply', abort: ['rebase', '--abort'] },
+  { name: 'a merge', marker: 'MERGE_HEAD', abort: ['merge', '--abort'] },
+  { name: 'a cherry-pick', marker: 'CHERRY_PICK_HEAD', abort: ['cherry-pick', '--abort'] },
+  { name: 'a revert', marker: 'REVERT_HEAD', abort: ['revert', '--abort'] }
+]
+
+async function operationIn(git: GitCall, path: string): Promise<(typeof OPERATIONS)[number] | null> {
+  for (const operation of OPERATIONS) {
+    // --git-path finds the marker in a linked worktree's own git folder too.
+    const marker = (await git(['rev-parse', '--git-path', operation.marker], path)).trim()
+    if (existsSync(isAbsolute(marker) ? marker : join(path, marker))) return operation
+  }
+  return null
+}
+
+/** The operation a worktree is in the middle of ("a rebase", "a merge", "a cherry-pick", "a revert"), or null. */
+export async function worktreeOperation(git: GitCall, path: string): Promise<string | null> {
+  return (await operationIn(git, path))?.name ?? null
+}
+
+/**
+ * Aborts a rebase, merge, cherry-pick or revert a resolver left in the middle in the task's worktree, so the worktree
+ * is back at the branch's commit. Returns what it undid, null when there was nothing. Throws when the abort fails. The
+ * caller makes sure no resolver works there any more.
+ */
+export async function restoreTaskWorktree(git: GitCall, path: string): Promise<string | null> {
+  const operation = await operationIn(git, path)
+  if (!operation) return null
+  await git(operation.abort, path)
+  if (await operationIn(git, path)) throw new Error(`git could not abort ${operation.name} in ${path}.`)
+  return operation.name
+}
+
+/**
+ * The mark a card gets while its conflict resolver waits for the person (no activity for 15 minutes after it ended a
+ * turn without reporting): "Needs you", as a paused worker's. Null otherwise.
+ */
+export function resolverMark(view: MergeView): ItemAttention | null {
+  const resolver = view.resolver
+  if (view.phase !== 'resolving' || !resolver?.waiting) return null
+  const at = resolver.activeAt ?? resolver.pausedAt ?? resolver.startedAt
+  return { kind: 'escalation', agent: resolver.name, text: `${resolver.name} paused without reporting while resolving the conflicts, and has shown no activity since. Continue or Stop it in the Merge section.`, at }
+}
+
+/** The note Continue sends a resolver that ended a turn without reporting, on its dispatch. */
+export const RESOLVE_CONTINUE_NOTE = {
+  subject: 'Continue',
+  body: 'You ended your turn without reporting. Finish the rebase in the task\'s worktree (wait for any check that runs in the background), keep the task one commit, and finish with worker_done (outcome failed, saying why, if you cannot).'
+}
+
 /**
  * The brief of the agent that resolves a conflict, in the task's worktree. It embeds the procedure, since other
  * people and other agent CLIs do not have the skill it comes from. Its heading is not `# Task:`, so the reader never
@@ -597,12 +650,13 @@ export function resolveBrief(input: {
     `1. Rebase the task branch onto ${input.base} (\`git rebase ${input.base}\`). See the state: \`git status\`, the history of both sides and the conflicting files.`,
     `2. For each conflict, find the primary sources: the commit messages of both sides (\`git log ${input.base} -- <file>\`), the task specs and reviews of both sides. Understand why each change was made.`,
     '3. Resolve each hunk, preserving both intents where possible. Where they are incompatible, keep the one that matches the task and note the trade-off. Never invent new behaviour, and never abort.',
-    '4. Run the same checks the board runs, and fix anything the rebase broke:',
+    '4. Run the same checks the board runs, and fix anything the rebase broke. If a check runs in the background, wait for it to finish before you go on:',
     ...checks,
     '5. Finish the rebase. The task stays one commit (amend if the rebase left more), with no commit about the conflict.',
     '',
     '## Report',
-    '- Finish with worker_done, outcome succeeded, with the new commit hash and what you resolved (each file, and any trade-off). Do not push and do not merge: the person merges from the board.',
+    '- Finish the rebase and report with worker_done before you end a turn: a turn that ends without a report shows as paused on the board.',
+    '- Report with outcome succeeded, the new commit hash and what you resolved (each file, and any trade-off). Do not push and do not merge: the person merges from the board.',
     `- If you cannot resolve it, finish with outcome failed and say why. Do not leave the rebase half done: \`git rebase --abort\` only then.`,
     ''
   ].join('\n')
@@ -640,6 +694,11 @@ export class MergeViews {
 
   async all(folder: string): Promise<MergeView[]> {
     await this.loaded
+    return Object.values(this.byFolder[folder] ?? {})
+  }
+
+  /** The views as they are now, without waiting for the first read (none until it is done). */
+  current(folder: string): MergeView[] {
     return Object.values(this.byFolder[folder] ?? {})
   }
 

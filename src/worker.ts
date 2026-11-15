@@ -41,7 +41,11 @@ import {
   MergeViews,
   openCheckWorktree,
   readTaskCommit,
+  RESOLVE_CONTINUE_NOTE,
   resolveBrief,
+  resolverMark,
+  restoreTaskWorktree,
+  worktreeOperation,
   runCheck,
   shapeSteps,
   step as mergeStep,
@@ -62,7 +66,7 @@ import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, p
 import { claimRequest, finishRequest, findRequestCard, readyRequests, recoverRequests, REQUESTS_DIR, type BoardRequest, type RequestOutcome } from './requests'
 import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
-import { AttentionStore, settleFailedStop, dispatchHealth, hiddenMark, readKilledCheck, RunWatcher, watchTiming, withAttention, type AttentionEntry, type DispatchHealth } from './run-watch'
+import { AttentionStore, settleFailedStop, dispatchHealth, workerEnded, hiddenMark, readKilledCheck, RunWatcher, watchTiming, withAttention, type AttentionEntry, type DispatchHealth } from './run-watch'
 import { boardEvents, classifyEscalation, clock, CONTINUE_NOTE, pauseTiming, reviewerWaits, roundNumber, SentLog, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
@@ -380,7 +384,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const items = [...fullItems.values()]
     return {
       ...base,
-      items: withAttention(items, attention.current(folder)).map(lightItem),
+      items: withResolverMarks(withAttention(items, attention.current(folder)), folder).map(lightItem),
       agents: state.config.agents,
       teams: state.config.teams,
       board: state.config.board,
@@ -389,6 +393,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       decisions: engine.current(),
       reviewFailed: [...reviewErrors.keys()].filter((key) => fullItems.has(key))
     }
+  }
+
+  /** A card whose conflict resolver waits for the person shows "Needs you", unless a mark of its own shows already. */
+  function withResolverMarks(items: BoardItem[], folder: string | null): BoardItem[] {
+    const waiting = new Map(folder ? mergeViews.current(folder).flatMap((view) => {
+      const mark = resolverMark(view)
+      return mark ? [[view.key, mark] as const] : []
+    }) : [])
+    if (!waiting.size) return items
+    return items.map((item) => (item.attention || !waiting.has(item.key) ? item : { ...item, attention: waiting.get(item.key) }))
   }
 
   /** The team with how many cards name each agent, for Settings' warning before a rename or a delete. */
@@ -1288,6 +1302,8 @@ export default function activate(orca: OrcaWorkerApi): void {
    * nothing yet, and a usage limit, which the board tells once and continues after the reset.
    */
   async function onEscalation(folder: string, message: InboxMessage): Promise<void> {
+    // A conflict resolver's goes to its card's Merge section.
+    if (await onResolverEscalation(folder, message)) return
     const { taskId, dispatchId } = messagePayload(message)
     const { item, name } = await taskWorker(folder, taskId)
     const subject = clip((message.subject || '').trim() || 'needs you', 200)
@@ -1350,6 +1366,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (entry.kind === 'paused') changed = (entry.reason === 'limit' ? await continueAfterLimit(folder, entry) : await idleCheck(folder, entry)) || changed
         else if (entry.kind === 'escalation' && entry.idle) changed = (await idleCheck(folder, entry)) || changed
       }
+      for (const view of await mergeViews.all(folder)) {
+        if (stopped) return
+        if (view.phase === 'resolving' && view.resolver) changed = (await resolverCheck(folder, view)) || changed
+      }
       if (changed) await republish()
     } catch (error) {
       orca.log(`The board's paused workers were not checked: ${errorMessage(error)}`)
@@ -1391,6 +1411,22 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /**
+   * What a paused worker does now: `working` (Orca shows it working), `consulting` (it waits, as told, for the answer
+   * to a consult it asked through the board, which is still running; Orca stays quiet about that wait), or `quiet`.
+   * Null when the read failed, which proves nothing.
+   */
+  async function pausedActivity(folder: string, worker: { agent: string; taskId: string; dispatchId: string }): Promise<'working' | 'consulting' | 'quiet' | null> {
+    try {
+      const shown = (await cleanupDeps().orca(['orchestration', 'worker-show', '--dispatch', worker.dispatchId])) as { activity?: unknown } | null
+      if ((await readRuns(folder)).some((run) => run.kind === 'consult' && run.asker === worker.taskId && stillDispatched(run.taskId))) return 'consulting'
+      return shown?.activity === 'working' ? 'working' : 'quiet'
+    } catch (error) {
+      orca.log(`${worker.agent}'s activity was not read: ${errorMessage(error)}`)
+      return null
+    }
+  }
+
+  /**
    * An idle turn's mark, each minute. While Orca shows the worker working, the pause leaves the card (and a "Needs you"
    * it became goes too), but the board keeps the mark hidden and the time it last saw the work: Orca reports only the
    * first idle turn of a dispatch until someone writes to it, so a later one would go unseen. A consult the task asked
@@ -1404,16 +1440,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function idleCheck(folder: string, entry: AttentionEntry): Promise<boolean> {
     const now = clock.now()
     const since = Date.parse(entry.activeAt ?? entry.at)
-    let activity: string | null
-    let consulting: boolean
-    try {
-      const shown = (await cleanupDeps().orca(['orchestration', 'worker-show', '--dispatch', entry.dispatchId as string])) as { activity?: unknown } | null
-      activity = typeof shown?.activity === 'string' ? shown.activity : null
-      consulting = (await readRuns(folder)).some((run) => run.kind === 'consult' && run.asker === entry.taskId && stillDispatched(run.taskId))
-    } catch (error) {
-      orca.log(`${entry.agent}'s activity was not read: ${errorMessage(error)}`)
-      return false
-    }
+    const activity = await pausedActivity(folder, { agent: entry.agent, taskId: entry.taskId, dispatchId: entry.dispatchId as string })
+    if (!activity) return false
+    const consulting = activity === 'consulting'
     const watch = (activeAt: string): AttentionEntry => ({ kind: 'paused', reason: 'idle', taskId: entry.taskId, agent: entry.agent, text: `${entry.agent} ended its turn without reporting.`, lastLine: entry.lastLine, at: entry.at, dispatchId: entry.dispatchId, activeAt })
     if (consulting) {
       if (!hiddenMark(entry)) orca.log(`${entry.agent} waits for a consult; the card no longer shows the ${entry.kind === 'paused' ? 'pause' : 'idle turn'}, and the board watches for a report.`)
@@ -1873,9 +1902,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!stored) return view
     const kept = stored.phase === 'checking' || stored.phase === 'resolving' || stored.phase === 'resolved' || stored.commit?.hash === view.commit?.hash
     if (!kept) return view
-    // A resolver that ended without a report shows as stopped, not as still resolving.
-    const resolver = stored.phase === 'resolving' && stored.resolver && !(await resolverRuns(folder, stored)) ? { ...stored.resolver, ended: true } : stored.resolver
-    return { ...stored, resolver, base: view.base ?? stored.base, commit: view.commit ?? stored.commit, totals: view.totals ?? stored.totals }
+    // A resolver that is gone without a report ends: the card is back at its conflict.
+    let current = stored
+    if (stored.phase === 'resolving' && stored.resolver && (await resolverState(folder, stored)) === 'gone') {
+      await endGoneResolver(folder, stored)
+      current = (await mergeViews.get(folder, item.key)) ?? stored
+    }
+    return { ...current, base: view.base ?? current.base, commit: view.commit ?? current.commit, totals: view.totals ?? current.totals }
   }
 
   orca.panels.handle('task.mergeStatus', async (input) => {
@@ -1902,9 +1935,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (merging.has(id)) throw codedError('invalid_params', `Approve & merge of "${seen.title}" is running already.`)
     const blocker = mergeBlockerOf(seen)
     if (blocker) throw codedError('invalid_params', `"${seen.title}" is not ready to merge. ${blocker}`)
-    const stored = await mergeViews.get(folder, seen.key)
-    if (stored?.phase === 'resolving' && (await resolverRuns(folder, stored))) {
-      throw codedError('invalid_params', `${stored.resolver?.name ?? 'An agent'} is resolving the conflicts of "${seen.title}". Approve & merge once they report.`)
+    let stored = await mergeViews.get(folder, seen.key)
+    if (stored?.phase === 'resolving' && stored.resolver) {
+      const state = await resolverState(folder, stored)
+      if (state !== 'gone') throw codedError('invalid_params', `${stored.resolver.name} is resolving the conflicts of "${seen.title}". Approve & merge once they report, or stop them.`)
+      await endGoneResolver(folder, stored)
+      stored = await mergeViews.get(folder, seen.key)
     }
     const controller = new AbortController()
     merging.set(id, controller)
@@ -1920,29 +1956,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   /**
-   * Whether the conflict resolver may still be working: Orca lists its task and has not finished it, and does not say
-   * its worker exited. One that ended without a report (it died, or was stopped) no longer holds the card, so
-   * Approve & merge checks again.
-   */
-  async function resolverRuns(folder: string, view: MergeView): Promise<boolean> {
-    const taskId = view.resolver?.taskId
-    const home = await readBoardHome(folder)
-    if (!taskId || !home.runId) return false
-    try {
-      const task = (await boardRunTasks(folder, home.runId)).find((entry) => entry.id === taskId)
-      if (!task || ['completed', 'failed', 'cancelled', 'blocked'].includes(task.status ?? '')) return false
-      const dispatchId = view.resolver?.dispatchId
-      return !dispatchId || (await dispatchHealth(cleanupDeps().orca, dispatchId)).verdict !== 'dead'
-    } catch {
-      // Orca could not say: the resolver may be working. The person can stop it from the card (task.stopResolve).
-      return true
-    }
-  }
-
-  /**
-   * Stop the resolver: the person ends a conflict resolver that hangs or died without reporting. Its dispatch is
-   * stopped (when the board knows it) and the card is back at its conflict, so Resolve conflicts or Approve & merge
-   * can run again.
+   * Stop the resolver: the person ends a conflict resolver that has not reported (it paused, hangs or died). Its
+   * dispatch is stopped (when the board knows it); once it is stopped, the rebase or merge it left in the middle in
+   * the task's worktree is aborted, so the worktree is back at the reviewed commit. The card is back at
+   * its conflict, so Resolve conflicts or Approve & merge can run again.
    */
   orca.panels.handle('task.stopResolve', async (input) => {
     const seen = await currentItem(String(input?.key ?? ''))
@@ -1950,8 +1967,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       const stored = await mergeViews.get(folder, item.key)
       if (stored?.phase !== 'resolving' || !stored.resolver) throw codedError('invalid_params', `No agent is resolving the conflicts of "${item.title}".`)
       const { name, dispatchId } = stored.resolver
+      // A stop that returns proves the worker is stopped (stopDispatch throws otherwise); without a dispatch, Orca's task list says.
       if (dispatchId) await stopDispatch(dispatchId)
-      const view: MergeView = { ...stored, phase: 'conflict', message: `${name} was stopped before it reported. Resolve the conflicts again, or click Approve & merge to check ${stored.base ?? 'the base'} again.` }
+      const runs = !dispatchId && (await resolverState(folder, stored)) === 'runs'
+      const restored = runs ? ` Orca may still show ${name} running, so the task's worktree was left untouched.` : await restoreAfterResolver(folder, stored)
+      const view: MergeView = {
+        ...stored,
+        phase: 'conflict',
+        resolver: { ...stored.resolver, pausedAt: null, waiting: false },
+        message: `${name} was stopped before it reported.${restored} Resolve the conflicts again, or click Approve & merge to check ${stored.base ?? 'the base'} again.`
+      }
       publishMerge(folder, view)
       return { message: `${name} stopped resolving the conflicts of "${item.title}".`, view }
     })
@@ -2116,8 +2141,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /**
    * Resolve conflicts: after Approve & merge found a conflict, starts the agent Settings → Board names (the task's
-   * worker by default) in the task's worktree, on the board's Run, with the resolve brief (src/merge.ts). Its spec is
-   * kept in state/resolve/, not tasks/, so it is no card; its run is recorded under the card, so the cleanup closes it.
+   * worker by default) in the task's worktree, on the board's Run, with the resolve brief (src/merge.ts). A rebase or
+   * merge an earlier resolver of the card left in the middle there is aborted first, once that resolver no longer runs;
+   * one with no resolver recorded (the person's own) is left alone, and the start refused. Its spec is kept in
+   * state/resolve/, not tasks/, so it is no card; its run is recorded under the card, so the cleanup closes it.
    */
   orca.panels.handle('task.resolve', async (input) => {
     const seen = await currentItem(String(input?.key ?? ''))
@@ -2131,8 +2158,21 @@ export default function activate(orca: OrcaWorkerApi): void {
       const agent = findAgent(agentId, config.agents, config.renamed)
       if (!agent) throw codedError('invalid_params', `There is no agent "${agentId}" to resolve the conflicts. Pick one in Settings → Board.`)
       if (!agent.active || !agent.agent) throw codedError('invalid_params', `${agent.name} cannot be started (inactive, or no agent CLI). Pick another in Settings → Board.`)
+      // A resolver that still runs holds the card at `resolving`, refused above: a card at its conflict has a resolver
+      // the board stopped, saw gone or heard report, so what it left in the task's worktree may be aborted.
       const repoRoot = dirname(folder)
       const branch = item.branch as string
+      let restored: string | null = null
+      const taskWorktree = await taskWorktreeOf(repoRoot, branch)
+      const left = taskWorktree ? await worktreeOperation(gitCall, taskWorktree) : null
+      if (taskWorktree && left) {
+        if (!stored.resolver) throw codedError('invalid_params', `The task's worktree is in the middle of ${left}: finish or abort it first.`)
+        const undone = await restoreTaskWorktree(gitCall, taskWorktree).catch((error: unknown) => {
+          throw codedError('action_failed', `The task's worktree is in the middle of ${left}, and the board could not abort it: ${errorMessage(error)}`)
+        })
+        restored = `The task's worktree was left in the middle of ${undone ?? left} by an earlier resolver that no longer runs: the board aborted it, so the worktree is back at the reviewed commit.`
+        orca.log(`"${item.title}": ${restored}`)
+      }
       const name = specPathOf(folder, lock.key).name
       const specPath = join(folder, 'state', 'resolve', `${name}-${Date.now()}.md`)
       const brief = resolveBrief({
@@ -2154,26 +2194,195 @@ export default function activate(orca: OrcaWorkerApi): void {
       const started = await startWorker(childEnv(process.env), { agent, specPath, title: `Resolve conflicts — ${item.title}`, worktree, home })
       const { model, effort } = launchSettings(agent)
       await recordRun(folder, { ...started, key: lock.key, agent: agent.id, kind: 'resolve', worktree, model, effort })
-      const resolver = { agent: agent.id, name: agent.name, taskId: started.taskId, dispatchId: started.dispatchId, startedAt: new Date().toISOString(), report: null }
+      const resolver = { agent: agent.id, name: agent.name, taskId: started.taskId, dispatchId: started.dispatchId, startedAt: new Date().toISOString(), report: null, restored }
       const view: MergeView = { ...stored, phase: 'resolving', message: null, resolver }
       publishMerge(folder, view)
-      return { message: `${agent.name} is resolving the conflicts of "${item.title}" in its worktree (Orca task ${started.taskId}).`, view }
+      return { message: `${agent.name} is resolving the conflicts of "${item.title}" in its worktree (Orca task ${started.taskId}).${restored ? ` ${restored}` : ''}`, view }
     })
   })
 
-  /** A resolver's report: the card is ready for Approve & merge again, or, when it failed, back at its conflict. */
+  /** The task's own worktree, as Orca lists it; null when it has none. */
+  async function taskWorktreeOf(repoRoot: string, branch: string): Promise<string | null> {
+    return findTaskWorktree(await worktreeRows(cleanupDeps().orca), repoRoot, branch)?.path ?? null
+  }
+
+  /**
+   * Where the card's conflict resolver is: `runs` (Orca lists its task unfinished and does not say its worker exited,
+   * or Orca could not say), `reported` (its task is finished: its report settles the card), or `gone` (Orca says its
+   * worker exited, or its task was cancelled or is no longer listed, or is blocked with its worker stopped, failed or
+   * abandoned, with no report).
+   */
+  async function resolverState(folder: string, view: MergeView): Promise<'runs' | 'reported' | 'gone'> {
+    const taskId = view.resolver?.taskId
+    const home = await readBoardHome(folder)
+    if (!taskId || !home.runId) return 'gone'
+    try {
+      const task = (await boardRunTasks(folder, home.runId)).find((entry) => entry.id === taskId)
+      if (!task || task.status === 'cancelled') return 'gone'
+      if (['completed', 'failed'].includes(task.status ?? '')) return 'reported'
+      const dispatchId = view.resolver?.dispatchId
+      // Orca leaves a task blocked both after its worker stopped and while a live worker waits on a decision gate.
+      if (task.status === 'blocked') return dispatchId && (await workerEnded(cleanupDeps().orca, dispatchId)) ? 'gone' : 'runs'
+      return dispatchId && (await dispatchHealth(cleanupDeps().orca, dispatchId)).verdict === 'dead' ? 'gone' : 'runs'
+    } catch {
+      // Orca could not say: the resolver may be working. The person can stop it from the card (task.stopResolve).
+      return 'runs'
+    }
+  }
+
+  /**
+   * After a resolver that no longer runs (stopped, gone, or reported a failure): aborts the rebase or merge it left in
+   * the middle in the task's worktree, so the worktree is back at the reviewed commit. Returns the sentence the Merge
+   * section adds, empty when there was nothing to undo. Called under the card's lock.
+   */
+  async function restoreAfterResolver(folder: string, view: MergeView): Promise<string> {
+    const branch = view.branch
+    if (!branch) return ''
+    try {
+      const path = await taskWorktreeOf(dirname(folder), branch)
+      const undone = path ? await restoreTaskWorktree(gitCall, path) : null
+      return undone ? ` The board aborted ${undone} it left in the task's worktree, so the worktree is back at the reviewed commit.` : ''
+    } catch (error) {
+      return ` The board could not abort what it left in the task's worktree: ${errorMessage(error)}`
+    }
+  }
+
+  /** The card's view again under its lock: the same resolver still resolving, or null when something else settled it meanwhile. */
+  async function resolvingView(folder: string, key: string, taskId: string): Promise<MergeView | null> {
+    const view = await mergeViews.get(folder, key)
+    return view?.phase === 'resolving' && view.resolver?.taskId === taskId ? view : null
+  }
+
+  /** The card's lock, for a resolver's card the board may no longer list (then without it). */
+  function onResolverCard<T>(key: string, label: string, job: () => Promise<T>): Promise<T> {
+    const seen = fullItems.get(key)
+    return seen ? onCard(key, label, seen, job) : job()
+  }
+
+  /** A resolver that is gone without a report: what it left in the task's worktree is aborted, and the card is back at its conflict. */
+  async function endGoneResolver(folder: string, view: MergeView): Promise<void> {
+    const taskId = view.resolver?.taskId as string
+    const ended = await onResolverCard(view.key, 'resolver gone', async () => {
+      const current = await resolvingView(folder, view.key, taskId)
+      if (!current?.resolver || (await resolverState(folder, current)) !== 'gone') return null
+      const restored = await restoreAfterResolver(folder, current)
+      const name = current.resolver.name
+      const next: MergeView = {
+        ...current,
+        phase: 'conflict',
+        resolver: { ...current.resolver, pausedAt: null, waiting: false },
+        message: `${name} stopped without reporting.${restored} Resolve the conflicts again, or click Approve & merge to check ${current.base ?? 'the base'} again.`
+      }
+      publishMerge(folder, next)
+      return { name, title: fullItems.get(view.key)?.title ?? view.key, restored }
+    })
+    if (ended) notice(`${ended.name} stopped without reporting on "${ended.title}".${ended.restored}`, 'warning')
+  }
+
+  /**
+   * A resolver's report: the card is ready for Approve & merge again, or, when it failed, back at its conflict, with
+   * what it left in the middle in the task's worktree aborted (a report means it no longer works there).
+   */
   async function onResolverReport(folder: string, taskId: string, message: InboxMessage): Promise<boolean> {
-    const view = (await mergeViews.all(folder)).find((entry) => entry.phase === 'resolving' && entry.resolver?.taskId === taskId)
-    if (!view?.resolver) return false
+    const found = (await mergeViews.all(folder)).find((entry) => entry.phase === 'resolving' && entry.resolver?.taskId === taskId)
+    if (!found?.resolver) return false
     const report = clip((message.subject || message.body || '').trim() || '(no report)')
     const ok = messagePayload(message).outcome !== 'failed'
-    const resolver = { ...view.resolver, report }
-    if (ok) publishMerge(folder, { ...view, phase: 'resolved', resolver, steps: [], conflicts: [], message: null })
-    else publishMerge(folder, { ...view, phase: 'conflict', resolver, message: `${view.resolver.name} could not resolve the conflicts: ${report}` })
-    const title = fullItems.get(view.key)?.title ?? view.key
-    notice(ok ? `${view.resolver.name} resolved the conflicts of "${title}": ${report} Approve & merge checks it again.` : `${view.resolver.name} could not resolve the conflicts of "${title}": ${report}`, ok ? 'success' : 'warning')
+    const told = await onResolverCard(found.key, 'resolver report', async () => {
+      const view = await resolvingView(folder, found.key, taskId)
+      if (!view?.resolver) return null
+      const resolver = { ...view.resolver, report, pausedAt: null, waiting: false }
+      const title = fullItems.get(view.key)?.title ?? view.key
+      if (ok) {
+        publishMerge(folder, { ...view, phase: 'resolved', resolver, steps: [], conflicts: [], message: null })
+        return { ok, text: `${resolver.name} resolved the conflicts of "${title}": ${report} Approve & merge checks it again.` }
+      }
+      const restored = await restoreAfterResolver(folder, view)
+      publishMerge(folder, { ...view, phase: 'conflict', resolver, message: `${resolver.name} could not resolve the conflicts: ${report}${restored}` })
+      return { ok, text: `${resolver.name} could not resolve the conflicts of "${title}": ${report}${restored}` }
+    })
+    if (told) notice(told.text, told.ok ? 'success' : 'warning')
     return true
   }
+
+  /**
+   * A resolver's escalation: it ended a turn without reporting (or needs the person). Its card does not move; the Merge
+   * section shows it paused, with Continue and Stop. An escalation that asks for the person makes the card wait for
+   * them at once; an idle turn only after 15 quiet minutes. True when the escalation was a resolver's.
+   */
+  async function onResolverEscalation(folder: string, message: InboxMessage): Promise<boolean> {
+    const { taskId } = messagePayload(message)
+    const view = taskId ? (await mergeViews.all(folder)).find((entry) => entry.phase === 'resolving' && entry.resolver?.taskId === taskId) : undefined
+    if (!view?.resolver) return false
+    const read = classifyEscalation(message, clock.now())
+    const name = view.resolver.name
+    const title = fullItems.get(view.key)?.title ?? view.key
+    orca.log(`${name} ended a turn without reporting while resolving the conflicts of "${title}"; the Merge section shows it paused.`)
+    if (read.kind !== 'idle') notice(`${name} needs you while resolving the conflicts of "${title}": ${clip((message.subject || '').trim() || 'needs you', 200)}`, 'warning')
+    publishMerge(folder, { ...view, resolver: { ...view.resolver, pausedAt: new Date(clock.now()).toISOString(), activeAt: null, waiting: read.kind !== 'idle' } })
+    return true
+  }
+
+  /**
+   * Each minute, a resolver at work: one that is gone without a report ends (endGoneResolver). A paused one is
+   * watched as a paused worker is (pausedActivity): Orca showing it working again, or a consult it asked still
+   * running, clears the pause, and 15 minutes with no activity make the card wait for the person, told once. True
+   * when what the board shows changed.
+   */
+  async function resolverCheck(folder: string, view: MergeView): Promise<boolean> {
+    const resolver = view.resolver
+    if (!resolver) return false
+    const state = await resolverState(folder, view)
+    if (state === 'gone') {
+      await endGoneResolver(folder, view)
+      return true
+    }
+    if (state !== 'runs' || !resolver.pausedAt || !resolver.dispatchId) return false
+    const now = clock.now()
+    const activity = await pausedActivity(folder, { agent: resolver.name, taskId: resolver.taskId, dispatchId: resolver.dispatchId })
+    if (!activity) return false
+    const update = async (patch: Partial<NonNullable<MergeView['resolver']>>) => {
+      const current = await resolvingView(folder, view.key, resolver.taskId)
+      if (!current?.resolver || current.resolver.pausedAt !== resolver.pausedAt) return false
+      publishMerge(folder, { ...current, resolver: { ...current.resolver, ...patch } })
+      return true
+    }
+    if (activity !== 'quiet') {
+      // Right after the turn ended, Orca may still show the turn itself: that is no sign of new work.
+      if (activity === 'working' && !resolver.activeAt && now - Date.parse(resolver.pausedAt) < pauseTiming.graceMs) return false
+      return (await update({ activeAt: new Date(now).toISOString(), waiting: false })) && Boolean(resolver.waiting)
+    }
+    const since = resolver.activeAt ?? resolver.pausedAt
+    if (resolver.waiting || now - Date.parse(since) < pauseTiming.idleMs) return false
+    if (!(await update({ waiting: true }))) return false
+    const minutes = Math.round(pauseTiming.idleMs / 60_000)
+    const title = fullItems.get(view.key)?.title ?? view.key
+    await notify(folder, {
+      key: `resolver-idle:${resolver.taskId}:${since}`,
+      kind: 'problems',
+      title: `${resolver.name} needs you`,
+      body: `${title}: ${resolver.name} paused without reporting while resolving the conflicts, and has shown no activity for ${minutes} minute${minutes === 1 ? '' : 's'}. Continue or Stop it in the Merge section.`,
+      tone: 'warning'
+    })
+    return true
+  }
+
+  /** Continue: tells a resolver that paused without reporting, on its dispatch from the board's terminal, to finish the rebase and report. */
+  orca.panels.handle('task.continueResolve', async (input) => {
+    const seen = await currentItem(String(input?.key ?? ''))
+    return cardCall(seen, 'continue resolver', async (item, _lock, folder) => {
+      const stored = await mergeViews.get(folder, item.key)
+      const resolver = stored?.phase === 'resolving' ? stored.resolver : null
+      if (!stored || !resolver?.pausedAt || (resolver.activeAt && !resolver.waiting)) throw codedError('invalid_params', `No resolver of "${item.title}" is paused.`)
+      if (!resolver.dispatchId) throw codedError('invalid_params', `Orca named no dispatch for ${resolver.name}, so the board cannot write to it. Stop it and resolve again.`)
+      const home = await readBoardHome(folder)
+      if (!home.runId || !home.terminal) throw codedError('action_failed', 'The board has no Run to send the message from.')
+      await sendDispatchNote(childEnv(process.env), { runId: home.runId, terminal: home.terminal }, resolver.dispatchId, RESOLVE_CONTINUE_NOTE)
+      const view: MergeView = { ...stored, resolver: { ...resolver, pausedAt: null, activeAt: null, waiting: false } }
+      publishMerge(folder, view)
+      return { message: `${resolver.name} was told to finish resolving the conflicts of "${item.title}" and report.`, view }
+    })
+  })
 
   /** Once per team folder after the worker starts: the temporary worktrees of checks a stopped board left are removed. */
   async function sweepChecks(folder: string): Promise<void> {

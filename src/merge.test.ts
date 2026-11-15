@@ -20,10 +20,12 @@ import {
   openCheckWorktree,
   readTaskCommit,
   resolveBrief,
+  restoreTaskWorktree,
   runCheck,
   shapeSteps,
   sweepCheckWorktrees,
-  trialMerge
+  trialMerge,
+  worktreeOperation
 } from './merge'
 import type { BoardItem, MergeView } from './protocol'
 import { approveWithChanges, mergeBlocker, recordedMerge, roundsHoldMergeText, roundsUsedHold } from './shared/model'
@@ -393,7 +395,45 @@ test("the resolve brief embeds the procedure, names the conflict and the checks,
   assert.match(brief, /^# Resolve merge conflicts: Ship it$/m)
   assert.ok(!/^# Task:/m.test(brief))
   assert.match(brief, /^\*\*Resolves:\*\* tasks\/bagas-ship-it\.md$/m)
-  for (const part of ['git rebase main', 'primary sources', 'never abort', '`bun run typecheck` (from ui/)', 'The task stays one commit', '`README.md`', 'tris-review-ship-it.md']) assert.ok(brief.includes(part), part)
+  for (const part of [
+    'git rebase main',
+    'primary sources',
+    'never abort',
+    '`bun run typecheck` (from ui/)',
+    'If a check runs in the background, wait for it to finish',
+    'The task stays one commit (amend if the rebase left more)',
+    'Finish the rebase and report with worker_done before you end a turn',
+    '`README.md`',
+    'tris-review-ship-it.md'
+  ]) {
+    assert.ok(brief.includes(part), part)
+  }
+})
+
+test("a rebase or merge left half done in the task's worktree is found and aborted, back at the branch's commit; a clean worktree is left alone", async () => {
+  const { repo, wt, cleanup } = repoWithTask()
+  try {
+    const reviewed = git(wt, 'rev-parse', 'HEAD').trim()
+    writeFileSync(join(repo, 'README.md'), '# Repo, elsewhere\n')
+    git(repo, 'commit', '-q', '-am', 'feat: elsewhere')
+    assert.equal(await worktreeOperation(gitCall, wt), null)
+    assert.equal(await restoreTaskWorktree(gitCall, wt), null)
+
+    assert.throws(() => git(wt, 'rebase', 'main'))
+    assert.equal(await worktreeOperation(gitCall, wt), 'a rebase')
+    assert.equal(await restoreTaskWorktree(gitCall, wt), 'a rebase')
+    assert.equal(git(wt, 'rev-parse', 'HEAD').trim(), reviewed)
+    assert.equal(git(repo, 'rev-parse', BRANCH).trim(), reviewed)
+    assert.equal(git(wt, 'status', '--porcelain'), '')
+
+    assert.throws(() => git(wt, 'merge', 'main'))
+    assert.equal(await restoreTaskWorktree(gitCall, wt), 'a merge')
+    assert.equal(git(wt, 'rev-parse', 'HEAD').trim(), reviewed)
+    assert.equal(git(wt, 'status', '--porcelain'), '')
+    assert.equal(await worktreeOperation(gitCall, wt), null)
+  } finally {
+    cleanup()
+  }
 })
 
 test('a run the board stopped while its checks ran reads as failed after a reload', () => {
