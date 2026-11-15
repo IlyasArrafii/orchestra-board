@@ -255,13 +255,16 @@ test("session starts the agent's CLI in this terminal with its model, effort and
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, roles: [], teams: [], agents: team.agents, board: team.board }))
     await ensureGuide(dir, team)
     // A stand-in claude on PATH that records the arguments it got. On Windows it is a .cmd that passes them on with
-    // %*, as npm's shims do, so cmd parses the line once more.
+    // %*, as npm's shims do, so cmd parses the line once more, and it records whether its stdin is the console. The
+    // runtime the suite runs on cannot tell (Orca's executable running as Node reports no TTY even for the console),
+    // so the .cmd asks Windows' timeout, a console program that exits 1 at once on a stdin that is no console (NUL or
+    // a pipe). It runs by its path: Git's GNU timeout may come first on PATH.
     const bin = join(dir, 'bin')
     mkdirSync(bin)
     const record = join(dir, 'args.json')
-    writeFileSync(join(bin, 'record.cjs'), `require('fs').writeFileSync(${JSON.stringify(record)}, JSON.stringify({ args: process.argv.slice(2), console: Boolean(process.stdin.isTTY) }))\n`)
+    writeFileSync(join(bin, 'record.cjs'), `require('fs').writeFileSync(${JSON.stringify(record)}, JSON.stringify({ args: process.argv.slice(2), console: process.env.STAND_IN_CONSOLE === '1' }))\n`)
     if (process.platform === 'win32') {
-      writeFileSync(join(bin, 'claude.cmd'), `@echo off\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"${process.execPath}" "%~dp0record.cjs" %*\r\n`)
+      writeFileSync(join(bin, 'claude.cmd'), `@echo off\r\nset "STAND_IN_CONSOLE="\r\n"%SystemRoot%\\System32\\timeout.exe" /t 0 >nul 2>nul && set "STAND_IN_CONSOLE=1"\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"${process.execPath}" "%~dp0record.cjs" %*\r\n`)
     } else {
       writeFileSync(join(bin, 'claude'), `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec '${process.execPath}' "$(dirname "$0")/record.cjs" "$@"\n`)
       chmodSync(join(bin, 'claude'), 0o755)
