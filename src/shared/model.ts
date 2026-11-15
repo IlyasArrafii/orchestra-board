@@ -869,7 +869,12 @@ export function planMove(item: BoardItem, to: Column): MovePlan {
   }
   if (item.state === 'waiting') {
     if (to === 'Done') return { action: 'verdict', options: ['Closed'] }
-    return { action: 'refuse', reason: `It waits for ${item.waitingFor.join('; ')}. The board starts it by itself once that is Done; assign it now if you like.` }
+    // A removed task never becomes Done, so the board never starts the card for it: the person may.
+    if (to === 'In Progress' && waitsOnlyForRemoved(item)) return { action: 'start' }
+    const removed = item.waitingForRemoved ?? []
+    const open = item.waitingFor.filter((entry) => !removed.includes(entry))
+    const after = removed.length ? ` It also waits for ${removed.join('; ')}, which the board never starts it for: start it once the rest is Done, or edit its Depends on line.` : ''
+    return { action: 'refuse', reason: `It waits for ${open.join('; ')}. The board starts it by itself once that is Done; assign it now if you like.${after}` }
   }
   if (item.state === 'queued-deps' || item.state === 'queued-ready') {
     return { action: 'refuse', reason: 'The task is already queued in Orca. Its Run starts it when its dependencies finish.' }
@@ -883,6 +888,31 @@ export function planMove(item: BoardItem, to: Column): MovePlan {
     return { action: 'refuse', reason: 'A reviewed task cannot go back to Backlog. Request changes or close it instead.' }
   }
   return { action: 'refuse', reason: 'This move is not supported.' }
+}
+
+/**
+ * Why Remove card is not offered on an item, null when it is: a Merged card's work is in the base branch's history,
+ * and a review, consult or triage lives in the card it names, so it goes with that card.
+ */
+export function removalBlocked(item: Pick<BoardItem, 'title' | 'state' | 'reviews' | 'consults' | 'triages'>): string | null {
+  if (item.state === 'merged') return `"${item.title}" is Merged: its work is in the base branch's history, so it cannot be removed.`
+  const link = linkOf(item)
+  return link ? `"${item.title}" belongs to the card of ${link}: remove that card, and it goes with it.` : null
+}
+
+/** What each running Orca task of a card is, as Remove card names it: "<agent>'s <label>". */
+export const REMOVAL_WORK_LABEL: Record<'work' | 'review' | 'consult' | 'triage' | 'resolve', string> = {
+  work: 'work',
+  review: 'review',
+  consult: 'consult',
+  triage: 'triage',
+  resolve: 'conflict resolution'
+}
+
+/** A card that waits only for removed tasks (its `**Depends on:**` names cards removed from the board). */
+export function waitsOnlyForRemoved(item: Pick<BoardItem, 'state' | 'waitingFor' | 'waitingForRemoved'>): boolean {
+  const removed = item.waitingForRemoved ?? []
+  return item.state === 'waiting' && removed.length > 0 && item.waitingFor.every((entry) => removed.includes(entry))
 }
 
 /** Assignee and priority can change only while the spec is not in Orca yet. */
@@ -1074,8 +1104,11 @@ export function teamProblems(items: BoardItem[], agents: Agent[], renamed: Renam
       if (agent) named.push(agent)
       else issues.push({ line, ref, text: `${line} ${refProblem(ref, agents, renamed)}` })
     }
+    const removed = new Set((item.waitingForRemoved ?? []).map((entry) => entry.replace(/ \(removed task\)$/, '').toLowerCase()))
     for (const ref of item.dependsOn) {
-      if (!dependencyCard(ref, item, items, renamed)) issues.push({ line: 'Depends on', ref, text: `Depends on "${ref}", which is not on the board` })
+      if (dependencyCard(ref, item, items, renamed)) continue
+      const text = removed.has(ref.trim().toLowerCase()) ? `Depends on "${ref}", a removed task: start it, or edit the line` : `Depends on "${ref}", which is not on the board`
+      issues.push({ line: 'Depends on', ref, text })
     }
     const own = item.persona === '-' ? undefined : agents.find((agent) => agent.id === item.persona)
     for (const agent of new Set([...(own ? [own] : []), ...named])) {

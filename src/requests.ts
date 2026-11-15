@@ -1,17 +1,17 @@
-// Board actions from any CLI. `orchestra-board assign|start|review|steer` and `session --new-tab` (ORCHESTRA.md, through
-// the board's Node CLI, board-cli.ts) write one JSON file per request in <team folder>/requests; the worker claims it (requests/processing/), runs it through the
+// Board actions from any CLI. `orchestra-board assign|start|review|steer|remove` and `session --new-tab` (ORCHESTRA.md,
+// through the board's Node CLI, board-cli.ts) write one JSON file per request in <team folder>/requests; the worker claims it (requests/processing/), runs it through the
 // card queue like the board's own button, and writes the outcome to requests/done/<same name>. Node only.
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { INBOX_QUIET_MS, REQUESTS_DIR } from './inbox'
 import type { BoardItem } from './protocol'
-import { isTaskCard } from './shared/model'
+import { isTaskCard, linkOf } from './shared/model'
 
 export { REQUESTS_DIR }
 const PROCESSING_DIR = 'processing'
 const DONE_DIR = 'done'
-export const REQUEST_ACTIONS = ['assign', 'start', 'review', 'steer', 'session'] as const
+export const REQUEST_ACTIONS = ['assign', 'start', 'review', 'steer', 'remove', 'session'] as const
 
 export type RequestAction = (typeof REQUEST_ACTIONS)[number]
 /** A request on a card. `update`: a steer's update to the task; its `agent`, when given, signs the Steer line. */
@@ -25,8 +25,8 @@ export const INTERRUPTED_MESSAGE =
   'The board restarted while it ran this request, so it was not run again. Check the card with `orchestra-board tasks`, and send the request again if it did not happen.'
 
 /**
- * One request file: `{ "action": "assign" | "start" | "review" | "steer", "task": "<title or spec file>", "agent": "<name or id>" }`,
- * and for steer `"update": "<the update>"` (its agent is optional: who signs the line); or
+ * One request file: `{ "action": "assign" | "start" | "review" | "steer" | "remove", "task": "<title or spec file>", "agent": "<name or id>" }`,
+ * and for steer `"update": "<the update>"` (its agent is optional: who signs the line); remove names no agent; or
  * `{ "action": "session", "agent": "<name or id>", "topic": "<topic>" }` (the topic is optional).
  */
 export function parseRequest(text: string): BoardRequest | { error: string } {
@@ -54,7 +54,8 @@ export function parseRequest(text: string): BoardRequest | { error: string } {
     if (typeof update !== 'string' || !update.trim()) return { error: 'steer needs the update: orchestra-board steer <task> "<update>".' }
     return { action, task: task.trim(), agent: named, update: update.trim() }
   }
-  if (!named && action !== 'start') return { error: `${action} needs an agent: orchestra-board ${action} <task> <agent>.` }
+  // Start may name an agent, remove never needs one.
+  if (!named && action !== 'start' && action !== 'remove') return { error: `${action} needs an agent: orchestra-board ${action} <task> <agent>.` }
   return { action: action as CardRequest['action'], task: task.trim(), agent: named }
 }
 
@@ -145,16 +146,20 @@ const specName = (ref: string) => simple(ref).replace(/\\/g, '/').replace(/^(?:.
 /**
  * The task card a request names: by spec file (`tasks/<name>.md`, `<name>.md` or `<name>`), else by title. Review
  * and consult tasks are not cards. Of several cards with one title, the one not Done; still several is an error.
+ * `inline` also finds a card an Orca task with no spec file makes, by its title or its Orca task ID (remove).
  */
-export function findRequestCard(ref: string, items: BoardItem[]): BoardItem | { error: string } {
-  const cards = items.filter(isTaskCard)
+export function findRequestCard(ref: string, items: BoardItem[], inline = false): BoardItem | { error: string } {
+  const loose = inline ? items.filter((item) => !item.specFile && !linkOf(item)) : []
+  const byTask = loose.find((item) => item.taskId === ref.trim())
+  if (byTask) return byTask
+  const cards = [...items.filter(isTaskCard), ...loose]
   const file = specName(ref)
-  const byFile = cards.find((item) => specName(item.specFile as string) === file)
+  const byFile = cards.find((item) => item.specFile && specName(item.specFile) === file)
   if (byFile) return byFile
   const titled = cards.filter((item) => simple(item.title) === simple(ref))
   const open = titled.filter((item) => item.column !== 'Done')
   const found = open.length ? open : titled
   if (found.length === 1) return found[0]
-  if (found.length > 1) return { error: `${found.length} cards are titled "${ref}": ${found.map((item) => item.specFile).join(', ')}. Name the spec file instead.` }
+  if (found.length > 1) return { error: `${found.length} cards are titled "${ref}": ${found.map((item) => item.specFile ?? `Orca task ${item.taskId}`).join(', ')}. Name the spec file instead.` }
   return { error: `No card on the board is titled "${ref}" or has that spec file. \`orchestra-board tasks\` lists the cards.` }
 }

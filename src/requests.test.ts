@@ -10,10 +10,11 @@ test('a request names an action, a task and, except for start, an agent', () => 
   assert.deepEqual(parseRequest('﻿{"action":"start","task":"tasks/bagas-build-the-api.md","agent":null}'), { action: 'start', task: 'tasks/bagas-build-the-api.md', agent: null })
   assert.deepEqual(parseRequest('{"action":"start","task":"x"}'), { action: 'start', task: 'x', agent: null })
   assert.deepEqual(parseRequest('{"action":"review","task":"x","agent":""}'), { error: 'review needs an agent: orchestra-board review <task> <agent>.' })
-  assert.deepEqual(parseRequest('{"action":"merge","task":"x"}'), { error: '"action" must be one of assign, start, review, steer, session.' })
+  assert.deepEqual(parseRequest('{"action":"merge","task":"x"}'), { error: '"action" must be one of assign, start, review, steer, remove, session.' })
   assert.deepEqual(parseRequest(JSON.stringify({ action: 'steer', task: 'x', agent: null, update: '  Log the version.\nKeep the flag. ' })), { action: 'steer', task: 'x', agent: null, update: 'Log the version.\nKeep the flag.' })
   assert.deepEqual(parseRequest('{"action":"steer","task":"x","agent":"agent-c","update":"Log it."}'), { action: 'steer', task: 'x', agent: 'agent-c', update: 'Log it.' }, 'the agent signs a steer')
   assert.deepEqual(parseRequest('{"action":"steer","task":"x","update":" "}'), { error: 'steer needs the update: orchestra-board steer <task> "<update>".' })
+  assert.deepEqual(parseRequest('{"action":"remove","task":"x"}'), { action: 'remove', task: 'x', agent: null }, 'remove takes no agent')
   assert.deepEqual(parseRequest('{"action":"start","task":"  "}'), { error: '"task" must name a card by its title or spec file.' })
   assert.deepEqual(parseRequest('{"action":"start","task":"x","agent":3}'), { error: '"agent" must be an agent name or ID.' })
   assert.deepEqual(parseRequest('{"action":"start"'), { error: 'The request is not JSON.' })
@@ -44,6 +45,16 @@ test('a request finds its card by spec file or title; reviews and consults are n
   assert.equal(findRequestCard('Write docs', items), docs, 'the open card of two with one title')
   assert.match((findRequestCard('Write docs', [oldDocs, docs, card({ ...docs, key: 'spec:x', specFile: 'tasks/x.md' })]) as { error: string }).error, /^2 cards are titled "Write docs": tasks\/tris-docs\.md, tasks\/x\.md\. Name the spec file instead\.$/)
   assert.match((findRequestCard('Nothing like it', items) as { error: string }).error, /^No card on the board is titled "Nothing like it"/)
+})
+
+test('remove also finds a card an Orca task with no spec file makes, by its title or task ID; the other actions do not', () => {
+  const api = card({ key: 'spec:agent-a-build-the-api', title: 'Build the API', specFile: 'tasks/agent-a-build-the-api.md' })
+  const loose = card({ key: 'task:task_7', title: 'Agent A: Tidy the logs', specFile: null, taskId: 'task_7' })
+  const items = [api, loose]
+  assert.equal(findRequestCard('task_7', items, true), loose)
+  assert.equal(findRequestCard('agent a: tidy the logs', items, true), loose)
+  assert.equal(findRequestCard('Build the API', items, true), api)
+  assert.ok('error' in findRequestCard('task_7', items), 'assign, start and review need a spec file')
 })
 
 test('requests are claimed once, answered in done/, and one cut off by a restart is marked interrupted, never run again', async () => {

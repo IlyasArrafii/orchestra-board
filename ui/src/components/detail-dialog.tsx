@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react'
-import { Check, CheckCircle2, ChevronDown, ChevronRight, CircleDot, Copy, ExternalLink, Eye, GitMerge, Loader2, MessageSquarePlus, Play, RotateCcw, Send, Sparkles, StepForward, Trash2, Undo2 } from 'lucide-react'
+import { Check, CheckCircle2, ChevronDown, ChevronRight, CircleDot, Copy, Ellipsis, ExternalLink, Eye, GitMerge, Loader2, MessageSquarePlus, Play, RotateCcw, Send, Sparkles, StepForward, Trash2, Undo2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, BoardSnapshot, Column, Priority, Verdict } from '@protocol'
 import {
@@ -29,6 +29,7 @@ import {
   personaName,
   planMove,
   rankedFits,
+  removalBlocked,
   reviewHandbackNote,
   reviewVerdict,
   roundsHoldMergeText,
@@ -59,6 +60,7 @@ import { AgentAvatar, ColumnDot, PriorityIcon, StatusIcon } from './icons'
 import { LinkedWorkTasks } from './linked-work-tasks'
 import { Markdown } from './markdown'
 import { cleanupStepId } from './merge-section'
+import { RemoveDialog } from './remove-dialog'
 
 const UNASSIGNED = '__unassigned'
 const VERDICT_TITLE: Record<Verdict, string> = { Merged: 'Merged', Approved: 'Approved (PR open)', Closed: 'Closed' }
@@ -245,6 +247,43 @@ function SteerRow({ item, agents, disabled, onChanged }: { item: BoardItem; agen
   )
 }
 
+/**
+ * The details' header menu, apart from the flow buttons: Remove card, a destructive action behind its confirmation. A
+ * Merged card shows it off, with the reason on hover; a review, consult or triage has no menu, since it goes with its card.
+ */
+function CardMenu({ item, onRemove }: { item: BoardItem; onRemove: () => void }) {
+  if (item.reviews || item.consults || item.triages) return null
+  const blocked = removalBlocked(item)
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="ghost" size="icon-sm" aria-label="More actions" title="More actions">
+          <Ellipsis />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        {blocked ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              {/* aria-disabled rather than disabled: a disabled item gets no hover, so its tooltip could never show. */}
+              <DropdownMenuItem aria-disabled="true" className="cursor-not-allowed opacity-50" onSelect={(event) => event.preventDefault()}>
+                <Trash2 /> Remove card…
+              </DropdownMenuItem>
+            </TooltipTrigger>
+            <TooltipContent side="left" className="max-w-xs">
+              {blocked}
+            </TooltipContent>
+          </Tooltip>
+        ) : (
+          <DropdownMenuItem variant="destructive" onSelect={onRemove}>
+            <Trash2 /> Remove card…
+          </DropdownMenuItem>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
 function LinkCard({ item, onOpen }: { item: BoardItem; onOpen: (key: string) => void }) {
   return (
     <button type="button" className="flex w-full items-center gap-2 rounded-md border px-2 py-1.5 text-left text-xs hover:bg-accent" onClick={() => onOpen(item.key)} title={item.title}>
@@ -306,6 +345,7 @@ export function DetailDialog({
       toast.error('The Report tab shows no Merge section for this card.')
     }
   }, [mergeScroll, loaded, tab, openReviewKey])
+  const [removing, setRemoving] = useState(false)
   if (!item) return null
   const agents = snapshot.agents
   const decision = snapshot.decisions[item.key]
@@ -627,10 +667,21 @@ export function DetailDialog({
               <ExternalLink /> Open spec
             </Button>
           )}
+          <CardMenu item={item} onRemove={() => setRemoving(true)} />
           <Button variant="ghost" size="icon-sm" aria-label="Close" onClick={onClose}>
             ✕
           </Button>
         </header>
+        <RemoveDialog
+          item={item}
+          open={removing}
+          onOpenChange={setRemoving}
+          onRemoved={() => {
+            setRemoving(false)
+            onClose()
+            onChanged()
+          }}
+        />
         <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[minmax(0,1fr)_320px]">
           <div ref={leftRef} className="min-h-0 overflow-y-auto px-6 pt-5 pb-8">
             {openReview ? (

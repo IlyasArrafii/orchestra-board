@@ -319,10 +319,10 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     assert.ok(manual.includes(`    ${command} session <id> --new-tab\n`))
     assert.ok(manual.includes(`    ${command} session <id> --new-tab --text-file "<file>"\n`))
     assert.ok(manual.includes(`## board\n\nRun this and show its output as it is:\n\n    ${command} board\n`), 'board prints the columns the board wrote')
-    for (const line of ['orchestra-board tasks ', 'orchestra-board assign <task> <agent> ', 'orchestra-board start <task> [agent] ', 'orchestra-board review <task> <agent> ', 'orchestra-board steer <task> "<update>" ']) {
+    for (const line of ['orchestra-board tasks ', 'orchestra-board assign <task> <agent> ', 'orchestra-board start <task> [agent] ', 'orchestra-board review <task> <agent> ', 'orchestra-board steer <task> "<update>" ', 'orchestra-board remove <task> ']) {
       assert.ok(manual.includes(`    ${line}`), `help lists ${line.trim()}`)
     }
-    for (const action of ['assign "<task>" "<agent>"', 'start "<task>" "<agent>"', 'review "<task>" "<agent>"', 'steer "<task>" --text-file "<file>" "<your id>"']) {
+    for (const action of ['assign "<task>" "<agent>"', 'start "<task>" "<agent>"', 'review "<task>" "<agent>"', 'steer "<task>" --text-file "<file>" "<your id>"', 'remove "<task>"']) {
       assert.ok(manual.includes(`    ${command} ${action}\n`), `${action.split(' ')[0]} runs the CLI`)
     }
     assert.ok(manual.includes(TEXT_RULE), 'text with shell characters goes through --text-file')
@@ -335,6 +335,7 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     assert.ok(manual.includes(`Chat sessions: ${CHAT_SESSION_RULE}`), 'agent sessions start, assign and review only through these commands')
     assert.match(manual, /Open with the agent's own work: run this with the agent's ID[^\n]*\n\n {4}[^\n]* tasks --agent <id>\n\n[^\n]*When it prints "No open cards\.", say "No open cards for <name>\."/)
     assert.match(manual, /Before the session ends[^\n]*run the same command again/)
+    assert.match(manual, /## remove <task>[\s\S]*cannot be undone[\s\S]*A Merged card cannot be removed\.[\s\S]*An agent that replaces a task it wrote \(a rewritten brief\) writes the new task first, then removes the old card this way\./)
     assert.ok(existsSync(join(team, REQUESTS_DIR)), 'requests/ is there to watch')
     assert.ok(existsSync(join(team, CLI_SCRIPT)) && existsSync(join(team, launcherName(CLI_SCRIPT))), 'the CLI and its launcher')
     const skill = readFileSync(skillPath(repo), 'utf8')
@@ -476,6 +477,11 @@ test('assign, start, review and steer write one JSON request, print the outcome,
     assert.deepEqual([unsigned.code, unsigned.stdout], [1, '"Ship it" is under review: its worker has reported. Send it back with a note instead.'])
     const noUpdate = await runRequest(dir, ['steer', 'Ship it'], null)
     assert.deepEqual([noUpdate.code, noUpdate.stderr, noUpdate.request], [1, 'steer needs the update: orchestra-board steer <task> "<update>".', null], 'no request without its update')
+    const removed = await runRequest(dir, ['remove', 'tasks/ana-x.md'], { ok: true, message: 'Removed "X".' })
+    assert.deepEqual(removed.request, { action: 'remove', task: 'tasks/ana-x.md', agent: null }, 'remove needs no agent')
+    assert.deepEqual([removed.code, removed.stdout], [0, 'Removed "X".'])
+    const removeExtra = await runRequest(dir, ['remove', 'x', 'Ana'], null)
+    assert.deepEqual([removeExtra.code, removeExtra.stderr, removeExtra.request], [1, 'remove takes a task, nothing after it: orchestra-board remove <task>.', null], 'remove names no agent')
     const noAgent = await runRequest(dir, ['assign', 'x'], null)
     assert.deepEqual([noAgent.code, noAgent.stderr, noAgent.request], [1, 'assign needs an agent: orchestra-board assign <task> <agent>.', null], 'no request without its agent')
     const extra = await runRequest(dir, ['assign', 'x', 'Ana', 'more'], null)

@@ -52,6 +52,7 @@ export function normalizeSnapshot(snapshot: ScriptSnapshot): ScriptSnapshot {
   for (const item of snapshot.items) {
     item.dependsOn = list(item.dependsOn)
     item.waitingFor = list(item.waitingFor)
+    if (item.waitingForRemoved !== undefined) item.waitingForRemoved = list(item.waitingForRemoved)
     item.proposedAssignee ??= null
     item.proposedReviewer ??= null
     item.branch ??= null

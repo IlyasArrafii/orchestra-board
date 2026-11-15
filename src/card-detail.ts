@@ -1,12 +1,12 @@
 // What `board.item` sends for one card on top of the reader's item (board-read.ts): who did each round, the commits of each
 // round on the task's branch, the card's review tasks in full, and what the card's history file keeps (picks and
 // full reports). Node only.
-import { access, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { isAbsolute, join, resolve } from 'node:path'
+import { access, open, readFile, rename, rm } from 'node:fs/promises'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { Agent, BoardItem, MergeView, RoundCommit, RoundPick, SavedReportInfo, TaskRound } from './protocol'
 import { briefField, briefSection, followUpCards, followUps, isTaskCard, linkedSpecFile, ownerOf, personaName, type RenameMap } from './shared/model'
 import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
-import type { CardConsult, CardReport, RecordedRun } from './task-actions'
+import { consultAnswerFile, writeWhole, type CardConsult, type CardReport, type RecordedRun } from './task-actions'
 
 export type DetailContext = {
   /** The repository the team folder sits in; null leaves the commits out. */
@@ -130,6 +130,67 @@ export function cardTaskIds(item: BoardItem, all: BoardItem[], runs: RecordedRun
 }
 
 /**
+ * One Orca task of a card, for Remove card: what it is, the card or linked task it belongs to (`key`), its agent's
+ * ID, and its status as the board last read it. `status` is null for a task the board shows on no card (a conflict
+ * resolver, a start not linked yet), whose state only Orca's worker list tells.
+ */
+export type CardTask = { taskId: string; kind: RecordedRun['kind']; key: string; agent: string; status: string | null; workerEnded: boolean }
+
+/**
+ * What Remove card takes from the team folder and from Orca: `tasks`, every Orca task of the card (cardTaskIds, each
+ * with its kind); `keys`, the card's key and its reviews', consults' and triages'; `files`, the files that may hold it,
+ * from the team folder (its review, consult and triage specs, the kept consult answers and its history, its own spec
+ * last), and `fileTasks`, the Orca tasks of each linked spec among them. An inline card has no file.
+ */
+export function cardRemoval(
+  teamFolder: string,
+  item: BoardItem,
+  all: BoardItem[],
+  runs: RecordedRun[],
+  renamed: RenameMap = {}
+): { tasks: CardTask[]; keys: string[]; files: string[]; fileTasks: Record<string, string[]> } {
+  const linked: Array<[BoardItem, RecordedRun['kind']]> = [
+    ...reviewTasksOf(item, all, renamed).map((entry): [BoardItem, RecordedRun['kind']] => [entry, 'review']),
+    ...consultTasksOf(item, all, renamed).map((entry): [BoardItem, RecordedRun['kind']] => [entry, 'consult']),
+    ...triageTasksOf(item, all, renamed).map((entry): [BoardItem, RecordedRun['kind']] => [entry, 'triage'])
+  ]
+  const entries: Array<[BoardItem, RecordedRun['kind']]> = [[item, 'work'], ...linked]
+  const agentOf = (taskId: string, fallback: string) => runs.filter((run) => run.taskId === taskId).at(-1)?.agent ?? fallback
+  const tasks = new Map<string, CardTask>()
+  for (const [card, kind] of entries) {
+    const rounds = card.rounds?.length ? card.rounds : []
+    for (const round of rounds) {
+      tasks.set(round.taskId, { taskId: round.taskId, kind, key: card.key, agent: agentOf(round.taskId, card.persona), status: round.status, workerEnded: Boolean(round.workerEnded) })
+    }
+    // A card read without its rounds still names its tasks.
+    for (const taskId of [...card.olderTaskIds, card.taskId]) {
+      if (taskId && !tasks.has(taskId)) {
+        const latest = taskId === card.taskId
+        tasks.set(taskId, { taskId, kind, key: card.key, agent: agentOf(taskId, card.persona), status: latest ? card.status : null, workerEnded: latest && Boolean(card.workerEnded) })
+      }
+    }
+  }
+  const keys = entries.map(([card]) => card.key)
+  for (const run of runs) {
+    if (keys.includes(run.key) && !tasks.has(run.taskId)) tasks.set(run.taskId, { taskId: run.taskId, kind: run.kind, key: run.key, agent: run.agent, status: null, workerEnded: false })
+  }
+  const inFolder = (file: string | null) => (file ? relative(teamFolder, file).replace(/\\/g, '/') : null)
+  const files = isTaskCard(item)
+    ? [
+        ...linked.map(([entry]) => entry.specFile),
+        ...linked.filter(([, kind]) => kind === 'consult').map(([entry]) => inFolder(consultAnswerFile(teamFolder, entry.key))),
+        inFolder(historyFile(teamFolder, item.key)),
+        item.specFile
+      ].filter((file): file is string => Boolean(file))
+    : []
+  const fileTasks: Record<string, string[]> = {}
+  for (const [entry] of linked) {
+    if (entry.specFile) fileTasks[entry.specFile] = [...tasks.values()].filter((task) => task.key === entry.key).map((task) => task.taskId)
+  }
+  return { tasks: [...tasks.values()], keys, files, fileTasks }
+}
+
+/**
  * The latest round already carries the card's report in full, so the card's own copy leaves out the body
  * (as board.load does); the details read every report from the rounds.
  */
@@ -222,11 +283,7 @@ export async function updateCardHistory(teamFolder: string, key: string, change:
     .then(async () => {
       const history = (await readCardHistory(teamFolder, key)) ?? { version: 1 as const, savedAt: '', rounds: [] }
       const next: CardHistory = { ...change(history), version: 1, savedAt: new Date().toISOString() }
-      await mkdir(join(teamFolder, 'state', 'history'), { recursive: true })
-      // Written whole, then renamed: a cut-off write never leaves half a file in its place.
-      const temp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
-      await writeFile(temp, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
-      await rename(temp, file)
+      await writeWhole(file, `${JSON.stringify(next, null, 2)}\n`)
       return file
     })
   historyWrites.set(file, write)
