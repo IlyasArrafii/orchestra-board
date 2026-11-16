@@ -648,6 +648,7 @@ function JevPanel({ status, onStatus, picker }: { status: JevStatus | null; onSt
         {status?.configured && <span className="text-muted-foreground">ends in {status.last4} · {status.protection === 'os-keyring' ? 'encrypted with the OS keyring' : status.protection}</span>}
         {status && <span className="text-muted-foreground">{status.pending ? `${status.pending} waiting` : status.lastAssessedAt ? `last assessed ${relativeTime(status.lastAssessedAt, Date.now())}` : 'nothing assessed yet'}</span>}
         {status?.lastError && <p className="basis-full text-destructive">{status.lastError}</p>}
+        {status?.saveError && <p className="basis-full text-destructive">{status.saveError}</p>}
       </div>
       <div className="grid gap-5">
         <div className="grid gap-1.5">
