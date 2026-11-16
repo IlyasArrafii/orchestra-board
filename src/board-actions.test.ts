@@ -26,7 +26,8 @@ const HEAD = '# Bagas\nYou build.\n\n---\n\n'
 /**
  * `calls`: every command (`orchestration worker-start`, ...) as it arrives. `holds`: a command waits for its
  * promise before it answers, so a test can act while a start is inside it. `worktrees`: Orca's worktrees, the
- * team's checkout first. `terminals` and `runs`: Orca's terminals and Runs, which create, close and run-use change.
+ * team's checkout first. `terminals` and `runs`: Orca's terminals and Runs, which create, close and run-use change;
+ * `terminal show` answers a listed terminal's row (with `exitCause` once its tab was closed, see closeTab).
  * `failStart`: worker-start fails with this message, before it makes a task.
  */
 type FakeOrca = {
@@ -36,7 +37,7 @@ type FakeOrca = {
   calls: string[]
   holds: Partial<Record<string, Promise<void>>>
   worktrees: WorktreeRow[]
-  terminals: TerminalRow[]
+  terminals: Array<TerminalRow & { exitCause?: string }>
   runs: Array<{ id: string; coordinator_handle: string | null }>
   failStart?: string
   /** worker-start fails for this spec file (by its name) only, before it makes a task. */
@@ -117,7 +118,8 @@ function fakeOrca(fake: FakeOrca): OrcaRunner {
     if (command === 'terminal show') {
       const code = fake.terminalErrors[flag('--terminal')]
       if (code) throw Object.assign(new Error(code), { code })
-      return { terminal: { handle: flag('--terminal') } }
+      const row = fake.terminals.find((entry) => entry.handle === flag('--terminal'))
+      return { terminal: row ? { ...row } : { handle: flag('--terminal') } }
     }
     /** As Orca's stop and abandon do: the worker settles in `state`, and its task is blocked. */
     const settle = (dispatchId: string, state: string) => {
@@ -3906,6 +3908,168 @@ test('a batch Orca handed a check the board killed is not lost: the next check a
       }
     },
     { timing: { waitMs: 300, keepaliveMs: 1000, backoffMs: 100, maxBackoffMs: 200 } }
+  ))
+
+/** The person closes a terminal's tab: Orca keeps its record as closed, and a check bound to it still gets keepalives. */
+function closeTab(fake: FakeOrca, handle: string): void {
+  for (const row of fake.terminals) if (row.handle === handle) Object.assign(row, { connected: false, orphaned: true, exitCause: 'operator_close' })
+}
+
+const checksOn = (bin: string, terminal: string) => waitCalls(bin).filter((args) => argOf(args, '--terminal') === terminal)
+const reopenLogs = (worker: Awaited<ReturnType<typeof mountWorker>>) => worker.logs.filter((line) => line.startsWith("The board's terminal") && line.includes('is closed or gone'))
+const callCount = (fake: FakeOrca, command: string) => fake.calls.filter((call) => call === command).length
+
+test("the board's terminal tab closed while a check waits: within the probe interval the check moves to a new tab, asks its request again, and nothing shows as an error", () =>
+  withBoard(
+    {},
+    async ({ dir, bin, fake, worker }) => {
+      const first = await waitFor(() => waitCalls(bin)[0])
+      assert.equal(argOf(first, '--terminal'), 'term_board')
+      await watchState(worker, 'watching')
+      // An open terminal is asked about and kept: the check goes on waiting.
+      await waitFor(() => (callCount(fake, 'terminal show') >= 3 ? true : undefined))
+      assert.equal(waitCalls(bin).length, 1)
+      assert.equal(callCount(fake, 'terminal create'), 0)
+
+      const lists = callCount(fake, 'terminal list')
+      closeTab(fake, 'term_board')
+      const closedAt = Date.now()
+      const moved = await waitFor(() => waitCalls(bin).find((args) => argOf(args, '--terminal') !== 'term_board'))
+      assert.equal(callCount(fake, 'terminal list') - lists, 1, 'the home was set up once (each setup lists the terminals once)')
+      // The probe interval (1 s) and room for a loaded machine to start the next process.
+      assert.ok(Date.now() - closedAt < 6000, `moved ${Date.now() - closedAt} ms after the close`)
+      assert.equal(argOf(moved, '--terminal'), 'term_created_2')
+      assert.equal(argOf(moved, '--retry-request'), argOf(first, '--retry-request'), "the killed check's request is asked again")
+      assert.equal(checksOn(bin, 'term_board').length, 1)
+      await waitFor(() => (waitPids(bin).length && !alive(waitPids(bin)[0]) ? true : undefined))
+      // The board's home was set up once: one new tab, the Run moved there, and saved.
+      assert.equal(callCount(fake, 'terminal create'), 1)
+      assert.equal(callCount(fake, 'orchestration run-use'), 1)
+      assert.deepEqual(fake.runs, [{ id: 'run_board', coordinator_handle: 'term_created_2' }])
+      assert.deepEqual(await readBoardHome(dir), { terminal: 'term_created_2', runId: 'run_board' })
+      const status = await watchState(worker, 'watching')
+      assert.equal(status.lastError, null)
+      assert.ok(status.lastReopenAt && status.lastReopenAt >= closedAt, 'Worker messages shows the reopen')
+      assert.deepEqual(reopenLogs(worker), ["The board's terminal term_board is closed or gone, so the board's Run moved to terminal term_created_2."])
+      assert.ok(!worker.logs.some((line) => line.includes('not watched')), 'no failure logged')
+
+      // The new tab is open: it stays, and its check goes on waiting.
+      const shows = callCount(fake, 'terminal show')
+      await waitFor(() => (callCount(fake, 'terminal show') >= shows + 3 ? true : undefined))
+      assert.equal(callCount(fake, 'terminal create'), 1)
+      assert.equal(waitCalls(bin).length, 2)
+
+      // Closed again: one more reopen, one more log line.
+      closeTab(fake, 'term_created_2')
+      await waitFor(() => waitCalls(bin).find((args) => argOf(args, '--terminal') === 'term_created_3'))
+      assert.equal(callCount(fake, 'terminal create'), 2)
+      assert.equal(reopenLogs(worker).length, 2)
+      assert.equal((await watchState(worker, 'watching')).lastError, null)
+    },
+    { timing: { waitMs: 600_000, keepaliveMs: 5_000, probeMs: 1000 } }
+  ))
+
+test('after a check that ends with no mail, a closed tab is found before the next check starts, which goes to a new tab', () =>
+  withBoard(
+    {},
+    async ({ bin, fake, worker }) => {
+      await waitFor(() => (waitCalls(bin).length >= 2 ? true : undefined))
+      closeTab(fake, 'term_board')
+      const before = waitCalls(bin).length
+      const moved = await waitFor(() => waitCalls(bin).find((args) => argOf(args, '--terminal') === 'term_created_2'))
+      const at = waitCalls(bin).findIndex((args) => JSON.stringify(args) === JSON.stringify(moved))
+      // Only a check that had started, or passed its probe, when the tab closed still went to it.
+      assert.ok(at - before <= 1, `${at - before} checks went to the closed tab`)
+      assert.ok(waitCalls(bin).slice(at + 1).every((args) => argOf(args, '--terminal') === 'term_created_2'))
+      // No check was killed (the probe while a check waits is off here): the new tab gets a request of its own.
+      assert.ok(!waitCalls(bin).slice(0, at).some((args) => argOf(args, '--retry-request') === argOf(moved, '--retry-request')))
+      assert.equal(callCount(fake, 'terminal create'), 1)
+      assert.equal(reopenLogs(worker).length, 1)
+      assert.equal((await watchState(worker, 'watching')).lastError, null)
+    },
+    { timing: { waitMs: 300, keepaliveMs: 5_000, probeMs: 600_000 } }
+  ))
+
+test('an open tab is never replaced, and a terminal show that fails replaces nothing', () =>
+  withBoard(
+    {},
+    async ({ bin, fake, worker }) => {
+      await waitFor(() => (callCount(fake, 'terminal show') >= 4 ? true : undefined))
+      // Orca cannot be asked (busy or restarting): that proves nothing, so the tab is kept.
+      fake.terminalErrors.term_board = 'runtime_unavailable'
+      const shows = callCount(fake, 'terminal show')
+      await waitFor(() => (callCount(fake, 'terminal show') >= shows + 6 ? true : undefined))
+      assert.ok(waitCalls(bin).length >= 3)
+      assert.ok(waitCalls(bin).every((args) => argOf(args, '--terminal') === 'term_board'))
+      assert.equal(callCount(fake, 'terminal create'), 0)
+      assert.equal(callCount(fake, 'orchestration run-use'), 0)
+      assert.deepEqual(reopenLogs(worker), [])
+      const status = await watchState(worker, 'watching')
+      assert.equal(status.lastReopenAt, null)
+      assert.equal(status.lastError, null)
+    },
+    { timing: { waitMs: 300, keepaliveMs: 5_000, probeMs: 200 } }
+  ))
+
+test('a terminal Orca shows with an exit cause but lists as live is kept for that answer; shown open the keep is forgotten, and when it disconnects, the Run moves', () =>
+  withBoard(
+    {},
+    async ({ bin, fake, worker }) => {
+      await waitFor(() => waitCalls(bin)[0])
+      await watchState(worker, 'watching')
+      const lists = callCount(fake, 'terminal list')
+      for (const row of fake.terminals) if (row.handle === 'term_board') row.exitCause = 'process_exit'
+      const kept = "Orca shows the board's terminal term_board as closed (exit cause process_exit) but lists it as live, so the board keeps it."
+      await waitFor(() => (worker.logs.includes(kept) ? true : undefined))
+      // The same answer again keeps it: no setup every probe interval, no new tab, no move.
+      const shows = callCount(fake, 'terminal show')
+      await waitFor(() => (callCount(fake, 'terminal show') >= shows + 3 ? true : undefined))
+      assert.equal(callCount(fake, 'terminal list') - lists, 1)
+      assert.equal(worker.logs.filter((line) => line === kept).length, 1)
+      assert.equal(callCount(fake, 'terminal create'), 0)
+      assert.ok(waitCalls(bin).every((args) => argOf(args, '--terminal') === 'term_board'))
+      assert.deepEqual(reopenLogs(worker), [])
+      assert.equal((await watchState(worker, 'watching')).lastReopenAt, null)
+
+      // Shown open again, the keep is forgotten: the same exit cause later sets the home up again.
+      delete fake.terminals.find((row) => row.handle === 'term_board')?.exitCause
+      const open = callCount(fake, 'terminal show')
+      await waitFor(() => (callCount(fake, 'terminal show') >= open + 2 ? true : undefined))
+      for (const row of fake.terminals) if (row.handle === 'term_board') row.exitCause = 'process_exit'
+      await waitFor(() => (worker.logs.filter((line) => line === kept).length === 2 ? true : undefined))
+      assert.equal(callCount(fake, 'terminal list') - lists, 2)
+
+      // Then it really closes: another answer, and the Run moves.
+      closeTab(fake, 'term_board')
+      await waitFor(() => waitCalls(bin).find((args) => argOf(args, '--terminal') === 'term_created_2'))
+      assert.equal(reopenLogs(worker).length, 1)
+    },
+    { timing: { waitMs: 600_000, keepaliveMs: 5_000, probeMs: 300 } }
+  ))
+
+test('a deactivate while the watch sets up a new tab keeps the killed check, so the next activation replays it', () =>
+  withBoard(
+    {},
+    async ({ bin, fake, worker, host }) => {
+      const first = await waitFor(() => waitCalls(bin)[0])
+      await watchState(worker, 'watching')
+      let release = () => undefined as void
+      fake.holds['terminal list'] = new Promise<void>((resolve) => (release = resolve))
+      const lists = callCount(fake, 'terminal list')
+      closeTab(fake, 'term_board')
+      // The check was killed and the home setup waits inside `terminal list`.
+      await waitFor(() => (callCount(fake, 'terminal list') > lists ? true : undefined))
+      const killed = { requestId: argOf(first, '--retry-request'), home: { runId: 'run_board', terminal: 'term_board' } }
+      assert.deepEqual(host.data().storage.watchKilledCheck, killed)
+      const stopping = worker.deactivate()
+      release()
+      await stopping
+      await sleep(500)
+      assert.deepEqual(host.data().storage.watchKilledCheck, killed, 'still kept for the next activation')
+      assert.equal(waitCalls(bin).length, 1, 'no check after the deactivate')
+      assert.deepEqual(reopenLogs(worker), [])
+    },
+    { timing: { waitMs: 600_000, keepaliveMs: 5_000, probeMs: 300 } }
   ))
 
 const PLAIN = `${HEAD}# Task: Plain\n\n**Priority:** P2\n\nDo it.\n`

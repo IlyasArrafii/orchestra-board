@@ -21,9 +21,14 @@ export type WatchTiming = {
   idleMs: number
   /** How often the board checks its In Progress workers for a terminal that is gone (see dispatchHealth). */
   deadCheckMs: number
+  /**
+   * How often, while a check waits, the watch asks Orca whether that check's terminal is still open. It also asks
+   * before each check. A check bound to a closed tab still gets keepalives, so it would otherwise wait it out.
+   */
+  probeMs: number
 }
 
-const DEFAULT_TIMING: WatchTiming = { waitMs: 10 * 60_000, keepaliveMs: 60_000, backoffMs: 2_000, maxBackoffMs: 60_000, idleMs: 30_000, deadCheckMs: 3 * 60_000 }
+const DEFAULT_TIMING: WatchTiming = { waitMs: 10 * 60_000, keepaliveMs: 60_000, backoffMs: 2_000, maxBackoffMs: 60_000, idleMs: 30_000, deadCheckMs: 3 * 60_000, probeMs: 30_000 }
 
 /** The watcher's timing; tests shorten it with setWatchTiming. */
 export const watchTiming: WatchTiming = { ...DEFAULT_TIMING }
@@ -98,6 +103,33 @@ export function parseCheckOutput(stdout: string, stderr: string, code: number | 
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
+/** `orca terminal show`, concise: the parts that say whether the terminal's tab is still open. */
+type TerminalShow = { terminal?: { connected?: unknown; orphaned?: unknown; exitCause?: unknown } }
+
+/** How long one `terminal show` of the watch may take; a slower one proves nothing. */
+const PROBE_TIMEOUT_MS = 10_000
+
+/**
+ * Why Orca says the terminal is closed, or null while it is open: not connected, orphaned or with an exit cause (Orca
+ * keeps a closed tab's record that way), or a handle it no longer knows. Any other error is thrown: an Orca that
+ * cannot be asked proves nothing.
+ */
+export async function terminalClosed(orca: OrcaCall, terminal: string): Promise<string | null> {
+  let shown: TerminalShow
+  try {
+    shown = ((await orca(['terminal', 'show', '--terminal', terminal], PROBE_TIMEOUT_MS)) ?? {}) as TerminalShow
+  } catch (error) {
+    const code = (error as { code?: unknown }).code
+    // Orca's answer for a handle it no longer knows.
+    if (code === 'terminal_handle_stale') return 'unknown handle'
+    throw error
+  }
+  const row = shown.terminal ?? {}
+  if (row.connected === false) return 'not connected'
+  if (row.orphaned === true) return 'orphaned'
+  return row.exitCause ? `exit cause ${String(row.exitCause)}` : null
+}
+
 export type RunWatcherDeps = {
   /**
    * The board's Run and terminal; null while the board has none. `recover` is true after a failed check: the
@@ -109,6 +141,8 @@ export type RunWatcherDeps = {
   log: (message: string) => void
   status: (status: WatchStatus) => void
   env: () => NodeJS.ProcessEnv
+  /** Why the terminal is closed, null while open (see terminalClosed); a throw proves nothing, so the watch stays as it is. */
+  terminalClosed: (terminal: string) => Promise<string | null>
   /**
    * Keeps the check the board killed (see KilledCheck) across a deactivate, so the next activation replays it;
    * null clears it. Without it the watcher keeps it in memory only.
@@ -146,7 +180,15 @@ export class RunWatcher {
    * marked it handled, so the next check is that request again (--retry-request), and Orca replays the batch.
    */
   private killed: KilledCheck | null = null
-  private state: WatchStatus = { state: 'stopped', runId: null, lastMessageAt: null, lastError: null, lastErrorAt: null }
+  /** A check the watch killed because Orca said its terminal was closed (and why): the next check moves. */
+  private closed: { terminal: string; reason: string } | null = null
+  /**
+   * A terminal Orca showed closed that the board's home setup kept anyway (Orca lists it live), with the reason it
+   * was shown closed: the same answer again keeps it, or the board would set its home up again every probe interval.
+   * Another reason (it disconnects later) counts as closed, and an answer that it is open forgets the keep.
+   */
+  private kept: { terminal: string; reason: string } | null = null
+  private state: WatchStatus = { state: 'stopped', runId: null, lastMessageAt: null, lastError: null, lastErrorAt: null, lastReopenAt: null }
 
   constructor(private readonly deps: RunWatcherDeps) {}
 
@@ -224,12 +266,14 @@ export class RunWatcher {
     let logged = ''
     if (!this.killed && this.deps.killed) this.killed = await this.deps.killed.load().catch(() => null)
     while (!this.stopped) {
-      if (this.killed) {
-        await this.replay(this.killed)
-        continue
-      }
       try {
-        const home = await this.deps.home(backoff > 0)
+        if (this.killed) {
+          await this.replay(this.killed)
+          continue
+        }
+        const saved = await this.deps.home(backoff > 0)
+        if (this.stopped) break
+        const home = saved && (await this.liveHome(saved))
         if (this.stopped) break
         if (!home) {
           this.current = null
@@ -270,21 +314,68 @@ export class RunWatcher {
   }
 
   /**
-   * Asks Orca for a killed check's request again, on the Run and terminal it waited on: Orca replays the batch it
-   * handed that check, or answers it now. A replay that fails had nothing to recover, so it counts as no failure.
-   * Killed again (deactivate, no keepalive), it stays for the next replay.
+   * Asks Orca for a killed check's request again, on the Run and terminal it waited on (on the board's new terminal
+   * when that one was closed): Orca replays the batch it handed that check, or answers it now. A replay that fails
+   * had nothing to recover, so it counts as no failure. Killed again (deactivate, no keepalive), it stays for the
+   * next replay.
    */
   private async replay(check: KilledCheck): Promise<void> {
-    this.remember(null)
     this.moved = false
+    // A killed check whose terminal was closed is asked again on the new one; the batch is kept by request ID.
+    const home = await this.liveHome(check.home)
+    // Stopped meanwhile: the killed check stays stored, so the next activation replays it.
+    if (this.stopped) return
+    this.remember(null)
+    if (!home) return
     try {
-      const messages = await this.waitOnce(check.home, check.requestId)
+      const messages = await this.waitOnce(home, check.requestId)
       if (this.stopped || !messages.length) return
       this.update({ state: 'watching', lastMessageAt: Date.now() })
-      this.deps.onMessages(messages, check.home)
+      this.deps.onMessages(messages, home)
     } catch {
       // Nothing to recover: the next check is a new one.
     }
+  }
+
+  /**
+   * The home a check may wait on: `home` while its terminal is open. When Orca says it is closed or gone, the board
+   * sets its home up again (it adopts a board tab left in the checkout, else opens one, and moves its Run there),
+   * logs that once and shows it in the status. Null when the board no longer has a Run.
+   */
+  private async liveHome(home: BoardHome): Promise<BoardHome | null> {
+    const reason = this.closed?.terminal === home.terminal ? this.closed.reason : await this.closedReason(home.terminal)
+    this.closed = null
+    if (!reason || this.stopped) return home
+    const next = await this.deps.home(true)
+    if (this.stopped) return next
+    if (next && next.terminal === home.terminal) {
+      this.kept = { terminal: home.terminal, reason }
+      this.deps.log(`Orca shows the board's terminal ${home.terminal} as closed (${reason}) but lists it as live, so the board keeps it.`)
+    } else if (next) {
+      this.current = next
+      this.deps.log(`The board's terminal ${home.terminal} is closed or gone, so the board's Run moved to terminal ${next.terminal}.`)
+      this.update({ state: 'watching', runId: next.runId, lastReopenAt: Date.now() })
+    }
+    return next
+  }
+
+  /**
+   * Why Orca says the terminal is closed, or null for open. An Orca that cannot be asked proves nothing, so that
+   * counts as open, and so does the answer for which the home setup kept the terminal (`kept`).
+   */
+  private async closedReason(terminal: string): Promise<string | null> {
+    let reason: string | null
+    try {
+      reason = await this.deps.terminalClosed(terminal)
+    } catch {
+      return null
+    }
+    if (this.kept?.terminal === terminal) {
+      if (reason === this.kept.reason) return null
+      // Shown open, or closed for another reason: the answer it was kept for no longer holds.
+      this.kept = null
+    }
+    return reason
   }
 
   /** One check under `requestId`: its messages (none when it timed out), or an error when it failed or went silent. */
@@ -303,10 +394,24 @@ export class RunWatcher {
       let stderr = ''
       let settled = false
       let silence: ReturnType<typeof setTimeout> | undefined
+      // While it waits, a closed terminal ends the check as a moved home: no failure, and its request is replayed.
+      let probing = false
+      const probe = setInterval(() => {
+        if (probing) return
+        probing = true
+        void this.closedReason(home.terminal).then((reason) => {
+          probing = false
+          if (!reason || settled || this.child !== child) return
+          this.closed = { terminal: home.terminal, reason }
+          this.moved = true
+          this.kill()
+        })
+      }, watchTiming.probeMs)
       const finish = (settle: () => void) => {
         if (settled) return
         settled = true
         clearTimeout(silence)
+        clearInterval(probe)
         if (this.child === child) {
           this.child = null
           this.request = null

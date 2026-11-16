@@ -1,6 +1,6 @@
 // The watch's parts that need no Orca: reading a check's answer, whether a worker is gone, and the marks on cards.
 import { assert, test } from 'orca/testing'
-import { AttentionStore, checkWaitArgs, settleFailedStop, dispatchHealth, parseCheckOutput, readKilledCheck, withAttention, type AttentionEntry } from './run-watch'
+import { AttentionStore, checkWaitArgs, settleFailedStop, dispatchHealth, parseCheckOutput, readKilledCheck, terminalClosed, withAttention, type AttentionEntry } from './run-watch'
 import { messagePayload, retryWorkerArgs, type OrcaCall } from './task-actions'
 import type { Agent, BoardItem } from './protocol'
 
@@ -56,6 +56,27 @@ test('a worker is dead only when Orca says it exited; a stale handle Orca cannot
   assert.equal(await health({ terminal: 'term_x' }, null), 'alive')
   assert.equal(await health({ terminal: 'term_x' }, 'runtime_unavailable'), 'alive')
   assert.equal(await health({ terminal: null }, 'terminal_handle_stale'), 'alive')
+})
+
+test("the board's terminal counts as closed when Orca shows it disconnected, orphaned or exited, or no longer knows its handle; an error proves nothing", async () => {
+  const closed = (terminal: Record<string, unknown> | null, code?: string) =>
+    terminalClosed(async (args) => {
+      assert.deepEqual(args, ['terminal', 'show', '--terminal', 'term_board'])
+      if (code) throw Object.assign(new Error(code), { code })
+      return terminal ? { terminal } : {}
+    }, 'term_board')
+  assert.equal(await closed({ handle: 'term_board', connected: true, orphaned: false }), null)
+  assert.equal(await closed({ handle: 'term_board', connected: true, orphaned: false, exitCause: null }), null)
+  assert.equal(await closed({ handle: 'term_board', connected: false, orphaned: true, exitCause: 'operator_close' }), 'not connected')
+  assert.equal(await closed({ handle: 'term_board', connected: false, orphaned: false }), 'not connected')
+  assert.equal(await closed({ handle: 'term_board', connected: true, orphaned: true }), 'orphaned')
+  assert.equal(await closed({ handle: 'term_board', connected: true, orphaned: false, exitCause: 'process_exit' }), 'exit cause process_exit')
+  assert.equal(await closed(null, 'terminal_handle_stale'), 'unknown handle')
+  // An answer without the fields says nothing either way.
+  assert.equal(await closed(null), null)
+  let thrown: unknown = null
+  await closed(null, 'runtime_unavailable').catch((error: unknown) => (thrown = error))
+  assert.equal((thrown as { code?: unknown } | null)?.code, 'runtime_unavailable')
 })
 
 test('after a failed worker-stop, the stop counts only once the worker is stopped, failed or abandoned; a worker left in stop_unknown is abandoned', async () => {

@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, DetectedAgent, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, Verdict, WorkerSlot } from '../protocol'
+import type { Agent, BoardItem, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, DetectedAgent, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, Verdict, WorkerSlot, WatchStatus } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -2789,4 +2789,18 @@ export function failureExcerpt(output: string): { text: string; found: boolean }
   const kept = part.slice(0, FAILURE_EXCERPT_LIMIT)
   const left = part.length - kept.length
   return { text: [...kept, ...(left ? [`… ${left} more line${left === 1 ? '' : 's'} left out`] : [])].join('\n'), found: start >= 0 }
+}
+
+/**
+ * Settings → Board → Worker messages: what the watch of the board's Run is doing, and whether that is an error. `at`
+ * says a time relative to now. A terminal the watch replaced after the last message shows last, as news.
+ */
+export function watchStatusLine(status: WatchStatus | null, at: (ms: number | null) => string): { text: string; error: boolean } {
+  if (!status) return { text: 'Reading the watch…', error: false }
+  if (status.state === 'idle') return { text: 'No Run to watch yet: the board makes its Run when it starts the first worker.', error: false }
+  if (status.state === 'stopped') return { text: 'Not watching: the plugin is stopping.', error: false }
+  if (status.state === 'error') return { text: `Not watching the board's Run right now (${at(status.lastErrorAt)}): ${status.lastError ?? 'unknown error'}. Trying again.`, error: true }
+  let text = `Watching the board's Run${status.lastMessageAt ? ` · last message ${at(status.lastMessageAt)}` : ' · no message yet'}`
+  if (status.lastReopenAt && status.lastReopenAt > (status.lastMessageAt ?? 0)) text += ` · its terminal was closed or gone, so the Run moved to another one ${at(status.lastReopenAt)}`
+  return { text, error: false }
 }

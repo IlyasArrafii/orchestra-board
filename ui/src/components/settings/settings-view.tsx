@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { AlertTriangle, Bot, Gauge, Loader2, Minus, Plus, Sparkles, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { NOTIFY_SETTINGS, type Agent, type BoardPolicy, type DetectedAgent, type JevStatus, type MergeCheckConfig, type NotifyKind, type Team, type TeamState, type WatchStatus } from '@protocol'
-import { detectChange, MAX_MAX_WORKERS, MAX_REVIEW_ROUNDS, MIN_MAX_WORKERS, MIN_REVIEW_ROUNDS, nameFromId, relativeTime, renamedFrom, reviewRoundsFlow, triageLeadProblem } from '@shared/model'
+import { detectChange, MAX_MAX_WORKERS, MAX_REVIEW_ROUNDS, MIN_MAX_WORKERS, MIN_REVIEW_ROUNDS, nameFromId, relativeTime, renamedFrom, reviewRoundsFlow, triageLeadProblem, watchStatusLine } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -725,15 +725,8 @@ function WatchLine() {
     }
   }, [])
   const at = (ms: number | null) => (ms === null ? '' : relativeTime(ms, Math.max(now, ms)))
-  let text: string
-  let tone = 'text-muted-foreground'
-  if (!status) text = 'Reading the watch…'
-  else if (status.state === 'idle') text = 'No Run to watch yet: the board makes its Run when it starts the first worker.'
-  else if (status.state === 'stopped') text = 'Not watching: the plugin is stopping.'
-  else if (status.state === 'error') {
-    text = `Not watching the board's Run right now (${at(status.lastErrorAt)}): ${status.lastError ?? 'unknown error'}. Trying again.`
-    tone = 'text-destructive'
-  } else text = `Watching the board's Run${status.lastMessageAt ? ` · last message ${at(status.lastMessageAt)}` : ' · no message yet'}`
+  const { text, error } = watchStatusLine(status, at)
+  const tone = error ? 'text-destructive' : 'text-muted-foreground'
   return (
     <div className="grid gap-1.5">
       <Label>Worker messages</Label>
