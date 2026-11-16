@@ -1,12 +1,14 @@
 // The Merge section at the end of the Report tab, under the latest round's commit and files: what lands where, each
 // check of Approve & merge as it runs, a conflict with its resolver, and after the merge what landed and what the
-// cleanup did. The worker runs it all (src/merge.ts, task.merge); this only shows it and asks for it.
+// cleanup did. The worker runs it all (src/merge.ts, task.merge); this only shows it and asks for it. While there are
+// conflicts, View conflicts (and each conflicting path) opens them in View changes' look (conflicts-view.tsx).
 import { useEffect, useRef, useState } from 'react'
-import { Check, ChevronRight, CircleAlert, CircleDashed, FileDiff, GitMerge, Loader2, Minus, Pause, Play, Wand2, X } from 'lucide-react'
+import { Check, ChevronRight, CircleAlert, CircleDashed, FileDiff, GitCompareArrows, GitMerge, Loader2, Minus, Pause, Play, Wand2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, CleanupPart, MergeStep, MergeView } from '@protocol'
 import { cleanupLines, mergeGroups, shortCommand, type MergeGroup } from '@shared/merge-steps'
 import { formatDuration, type TriageVerdict } from '@shared/model'
+import { ConflictDialog } from '@/components/conflicts-view'
 import { Button } from '@/components/ui/button'
 import { messageOf, request } from '@/lib/orca'
 import { cn } from '@/lib/utils'
@@ -73,7 +75,7 @@ function Totals({ view }: { view: MergeView }) {
   )
 }
 
-function StepRow({ entry, marked, conflicts }: { entry: MergeStep; marked: boolean; conflicts: string[] }) {
+function StepRow({ entry, marked, conflicts, onOpenConflict }: { entry: MergeStep; marked: boolean; conflicts: string[]; onOpenConflict?: (path: string) => void }) {
   const Icon = STEP_ICON[entry.state]
   const ref = useRef<HTMLLIElement>(null)
   // A failed step is scrolled into view once, when it fails.
@@ -97,9 +99,15 @@ function StepRow({ entry, marked, conflicts }: { entry: MergeStep; marked: boole
         <ul className="mt-0.5 space-y-0.5 pl-5.5" aria-label="Conflicting files">
           {conflicts.map((file) => (
             <li key={file}>
-              <code className="block truncate font-mono text-[11px]" title={file}>
-                {file}
-              </code>
+              {onOpenConflict ? (
+                <button type="button" className="block max-w-full truncate text-left font-mono text-[11px] hover:underline" title={`View the conflicts in ${file}`} onClick={() => onOpenConflict(file)}>
+                  {file}
+                </button>
+              ) : (
+                <code className="block truncate font-mono text-[11px]" title={file}>
+                  {file}
+                </code>
+              )}
             </li>
           ))}
         </ul>
@@ -140,7 +148,7 @@ function GroupRow({ group, open, onToggle }: { group: MergeGroup; open: boolean;
  * running group and a failed one are open, a failed step marked. The Merge group is one row, never folded. Before
  * the first click there are no steps, so no groups.
  */
-function Steps({ steps, conflicts }: { steps: MergeStep[]; conflicts: string[] }) {
+function Steps({ steps, conflicts, onOpenConflict }: { steps: MergeStep[]; conflicts: string[]; onOpenConflict?: (path: string) => void }) {
   /** The person's clicks, by group and outcome: a group whose outcome changes opens or folds as the new one says. */
   const [toggled, setToggled] = useState<Record<string, boolean>>({})
   // A new click starts with no steps: the groups open or fold as the new run says, not as the last one was left.
@@ -168,7 +176,7 @@ function Steps({ steps, conflicts }: { steps: MergeStep[]; conflicts: string[] }
             {open && (
               <ol className="mt-1 space-y-1 pl-[18px]" aria-label={group.name}>
                 {group.steps.map((entry, index) => (
-                  <StepRow key={`${entry.kind}-${index}`} entry={entry} marked={index === group.failed} conflicts={entry.kind === 'trial' || entry.kind === 'merge' ? conflicts : []} />
+                  <StepRow key={`${entry.kind}-${index}`} entry={entry} marked={index === group.failed} conflicts={entry.kind === 'trial' || entry.kind === 'merge' ? conflicts : []} onOpenConflict={onOpenConflict} />
                 ))}
               </ol>
             )}
@@ -246,6 +254,8 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
   const [busy, setBusy] = useState<string | null>(null)
   /** The worker answered: a null view then means this card has no Merge section (one merged outside the board). */
   const [answered, setAnswered] = useState(false)
+  /** View conflicts is open: at the file clicked in the section, or at the top (null). */
+  const [conflictsAt, setConflictsAt] = useState<{ path: string | null } | null>(null)
   // Read again when the card moves (a review, a resolver, the merge): base, commit and totals are git's as of now.
   const stamp = `${card.key}|${card.column}|${card.state}|${card.taskId}|${card.reviewer?.status ?? ''}`
   useEffect(() => {
@@ -267,6 +277,13 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
       subscription.dispose()
     }
   }, [stamp, card.key, merge.shown])
+  // View conflicts only while there are conflicts: at the conflict, and while a resolver works on it (not while
+  // Approve & merge checks again).
+  const hasConflicts = (view?.phase === 'conflict' || view?.phase === 'resolving') && busy !== 'merge' && Boolean(view?.conflicts.length)
+  // Once the conflicts are gone the open dialog closes for good, so the next conflict does not reopen it by itself.
+  useEffect(() => {
+    if (!hasConflicts) setConflictsAt(null)
+  }, [hasConflicts])
 
   if (!merge.shown) return null
   if (answered && !view) {
@@ -390,7 +407,7 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
           {merge.triage.lead}'s triage changed the task's worktree ({merge.triage.changed}). The review did not see this change: check it before you merge.
         </p>
       )}
-      {view && <Steps steps={view.steps} conflicts={view.conflicts} />}
+      {view && <Steps steps={view.steps} conflicts={view.conflicts} onOpenConflict={hasConflicts ? (path) => setConflictsAt({ path }) : undefined} />}
       {view?.message && <p className={cn('text-xs [overflow-wrap:anywhere]', phase === 'failed' || phase === 'conflict' ? 'text-destructive' : 'text-muted-foreground')}>{view.message}</p>}
       {resolver?.restored && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{resolver.restored}</p>}
       {resolver && pausedSince && (
@@ -467,6 +484,11 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
             {busy === 'stop' && <Loader2 className="animate-spin" />} Stop {resolver.name}
           </Button>
         )}
+        {hasConflicts && (
+          <Button variant="outline" size="xs" onClick={() => setConflictsAt({ path: null })}>
+            <GitCompareArrows /> View conflicts
+          </Button>
+        )}
         {phase === 'conflict' && (
           <Button variant="outline" size="xs" disabled={busy !== null} onClick={() => act('resolve', () => request('task.resolve', { key: card.key }))}>
             {busy === 'resolve' ? <Loader2 className="animate-spin" /> : <Wand2 />} Resolve conflicts with {merge.resolverName}
@@ -488,6 +510,18 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
           </Button>
         )}
       </div>
+      {conflictsAt && hasConflicts && view && (
+        <ConflictDialog
+          card={card}
+          base={base}
+          branch={view.branch ?? card.branch ?? 'the task branch'}
+          phase={phase}
+          resolverName={resolver?.name ?? merge.resolverName}
+          initialPath={conflictsAt.path}
+          onResolving={setView}
+          onClose={() => setConflictsAt(null)}
+        />
+      )}
     </section>
   )
 }

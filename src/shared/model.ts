@@ -2484,6 +2484,12 @@ export function sessionCommands(agent: Pick<Agent, 'id' | 'name'>): { label: str
   ]
 }
 
+/** The longest note the person may give the conflict resolver from View conflicts (task.resolve refuses a longer one). */
+export const RESOLVE_NOTE_LIMIT = 4000
+
+/** View conflicts: the unchanged lines shown on each side of a conflict; the rest of a run is folded. */
+export const CONFLICT_CONTEXT = 3
+
 /** View changes' file filter: the files whose path or old path holds the text, ignoring case; an empty filter keeps them all. */
 export function filterDiffFiles<T extends Pick<DiffFile, 'path' | 'oldPath'>>(files: T[], filter: string): T[] {
   const needle = filter.trim().toLowerCase()

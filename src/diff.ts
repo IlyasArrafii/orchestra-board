@@ -8,7 +8,7 @@ import { branchRange, runGit, safeBranch, type GitRunner } from './git-history'
 /** A file with more changed lines than this comes back folded, with Load diff. */
 export const LARGE_FILE_LINES = 3_000
 /** …and so does one whose hunks take more than this, such as a minified file of a few very long lines. */
-const LARGE_FILE_BYTES = 512 * 1024
+export const LARGE_FILE_BYTES = 512 * 1024
 /** Orca passes at most 1 MiB to the editor: the answer (commits, every file's entry and the hunks) stops here, and files past it come back folded. */
 export const DIFF_BUDGET_BYTES = 800_000
 /** Load diff of one file stops here, leaving room for the envelope. */

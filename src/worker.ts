@@ -43,6 +43,7 @@ import {
   readTaskCommit,
   RESOLVE_CONTINUE_NOTE,
   resolveBrief,
+  resolveNote,
   resolverMark,
   restoreTaskWorktree,
   worktreeOperation,
@@ -54,6 +55,7 @@ import {
   type MergeReason,
   type TaskCommit
 } from './merge'
+import { readConflicts } from './conflicts'
 import { diffRange, insideFolder, readDiff, readDiffFile, readLines, safeTreePath, sameRange, type DiffRange } from './diff'
 import { runGit } from './git-history'
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, statusBarView } from './board-source'
@@ -2196,9 +2198,12 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
    * worker by default) in the task's worktree, on the board's Run, with the resolve brief (src/merge.ts). A rebase or
    * merge an earlier resolver of the card left in the middle there is aborted first, once that resolver no longer runs;
    * one with no resolver recorded (the person's own) is left alone, and the start refused. Its spec is kept in
-   * state/resolve/, not tasks/, so it is no card; its run is recorded under the card, so the cleanup closes it.
+   * state/resolve/, not tasks/, so it is no card; its run is recorded under the card, so the cleanup closes it. The
+   * person's note from View conflicts goes into the brief; one over RESOLVE_NOTE_LIMIT is refused before anything starts.
    */
   orca.panels.handle('task.resolve', async (input) => {
+    const given = resolveNote(input?.note)
+    if ('refused' in given) throw codedError('invalid_params', given.refused)
     const seen = await currentItem(String(input?.key ?? ''))
     return cardCall(seen, 'resolve', async (item, lock, folder) => {
       const stored = await mergeViews.get(folder, item.key)
@@ -2236,7 +2241,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
         conflicts: stored.conflicts,
         checks: await discoverChecks(gitCall, repoRoot, config.board.checks, orcaCandidates()[0]).catch(() => []),
         reviewSpecs: reviewTasksOf(item, [...fullItems.values()], config.renamed).map((review) => join(folder, review.specFile as string)),
-        checkout: repoRoot
+        checkout: repoRoot,
+        note: given.note
       })
       await mkdir(dirname(specPath), { recursive: true })
       await writeFile(specPath, joinSpec(await promptHead(folder, agent), brief), 'utf8')
@@ -2254,6 +2260,25 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
       publishMerge(folder, view)
       return { message: `${agent.name} is resolving the conflicts of "${item.title}" in its worktree (Orca task ${started.taskId}).${restored ? ` ${restored}` : ''}`, view }
     })
+  })
+
+  /**
+   * View conflicts: the conflict between the card's base and its branch as they are now, computed with git merge-tree
+   * in the repository (no ref, index or worktree changes), while the Merge section is at a conflict or a resolver
+   * works on one. git's failures come back as the answer's `failed`, so the dialog shows them.
+   */
+  orca.panels.handle('task.conflicts', async (input) => {
+    const { item, repoRoot, folder } = await diffCard(input?.key)
+    const stored = await mergeViews.get(folder, item.key)
+    if ((stored?.phase !== 'conflict' && stored?.phase !== 'resolving') || !stored.conflicts.length) {
+      throw codedError('invalid_params', `Approve & merge found no conflict on "${item.title}". Click Approve & merge first.`)
+    }
+    const base = safeBranch(stored.base)
+    const branch = safeBranch(item.branch)
+    if (!base || !branch) throw codedError('action_failed', `The board cannot tell which branches of "${item.title}" to compare.`)
+    const path = typeof input?.path === 'string' ? safeTreePath(input.path) : null
+    if (input?.path !== undefined && !path) throw codedError('invalid_params', 'path must be a file of the repository.')
+    return { conflicts: await readConflicts(runGit, repoRoot, base, branch, path) }
   })
 
   /** The task's own worktree, as Orca lists it; null when it has none. */

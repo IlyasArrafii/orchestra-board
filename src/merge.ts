@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import type { ItemAttention, MergeCheckConfig, MergeStep, MergeTotals, MergeView } from './protocol'
+import { RESOLVE_NOTE_LIMIT } from './shared/model'
 import { porcelainPaths, type GitCall } from './task-actions'
 
 /** The folder name every temporary worktree of the checks starts with: the sweep at start removes only these. */
@@ -611,6 +612,15 @@ export const RESOLVE_CONTINUE_NOTE = {
   body: 'You ended your turn without reporting. Finish the rebase in the task\'s worktree (wait for any check that runs in the background), keep the task one commit, and finish with worker_done (outcome failed, saying why, if you cannot).'
 }
 
+/** The person's note for the resolver: trimmed, null when empty; a string over RESOLVE_NOTE_LIMIT is refused with why. */
+export function resolveNote(value: unknown): { note: string | null } | { refused: string } {
+  const note = typeof value === 'string' ? value.trim() : ''
+  if (note.length > RESOLVE_NOTE_LIMIT) {
+    return { refused: `The note for the resolver is ${note.length.toLocaleString('en-US')} characters; keep it to ${RESOLVE_NOTE_LIMIT.toLocaleString('en-US')} or fewer.` }
+  }
+  return { note: note || null }
+}
+
 /**
  * The brief of the agent that resolves a conflict, in the task's worktree. It embeds the procedure, since other
  * people and other agent CLIs do not have the skill it comes from. Its heading is not `# Task:`, so the reader never
@@ -626,7 +636,18 @@ export function resolveBrief(input: {
   checks: CheckCommand[]
   reviewSpecs: string[]
   checkout: string
+  /** The person's note from View conflicts, already trimmed (resolveNote); null or absent writes the brief without it. */
+  note?: string | null
 }): string {
+  const note = input.note
+    ? [
+        '## Note from the person merging',
+        'The person who merges this task wrote this for you after looking at the conflicts, as they wrote it:',
+        '',
+        ...input.note.split(/\r?\n/).map((line) => (line ? `> ${line}` : '>')),
+        ''
+      ]
+    : []
   const checks = input.checks.length
     ? input.checks.map((check) => `   - ${check.name}: \`${check.command}\`${check.cwd ? ` (from ${check.cwd}/)` : ''}`)
     : ['   - The board found no checks in this repository.']
@@ -646,10 +667,11 @@ export function resolveBrief(input: {
     ...input.reviewSpecs.map((path) => `- A review of the task, read-only: \`${path}\`.`),
     `- Files that conflict: ${input.conflicts.map((file) => `\`${file}\``).join(', ')}.`,
     '',
+    ...note,
     '## Procedure',
     `1. Rebase the task branch onto ${input.base} (\`git rebase ${input.base}\`). See the state: \`git status\`, the history of both sides and the conflicting files.`,
     `2. For each conflict, find the primary sources: the commit messages of both sides (\`git log ${input.base} -- <file>\`), the task specs and reviews of both sides. Understand why each change was made.`,
-    '3. Resolve each hunk, preserving both intents where possible. Where they are incompatible, keep the one that matches the task and note the trade-off. Never invent new behaviour, and never abort.',
+    `3. Resolve each hunk, preserving both intents where possible. Where they are incompatible, keep the one that matches the task and note the trade-off. Never invent new behaviour, and never abort.${input.note ? ' Where the note from the person merging says how to resolve a file, follow it.' : ''}`,
     '4. Run the same checks the board runs, and fix anything the rebase broke. If a check runs in the background, wait for it to finish before you go on:',
     ...checks,
     '5. Finish the rebase. The task stays one commit (amend if the rebase left more), with no commit about the conflict.',

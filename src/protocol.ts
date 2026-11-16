@@ -113,6 +113,50 @@ export type TaskDiff = {
   canOpen: boolean
 }
 
+/**
+ * Lines of one side of a conflict, each with its line number in that side's own file (the base's, the task
+ * branch's, or the merge base's for the original). A number is null for a line that side's file does not hold
+ * there, such as a line git merged in from the other branch.
+ */
+export type ConflictSide = { lines: string[]; numbers: (number | null)[] }
+
+/**
+ * A conflicting file's parts, in order: unchanged lines (the same on both sides, numbered on each side), conflicts,
+ * each with the base's side, the task's side and the original (the merge base's lines, null when git wrote none),
+ * and gaps: unchanged lines left out of the answer, which load with the whole file. `label` names the original
+ * as git's marker does (the merge base's short hash).
+ */
+export type ConflictPart =
+  | { kind: 'context'; lines: string[]; base: (number | null)[]; task: (number | null)[] }
+  | { kind: 'conflict'; base: ConflictSide; task: ConflictSide; original: (ConflictSide & { label: string }) | null }
+  | { kind: 'gap'; count: number }
+
+/** One file that conflicts with the base, as the merge of the two branches leaves it. */
+export type ConflictFile = {
+  path: string
+  /** git's messages about this path, such as "CONFLICT (modify/delete): …"; a file with no lines shows them instead. */
+  messages: string[]
+  /** How many conflicts the file holds (0 for a conflict of another kind, or a binary file). */
+  conflicts: number
+  /** The lines of its conflicts (both sides and the original): over View changes' limit, the file is folded. */
+  lines: number
+  binary: boolean
+  /** Too large to send with the others: no parts, and Load asks `task.conflicts` for this file alone (as a gap does). */
+  folded: boolean
+  /** Empty for a conflict of another kind (modify/delete, rename), a binary file or a folded one. */
+  parts: ConflictPart[]
+}
+
+/**
+ * The conflict between a card's base and its branch as they are now (`git merge-tree`, which changes no ref, index
+ * or worktree): `conflicts` with its files, `clean` when they merge cleanly now, or `failed` with why it could not
+ * be read (git older than 2.38, or git's own message).
+ */
+export type TaskConflicts =
+  | { state: 'conflicts'; base: string; branch: string; files: ConflictFile[]; notes: string[] }
+  | { state: 'clean'; base: string; branch: string }
+  | { state: 'failed'; base: string; branch: string; message: string }
+
 /** One Orca task of a card: the first start is round 1, and each rework adds a round. */
 export type TaskRound = {
   round: number
@@ -789,9 +833,15 @@ declare module 'orca' {
     'task.merge': { input: { key: string }; output: { view: MergeView } }
     /**
      * Starts the conflict resolver (Settings → Board) in the task's worktree with the resolve brief. A rebase or merge an
-     * earlier resolver that no longer runs left there is aborted first.
+     * earlier resolver that no longer runs left there is aborted first. `note` (the person's, from View conflicts,
+     * at most 4,000 characters) goes into the brief under its own heading; empty means none.
      */
-    'task.resolve': { input: { key: string }; output: { message: string; view: MergeView } }
+    'task.resolve': { input: { key: string; note?: string }; output: { message: string; view: MergeView } }
+    /**
+     * View conflicts: the conflict between the card's base and its branch as they are now, while its Merge section is
+     * at a conflict or a resolver works on one. `path` asks for that file alone, unfolded (Load on a folded file).
+     */
+    'task.conflicts': { input: { key: string; path?: string }; output: { conflicts: TaskConflicts } }
     /** Tells a resolver that paused without reporting, on its dispatch, to finish and report. */
     'task.continueResolve': { input: { key: string }; output: { message: string; view: MergeView } }
     /**

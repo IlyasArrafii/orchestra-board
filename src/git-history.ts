@@ -10,14 +10,20 @@ const FIELD = '\u001f'
 
 export type GitRunner = (args: string[], cwd: string) => Promise<string>
 
-/** git with no pager, no optional locks and paths printed as they are. */
+/**
+ * git with no pager, no optional locks and paths printed as they are. A non-zero exit rejects with execFile's error,
+ * which carries the exit `code`, and here also what git printed (`stdout`, `stderr`), for commands whose exit 1 is an
+ * answer (merge-tree's conflict). Those two are not enumerable, so an error passed on whole never carries git's
+ * output with it.
+ */
 export const runGit: GitRunner = (args, cwd) =>
   new Promise((resolve, reject) => {
     execFile(
       'git',
       ['-c', 'core.quotepath=off', '--no-pager', ...args],
       { cwd, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' }, timeout: GIT_TIMEOUT_MS, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' },
-      (error, stdout) => (error ? reject(error) : resolve(String(stdout)))
+      (error, stdout, stderr) =>
+        error ? reject(Object.defineProperties(error, { stdout: { value: String(stdout), enumerable: false }, stderr: { value: String(stderr), enumerable: false } })) : resolve(String(stdout))
     )
   })
 
