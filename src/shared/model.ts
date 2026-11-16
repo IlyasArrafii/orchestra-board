@@ -307,6 +307,37 @@ export function mergeBlocker(item: BoardItem, review: Pick<BoardItem, 'report'> 
 }
 
 /**
+ * Why a card has no Full report yet, or null when it has one: its latest round reported and the review of that round
+ * approves (Approve, or Approve with changes), or it is Done · Merged or Done · Closed with a reported round. A card
+ * still working, under a running review, or with a review that asks for changes has none; a held rework
+ * (roundsUsedHold) has no review of its round, so it waits like any other unreviewed round.
+ * `review` is the card of the latest round's review (`item.reviewer.key`), which carries its report subject.
+ */
+export function cardReportBlocker(item: BoardItem, review: Pick<BoardItem, 'report'> | null | undefined): string | null {
+  if (!isTaskCard(item)) return `"${item.title}" is not a task card, so it has no Full report.`
+  if (item.column === 'Done') {
+    if (item.state !== 'merged' && item.state !== 'closed') return `"${item.title}" is Done · ${item.label}: its Full report appears once it is Merged or Closed.`
+    const reported = item.rounds?.some((round) => roundReported(round)) || roundReported(item)
+    return reported ? null : `"${item.title}" has no reported round, so its Full report would be empty.`
+  }
+  const round = item.taskId ? item.olderTaskIds.length + 1 : 1
+  if (item.column === 'Backlog') return `"${item.title}" has not started, so it has no round to report.`
+  if (item.column === 'In Progress') return `"${item.title}" is still working on round ${round}: its Full report appears once that round has reported and its review approves.`
+  if (!roundReported(item)) return `Round ${round} has not reported, so there is nothing to report yet.`
+  if (!item.reviewer || item.reviewer.round !== round || !item.reviewer.status) return `Round ${round} has no review yet: its Full report appears once its review approves.`
+  if (item.reviewer.status !== 'completed') return `The review of round ${round} has not finished: its Full report appears once it delivers a verdict.`
+  const verdict = reviewVerdict(review?.report?.subject)
+  if (verdict === 'request-changes') return `The review of round ${round} asks for changes: its Full report appears once the next round is done and reviewed.`
+  if (!verdict) return `The review of round ${round} gave no verdict, so its Full report is not ready.`
+  return null
+}
+
+/** Whether a card's Full report is available: its work and its review are both finished, or it is Done (see cardReportBlocker). */
+export function cardReportAvailable(item: BoardItem, review: Pick<BoardItem, 'report'> | null | undefined): boolean {
+  return cardReportBlocker(item, review) === null
+}
+
+/**
  * What the Merge section shows of an "Approve with changes" review: its subject and the first lines of its findings,
  * or null for any other verdict. The snapshot's review card has no report body (lightItem), so the body comes from
  * the card's details (`board.item`'s reviewTasks), where it sits on the report or, once moved there, its latest round.
@@ -390,7 +421,7 @@ const isReviewRound = (entry: ReviewEntry) => isAutomatic(entry) && !isTriageHan
  * later one counts. The hold (roundsUsedHold), the board's own send-backs (automaticRounds) and
  * the lead's (leadSendBacks) all read this list, so they never disagree on the rounds used.
  */
-function roundStarts(lines: string[]): ReviewEntry[] {
+export function roundStarts(lines: string[]): ReviewEntry[] {
   const asked = reviewEntries(lines).filter((entry) => entry.head === 'Changes requested')
   return asked.filter((entry, index) => {
     const named = handbackRound(entry)

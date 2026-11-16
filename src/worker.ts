@@ -31,6 +31,7 @@ import {
   type HistoryTask,
   writeLanding
 } from './card-detail'
+import { buildCardReport } from './card-report'
 import {
   CHECK_TIMEOUT_MS,
   closeCheckWorktree,
@@ -76,7 +77,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { assigneeChoice, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
+import { assigneeChoice, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -715,6 +716,36 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
       if (!report) throw codedError('invalid_params', "The card's history keeps no full report for this task.")
       const { text, ...info } = report
       return { text, info }
+    } catch (error) {
+      throw asHostError(error)
+    }
+  })
+
+  /**
+   * The card's one Full report, built from what the board keeps in the team folder: the card's history, its spec
+   * lines and its rounds, review, consult and triage cards. It reads no agent and no branch, so it works after the
+   * cleanup. A card whose work and review are not both finished is refused with the sentence saying why
+   * (cardReportBlocker), which the side panel asks for too.
+   */
+  orca.panels.handle('task.cardReport', async (input) => {
+    try {
+      if (!fullItems.size) await load(false)
+      const folder = await requireFolder()
+      const item = fullItems.get(String(input?.key ?? ''))
+      if (!item) throw codedError('invalid_params', 'That card is no longer on the board.')
+      const all = [...fullItems.values()]
+      const review = item.reviewer ? (fullItems.get(item.reviewer.key) ?? null) : null
+      const refused = cardReportBlocker(item, review)
+      if (refused) throw codedError('action_failed', refused)
+      const markdown = buildCardReport({
+        item,
+        all,
+        history: await readCardHistory(folder, item.key),
+        runs: await readRuns(folder),
+        agents: teamState?.config.agents ?? [],
+        renamed: teamState?.config.renamed
+      })
+      return { markdown, builtAt: new Date().toISOString() }
     } catch (error) {
       throw asHostError(error)
     }
