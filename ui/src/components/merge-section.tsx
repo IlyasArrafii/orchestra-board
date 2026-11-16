@@ -7,7 +7,7 @@ import { Check, ChevronRight, CircleAlert, CircleDashed, FileDiff, GitCompareArr
 import { toast } from 'sonner'
 import type { BoardItem, CleanupPart, MergeStep, MergeView } from '@protocol'
 import { cleanupLines, mergeGroups, shortCommand, type MergeGroup } from '@shared/merge-steps'
-import { failureExcerpt, formatDuration, type TriageVerdict } from '@shared/model'
+import { failureExcerpt, formatDuration, triageWaitText, type TriageVerdict } from '@shared/model'
 import { ConflictDialog } from '@/components/conflicts-view'
 import { Button } from '@/components/ui/button'
 import { messageOf, request } from '@/lib/orca'
@@ -400,6 +400,7 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
                 </li>
               ))}
             </ul>
+            {merge.triage.sentBefore && <p className="mt-1 text-[11px] text-status-review [overflow-wrap:anywhere]">{triageWaitText(merge.triage.sentBefore)}</p>}
           </div>
         ) : merge.triage.stopped ? (
           <p className="text-xs text-status-review">{merge.triage.lead}'s triage stopped without a report: nothing was triaged, so what the task leaves over is still open.</p>

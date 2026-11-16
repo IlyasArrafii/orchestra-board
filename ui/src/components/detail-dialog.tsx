@@ -34,6 +34,7 @@ import {
   reviewVerdict,
   roundsHoldMergeText,
   roundsHoldText,
+  reviewRoundsText,
   roundsOf,
   roundsUsedHold,
   roundTime,
@@ -392,7 +393,14 @@ export function DetailDialog({
   const chosenReviewer = reviewerChoice ?? suggestedBy ?? (nobodyReviews ? undefined : reviewers[0]?.id)
   // The reviewer the board starts by itself when the work is reported, when the team's rules name a clear one.
   const autoReviewer = !isReview && item.specFile ? boardReviewerPick(item, snapshot.items, snapshot.board, agents, decision, snapshot.renamed) : null
-  const step = nextStep({ item, board: snapshot.board, agents, decision, renamed: snapshot.renamed, items: snapshot.items, review: reviewCard, reviewFailed: snapshot.reviewFailed.includes(item.key), jevConfigured, cleanup })
+  // The lead's triage of this round: running, ready to merge, or what blocks it (with Send back's note).
+  const triageNow = (() => {
+    const triage = currentTriage(item, detail?.triageTasks)
+    const lead = triage ? personaName(triage.persona, agents) : ''
+    const verdict = triage ? triageVerdict(item, detail?.triageTasks, lead) : null
+    return verdict ? { lead, ...verdict } : null
+  })()
+  const step = nextStep({ item, board: snapshot.board, agents, decision, renamed: snapshot.renamed, items: snapshot.items, review: reviewCard, reviewFailed: snapshot.reviewFailed.includes(item.key), jevConfigured, cleanup, triage: triageNow })
   // The round's review, read once: its verdict for the Reviewer row.
   const verdict = item.reviewer?.status === 'completed' ? reviewVerdict(reviewCard?.report?.subject) : null
   // A finished review goes back to the implementer (Next step's Send back) as the note of a Changes requested round.
@@ -436,13 +444,7 @@ export function DetailDialog({
       const shown = hold ? null : approveWithChanges(reviewCard, detail?.reviewTasks)
       return shown && reviewCard ? { reviewer: personaName(reviewCard.persona, agents), ...shown, note: reviewNote, noteMissing: reviewNoteMissing } : null
     })(),
-    // The lead's triage of this round: running, ready to merge, or what blocks it (with Send back's note).
-    triage: (() => {
-      const triage = currentTriage(item, detail?.triageTasks)
-      const lead = triage ? personaName(triage.persona, agents) : ''
-      const verdict = triage ? triageVerdict(item, detail?.triageTasks, lead) : null
-      return verdict ? { lead, ...verdict } : null
-    })(),
+    triage: triageNow,
     left: Boolean(cleanup),
     onCleaned: () => onChanged()
   }
@@ -951,6 +953,12 @@ export function DetailDialog({
                     ) : (
                       <span className="text-xs text-muted-foreground">{snapshot.board.reviews === 'auto' ? 'Starts when the work is reported, or the board asks you' : 'The board asks you when the work is reported'}</span>
                     )}
+                    {/* The review rounds the card used, and the lead's send-back, which used none. */}
+                    {reviewRoundsText(item, snapshot.board.reviewRounds).map((line) => (
+                      <p key={line} className="text-xs leading-snug text-muted-foreground">
+                        {line}
+                      </p>
+                    ))}
                     {hold && <p className="text-xs leading-snug text-status-review">{roundsHoldText(hold)}</p>}
                   </div>
                 </Row>

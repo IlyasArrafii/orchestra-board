@@ -201,7 +201,7 @@ function ReviewRoundsRow({ rounds, busy, onChange }: { rounds: number; busy: boo
           <Label id="review-rounds-label">Review rounds</Label>
           <p className="text-[11px] text-muted-foreground">
             Max review ↔ rework rounds: the reviewer reviews the work, then the worker reworks what the review asks for. It stops earlier once the reviewer approves.
-            Higher means more polish but slower. After the last round's rework, the card waits for you without another review.
+            Higher means more polish but slower. After the last round's rework, the card waits for you without another review. The lead's send-back for an item that blocks the merge is not counted.
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-1" role="group" aria-labelledby="review-rounds-label">
@@ -286,7 +286,7 @@ function LeadRow({ board, agents, busy, onSave }: { board: BoardPolicy; agents: 
         <div>
           <Label htmlFor="lead-triage">The lead triages what a task leaves over</Label>
           <p className="text-[11px] text-muted-foreground">
-            When a review approves and the worker's or the reviewer's report lists follow-ups or advisory findings, the lead reads them, read-only, and turns each into a task that waits for your Start, a recorded wontfix, a question for you, or a reason the task goes back. It never reviews the code again. The verdict stays yours.
+            When a review approves and the worker's or the reviewer's report lists follow-ups or advisory findings, the lead reads them, read-only, and turns each into a task that waits for your Start, a recorded wontfix, a question for you, or an item that blocks the merge. A blocking item goes back to the worker by itself once per task, using no review round, and its fix is reviewed; a later one waits for you. It never reviews the code again. The verdict stays yours.
           </p>
         </div>
         <Switch id="lead-triage" checked={board.leadTriage} disabled={busy || !board.lead} onCheckedChange={(leadTriage) => onSave({ leadTriage })} />

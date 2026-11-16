@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange } from './model'
+import { boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -1083,13 +1083,13 @@ test("the rework of the last review round is held: with 1, 2 and 5 rounds, after
   const changes4 = item({ key: 'spec:b-review-x-r4', status: 'completed', report: { outcome: 'succeeded', subject: 'Request changes: again', body: '', filesModified: [] } })
   assert.ok(automaticSendBack(round4, changes4, 2, { id: 'b', name: 'Agent B' }), 'so its review that asks for changes goes back by itself')
   assert.ok(roundsUsedHold(reported(5, [...resent, ...boardRound(4)]), 2), 'and that rework is held')
-  // A hold the lead's triage caused names the lead, who asked for the rework, not the round's reviewer.
+  // The lead's triage's send-back is no review round: its rework is never held.
   const triaged = [
     `Changes requested — 2026-11-09 11:00 UTC (Agent C via Orchestra Board). Agent C's triage of round 1: these items block the merge.`,
     '  1. Retry on timeout',
     `Rework — 2026-11-09 11:00 UTC (Agent C via Orchestra Board). Agent A continues with the changes above: amend the task's commit, add no commit.`
   ]
-  assert.equal(roundsHoldText(roundsUsedHold(reported(2, triaged), 1)!), "Reworked after Agent C's review of round 1; not reviewed again (Review rounds: 1)")
+  assert.equal(roundsUsedHold(reported(2, triaged), 1), null)
   // A review of the held round that started (the person's Review) ends the hold.
   assert.equal(roundsUsedHold(reported(2, boardRound(1), { reviewer: { key: 'spec:c-review-x-r2', persona: 'c', round: 2, status: 'dispatched' } }), 1), null)
 })
@@ -1201,31 +1201,31 @@ test("a triage report reads one item per line, and only blocking items in the bo
   const triage = (text: string, round = 2, status = 'completed') => item({ key: 'spec:lea-triage-x-r2', persona: 'lea', triages: 'tasks/a-x.md', triageRound: round, status, report: { outcome: 'succeeded', subject: 'Triaged', body: text, filesModified: [] } })
   const card = (lines: string[] = [], patch: Partial<BoardItem> = {}) =>
     item({ key: 'spec:a-x', column: 'Under Review', state: 'reviewed', persona: 'a', specFile: 'tasks/a-x.md', taskId: 'task_2', olderTaskIds: ['task_1'], status: 'completed', review: lines.length ? { verdict: null, lines } : null, ...patch })
-  const sent = triageSendBack(card(), triage(body), 2, L)
+  const sent = triageSendBack(card(), triage(body), L)
   assert.deepEqual(sent, { note: "Lead's triage of round 2: these items block the merge.\n\n1. The parser drops CRLF — bug: AC 2 fails on Windows", by: 'Lead via Orchestra Board', pending: false })
-  assert.equal(triageSendBack(card(), triage('- [ready-for-agent] x — task: y'), 2, L), null, 'nothing blocks')
-  assert.equal(triageSendBack(card(), triage('I looked; it all blocks.'), 2, L), null, 'a body not in the format never sends back')
-  assert.equal(triageSendBack(card(), triage(body, 1), 2, L), null, "an earlier round's triage is stale")
-  assert.equal(triageSendBack(card(), triage(body, 2, 'dispatched'), 2, L), null, 'the triage still runs')
-  assert.equal(triageSendBack(card([], { column: 'In Progress', status: 'dispatched' }), triage(body), 2, L), null, 'the person sent it back first')
-  assert.ok(triageSendBack(card(), triage(body), 0, L), '0 reads as 1 round')
-  assert.ok(triageSendBack(card([], { status: 'failed', report: { outcome: 'failed', subject: 'A check fails', body: '', filesModified: [] } }), triage(body), 2, L), 'a round reported as failed')
+  assert.equal(triageSendBack(card(), triage('- [ready-for-agent] x — task: y'), L), null, 'nothing blocks')
+  assert.equal(triageSendBack(card(), triage('I looked; it all blocks.'), L), null, 'a body not in the format never sends back')
+  assert.equal(triageSendBack(card(), triage(body, 1), L), null, "an earlier round's triage is stale")
+  assert.equal(triageSendBack(card(), triage(body, 2, 'dispatched'), L), null, 'the triage still runs')
+  assert.equal(triageSendBack(card([], { column: 'In Progress', status: 'dispatched' }), triage(body), L), null, 'the person sent it back first')
+  assert.ok(triageSendBack(card([], { status: 'failed', report: { outcome: 'failed', subject: 'A check fails', body: '', filesModified: [] } }), triage(body), L), 'a round reported as failed')
   const note = (sent as { note: string }).note
   const written = (by: string) => [`Changes requested — 2026-11-09 10:00 UTC (${by}). ${note.split('\n\n').join('\n  ')}`, `Rework — 2026-11-09 10:00 UTC (${by}). Agent A continues with the changes above: amend the task's commit, add no commit.`]
-  assert.deepEqual(triageSendBack(card(written('Lead via Orchestra Board')), triage(body), 1, L), { ...(sent as object), pending: true }, 'its lines are written and only the start is left')
+  assert.deepEqual(triageSendBack(card(written('Lead via Orchestra Board')), triage(body), L), { ...(sent as object), pending: true }, 'its lines are written and only the start is left')
   const auto = ['Changes requested — 2026-11-09 09:00 UTC (Agent B via Orchestra Board). x', 'Rework — 2026-11-09 09:00 UTC (Agent B via Orchestra Board). y']
-  assert.equal(triageSendBack(card(auto), triage(body), 1, L), null, 'the rounds are used up: the card waits with Send back')
-  assert.deepEqual(triageSendBack(card([...auto, ...written(PERSON_AUTHOR)]), triage(body), 1, L), { note, by: PERSON_AUTHOR, pending: true }, "the person's Send back with the lead's reasons is retried")
+  assert.deepEqual(triageSendBack(card(auto), triage(body), L), sent, "the review rounds used do not matter: the lead's send-back is no review round")
+  assert.deepEqual(triageSendBack(card([...auto, ...written(PERSON_AUTHOR)]), triage(body), L), { note, by: PERSON_AUTHOR, pending: true }, "the person's Send back with the lead's reasons is retried")
   const verdict = triageVerdict(card(), [triage(body)], 'Lead')
   assert.equal(verdict?.blocks.length, 1)
   assert.equal(verdict?.note, note)
-  assert.deepEqual(triageVerdict(card(), [triage('- [wontfix] x — y')], 'Lead'), { running: false, stopped: false, blocks: [], note: null, changed: null })
+  assert.equal(verdict?.sentBefore, null)
+  assert.deepEqual(triageVerdict(card(), [triage('- [wontfix] x — y')], 'Lead'), { running: false, stopped: false, blocks: [], note: null, changed: null, sentBefore: null })
   assert.equal(triageVerdict(card(), [], 'Lead'), null)
   // A triage that ended without a report, or never started, triaged nothing: never "ready to merge".
-  assert.deepEqual(triageVerdict(card(), [triage(body, 2, 'failed')], 'Lead'), { running: false, stopped: true, blocks: [], note: null, changed: null })
+  assert.deepEqual(triageVerdict(card(), [triage(body, 2, 'failed')], 'Lead'), { running: false, stopped: true, blocks: [], note: null, changed: null, sentBefore: null })
   assert.deepEqual(triageVerdict(card(), [{ ...triage(body, 2, 'blocked'), workerEnded: true }], 'Lead')?.stopped, true)
   assert.deepEqual(triageVerdict(card(), [{ ...triage(body), status: null }], 'Lead')?.stopped, true, 'a spec never started')
-  assert.deepEqual(triageVerdict(card(), [triage(body, 2, 'dispatched')], 'Lead'), { running: true, stopped: false, blocks: [], note: null, changed: null })
+  assert.deepEqual(triageVerdict(card(), [triage(body, 2, 'dispatched')], 'Lead'), { running: true, stopped: false, blocks: [], note: null, changed: null, sentBefore: null })
   const changed = { ...triage('- [ready-for-agent] x — task: y'), rounds: [{ round: 1, taskId: 't', title: null, status: 'completed', createdAt: null, completedAt: null, report: null, worktreeChanged: '`git status` changed' }] }
   assert.equal(triageVerdict(card(), [changed], 'Lead')?.changed, '`git status` changed')
 })
@@ -1697,4 +1697,148 @@ test("Detect again's message names each change among installed and enabled agent
     detectChange(before, [cli('a', { models: [] }), cli('c', { models: [] })], 'the catalog is locked'),
     "Detected again: found <c>; <b> is no longer installed or enabled; Orca's model list could not be read: the catalog is locked"
   )
+})
+
+// ── A blocking item of the lead's triage: once per card, no review round, and its fix is reviewed ──────────────────
+
+/** The `## Review` lines of a send-back for Agent C's triage of round `n` (the board's, unless `by` says otherwise), with these blocking items. */
+const leadRound = (n: number, items = ['Retry on timeout — bug: the upload hangs'], by = 'Agent C via Orchestra Board') => [
+  `Changes requested — 2026-11-09 1${n}:40 UTC (${by}). Agent C's triage of round ${n}: these items block the merge.`,
+  ...items.map((text, index) => `  ${index + 1}. ${text}`),
+  `Rework — 2026-11-09 1${n}:40 UTC (${by}). Agent A continues with the changes above: amend the task's commit, add no commit.`
+]
+const LEAD = { id: 'c', name: 'Agent C' }
+const LEAD_TEAM = [agent('a', 'Agent A'), agent('b', 'Agent B'), agent('c', 'Agent C')]
+const BLOCKS = '- [blocks] Retry on timeout — bug: the upload hangs\n- [ready-for-agent] Cache it — task: Cache the list'
+/** Agent C's finished triage of round `round` of the card, with this report body. */
+const leadTriage = (round: number, body = BLOCKS) =>
+  item({ key: `spec:c-triage-x-r${round}`, persona: 'c', triages: 'tasks/a-x.md', triageRound: round, status: 'completed', report: { outcome: 'succeeded', subject: 'Triaged', body, filesModified: [] } })
+/** Agent B's finished review of round `round`. */
+const reviewOf = (round: number, subject: string) =>
+  item({ key: `spec:b-review-x-r${round}`, persona: 'b', reviews: 'tasks/a-x.md', reviewRound: round, taskId: `review_${round}`, status: 'completed', report: { outcome: 'succeeded', subject, body: 'The findings.', filesModified: [] } })
+/** The card with round `round` reported and reviewed by Agent B, with these `## Review` lines. */
+const reviewed = (round: number, lines: string[]) =>
+  reported(round, lines, { state: 'reviewed', reviewer: { key: `spec:b-review-x-r${round}`, persona: 'b', round, status: 'completed' } })
+
+test("with Review rounds 1, round 1's review approves and the triage blocks: the board sends it back by itself and the rounds used stay 0 of 1", () => {
+  const card = reviewed(1, [])
+  assert.equal(triagePlan(card, reviewOf(1, 'Approve: clean'), { lead: 'c', leadTriage: true, reviewRounds: 1 }, LEAD_TEAM, { id: 'b', name: 'Agent B' }, '## Follow-ups\n- Retry on timeout')?.round, 1)
+  const sent = triageSendBack(card, leadTriage(1), LEAD)
+  assert.deepEqual(sent, { note: "Agent C's triage of round 1: these items block the merge.\n\n1. Retry on timeout — bug: the upload hangs", by: 'Agent C via Orchestra Board', pending: false })
+  // Once its lines are written, the review rounds used stay 0 of 1, and the send-back is the board's one.
+  const after = reported(2, leadRound(1), { reviewer: null })
+  assert.equal(automaticRounds(after.review?.lines ?? []), 0)
+  assert.deepEqual(leadSendBacks(after.review?.lines ?? []), [{ lead: 'Agent C', round: 1 }])
+  assert.deepEqual(reviewRoundsText(after, 1), ['Review rounds: 0 of 1 used', "Went back once for Agent C's triage of round 1, not as a review round"])
+})
+
+test('with Review rounds 1 used up by a review hand-back, an approve with changes whose triage blocks still goes back by itself', () => {
+  const card = reviewed(2, boardRound(1))
+  const review = reviewOf(2, 'Approve with changes: a nit')
+  assert.equal(automaticRounds(card.review?.lines ?? []), 1, '1 of 1 used')
+  assert.equal(automaticSendBack(card, review, 1, { id: 'b', name: 'Agent B' }), null, 'the review does not go back: its rounds are used')
+  assert.equal(triagePlan(card, review, { lead: 'c', leadTriage: true, reviewRounds: 1 }, LEAD_TEAM, { id: 'b', name: 'Agent B' })?.round, 2, 'so the lead triages it')
+  const sent = triageSendBack(card, leadTriage(2), LEAD)
+  assert.ok(sent, 'the board still sends it back by itself')
+  assert.equal(sent?.by, 'Agent C via Orchestra Board')
+  assert.match(sent?.note ?? '', /^Agent C's triage of round 2: these items block the merge\./)
+})
+
+test("the round the lead's send-back started is not held: on its report the board starts the triaged round's reviewer, even with Start reviews on ask", () => {
+  const ask = { picker: 'me' as const, reviews: 'ask' as const, reviewRounds: 1 }
+  for (const before of [[] as string[], boardRound(1)]) {
+    const triaged = before.length ? 2 : 1
+    const card = reported(triaged + 1, [...before, ...leadRound(triaged)], { reviewer: { key: `spec:b-review-x-r${triaged}`, persona: 'b', round: triaged, status: 'completed' } })
+    assert.equal(roundsUsedHold(card, 1), null, 'never held, however many review rounds are used')
+    const items = [reviewOf(triaged, 'Approve: clean')]
+    assert.deepEqual(boardReviewerPick(card, items, ask, LEAD_TEAM, undefined), { agent: 'b', how: { by: 'fallback', why: "reviewed the round the lead's triage sent back" } })
+    const step = nextStep({ item: card, board: ask, agents: LEAD_TEAM, decision: undefined, items })
+    assert.equal(step?.case, 'review-starts')
+    assert.equal(step?.text, `The board starts Agent B's review of the fix for Agent C's triage of round ${triaged}.`)
+  }
+  // The round's review spec reads what the round had to fix from the hand-back note.
+  assert.deepEqual(roundTriageFix([...boardRound(1), ...leadRound(2, ['Retry on timeout — bug', 'Close the file'])], 3), { lead: 'Agent C', round: 2, items: ['Retry on timeout — bug', 'Close the file'] })
+  assert.equal(roundTriageFix(boardRound(1), 2), null, "a review's round")
+  assert.equal(roundTriageFix(leadRound(1), 1), null, 'the first round')
+})
+
+test("a second blocking triage of the card waits for you: the board sends it back by itself once, and triageVerdict still gives Send back's items and note", () => {
+  const card = reviewed(2, leadRound(1))
+  assert.equal(triageSendBack(card, leadTriage(2), LEAD), null)
+  const verdict = triageVerdict(card, [leadTriage(1), leadTriage(2)], 'Agent C')
+  assert.equal(verdict?.blocks.length, 1)
+  assert.equal(verdict?.note, "Agent C's triage of round 2: these items block the merge.\n\n1. Retry on timeout — bug: the upload hangs")
+  assert.deepEqual(verdict?.sentBefore, { lead: 'Agent C', round: 1 })
+  assert.equal(
+    triageWaitText({ lead: 'Agent C', round: 1 }),
+    "It waits for you: the board sends a card back for its lead's triage by itself once, and it did so for Agent C's triage of round 1. Send it back with the lead's reasons, or merge it as it is."
+  )
+  const board = { picker: 'me' as const, reviews: 'auto' as const, reviewRounds: 1 }
+  const waits = nextStep({ item: card, board, agents: LEAD_TEAM, decision: undefined, review: reviewOf(2, 'Approve: clean'), triage: verdict ? { lead: 'Agent C', ...verdict } : null })
+  assert.equal(waits?.case, 'triage-blocks')
+  assert.equal(waits?.waiter, 'you')
+  assert.match(waits?.text ?? '', /the board sent the card back once already, for Agent C's triage of round 1/)
+  // The first blocking triage: Next step says the board sends it back.
+  const first = reviewed(1, [])
+  const firstVerdict = triageVerdict(first, [leadTriage(1)], 'Agent C')
+  assert.equal(firstVerdict?.sentBefore, null)
+  const goes = nextStep({ item: first, board, agents: LEAD_TEAM, decision: undefined, review: reviewOf(1, 'Approve: clean'), triage: firstVerdict ? { lead: 'Agent C', ...firstVerdict } : null })
+  assert.equal(goes?.case, 'triage-sends-back')
+  assert.equal(goes?.waiter, 'board')
+  assert.match(goes?.text ?? '', /using no review round/)
+  // A triage that changed the worktree waits for you, as before.
+  const changed = firstVerdict ? { lead: 'Agent C', ...firstVerdict, changed: 'HEAD moved' } : null
+  assert.equal(nextStep({ item: first, board, agents: LEAD_TEAM, decision: undefined, review: reviewOf(1, 'Approve: clean'), triage: changed })?.case, 'triage-blocks')
+})
+
+test("the person's Send back with the lead's reasons counts as neither a review round nor the board's one send-back", () => {
+  const person = leadRound(1, undefined, PERSON_AUTHOR)
+  assert.equal(automaticRounds(person), 0)
+  assert.deepEqual(leadSendBacks(person), [])
+  assert.equal(roundsUsedHold(reported(2, person), 1), null)
+  // The board's one send-back is still there for the next blocking triage.
+  assert.ok(triageSendBack(reviewed(2, person), leadTriage(2), LEAD))
+  // After the board's one, the person's Send back may follow, and changes nothing either.
+  const both = [...leadRound(1), ...leadRound(2, undefined, PERSON_AUTHOR)]
+  assert.deepEqual(leadSendBacks(both), [{ lead: 'Agent C', round: 1 }])
+  assert.equal(automaticRounds(both), 0)
+})
+
+test("a review's hand-back after the lead's send-back counts as before: with 1 round, one of each, a review asking for changes waits for you", () => {
+  const lines = [...boardRound(1), ...leadRound(2)]
+  assert.equal(automaticRounds(lines), 1)
+  const card = reviewed(3, lines)
+  const changes = reviewOf(3, 'Request changes: still hangs')
+  assert.equal(automaticSendBack(card, changes, 1, { id: 'b', name: 'Agent B' }), null, 'not sent back by itself')
+  assert.ok(automaticSendBack(card, changes, 2, { id: 'b', name: 'Agent B' }), 'with 2 rounds it goes back')
+  assert.equal(roundsUsedHold(reported(3, lines), 1), null, "the lead's fix is reviewed")
+  // With 2 rounds, the lead's send-back between two review rounds does not lift the hold of the second one's rework.
+  assert.ok(roundsUsedHold(reported(4, [...lines, ...boardRound(3)]), 2))
+  // The other order: the lead's send-back first, then a review's hand-back, which uses the one round.
+  const leadFirst = [...leadRound(1), ...boardRound(2)]
+  assert.equal(automaticRounds(leadFirst), 1)
+  assert.equal(automaticSendBack(reviewed(3, leadFirst), changes, 1, { id: 'b', name: 'Agent B' }), null, 'not sent back by itself')
+  assert.deepEqual(roundsUsedHold(reported(3, leadFirst), 1), { round: 3, reviewed: 2, reviewer: 'Agent B', rounds: 1 }, "the review's rework is held as before")
+  assert.equal(roundsUsedHold(reported(2, leadFirst.slice(0, 3)), 1), null, "the lead's fix before it is reviewed")
+})
+
+test("the card details say the review rounds used, and the lead's send-back on a card that had one", () => {
+  const withReview = (round: number, lines: string[]) => ({ ...reported(round, lines), reviewer: { key: `spec:b-review-x-r${round}`, persona: 'b', round, status: 'completed' } })
+  assert.deepEqual(reviewRoundsText(withReview(1, []), 2), ['Review rounds: 0 of 2 used'])
+  assert.deepEqual(reviewRoundsText(withReview(3, [...boardRound(1), ...personRound(2)]), 2), ['Review rounds: 1 of 2 used'], "the person's Send back is not counted")
+  assert.deepEqual(reviewRoundsText(withReview(3, [...boardRound(1), ...leadRound(2)]), 2), ['Review rounds: 1 of 2 used', "Went back once for Agent C's triage of round 2, not as a review round"])
+  assert.deepEqual(reviewRoundsText(reported(1, []), 2), [], 'a card with no review yet')
+  assert.deepEqual(reviewRoundsText(reported(2, personRound(1), { reviewer: null }), 2), [], "the person's own note says no review happened")
+  // The reader names a reviewer only for a review of the current round: a later round shows it from its hand-backs.
+  const noReviewer = (round: number, lines: string[]) => reported(round, lines, { reviewer: null })
+  assert.deepEqual(reviewRoundsText(noReviewer(2, leadRound(1)), 1), ['Review rounds: 0 of 1 used', "Went back once for Agent C's triage of round 1, not as a review round"], "the lead's fix, before its review")
+  assert.deepEqual(reviewRoundsText(noReviewer(2, boardRound(1)), 1), ['Review rounds: 1 of 1 used'], 'a held rework')
+  assert.deepEqual(reviewRoundsText({ ...noReviewer(2, boardRound(1)), column: 'In Progress', status: 'dispatched' }, 2), ['Review rounds: 1 of 2 used'], 'a rework that runs')
+  assert.deepEqual(reviewRoundsText({ ...withReview(1, []), reviews: 'tasks/other.md' }, 2), [], 'a review card')
+})
+
+test("History marks the lead's hand-back as using no review round", () => {
+  const card = reported(3, [...boardRound(1), ...leadRound(2)])
+  const steps = historySteps(card, [agent('a', 'Agent A')]).filter((step) => step.title === 'Changes requested')
+  assert.deepEqual(steps.map((step) => step.aside), ['', 'uses no review round'])
 })

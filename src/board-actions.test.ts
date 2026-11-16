@@ -4953,41 +4953,41 @@ test('without a lead, or with the triage off, an approving review with follow-up
   await noTriage({ lead: 'agent-c', leadTriage: false }, TWO_FOLLOW_UPS, 'Fine.\n\n- [standards] low · src/x.ts:1 · a name')
 })
 
-test("a blocking item goes back to the worker with the lead's reasons within the review rounds; 0 in team.json reads as one round, and that round's rework waits for you as the lead's", async () => {
-  const blocked = (rounds: number) =>
-    withBoard(
-      { 'agent-a-ship-it.md': TASK_A },
-      async (ctx) => {
-        const { dir, bin, fake, worker } = ctx
-        const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
-        await approvedRound(ctx, TWO_FOLLOW_UPS)
-        await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
-        await startRecorded(dir, fake.tasks[2].id)
-        finish(fake.tasks[2], 'Triaged: 1 blocker, 1 task', '- [blocks] Retry on timeout — bug: the upload hangs, AC 3 fails\n- [ready-for-agent] Cache the list — task: Cache the agent list')
-        boardSees(bin, fake.tasks)
-        await refreshUntil(worker, () => fake.tasks.length === 4 || undefined)
-        await startRecorded(dir, fake.tasks[3].id)
-        assert.equal(specArg(fake.starts.at(-1) as string[]), 'agent-a-ship-it.md')
-        assert.match(spec(), /\nChanges requested — .+ \(Agent C via Orchestra Board\)\. Agent C's triage of round 1: these items block the merge\.\n {2}1\. Retry on timeout — bug: the upload hangs, AC 3 fails\nRework — .+ \(Agent C via Orchestra Board\)\. Agent A continues/)
-        await waitFor(() => notices(worker).find((message) => message.startsWith("Sent back for what the lead's triage says blocks the merge")))
-        if (rounds > 1) return
-        // The triage's send-back used the one round: the rework starts no review and is held as the lead's ask.
-        finish(fake.tasks[3])
-        boardSees(bin, fake.tasks)
-        await settle(worker)
-        assert.equal(fake.starts.length, 3, 'the review, the triage and the rework, nothing more')
-        const result = (await worker.request('board.load', { force: true })) as BoardResult
-        assert.ok(result.ok)
-        const held = result.snapshot.items.find((item) => item.key === TASK_A_KEY)
-        const hold = held ? roundsUsedHold(held, result.snapshot.board.reviewRounds) : null
-        assert.ok(hold, 'the card is held')
-        assert.equal(roundsHoldText(hold), "Reworked after Agent C's review of round 1; not reviewed again (Review rounds: 1)")
-      },
-      { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: rounds }, runs: [ROUND_1_RUN] }
-    )
-  await blocked(2)
-  await blocked(0)
-})
+test("a blocking item goes back to the worker with the lead's reasons, using no review round, and the fix's review starts by itself and names the items", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+      // Review rounds 1 and Start reviews on ask: the review approves, and the lead's triage blocks.
+      await approvedRound(ctx, TWO_FOLLOW_UPS)
+      await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+      await startRecorded(dir, fake.tasks[2].id)
+      finish(fake.tasks[2], 'Triaged: 1 blocker, 1 task', '- [blocks] Retry on timeout — bug: the upload hangs, AC 3 fails\n- [ready-for-agent] Cache the list — task: Cache the agent list')
+      boardSees(bin, fake.tasks)
+      // The board starts Agent A with the lead's note, by itself.
+      await refreshUntil(worker, () => fake.tasks.length === 4 || undefined)
+      await startRecorded(dir, fake.tasks[3].id)
+      assert.equal(specArg(fake.starts.at(-1) as string[]), 'agent-a-ship-it.md')
+      assert.match(spec(), /\nChanges requested — .+ \(Agent C via Orchestra Board\)\. Agent C's triage of round 1: these items block the merge\.\n {2}1\. Retry on timeout — bug: the upload hangs, AC 3 fails\nRework — .+ \(Agent C via Orchestra Board\)\. Agent A continues/)
+      const notice = await waitFor(() => notices(worker).find((message) => message.startsWith("Sent back for what the lead's triage says blocks the merge")))
+      assert.match(notice, /using no review round; the fix is reviewed/)
+      // Agent A reports the fix: its review starts by itself with Agent B, though Start reviews asks and the review round is left unused.
+      finish(fake.tasks[3], 'fix: retry on timeout')
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => fake.starts.find((args) => specArg(args) === 'agent-b-review-ship-it-r2.md'))
+      const reviewSpec = readFileSync(join(dir, 'tasks', 'agent-b-review-ship-it-r2.md'), 'utf8')
+      assert.match(reviewSpec, /^# Agent B\n/)
+      assert.match(reviewSpec, /\n## What this round had to fix\nAgent C's triage of round 1 found these items block the merge, .*Check each one against the change/)
+      assert.match(reviewSpec, /\n1\. Retry on timeout — bug: the upload hangs, AC 3 fails\n/)
+      const result = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.ok(result.ok)
+      const card = result.snapshot.items.find((item) => item.key === TASK_A_KEY)
+      assert.ok(card && !roundsUsedHold(card, result.snapshot.board.reviewRounds), 'the fix is not held')
+      assert.equal(triageStarts(fake).length, 1)
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+  ))
 
 test('a follow-up from the inbox (Start: manual) stays in Backlog even when Jev is sure, assigned as its Assignee line says; only Start starts it', async () => {
   const jev = clearJev('bagas')

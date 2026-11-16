@@ -117,6 +117,22 @@ test('every work spec and every review spec asks for a Follow-ups section in the
     assert.ok(readFileSync(review.specPath, 'utf8').includes(FOLLOW_UPS_RULE))
   }))
 
+test("the review of a round the lead's triage sent back names the blocking items to check, and the triage procedure says the once-per-card rule", () =>
+  withTeam(async (dir) => {
+    writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), '# Agent A\n\n---\n\n# Task: Ship it\n\nShip it.\n')
+    const reviewTarget = { name: 'agent-a-ship-it', specFile: 'tasks/agent-a-ship-it.md', title: 'Ship it', priority: 'P1' as const, persona: 'agent-a', taskId: 'task_2', round: 2, report: null }
+    const fix = await createReviewSpec(dir, config, { ...reviewTarget, triageFix: { lead: 'Agent C', round: 1, items: ['Retry on timeout — bug: the upload hangs', 'Close the file'] } }, 'agent-b')
+    const text = readFileSync(fix.specPath, 'utf8')
+    assert.match(text, /\n## What this round had to fix\nAgent C's triage of round 1 found these items block the merge, and sent the task back to have them fixed: this round had to fix them\. Check each one against the change, besides the usual review, and say for each whether it is fixed\.\n\n1\. Retry on timeout — bug: the upload hangs\n2\. Close the file\n\n## How to review\n/)
+    assert.match(text, /- \[ \] Each item under "What this round had to fix" is checked against the change and said fixed or not\./)
+    // Any other round's review has no such section.
+    const plain = readFileSync((await createReviewSpec(dir, config, { ...reviewTarget, round: 3, triageFix: null }, 'agent-b')).specPath, 'utf8')
+    assert.ok(!plain.includes('What this round had to fix'))
+    const triage = readFileSync((await createTriageSpec(dir, config, target, 'agent-c', { items: [], report: null, reviews: [], openCards: [], outOfScope: await readOutOfScope(dir), code: { worktree: '/repo-ship-it', branch: 'orchestra/agent-a-ship-it', base: 'main' } })).specPath, 'utf8')
+    assert.match(triage, /\*\*blocks:\*\* it must be fixed before this task merges\. Give the reason\. The board sends it back to the worker by itself once per task, using no review round, and the fix is reviewed; a later blocking item waits for the person, who may send it back\./)
+    assert.ok(!/within the review rounds/.test(triage))
+  }))
+
 test('an inbox follow-up waits for Start: its Start line is kept, or added above its Follow-up of line; CREATING-TASKS.md documents both lines', () => {
   const written = parseInboxTask('# Task: Retry the upload\n\n**From:** agent-c\n**Start:** manual\n**Follow-up of:** Ship it\n\nRetry it.\n')
   const forgot = parseInboxTask('# Task: Cache the list\n\n**From:** agent-c\n**Follow-up of:** Ship it\n\nCache it.\n')
