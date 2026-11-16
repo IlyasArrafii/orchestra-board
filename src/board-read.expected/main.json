@@ -83,6 +83,63 @@
       "review": null
     },
     {
+      "key": "spec:bagas-broke-merged",
+      "column": "Done",
+      "state": "failed-resolved",
+      "label": "Failed, resolved",
+      "brief": "# Task: Broke merged\n\n**Priority:** P2\n\n## Goal\nDo it.",
+      "priority": "P2",
+      "persona": "bagas",
+      "name": "broke-merged",
+      "title": "Broke merged",
+      "specFile": "tasks/bagas-broke-merged.md",
+      "reviews": null,
+      "reviewRound": null,
+      "consults": null,
+      "consultRound": null,
+      "triages": null,
+      "triageRound": null,
+      "followUpOf": null,
+      "followUpFrom": null,
+      "startManual": false,
+      "reviewer": null,
+      "proposedAssignee": null,
+      "proposedReviewer": null,
+      "dependsOn": [],
+      "waitingFor": [],
+      "branch": null,
+      "specModified": "2026-11-01T10:00:00Z",
+      "taskId": "task_broke_merged",
+      "olderTaskIds": [],
+      "runId": "run_1",
+      "runObjective": "Orchestra Board",
+      "status": "failed",
+      "workerEnded": false,
+      "deps": [],
+      "createdAt": "2026-11-09T08:00:00Z",
+      "completedAt": null,
+      "time": "2026-11-09T08:00:00",
+      "report": null,
+      "rounds": [
+        {
+          "round": 1,
+          "taskId": "task_broke_merged",
+          "title": "Bagas: Broke merged",
+          "status": "failed",
+          "createdAt": "2026-11-09T08:00:00Z",
+          "completedAt": null,
+          "workerEnded": false,
+          "report": null
+        }
+      ],
+      "review": {
+        "verdict": "Merged",
+        "lines": [
+          "Merged — 2026-11-09 10:00 UTC (user via Orchestra Board)."
+        ]
+      }
+    },
+    {
       "key": "spec:bagas-broke",
       "column": "Under Review",
       "state": "failed",
@@ -359,6 +416,374 @@
           "completedAt": null,
           "workerEnded": true,
           "report": null
+        }
+      ],
+      "review": null
+    },
+    {
+      "key": "spec:bagas-flagged-approved",
+      "column": "Done",
+      "state": "approved",
+      "label": "Approved",
+      "brief": "# Task: Flagged approved\n\n**Priority:** P2\n\n## Goal\nDo it.",
+      "priority": "P2",
+      "persona": "bagas",
+      "name": "flagged-approved",
+      "title": "Flagged approved",
+      "specFile": "tasks/bagas-flagged-approved.md",
+      "reviews": null,
+      "reviewRound": null,
+      "consults": null,
+      "consultRound": null,
+      "triages": null,
+      "triageRound": null,
+      "followUpOf": null,
+      "followUpFrom": null,
+      "startManual": false,
+      "reviewer": null,
+      "proposedAssignee": null,
+      "proposedReviewer": null,
+      "dependsOn": [],
+      "waitingFor": [],
+      "branch": null,
+      "specModified": "2026-11-01T10:00:00Z",
+      "taskId": "task_flagged_approved",
+      "olderTaskIds": [],
+      "runId": "run_1",
+      "runObjective": "Orchestra Board",
+      "status": "failed",
+      "workerEnded": false,
+      "deps": [],
+      "createdAt": "2026-11-09T08:00:00Z",
+      "completedAt": "2026-11-09T09:30:00Z",
+      "time": "2026-11-09T09:30:00",
+      "report": {
+        "outcome": "failed",
+        "subject": "A check outside the change fails",
+        "body": "A check outside the change fails.",
+        "filesModified": [
+          "src/a.ts"
+        ],
+        "reportPath": null
+      },
+      "rounds": [
+        {
+          "round": 1,
+          "taskId": "task_flagged_approved",
+          "title": "Bagas: Flagged approved",
+          "status": "failed",
+          "createdAt": "2026-11-09T08:00:00Z",
+          "completedAt": "2026-11-09T09:30:00Z",
+          "workerEnded": false,
+          "report": {
+            "outcome": "failed",
+            "subject": "A check outside the change fails",
+            "body": "A check outside the change fails.",
+            "filesModified": [
+              "src/a.ts"
+            ],
+            "reportPath": null
+          }
+        }
+      ],
+      "review": {
+        "verdict": "Approved",
+        "lines": [
+          "Approved — 2026-11-09 (user). PR open."
+        ]
+      }
+    },
+    {
+      "key": "spec:bagas-flagged-inrev",
+      "column": "Under Review",
+      "state": "reviewing",
+      "label": "In review: Tris",
+      "brief": "# Task: Flagged in rev\n\n**Priority:** P2\n\n## Goal\nDo it.",
+      "priority": "P2",
+      "persona": "bagas",
+      "name": "flagged-inrev",
+      "title": "Flagged in rev",
+      "specFile": "tasks/bagas-flagged-inrev.md",
+      "reviews": null,
+      "reviewRound": null,
+      "consults": null,
+      "consultRound": null,
+      "triages": null,
+      "triageRound": null,
+      "followUpOf": null,
+      "followUpFrom": null,
+      "startManual": false,
+      "reviewer": {
+        "key": "spec:tris-review-flagged-inrev",
+        "persona": "tris",
+        "round": 1,
+        "status": "dispatched",
+        "workerEnded": false
+      },
+      "proposedAssignee": null,
+      "proposedReviewer": null,
+      "dependsOn": [],
+      "waitingFor": [],
+      "branch": null,
+      "specModified": "2026-11-01T10:00:00Z",
+      "taskId": "task_flagged_inrev",
+      "olderTaskIds": [],
+      "runId": "run_1",
+      "runObjective": "Orchestra Board",
+      "status": "failed",
+      "workerEnded": false,
+      "deps": [],
+      "createdAt": "2026-11-09T08:00:00Z",
+      "completedAt": "2026-11-09T09:30:00Z",
+      "time": "2026-11-09T09:30:00",
+      "report": {
+        "outcome": "failed",
+        "subject": "A check outside the change fails",
+        "body": "A check outside the change fails.",
+        "filesModified": [
+          "src/a.ts"
+        ],
+        "reportPath": null
+      },
+      "rounds": [
+        {
+          "round": 1,
+          "taskId": "task_flagged_inrev",
+          "title": "Bagas: Flagged in rev",
+          "status": "failed",
+          "createdAt": "2026-11-09T08:00:00Z",
+          "completedAt": "2026-11-09T09:30:00Z",
+          "workerEnded": false,
+          "report": {
+            "outcome": "failed",
+            "subject": "A check outside the change fails",
+            "body": "A check outside the change fails.",
+            "filesModified": [
+              "src/a.ts"
+            ],
+            "reportPath": null
+          }
+        }
+      ],
+      "review": null
+    },
+    {
+      "key": "spec:bagas-flagged-merged",
+      "column": "Done",
+      "state": "merged",
+      "label": "Merged",
+      "brief": "# Task: Flagged merged\n\n**Branch:** orchestra/bagas-flagged-merged\n\n## Goal\nDo it.",
+      "priority": "-",
+      "persona": "bagas",
+      "name": "flagged-merged",
+      "title": "Flagged merged",
+      "specFile": "tasks/bagas-flagged-merged.md",
+      "reviews": null,
+      "reviewRound": null,
+      "consults": null,
+      "consultRound": null,
+      "triages": null,
+      "triageRound": null,
+      "followUpOf": null,
+      "followUpFrom": null,
+      "startManual": false,
+      "reviewer": null,
+      "proposedAssignee": null,
+      "proposedReviewer": null,
+      "dependsOn": [],
+      "waitingFor": [],
+      "branch": "orchestra/bagas-flagged-merged",
+      "specModified": "2026-11-01T10:00:00Z",
+      "taskId": "task_flagged_merged",
+      "olderTaskIds": [],
+      "runId": "run_1",
+      "runObjective": "Orchestra Board",
+      "status": "failed",
+      "workerEnded": false,
+      "deps": [],
+      "createdAt": "2026-11-09T08:00:00Z",
+      "completedAt": "2026-11-09T09:30:00Z",
+      "time": "2026-11-09T09:30:00",
+      "report": {
+        "outcome": "failed",
+        "subject": "A check outside the change fails",
+        "body": "A check outside the change fails.",
+        "filesModified": [
+          "src/a.ts"
+        ],
+        "reportPath": null
+      },
+      "rounds": [
+        {
+          "round": 1,
+          "taskId": "task_flagged_merged",
+          "title": "Bagas: Flagged merged",
+          "status": "failed",
+          "createdAt": "2026-11-09T08:00:00Z",
+          "completedAt": "2026-11-09T09:30:00Z",
+          "workerEnded": false,
+          "report": {
+            "outcome": "failed",
+            "subject": "A check outside the change fails",
+            "body": "A check outside the change fails.",
+            "filesModified": [
+              "src/a.ts"
+            ],
+            "reportPath": null
+          }
+        }
+      ],
+      "review": {
+        "verdict": "Merged",
+        "lines": [
+          "Merged — 2026-11-09 10:00 UTC (user via Orchestra Board)."
+        ]
+      }
+    },
+    {
+      "key": "spec:bagas-flagged-rev",
+      "column": "Under Review",
+      "state": "reviewed",
+      "label": "Reviewed by Tris",
+      "brief": "# Task: Flagged rev\n\n**Priority:** P2\n\n## Goal\nDo it.",
+      "priority": "P2",
+      "persona": "bagas",
+      "name": "flagged-rev",
+      "title": "Flagged rev",
+      "specFile": "tasks/bagas-flagged-rev.md",
+      "reviews": null,
+      "reviewRound": null,
+      "consults": null,
+      "consultRound": null,
+      "triages": null,
+      "triageRound": null,
+      "followUpOf": null,
+      "followUpFrom": null,
+      "startManual": false,
+      "reviewer": {
+        "key": "spec:tris-review-flagged-rev",
+        "persona": "tris",
+        "round": 1,
+        "status": "completed",
+        "workerEnded": false
+      },
+      "proposedAssignee": null,
+      "proposedReviewer": null,
+      "dependsOn": [],
+      "waitingFor": [],
+      "branch": null,
+      "specModified": "2026-11-01T10:00:00Z",
+      "taskId": "task_flagged_rev",
+      "olderTaskIds": [],
+      "runId": "run_1",
+      "runObjective": "Orchestra Board",
+      "status": "failed",
+      "workerEnded": false,
+      "deps": [],
+      "createdAt": "2026-11-09T08:00:00Z",
+      "completedAt": "2026-11-09T09:30:00Z",
+      "time": "2026-11-09T09:30:00",
+      "report": {
+        "outcome": "failed",
+        "subject": "A check outside the change fails",
+        "body": "A check outside the change fails.",
+        "filesModified": [
+          "src/a.ts"
+        ],
+        "reportPath": null
+      },
+      "rounds": [
+        {
+          "round": 1,
+          "taskId": "task_flagged_rev",
+          "title": "Bagas: Flagged rev",
+          "status": "failed",
+          "createdAt": "2026-11-09T08:00:00Z",
+          "completedAt": "2026-11-09T09:30:00Z",
+          "workerEnded": false,
+          "report": {
+            "outcome": "failed",
+            "subject": "A check outside the change fails",
+            "body": "A check outside the change fails.",
+            "filesModified": [
+              "src/a.ts"
+            ],
+            "reportPath": null
+          }
+        }
+      ],
+      "review": null
+    },
+    {
+      "key": "spec:bagas-flagged",
+      "column": "Under Review",
+      "state": "failed",
+      "label": "Failed: needs a look",
+      "brief": "# Task: Flagged\n\n**Priority:** P2\n\n## Goal\nDo it.",
+      "priority": "P2",
+      "persona": "bagas",
+      "name": "flagged",
+      "title": "Flagged",
+      "specFile": "tasks/bagas-flagged.md",
+      "reviews": null,
+      "reviewRound": null,
+      "consults": null,
+      "consultRound": null,
+      "triages": null,
+      "triageRound": null,
+      "followUpOf": null,
+      "followUpFrom": null,
+      "startManual": false,
+      "reviewer": {
+        "key": "spec:tris-review-flagged",
+        "persona": "tris",
+        "round": 1,
+        "status": null,
+        "workerEnded": false
+      },
+      "proposedAssignee": null,
+      "proposedReviewer": null,
+      "dependsOn": [],
+      "waitingFor": [],
+      "branch": null,
+      "specModified": "2026-11-01T10:00:00Z",
+      "taskId": "task_flagged",
+      "olderTaskIds": [],
+      "runId": "run_1",
+      "runObjective": "Orchestra Board",
+      "status": "failed",
+      "workerEnded": false,
+      "deps": [],
+      "createdAt": "2026-11-09T08:00:00Z",
+      "completedAt": "2026-11-09T09:30:00Z",
+      "time": "2026-11-09T09:30:00",
+      "report": {
+        "outcome": "failed",
+        "subject": "A check outside the change fails",
+        "body": "A check outside the change fails.",
+        "filesModified": [
+          "src/a.ts"
+        ],
+        "reportPath": null
+      },
+      "rounds": [
+        {
+          "round": 1,
+          "taskId": "task_flagged",
+          "title": "Bagas: Flagged",
+          "status": "failed",
+          "createdAt": "2026-11-09T08:00:00Z",
+          "completedAt": "2026-11-09T09:30:00Z",
+          "workerEnded": false,
+          "report": {
+            "outcome": "failed",
+            "subject": "A check outside the change fails",
+            "body": "A check outside the change fails.",
+            "filesModified": [
+              "src/a.ts"
+            ],
+            "reportPath": null
+          }
         }
       ],
       "review": null
@@ -2222,6 +2647,167 @@
       "title": "Review — Await",
       "specFile": "tasks/tris-review-await.md",
       "reviews": "tasks/bagas-await.md",
+      "reviewRound": 1,
+      "consults": null,
+      "consultRound": null,
+      "triages": null,
+      "triageRound": null,
+      "followUpOf": null,
+      "followUpFrom": null,
+      "startManual": false,
+      "reviewer": null,
+      "proposedAssignee": null,
+      "proposedReviewer": null,
+      "dependsOn": [],
+      "waitingFor": [],
+      "branch": null,
+      "specModified": "2026-11-01T10:00:00Z",
+      "taskId": null,
+      "olderTaskIds": [],
+      "runId": null,
+      "runObjective": null,
+      "status": null,
+      "workerEnded": false,
+      "deps": [],
+      "createdAt": null,
+      "completedAt": null,
+      "time": "2026-11-01T10:00:00",
+      "report": null,
+      "rounds": [],
+      "review": null
+    },
+    {
+      "key": "spec:tris-review-flagged-inrev",
+      "column": "In Progress",
+      "state": "working",
+      "label": "Working",
+      "brief": "# Task: Review — Flagged in rev\n\n**Reviews:** tasks/bagas-flagged-inrev.md (round 1)\n\n## Goal\nDo it.",
+      "priority": "-",
+      "persona": "tris",
+      "name": "review-flagged-inrev",
+      "title": "Review — Flagged in rev",
+      "specFile": "tasks/tris-review-flagged-inrev.md",
+      "reviews": "tasks/bagas-flagged-inrev.md",
+      "reviewRound": 1,
+      "consults": null,
+      "consultRound": null,
+      "triages": null,
+      "triageRound": null,
+      "followUpOf": null,
+      "followUpFrom": null,
+      "startManual": false,
+      "reviewer": null,
+      "proposedAssignee": null,
+      "proposedReviewer": null,
+      "dependsOn": [],
+      "waitingFor": [],
+      "branch": null,
+      "specModified": "2026-11-01T10:00:00Z",
+      "taskId": "task_rev_flagged_inrev",
+      "olderTaskIds": [],
+      "runId": "run_1",
+      "runObjective": "Orchestra Board",
+      "status": "dispatched",
+      "workerEnded": false,
+      "deps": [],
+      "createdAt": "2026-11-09T08:00:00Z",
+      "completedAt": null,
+      "time": "2026-11-09T08:00:00",
+      "report": null,
+      "rounds": [
+        {
+          "round": 1,
+          "taskId": "task_rev_flagged_inrev",
+          "title": "Tris: Review — Flagged in rev",
+          "status": "dispatched",
+          "createdAt": "2026-11-09T08:00:00Z",
+          "completedAt": null,
+          "workerEnded": false,
+          "report": null
+        }
+      ],
+      "review": null
+    },
+    {
+      "key": "spec:tris-review-flagged-rev",
+      "column": "Done",
+      "state": "review-done",
+      "label": "Review delivered",
+      "brief": "# Task: Review — Flagged rev\n\n**Reviews:** tasks/bagas-flagged-rev.md (round 1)\n\n## Goal\nDo it.",
+      "priority": "-",
+      "persona": "tris",
+      "name": "review-flagged-rev",
+      "title": "Review — Flagged rev",
+      "specFile": "tasks/tris-review-flagged-rev.md",
+      "reviews": "tasks/bagas-flagged-rev.md",
+      "reviewRound": 1,
+      "consults": null,
+      "consultRound": null,
+      "triages": null,
+      "triageRound": null,
+      "followUpOf": null,
+      "followUpFrom": null,
+      "startManual": false,
+      "reviewer": null,
+      "proposedAssignee": null,
+      "proposedReviewer": null,
+      "dependsOn": [],
+      "waitingFor": [],
+      "branch": null,
+      "specModified": "2026-11-01T10:00:00Z",
+      "taskId": "task_rev_flagged_rev",
+      "olderTaskIds": [],
+      "runId": "run_1",
+      "runObjective": "Orchestra Board",
+      "status": "completed",
+      "workerEnded": false,
+      "deps": [],
+      "createdAt": "2026-11-09T08:00:00Z",
+      "completedAt": "2026-11-09T09:30:00Z",
+      "time": "2026-11-09T09:30:00",
+      "report": {
+        "outcome": "succeeded",
+        "subject": "Approve",
+        "body": "Approve.",
+        "filesModified": [
+          "src/a.ts"
+        ],
+        "reportPath": null
+      },
+      "rounds": [
+        {
+          "round": 1,
+          "taskId": "task_rev_flagged_rev",
+          "title": "Tris: Review — Flagged rev",
+          "status": "completed",
+          "createdAt": "2026-11-09T08:00:00Z",
+          "completedAt": "2026-11-09T09:30:00Z",
+          "workerEnded": false,
+          "report": {
+            "outcome": "succeeded",
+            "subject": "Approve",
+            "body": "Approve.",
+            "filesModified": [
+              "src/a.ts"
+            ],
+            "reportPath": null
+          }
+        }
+      ],
+      "review": null
+    },
+    {
+      "key": "spec:tris-review-flagged",
+      "column": "Backlog",
+      "state": "not-started",
+      "label": "Not started",
+      "brief": "# Task: Review — Flagged\n\n**Reviews:** tasks/bagas-flagged.md (round 1)\n\n## Goal\nDo it.",
+      "priority": "-",
+      "persona": "tris",
+      "name": "review-flagged",
+      "title": "Review — Flagged",
+      "specFile": "tasks/tris-review-flagged.md",
+      "reviews": "tasks/bagas-flagged.md",
       "reviewRound": 1,
       "consults": null,
       "consultRound": null,

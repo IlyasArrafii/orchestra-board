@@ -909,6 +909,8 @@ test('a review goes back by itself only on request changes or approve with chang
   assert.equal(automaticSendBack(card([], { review: { verdict: 'Approved', lines: ['Approved — 2026-11-09 (user via Orchestra Board).'] } }), changes, 2, B), null, "the person's verdict stands")
   assert.equal(automaticSendBack(card([], { reviewer: { key: 'spec:b-review-x', persona: 'b', round: 1, status: 'completed' } }), changes, 2, B), null, "an earlier round's review")
   assert.equal(automaticSendBack(card([], { column: 'In Progress', status: 'dispatched' }), changes, 2, B), null)
+  assert.ok(automaticSendBack(card([], { status: 'failed', report: { outcome: 'failed', subject: 'A check fails', body: '', filesModified: [] } }), changes, 2, B), 'a round reported as failed, once reviewed')
+  assert.equal(automaticSendBack(card([], { status: 'failed', report: null }), changes, 2, B), null, 'a round that failed with no report')
   // A reviewer whose name has brackets, or reads "user": its automatic round still counts, so 1 round stops after one.
   for (const reviewer of [{ id: 'qa', name: 'Agent B (QA)' }, { id: 'u', name: 'user' }]) {
     const first = automaticSendBack(card([], { olderTaskIds: [], taskId: 'task_1', reviewer: { key: 'spec:b-review-x-r2', persona: reviewer.id, round: 1, status: 'completed' } }), changes, 1, reviewer)
@@ -1094,6 +1096,9 @@ test('a triage starts only with a lead, the setting on, an approving review of t
   assert.equal(triagePlan(card(two), review('Approve'), { ...board, lead: null }, agents, B), null, 'no lead')
   assert.equal(triagePlan(card(two), review('Approve'), board, [agents[0], agents[1], { ...lead, agent: null }], B), null, 'a lead with no CLI is never started')
   assert.equal(triagePlan(card(two, [], { review: { verdict: 'Approved', lines: ['Approved — 2026-11-09 (user via Orchestra Board).'] } }), review('Approve'), board, agents, B), null, "the person's verdict stands")
+  // A round its worker reported as failed is triaged like a completed one once its review approves; with no report, never.
+  assert.equal(triagePlan(card(two, [], { status: 'failed' }), review('Approve'), board, agents, B)?.items.length, 2)
+  assert.equal(triagePlan(card(two, [], { status: 'failed', report: null }), review('Approve'), board, agents, B), null)
   assert.equal(triageLeadProblem(board, [agents[0], { ...lead, active: false }]), 'Lead is inactive, so nothing is triaged: approved cards go straight to you.')
   assert.equal(triageLeadProblem(board, agents), null)
 })
@@ -1130,6 +1135,7 @@ test("a triage report reads one item per line, and only blocking items in the bo
   assert.equal(triageSendBack(card(), triage(body, 2, 'dispatched'), 2, L), null, 'the triage still runs')
   assert.equal(triageSendBack(card([], { column: 'In Progress', status: 'dispatched' }), triage(body), 2, L), null, 'the person sent it back first')
   assert.ok(triageSendBack(card(), triage(body), 0, L), '0 reads as 1 round')
+  assert.ok(triageSendBack(card([], { status: 'failed', report: { outcome: 'failed', subject: 'A check fails', body: '', filesModified: [] } }), triage(body), 2, L), 'a round reported as failed')
   const note = (sent as { note: string }).note
   const written = (by: string) => [`Changes requested — 2026-11-09 10:00 UTC (${by}). ${note.split('\n\n').join('\n  ')}`, `Rework — 2026-11-09 10:00 UTC (${by}). Agent A continues with the changes above: amend the task's commit, add no commit.`]
   assert.deepEqual(triageSendBack(card(written('Lead via Orchestra Board')), triage(body), 1, L), { ...(sent as object), pending: true }, 'its lines are written and only the start is left')
@@ -1423,6 +1429,38 @@ test('Next step says who the card waits for and the action that moves it on, in 
   assert.equal(unclear.case, 'unclear')
   assert.equal(unclear.text, 'Reviewer reported: Looked at the login flow')
   assert.deepEqual(kinds(unclear), ['open-review', 'done'])
+
+  // A round its worker reported as failed: the person starts its review or sends it back; the board starts no review.
+  const flagged = {
+    column: 'Under Review' as const,
+    state: 'failed' as const,
+    label: 'Failed: needs a look',
+    status: 'failed',
+    taskId: 't1',
+    branch: 'orchestra/task',
+    report: { outcome: 'failed', subject: 'A check outside the change fails', body: '', filesModified: [] }
+  }
+  const reportedFailure = step(flagged, { items: [card(flagged)] })
+  assert.equal(reportedFailure.case, 'reported-failed')
+  assert.equal(reportedFailure.waiter, 'you')
+  assert.equal(reportedFailure.text, 'Worker reported round 1 as failed: A check outside the change fails')
+  assert.deepEqual(kinds(reportedFailure), ['review', 'send-back', 'done'])
+  assert.equal(needsReviewer(card(flagged)), false, 'the board starts no review of it by itself')
+  assert.equal(step({ ...flagged, ...reviewer(null) }).case, 'reported-failed', 'a review spec not started yet')
+  assert.equal(step({ ...flagged, status: 'blocked', workerEnded: true }).case, 'reported-failed', 'a blocked worker that ended')
+  assert.equal(step({ ...flagged, report: null }).text, "Worker's round 1 failed without a report.", 'with no report: as before')
+  // Once its review started, the card follows that review as for a completed round.
+  const failureReviewing = step({ ...flagged, state: 'reviewing', label: 'In review: Reviewer', ...reviewer('dispatched') })
+  assert.equal(failureReviewing.case, 'reviewing')
+  assert.equal(failureReviewing.text, 'Reviewer is reviewing round 1.')
+  assert.equal(step({ ...flagged, state: 'reviewing', ...reviewer('failed') }).case, 'review-stopped')
+  const failureReviewed = { ...flagged, state: 'reviewed' as const, label: 'Reviewed by Reviewer', ...reviewer('completed') }
+  const failureMerge = step(failureReviewed, { review: review('Approve: the failing check is not this change') })
+  assert.equal(failureMerge.case, 'merge')
+  assert.equal(failureMerge.text, 'Reviewer approved round 1. Merge it at the end of the Report tab.')
+  assert.equal(step(failureReviewed, { review: review('Request changes: fix the check') }).case, 'sends-back', 'automatic review rounds count it as reported')
+  assert.equal(step({ ...failureReviewed, review: usedUp.review, taskId: 't2', olderTaskIds: ['t1'], reviewer: usedUp.reviewer }, { review: review('Request changes: fix the check') }).case, 'changes')
+  assert.equal(cardsNeedingYou({ items: [card(flagged)], board: { ...auto, lead: null, leadTriage: false, resolver: null } as never, agents: team, decisions: {}, renamed: {}, reviewFailed: [] })[0]?.why, 'its worker reported the round as failed')
 
   const cleanup = step({ column: 'Done', state: 'merged', review: { verdict: 'Merged', lines: [] } }, { cleanup: { sessions: 2, worktree: 'w', branch: null } })
   assert.equal(cleanup.case, 'cleanup')

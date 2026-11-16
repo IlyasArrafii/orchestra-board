@@ -588,7 +588,11 @@ function placement(entry: OrcaTask | null, spec: Spec | null): [Column, ItemStat
   // A blocked task whose worker ended with no gate pending is handled as a failed one.
   if (ieq(status, 'failed') || workerEnded(entry)) {
     if (isCancelled(task)) return ['Done', 'cancelled']
-    if (spec && doneVerdict(spec.verdict)) return ['Done', 'failed-resolved']
+    const done = spec ? doneVerdict(spec.verdict) : null
+    // A round its worker reported as failed that the person took (Merged, or Approved with a PR open) reads as that
+    // verdict, as a completed round does; one closed, or one with no report, is a failure resolved.
+    if (done && done !== 'closed' && taskResult(task)) return ['Done', done]
+    if (done) return ['Done', 'failed-resolved']
     return ['Under Review', 'failed']
   }
   if (ieq(status, 'blocked')) return ['In Progress', entry.cause === 'live' ? 'blocked-no-gate' : 'blocked']
@@ -719,7 +723,9 @@ function linkReviews(items: BoardItem[], team: Team): void {
       if (previousStarted === started && compare(previous.key, review.key) > 0) continue
     }
     original.reviewer = { key: review.key, persona: review.persona, round, status: review.status, workerEnded: review.workerEnded }
-    if (ieq(original.column, 'Under Review') && isIn(original.state, ['not-reviewed', 'reviewing', 'reviewed'])) {
+    // A round its worker reported as failed shows its review once a person started one (reportedFailed, model.ts).
+    const reviewedFailure = ieq(original.state, 'failed') && truthy(original.report) && truthy(review.taskId)
+    if (ieq(original.column, 'Under Review') && (isIn(original.state, ['not-reviewed', 'reviewing', 'reviewed']) || reviewedFailure)) {
       const name = nameOf(review.persona, team)
       if (!truthy(review.taskId)) {
         original.state = 'not-reviewed'

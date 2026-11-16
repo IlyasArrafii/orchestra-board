@@ -3,7 +3,7 @@
 // when; this module keeps the rules, the sent keys and the clock. Node only.
 import type { BoardItem, NotifyKind } from './protocol'
 import type { InboxMessage } from './task-actions'
-import { latestReportOf, parseTriage, reviewVerdict, triageSummary, type ReviewVerdict, type RoundsHold } from './shared/model'
+import { latestReportOf, parseTriage, reportedFailed, reportedFailedText, reviewVerdict, triageSummary, type ReviewVerdict, type RoundsHold } from './shared/model'
 
 /**
  * One thing the person hears about. `key` names the Orca task (or the card) and the event, so it is told once;
@@ -180,7 +180,11 @@ export function boardEvents(
     }
     if (!item.specFile) continue
     if (failed) {
-      events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: 'Worker failed', body: `${item.title}: ${ctx.name(item.persona)} failed without a report in round ${roundNumber(item)}.`, tone: 'warning' })
+      // A round reported as failed has a report to review; one without a report has nothing.
+      const body = reportedFailed(item)
+        ? `${item.title}: ${reportedFailedText(ctx.name(item.persona), roundNumber(item), item.report?.subject)}`
+        : `${item.title}: ${ctx.name(item.persona)} failed without a report in round ${roundNumber(item)}.`
+      events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: reportedFailed(item) ? 'Worker reported failure' : 'Worker failed', body, tone: 'warning' })
       continue
     }
     if (item.status !== 'completed' || item.column !== 'Under Review') continue

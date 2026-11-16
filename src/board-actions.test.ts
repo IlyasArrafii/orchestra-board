@@ -2075,6 +2075,67 @@ test('Approve & merge runs the checks on the merge in a temporary worktree, land
   ).finally(() => rmSync(wt, { recursive: true, force: true }))
 })
 
+test('a round its worker reported as failed starts no review by itself; once its review approves, Approve & merge runs the checks and merges it', () => {
+  let wt = ''
+  return withBoard(
+    // The spec names its reviewer, and reviews start by themselves: a completed round's review would start at once.
+    { 'bagas-ship-it.md': SHIPPED },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipCommits(repo, fake, 1)
+      // The worker did the work and reported, but marked the round failed: a check outside its change exits non-zero.
+      const reported = {
+        ...shippedTask('task_1', '2026-11-09 08:00:00'),
+        status: 'failed',
+        result: JSON.stringify({ outcome: 'failed', subject: 'A check outside the change fails', body: 'Shipped it; an unrelated check fails.', filesModified: ['README.md'] })
+      } as OrcaTaskRow
+      fake.tasks.push(reported)
+      boardSees(bin, fake.tasks)
+      const failed = await shipItCard(worker)
+      assert.deepEqual([failed?.column, failed?.state, failed?.label], ['Under Review', 'failed', 'Failed: needs a look'])
+      await worker.request('board.load', { force: true })
+      await sleep(1500)
+      assert.equal(fake.tasks.length, 1, 'the board starts no review of it by itself')
+      assert.equal(((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView | null }).view, null)
+      await assert.rejects(() => worker.request('task.merge', { key: SHIP_KEY }), /is not ready to merge\. Round 1 has no review yet\./)
+
+      // The person starts its review: the card shows it, and Approve & merge waits for it.
+      const reply = (await worker.request('task.review', { key: SHIP_KEY, reviewer: 'tris' })) as { message: string }
+      assert.match(reply.message, /^Tris is reviewing it \(Orca task task_2\)/)
+      boardSees(bin, fake.tasks)
+      const reviewing = await shipItCard(worker)
+      assert.deepEqual([reviewing?.state, reviewing?.label], ['reviewing', 'In review: Tris'])
+      await assert.rejects(() => worker.request('task.merge', { key: SHIP_KEY }), /The review of round 1 has not finished\./)
+
+      // The review approves: Approve & merge runs the project's checks on the merge and merges it.
+      finish(fake.tasks[1], 'Approve: the failing check is outside the change', 'Read it all.')
+      boardSees(bin, fake.tasks)
+      const reviewed = await shipItCard(worker)
+      assert.deepEqual([reviewed?.state, reviewed?.label], ['reviewed', 'Reviewed by Tris'])
+      assert.equal(((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view.phase, 'ready')
+      await worker.request('task.merge', { key: SHIP_KEY })
+      const done = await mergeEnd(worker)
+      assert.equal(done.phase, 'merged', `${done.message} ${JSON.stringify(done.steps)}`)
+      assert.deepEqual(done.steps.filter((entry) => entry.kind === 'check').map((entry) => `${entry.name}: ${entry.state}`), ['The merge has the change: passed'])
+      assert.equal(String(git(repo, 'log', '-1', '--format=%s', 'main')).trim(), "Merge branch 'orchestra/bagas-ship-it'")
+      const lines = readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8').split('\n## Review\n')[1] ?? ''
+      assert.ok(lines.startsWith('Merged — '), lines)
+      await worker.request('board.load', { force: true })
+      const detail = (await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }
+      assert.deepEqual([detail.item.column, detail.item.state], ['Done', 'merged'], 'it reads Merged, not a failure resolved')
+      assert.equal(((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view.phase, 'merged', 'its Merge section shows what landed')
+      const { plan } = (await worker.request('task.removePlan', { key: SHIP_KEY })) as { plan: RemovalPlan }
+      assert.equal(plan.refused, `"Ship it" is Merged: its work is in the base branch's history, so it cannot be removed.`)
+    },
+    {
+      git: true,
+      agents: [TRIS],
+      workers: [retained('task_1'), retained('task_2')],
+      board: { picker: 'lead', lead: 'bagas', checks: [{ name: 'The merge has the change', command: readmeHas('shipped 1') }] }
+    }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
 test("Approve & merge removes the worktree and the branch when round 1's session continued in round 2's terminal", () => {
   const review = '# Tris\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/bagas-ship-it.md (round 2)\n\nReview it.\n'
   const report = (subject: string) => JSON.stringify({ outcome: 'succeeded', subject, body: `${subject}, because it was asked.`, filesModified: ['README.md'] })

@@ -136,7 +136,7 @@ test('a report says whether the review starts or waits for a reviewer; a review 
   const names: Record<string, string> = { a: 'Ana', b: 'Ben' }
   const reported = card({ olderTaskIds: ['task_0'] })
   const review = card({ key: 'spec:b-review-build-it', persona: 'b', title: 'Review — Build it', specFile: 'tasks/b-review-build-it.md', taskId: 'task_9', column: 'Done', state: 'review-done', reviews: 'tasks/a-build-it.md', report: { outcome: 'succeeded', subject: 'Approve, with changes', body: '', filesModified: [] } })
-  const failed = card({ key: 'spec:a-fix-it', title: 'Fix it', taskId: 'task_5', status: 'failed', state: 'failed' })
+  const failed = card({ key: 'spec:a-fix-it', title: 'Fix it', taskId: 'task_5', status: 'failed', state: 'failed', report: null })
   const working = card({ key: 'spec:a-other', taskId: 'task_6', status: 'dispatched', column: 'In Progress', state: 'working' })
   const ctx = (starts: boolean) => ({ name: (id: string) => names[id] ?? id, reviewStarts: () => starts, waitsForReviewer: () => !starts, cardOf: (item: BoardItem) => (item.reviews ? reported : item) })
 
@@ -155,6 +155,17 @@ test('a report says whether the review starts or waits for a reviewer; a review 
   const held = boardEvents([reported], { ...ctx(true), roundsUsed: () => ({ round: 2, reviewed: 1, reviewer: 'Ben', rounds: 2 }) })[0]
   assert.equal(held.body, 'Build it: Ana finished round 2; review rounds used (2 of 2), it waits for you')
   assert.deepEqual(held.also, [], 'no reviewer to pick')
+  // A round its worker reported as failed is a problem too, said with the report's subject; a blocked worker that
+  // ended without a report fails without one.
+  const flagged = card({ key: 'spec:a-flag-it', title: 'Flag it', taskId: 'task_7', olderTaskIds: ['task_3'], status: 'failed', state: 'failed', report: { outcome: 'failed', subject: 'The typecheck fails outside the change', body: '', filesModified: [] } })
+  const ended = card({ key: 'spec:a-end-it', title: 'End it', taskId: 'task_8', status: 'blocked', workerEnded: true, state: 'failed', report: null })
+  assert.deepEqual(
+    boardEvents([flagged, ended], ctx(false)).map((event) => [event.key, event.kind, event.title, event.body]),
+    [
+      ['failed:task_7', 'problems', 'Worker reported failure', 'Flag it: Ana reported round 2 as failed: The typecheck fails outside the change'],
+      ['failed:task_8', 'problems', 'Worker failed', 'End it: Ana failed without a report in round 1.']
+    ]
+  )
   // A failed task a verdict closed is over.
   assert.deepEqual(boardEvents([card({ status: 'failed', column: 'Done', state: 'failed-resolved' })], ctx(true)), [])
   assert.deepEqual(
