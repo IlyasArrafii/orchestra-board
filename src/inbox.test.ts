@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { basename, delimiter, dirname, join } from 'node:path'
@@ -376,8 +376,23 @@ test('the board stops writing tasks.ps1, request.ps1 and session.ps1 and removes
   }
 })
 
+/**
+ * Removes `link` as a link, never what it points at, and says whether a link is still there. On the Node inside
+ * Orca, rmSync on a junction throws EISDIR, and a recursive rmSync of the folder that holds it walks through it.
+ */
+function unlinkLink(link: string): boolean {
+  try {
+    if (lstatSync(link).isSymbolicLink()) unlinkSync(link)
+  } catch {
+    // Whether a link is still there is read below.
+  }
+  return lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink() ?? false
+}
+
 test('the launchers run the CLI on Orca\'s executable with ELECTRON_RUN_AS_NODE, and are rewritten when its path changes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-launcher-'))
+  // Made on Windows below: a junction to the folder that holds Orca's executable, which the cleanup unlinks first.
+  const link = join(dir, 'Orcä ï')
   try {
     const sh = launcherText('/Applications/Orca It\'s.app/Contents/MacOS/Orca', CLI_SCRIPT, 'posix')
     assert.ok(sh.startsWith('#!/bin/sh\n'))
@@ -422,15 +437,17 @@ test('the launchers run the CLI on Orca\'s executable with ELECTRON_RUN_AS_NODE,
     assert.deepEqual(together.map((each) => each.stderr), [0, 1, 2, 3, 4, 5].map((index) => `There is no agent 'mine-${index}'. The agents are: ana, bagas.`))
     // Orca under a profile folder with a letter outside the old code page.
     const app = orcaApp()
-    const link = join(dir, 'Orcä ï')
     symlinkSync(dirname(app), link, 'junction')
     await ensureLauncher(dir, CLI_SCRIPT, join(link, basename(app)))
     const accented = await viaLauncher(dir, 'help', { cwd }).done
     assert.deepEqual([accented.code, accented.stdout.split('\n')[0]], [0, 'Usage: orchestra-board <command>'], 'a non-ASCII path to Orca')
-    rmSync(link)
+    assert.ok(!unlinkLink(link), `the link ${link} is removed`)
+    assert.ok(existsSync(app), `the folder the link pointed at still holds ${basename(app)}`)
     assert.deepEqual(temp().filter((name) => !tempBefore.has(name)), [], 'each launcher removes its arguments folder')
     assert.deepEqual(readdirSync(cwd), [], 'no file appears in the folder the command ran in')
   } finally {
+    // A recursive removal runs only on a folder that holds no link: through the link it would delete Orca's installation.
+    if (unlinkLink(link)) throw new Error(`The link ${link} could not be removed, so ${dir} stays.`)
     rmSync(dir, { recursive: true, force: true })
   }
 })
