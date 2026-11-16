@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel } from '../protocol'
-import { cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan } from './model'
+import { cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -729,7 +729,7 @@ test('linked work tasks: a card blocks the cards whose Depends on names it and i
   const links = linkedCards(base, [base, byLine, byOrca, both, other])
   assert.deepEqual(links.blocks.map((entry) => entry.item.key), ['spec:one', 'spec:three', 'spec:two'])
   assert.deepEqual(links.blockedBy, [])
-  assert.deepEqual(linkedCards(other, [base, other]), { blockedBy: [], blocks: [], missing: [], waiting: false }, 'a card with no links')
+  assert.deepEqual(linkedCards(other, [base, other]), { blockedBy: [], blocks: [], missing: [], waiting: false, followUpOf: null }, 'a card with no links')
 })
 
 test('linked work tasks: only a card that waits to start marks what it waits for; a started or Done card marks none', () => {
@@ -767,6 +767,80 @@ test('linked work tasks: a start Orca queues behind unfinished Orca dependencies
   assert.deepEqual([linked.missing, linked.waiting], [['Gone'], false], 'a title not on the board keeps the rule of a card that does not wait')
   const started = linkedCards({ ...card, state: 'working', status: 'dispatched', column: 'In Progress' }, [schema, seed, docs, api, card])
   assert.ok(started.blockedBy.every((entry) => !entry.waited), 'a started card marks none of its Orca dependencies')
+})
+
+test('linked work tasks: a follow-up links the card its triage came from, by title, or says it is not on the board', () => {
+  const triaged = item({ key: 'spec:triaged', column: 'Done', state: 'merged', title: 'The triaged task' })
+  const followUp = item({ key: 'spec:follow', column: 'Backlog', state: 'not-started', title: 'A follow-up', followUpOf: 'the triaged task', followUpFrom: 'Lead (lead), through inbox/' })
+  const linked = linkedCards(followUp, [triaged, followUp])
+  assert.equal(linked.followUpOf?.item?.key, 'spec:triaged', 'found by title, ignoring case')
+  assert.equal(linked.followUpOf?.from, 'Lead')
+  assert.equal(linked.followUpOf?.title, 'the triaged task')
+  const gone = linkedCards({ ...followUp, followUpFrom: null }, [followUp])
+  assert.deepEqual(gone.followUpOf, { title: 'the triaged task', from: 'the lead', item: null }, 'a triaged card no longer on the board, and no lead named')
+  assert.equal(linkedCards(triaged, [triaged, followUp]).followUpOf, null, 'a card no triage wrote')
+})
+
+test('Agent fit groups the agents by level, Strong to Poor, best score first inside a level, with no empty level', () => {
+  const fit = (level: 'Strong fit' | 'Good fit' | 'Partial fit' | 'Poor fit', score: number) => ({ level, score, confidence: 0.8 })
+  const decision = {
+    model: 'm',
+    assessedAt: 0,
+    suggested: { agent: 'a', probability: 0.9, anyFits: 0.9, probabilities: {} },
+    fits: { a: fit('Good fit', 0.7), b: fit('Poor fit', 0.1), c: fit('Good fit', 0.75), d: fit('Strong fit', 0.9) },
+    fit: null,
+    reviewer: null,
+    priority: { suggested: 'P2' as const, score: 0.5, confidence: 0.5 }
+  }
+  assert.deepEqual(
+    fitsByLevel(decision).map((group) => [group.level, group.fits.map((entry) => entry.agent)]),
+    [['Strong fit', ['d']], ['Good fit', ['c', 'a']], ['Poor fit', ['b']]],
+    'no Partial line; the two Good agents share a line, the better first'
+  )
+  assert.deepEqual(fitsByLevel(undefined), [])
+})
+
+test('the round time row: Finished with how long it took, Started while it works or once it stopped, none before a start', () => {
+  const now = Date.parse('2026-01-01T12:00:00Z')
+  const card = { createdAt: '2026-01-01T10:30:00Z', completedAt: null, status: 'dispatched', workerEnded: false }
+  assert.deepEqual(roundTime({ ...card, completedAt: '2026-01-01T10:51:00Z' }, now), {
+    label: 'Finished',
+    text: '1h ago · took 21m',
+    started: Date.parse('2026-01-01T10:30:00Z'),
+    finished: Date.parse('2026-01-01T10:51:00Z')
+  })
+  assert.deepEqual(roundTime(card, now), { label: 'Started', text: '2h ago · working', started: Date.parse('2026-01-01T10:30:00Z'), finished: null })
+  assert.equal(roundTime({ ...card, status: 'failed' }, now)?.text, '2h ago · stopped')
+  assert.equal(roundTime({ ...card, status: 'blocked', workerEnded: true }, now)?.text, '2h ago · stopped', 'a worker that ended blocked stopped too')
+  assert.equal(roundTime({ ...card, createdAt: null }, now), null)
+})
+
+test('a waiting card shows how many tasks it waits for; any other card keeps its label', () => {
+  const waiting = { state: 'waiting' as const, label: 'Waiting for: A long title of a task', waitingFor: ['A long title of a task'] }
+  assert.equal(shortLabel(waiting), 'Waiting for 1 task')
+  assert.equal(shortLabel({ ...waiting, waitingFor: ['One', 'Two', 'Three'] }), 'Waiting for 3 tasks')
+  assert.equal(shortLabel({ ...waiting, waitingFor: ['One', 'Gone (no such task)'] }), 'Waiting for 2 tasks', 'a title that names no task counts')
+  assert.equal(shortLabel({ state: 'working', label: 'Working', waitingFor: [] }), 'Working')
+  assert.equal(shortLabel({ ...waiting, waitingFor: [] }), waiting.label, 'a waiting card with nothing listed keeps its label')
+})
+
+test("a failure note's excerpt quotes from the failure list to the end, else the last 20 lines, at most 60 lines", () => {
+  const passing = Array.from({ length: 80 }, (_, index) => `✔ test ${index} (1ms)`)
+  const node = [...passing, 'ℹ tests 82', 'ℹ fail 2', '', '✖ failing tests:', '', 'test at a.test.ts:1:1', '✖ the first fails (2ms)', '  expected 1 to equal 2'].join('\n')
+  const quoted = failureExcerpt(node)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('✖ failing tests:'), 'from the failing tests line')
+  assert.ok(!quoted?.text.includes('✔ test'), 'none of the passing lines')
+  assert.ok(quoted?.text.endsWith('  expected 1 to equal 2'), 'to the end')
+  const plain = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`).join('\n')
+  assert.deepEqual(failureExcerpt(`${plain}\n\n`), { text: Array.from({ length: 20 }, (_, index) => `line ${index + 11}`).join('\n'), found: false }, 'no failure line: the last 20 lines')
+  const long = ['ok 1 - passes', 'not ok 2 - fails', ...Array.from({ length: 70 }, (_, index) => `  detail ${index + 1}`)].join('\n')
+  const cut = failureExcerpt(long)?.text.split('\n') ?? []
+  assert.equal(cut.length, FAILURE_EXCERPT_LIMIT + 1)
+  assert.equal(cut[0], 'not ok 2 - fails')
+  assert.equal(cut.at(-1), '… 11 more lines left out')
+  assert.equal(failureExcerpt(''), null)
+  assert.equal(failureExcerpt(' \n \n'), null)
 })
 
 test('a linked card shows its column, or a Done card its verdict', () => {

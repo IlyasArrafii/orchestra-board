@@ -7,7 +7,7 @@ import { Check, ChevronRight, CircleAlert, CircleDashed, FileDiff, GitCompareArr
 import { toast } from 'sonner'
 import type { BoardItem, CleanupPart, MergeStep, MergeView } from '@protocol'
 import { cleanupLines, mergeGroups, shortCommand, type MergeGroup } from '@shared/merge-steps'
-import { formatDuration, type TriageVerdict } from '@shared/model'
+import { failureExcerpt, formatDuration, type TriageVerdict } from '@shared/model'
 import { ConflictDialog } from '@/components/conflicts-view'
 import { Button } from '@/components/ui/button'
 import { messageOf, request } from '@/lib/orca'
@@ -234,15 +234,20 @@ function CleanupStep({ id, view, left, busy, onCleanUp }: { id: string; view: Me
   )
 }
 
-/** The note Send back writes: the failing check, its command, its failing tests and the end of its output, or the refusal. */
+/**
+ * The note Send back writes: the failing check, its command and its result, then only the part of its output that
+ * reports the failure (failureExcerpt), and how to see the whole output; or the refusal.
+ */
 function failureNote(view: MergeView): string {
   const failed = view.steps.find((entry) => entry.state === 'failed' && entry.worker)
   if (!failed) return `Approve & merge did not merge: ${view.message ?? 'a check failed'}. Fix it, keep the task one commit, and report again.`
-  const output = failed.output.trim().split('\n').slice(-40).join('\n')
+  const excerpt = failureExcerpt(failed.output)
   return [
     `Approve & merge did not merge: the check "${failed.name}" failed${failed.command ? ` (\`${failed.command}\`)` : ''}. ${failed.detail}`.trim(),
-    ...(failed.failing ? ['', 'The failing tests:', '', '```', failed.failing, '```'] : []),
-    ...(output ? ['', 'The end of its output:', '', '```', output, '```'] : []),
+    // The board's own list of the failing tests, when the output marks no failure the excerpt could start at.
+    ...(failed.failing && !excerpt?.found ? ['', 'The failing tests:', '', '```', failed.failing, '```'] : []),
+    ...(excerpt ? ['', excerpt.found ? 'The failure:' : 'The end of its output:', '', '```', excerpt.text, '```'] : []),
+    ...(failed.command ? ['', `Run \`${failed.command}\` to see the whole output.`] : []),
     '',
     'Fix it so the check passes, keep the task one commit (amend), and report again.'
   ].join('\n')

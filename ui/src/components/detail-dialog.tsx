@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react'
-import { Check, CheckCircle2, ChevronDown, ChevronRight, CircleDot, Copy, Ellipsis, ExternalLink, Eye, GitMerge, ListX, Loader2, MessageSquarePlus, Play, RotateCcw, Send, Sparkles, StepForward, Trash2, Undo2 } from 'lucide-react'
+import { Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Ellipsis, ExternalLink, Eye, GitMerge, ListX, Loader2, MessageSquarePlus, Play, RotateCcw, Send, Sparkles, StepForward, Trash2, Undo2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, BoardSnapshot, Column, Priority, Verdict } from '@protocol'
 import {
@@ -10,25 +10,23 @@ import {
   briefSection,
   cleanupText,
   currentTriage,
-  followUpLabel,
   triageVerdict,
-  waitsForStart,
   countsAsFailed,
   editableBeforeStart,
-  formatDuration,
+  fitsByLevel,
   linkedCards,
   linkedSpecFile,
   markNeedsYou,
   mergeBlocker,
   nextStep,
-  parseUtc,
   jevNobodyFits,
   jevActsAlone,
   jevNote,
   jevWhyNot,
   personaName,
   planMove,
-  rankedFits,
+  relativeTime,
+  resolveAgentRef,
   removalBlocked,
   reportedFailed,
   reportedFailedText,
@@ -38,6 +36,7 @@ import {
   roundsHoldText,
   roundsOf,
   roundsUsedHold,
+  roundTime,
   isTaskCard,
   steerRefusal,
   suggestedReviewerPick,
@@ -57,7 +56,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { messageOf, request } from '@/lib/orca'
 import { cn } from '@/lib/utils'
 import { FitPill, NeedsYouBadge, StateBadge, identOf } from './board-card'
-import { CardTabs, ReviewDetail, Time, VerdictBadge } from './card-history'
+import { CardTabs, ReviewDetail, Time, VerdictBadge, fullTime } from './card-history'
 import { AgentAvatar, ColumnDot, PriorityIcon, StatusIcon } from './icons'
 import { LinkedWorkTasks } from './linked-work-tasks'
 import { Markdown } from './markdown'
@@ -183,6 +182,15 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
       <span className="text-xs text-muted-foreground">{label}</span>
       <div className="min-w-0 text-[13px]">{children}</div>
     </div>
+  )
+}
+
+/** Jev's pick: ✦ alone, with Jev's note (the probability, and why the board does not act on it) on hover. */
+function JevMark({ note }: { note: string }) {
+  return (
+    <span role="img" className="flex shrink-0 items-center text-status-progress" aria-label={note} title={note}>
+      <Sparkles className="size-3" />
+    </span>
   )
 }
 
@@ -355,8 +363,6 @@ export function DetailDialog({
   const team = agent?.team ? snapshot.teams.find((entry) => entry.id === agent.team) : undefined
   const editable = editableBeforeStart(item)
   const links = linkedCards(item, snapshot.items, snapshot.renamed)
-  const started = parseUtc(item.createdAt)
-  const finished = parseUtc(item.completedAt)
   const brief = briefBody(detail?.brief ?? '')
   // The board's card is the fresher one; the details add the brief, the full reports, the rounds and the reviews.
   const card: BoardItem = detail
@@ -368,7 +374,6 @@ export function DetailDialog({
   // Only the details of a Done card carry it, while that card still holds sessions (or, Merged, its worktree).
   const cleanup = item.column === 'Done' ? detail?.cleanup : null
   const workers = agents.filter((entry) => entry.agent && entry.active)
-  const fits = rankedFits(decision)
   const fitOf = (id: string) => decision?.fits?.[id]
   const isReview = Boolean(item.reviews)
   // A review started before its task's agent was renamed names the spec by the old ID; `renamed` still reaches it.
@@ -454,8 +459,10 @@ export function DetailDialog({
     }
     window.setTimeout(scroll, 0)
   }
-  // A follow-up a lead's triage wrote: who wrote it, of which task, and that only Start starts it.
-  const followUpNote = followUpLabel(item)
+  // The assignee a lead's triage suggested for its follow-up, while it has none: Next step names it when it says who
+  // the board gives the card to, else a caption under the Assignee row does.
+  const triageSuggested = item.followUpOf && item.persona === '-' && item.proposedAssignee ? resolveAgentRef(item.proposedAssignee, agents, snapshot.renamed)?.id ?? item.proposedAssignee : null
+  const triageCaption = triageSuggested && step?.suggested?.agent !== triageSuggested ? personaName(triageSuggested, agents) : null
 
   const run = async (label: string, call: () => Promise<{ key?: string } | unknown>, done: string | ((result: { key?: string; message?: string }) => string)) => {
     setBusy(label)
@@ -489,20 +496,19 @@ export function DetailDialog({
 
   const startReview = () => run('review', () => request('task.review', { key: item.key, reviewer: chosenReviewer }), (result) => result.message ?? 'Review started.')
 
-  /** The reviewer picker and Review, joined. Jev's pick carries ✦ and its probability; the suggestion says where it comes from. */
+  // Jev's reviewer pick in words, for its ✦ mark's tooltip.
+  const jevReviewerNote = decision?.reviewer ? jevNote(decision.reviewer, 'reviewer', jevActsAlone(snapshot.board, 'reviewer')) : ''
+
+  /** The reviewer picker and Review, joined. Jev's pick carries ✦, its note on hover; the suggestion says where it comes from. */
   const reviewerGroup = (primary: boolean) => {
     if (reviewers.length === 0) return <p className="text-xs text-muted-foreground">No other active agent can review it.</p>
-    const jevMark = (id: string) =>
-      id === jevReviewer && decision?.reviewer ? (
-        <span className="flex shrink-0 items-center gap-0.5 text-status-progress" aria-label={`Jev's pick, ${Math.round(decision.reviewer.probability * 100)}%`}>
-          <Sparkles className="size-3" />
-          {Math.round(decision.reviewer.probability * 100)}%
-        </span>
-      ) : null
+    const jevMark = (id: string) => (id === jevReviewer && decision?.reviewer ? <JevMark note={jevReviewerNote} /> : null)
     const chosenName = chosenReviewer ? personaName(chosenReviewer, agents) : null
     const pickerTip = [
       suggestedBy ? `Suggested: ${personaName(suggestedBy, agents)} (${suggestedFrom})` : nobodyReviews && decision?.reviewer ? `${jevWhyNot(decision.reviewer, 'reviewer')}: pick who should review it` : 'Pick who reviews it',
-      jevReviewer && decision?.reviewer && jevReviewer !== suggestedBy ? jevNote(decision.reviewer, 'reviewer', jevActsAlone(snapshot.board, 'reviewer')) : ''
+      // The closed picker's ✦ takes no hover of its own (Radix's SelectValue ignores the pointer): its note is here,
+      // unless the suggestion already is Jev's and says it.
+      jevReviewer && (jevReviewer !== suggestedBy || suggestedPick?.how.by !== 'jev') ? jevReviewerNote : ''
     ]
       .filter(Boolean)
       .join('. ')
@@ -658,6 +664,9 @@ export function DetailDialog({
   }
 
   const waited = links.blockedBy.filter((link) => link.waited)
+  const reviewerPickerHere = canReview && !step?.actions.some((action) => action.kind === 'review')
+  const fitGroups = fitsByLevel(decision)
+  const time = roundTime(item, now)
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -669,13 +678,17 @@ export function DetailDialog({
           event.preventDefault()
           openSpecRef.current.focus()
         }}
-        className="flex h-[min(880px,92vh)] w-[min(1120px,96vw)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none">
+        className="flex h-[min(880px,92vh)] w-[min(1280px,96vw)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none">
         <DialogDescription className="sr-only">Card details</DialogDescription>
         <header className="flex items-center gap-2.5 border-b px-4 py-3">
           <StatusIcon column={item.column} className="size-4" />
-          <Badge variant="outline" className="max-w-[50%] truncate rounded-md font-mono text-[11px] font-normal text-muted-foreground">
-            {identOf(item)}
-          </Badge>
+          <div className="flex max-w-[50%] min-w-0 items-center gap-0.5">
+            {/* The badge is a flex box, whose own text takes no ellipsis: the ID sits in a span that truncates. */}
+            <Badge variant="outline" className="max-w-full min-w-0 shrink justify-start rounded-md font-mono text-[11px] font-normal text-muted-foreground" title={identOf(item)}>
+              <span className="min-w-0 truncate">{identOf(item)}</span>
+            </Badge>
+            <CopyButton text={identOf(item)} label="Copy card ID" />
+          </div>
           <span className="flex-1" />
           {item.specFile && (
             <Button ref={openSpecRef} variant="outline" size="sm" onClick={() => request('board.openSpec', { specFile: item.specFile as string }).catch((error) => toast.error(messageOf(error)))}>
@@ -697,7 +710,7 @@ export function DetailDialog({
             onChanged()
           }}
         />
-        <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[minmax(0,1fr)_320px]">
+        <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[minmax(0,1fr)_360px]">
           <div ref={leftRef} className="min-h-0 overflow-y-auto px-6 pt-5 pb-8">
             {openReview ? (
               <ReviewDetail
@@ -813,13 +826,6 @@ export function DetailDialog({
                 </Row>
               )}
               {!isReview && isTaskCard(item) && <SteerRow key={item.key} item={item} agents={agents} disabled={busy !== null} onChanged={() => onChanged()} />}
-              {followUpNote && (
-                <Row label="Follow-up">
-                  <p className="text-xs leading-snug text-muted-foreground">
-                    {followUpNote}.{waitsForStart(item) ? ` It waits in Backlog until you press Start${item.persona === '-' && item.proposedAssignee ? `, with ${personaName(item.proposedAssignee, agents)} suggested` : ''}.` : ''}
-                  </p>
-                </Row>
-              )}
               <Row label="Status">
                 <Select value={item.column} onValueChange={(value) => onMove(item, value as Column)}>
                   <SelectTrigger size="sm" className="w-full">
@@ -870,6 +876,11 @@ export function DetailDialog({
                   {team ? ` · ${team.name}` : ''}
                 </p>
               )}
+              {triageCaption && (
+                <p className="truncate pl-[96px] text-[11px] text-muted-foreground" title={`Suggested by the triage: ${triageCaption}`}>
+                  Suggested by the triage: {triageCaption}
+                </p>
+              )}
               <Row label="Priority">
                 <Locked reason={lockedReason}>
                   <Select
@@ -898,6 +909,8 @@ export function DetailDialog({
               {!isReview && item.specFile && (
                 <Row label="Reviewer">
                   <div className="space-y-1.5">
+                    {/* The picker first and the review's status as its caption, as in the Assignee row. Next step holds the picker when starting a review is the step; here it stays for another reviewer. */}
+                    {reviewerPickerHere && reviewerGroup(false)}
                     {item.reviewer ? (
                       <button
                         type="button"
@@ -914,6 +927,8 @@ export function DetailDialog({
                       (() => {
                         const shown = (autoReviewer ?? suggestedPick) as NonNullable<typeof suggestedPick>
                         const from = suggestionFrom(shown.how)
+                        // Jev's suggestion is its ✦ mark, with Jev's note on hover; another keeps its words.
+                        const byJev = shown.how.by === 'jev'
                         const starts = Boolean(autoReviewer) && !snapshot.reviewFailed.includes(item.key)
                         const when = starts ? 'the board starts them' : item.column === 'Under Review' ? 'waits for you' : 'the board asks you'
                         const full = `${personaName(shown.agent, agents)}: ${from}; ${starts ? 'the board starts them by itself' : 'the board waits for you to start a review'}${item.column === 'Under Review' ? '' : ' when the work is reported'}`
@@ -922,10 +937,11 @@ export function DetailDialog({
                             <span className="flex min-w-0 items-center gap-1.5">
                               <AgentAvatar persona={shown.agent} agents={agents} className="size-4 text-[9px]" />
                               <span className="min-w-12 truncate">{personaName(shown.agent, agents)}</span>
+                              {byJev && <JevMark note={decision?.reviewer?.agent === shown.agent ? jevReviewerNote : from} />}
                               <span className={cn('shrink-0', starts ? 'text-muted-foreground' : 'text-foreground')}>· {when}</span>
                             </span>
-                            {/* Where the suggestion comes from: on its own line unless the picker line follows (its list and tooltip say it). */}
-                            {!canReview && <span className="mt-0.5 block truncate pl-[22px] text-muted-foreground">{from}</span>}
+                            {/* Where the suggestion comes from: on its own line unless the picker is in the row (its list and tooltip say it); Jev's is its mark. */}
+                            {!canReview && !byJev && <span className="mt-0.5 block truncate pl-[22px] text-muted-foreground">{from}</span>}
                           </span>
                         )
                       })()
@@ -935,8 +951,6 @@ export function DetailDialog({
                       <span className="text-xs text-muted-foreground">{snapshot.board.reviews === 'auto' ? 'Starts when the work is reported, or the board asks you' : 'The board asks you when the work is reported'}</span>
                     )}
                     {hold && <p className="text-xs leading-snug text-status-review">{roundsHoldText(hold)}</p>}
-                    {/* Next step holds the picker when starting a review is the step; here it stays for another reviewer. */}
-                    {canReview && !step?.actions.some((action) => action.kind === 'review') && reviewerGroup(false)}
                   </div>
                 </Row>
               )}
@@ -970,15 +984,13 @@ export function DetailDialog({
               </Row>
               <Row label="Jev">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-xs text-muted-foreground">
-                    {decision ? (
-                      <>
-                        Assessed <Time ms={decision.assessedAt} now={now} />
-                      </>
-                    ) : (
-                      'Not assessed'
-                    )}
-                  </span>
+                  {decision ? (
+                    <span className="text-xs text-muted-foreground" title={`${fullTime.format(decision.assessedAt)} · Jev ${decision.model}`}>
+                      Assessed {relativeTime(decision.assessedAt, now)}
+                    </span>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">Not assessed</span>
+                  )}
                   <Button
                     variant="ghost"
                     size="xs"
@@ -1007,7 +1019,7 @@ export function DetailDialog({
                       <>
                         <AgentAvatar persona={decision.suggested.agent} agents={agents} className="size-4 text-[9px]" />
                         {personaName(decision.suggested.agent, agents)}
-                        <span className="text-muted-foreground">{jevNote(decision.suggested, 'assignee', jevActsAlone(snapshot.board, 'assignee'))}</span>
+                        <JevMark note={jevNote(decision.suggested, 'assignee', jevActsAlone(snapshot.board, 'assignee'))} />
                         {editable.ok && decision.suggested.agent !== item.persona && (
                           <Button
                             variant="outline"
@@ -1026,18 +1038,24 @@ export function DetailDialog({
                   </div>
                 </Row>
               )}
-              {fits.length > 0 && (
+              {fitGroups.length > 0 && (
                 <Row label="Agent fit">
+                  {/* One line per level, Strong to Poor: the level's pill, then its agents, best first. */}
                   <ul className="space-y-1">
-                    {fits.map((fit) => (
-                      <li key={fit.agent} className="flex items-center gap-1.5 text-xs">
-                        <AgentAvatar persona={fit.agent} agents={agents} className="size-4 text-[9px]" />
-                        <span className="min-w-0 flex-1 truncate">
-                          {personaName(fit.agent, agents)}
-                          {fit.agent === item.persona && <span className="text-muted-foreground"> · assignee</span>}
-                          {fit.agent === jevReviewer && <span className="text-muted-foreground"> · reviewer</span>}
+                    {fitGroups.map((group) => (
+                      <li key={group.level} className="flex items-start gap-1.5 text-xs">
+                        <FitPill level={group.level} short />
+                        <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+                          {group.fits.map((fit) => {
+                            const name = personaName(fit.agent, agents)
+                            return (
+                              <span key={fit.agent} className="flex h-5 max-w-full min-w-0 items-center gap-1" title={`${name}: ${fit.level}, confidence ${fit.confidence.toFixed(2)}`}>
+                                <AgentAvatar persona={fit.agent} agents={agents} className="size-4 text-[9px]" />
+                                <span className="truncate">{name}</span>
+                              </span>
+                            )
+                          })}
                         </span>
-                        <FitPill level={fit.level} confidence={fit.confidence} short />
                       </li>
                     ))}
                   </ul>
@@ -1057,16 +1075,10 @@ export function DetailDialog({
                   </code>
                 </Row>
               )}
-              {started !== null && (
-                <Row label="Started">
-                  <Time ms={started} now={now} className="text-xs" />
-                </Row>
-              )}
-              {finished !== null && (
-                <Row label="Finished">
-                  <span className="text-xs">
-                    <Time ms={finished} now={now} />
-                    {started !== null && <span className="text-muted-foreground"> · took {formatDuration(finished - started)}</span>}
+              {time && (
+                <Row label={time.label}>
+                  <span className="block truncate text-xs" title={`Started ${fullTime.format(time.started)}${time.finished !== null ? `\nFinished ${fullTime.format(time.finished)}` : ''}`}>
+                    {time.text}
                   </span>
                 </Row>
               )}
@@ -1076,11 +1088,6 @@ export function DetailDialog({
                     {item.specFile}
                   </code>
                 </Row>
-              )}
-              {decision && (
-                <p className="pt-2 flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                  <CircleDot className="size-3" /> Jev {decision.model} · <Time ms={decision.assessedAt} now={now} />
-                </p>
               )}
             </More>
           </aside>
