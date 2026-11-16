@@ -266,6 +266,8 @@ With a topic, write it to a text file (see "Text in a file" above) and run:
 
     ${cli} session <id> --new-tab --text-file "<file>"
 
+${SESSION_NEW_TAB_RULE}
+
 Do not add --cli, --model or --effort: the board starts the agent through its own Start session, with the CLI, model and effort set for it in Settings. Show the line the command prints (its exit codes are as in "How assign, start, review and steer run"), and say in one line that the agent started in a new tab. Do not do that agent's work in this session.
 
 ## board
@@ -431,6 +433,13 @@ export async function archiveInboxFile(teamFolder: string, entry: InboxEntry, ki
  */
 export const START_RULE =
   'Start teammates only through the board (Start or Review on a card, or the orchestra-board commands `start`, `assign` and `review`): never run `orca orchestration worker-start` or `orca agent launch` yourself, and never pass --model or --effort; the board starts each agent with the CLI, model and effort set for it under Agents in the board settings.'
+
+/**
+ * Agents start sessions in a new tab only: session in the terminal hands the agent's CLI that terminal's keyboard,
+ * which for an agent is the terminal it runs in itself. The CLI does not try to tell an agent from a person.
+ */
+export const SESSION_NEW_TAB_RULE =
+  "Run session only with --new-tab: without it, the agent's CLI starts in the terminal the command runs in and takes its keyboard, which is your own terminal."
 
 /**
  * Chat sessions never coordinate: a session that ran worker-start, ask, reply or check for a board task would become

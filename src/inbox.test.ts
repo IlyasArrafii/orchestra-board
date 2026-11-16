@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { BOARD_STATE_FILE, boardText, CLI_SCRIPT, cliCommand, cliScriptText, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState, writeReadyState } from './board-cli'
-import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, START_RULE, TEXT_RULE } from './inbox'
+import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, SESSION_NEW_TAB_RULE, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, START_RULE, TEXT_RULE } from './inbox'
 import { ensureLauncher, launcherName, launcherText } from './node-launcher'
 import type { Agent, BoardItem, ReadyList } from './protocol'
 
@@ -298,9 +298,57 @@ test("session starts the agent's CLI in this terminal with its model, effort and
     clearTimeout(guard)
     assert.equal((JSON.parse(readFileSync(record, 'utf8')) as { console: boolean }).console, true, "the agent CLI's stdin is the console")
     assert.deepEqual(readdirSync(cwd), [], 'and no file appears')
+    // The topic piped in with --text-file -: the CLI reads it from the pipe, and the agent's CLI still gets the console.
+    rmSync(record)
+    writeFileSync(script, `@echo off\r\nset "PATH=${bin};%PATH%"\r\necho plan the billing page| call "${join(dir, launcherName(CLI_SCRIPT, 'windows'))}" session ana --text-file -\r\n`)
+    const piped = runProcess(comspec, ['/d', '/s', '/c', `"start "" /wait /min "${comspec}" /d /c "${script}""`], { cwd, verbatim: true })
+    const pipedGuard = setTimeout(() => piped.child.kill(), 60_000)
+    await piped.done
+    clearTimeout(pipedGuard)
+    const fromPipe = JSON.parse(readFileSync(record, 'utf8')) as { args: string[]; console: boolean }
+    assert.match(fromPipe.args.at(-1) ?? '', / Topic: plan the billing page$/, 'the topic came from the pipe')
+    assert.equal(fromPipe.console, true, "with the topic piped in, the agent CLI's stdin is still the console")
+    assert.deepEqual(readdirSync(cwd), [], 'and no file appears')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+type TerminalInput = (platform: string, stdinIsTerminal: boolean, open: (path: string, flags: string) => number) => number | null
+
+/** The CLI's terminalInput, from its source: the script runs its command as soon as it is loaded, so it is not imported. */
+function terminalInputOfCli(): TerminalInput {
+  const source = readFileSync(new URL('../scripts/orchestra-board.mjs', import.meta.url), 'utf8')
+  const fn = /\nfunction terminalInput\([\s\S]*?\n}\n/.exec(source)?.[0]
+  assert.ok(fn !== undefined, 'the CLI has terminalInput')
+  return new Function('openSync', 'process', `${fn}\nreturn terminalInput`)(undefined, undefined) as TerminalInput
+}
+
+test("session gives the agent's CLI the terminal's input when its own stdin is not the terminal, on every platform", () => {
+  const terminalInput = terminalInputOfCli()
+  const opened: string[] = []
+  const open = (path: string, flags: string) => {
+    opened.push(`${path} ${flags}`)
+    return 7
+  }
+  const noTerminal = () => {
+    throw Object.assign(new Error('no terminal'), { code: 'ENXIO' })
+  }
+  for (const platform of ['linux', 'darwin']) {
+    opened.length = 0
+    assert.equal(terminalInput(platform, false, open), 7, `${platform}: a piped or null stdin gives way to the terminal`)
+    assert.deepEqual(opened, ['/dev/tty r+'], `${platform}: the terminal is /dev/tty`)
+    assert.equal(terminalInput(platform, false, noTerminal), null, `${platform}: with no /dev/tty the agent's CLI gets the CLI's own stdin`)
+  }
+  opened.length = 0
+  assert.equal(terminalInput('win32', false, open), 7)
+  assert.deepEqual(opened, ['\\\\.\\CONIN$ r+'], "Windows: the console's input")
+  assert.equal(terminalInput('win32', false, noTerminal), null, "Windows: with no console the agent's CLI gets the CLI's own stdin")
+  opened.length = 0
+  for (const platform of ['linux', 'darwin', 'win32']) {
+    assert.equal(terminalInput(platform, true, open), null, `${platform}: a stdin that is the terminal is inherited`)
+  }
+  assert.deepEqual(opened, [], 'nothing is opened when stdin is the terminal')
 })
 
 test('ORCHESTRA.md always, and the Claude Code skill in the repository while commands are on; never over a skill that is not ours', async () => {
@@ -325,6 +373,9 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     assert.ok(manual.includes("use `agent <name> [topic] --new` instead"), "--new runs on the agent's own")
     assert.ok(manual.includes(`    ${command} session <id> --new-tab\n`))
     assert.ok(manual.includes(`    ${command} session <id> --new-tab --text-file "<file>"\n`))
+    const newTab = manual.slice(manual.indexOf('## agent <name> [topic] --new'), manual.indexOf('## board'))
+    assert.ok(newTab.includes(`\n${SESSION_NEW_TAB_RULE}\n`), 'the session section says an agent runs session only with --new-tab, and why')
+    assert.match(SESSION_NEW_TAB_RULE, /only with --new-tab: without it, the agent's CLI .* takes its keyboard/)
     assert.ok(manual.includes(`## board\n\nRun this and show its output as it is:\n\n    ${command} board\n`), 'board prints the columns the board wrote')
     for (const line of ['orchestra-board tasks ', 'orchestra-board assign <task> <agent> ', 'orchestra-board start <task> [agent] ', 'orchestra-board review <task> <agent> ', 'orchestra-board steer <task> "<update>" ', 'orchestra-board remove <task> ']) {
       assert.ok(manual.includes(`    ${line}`), `help lists ${line.trim()}`)
