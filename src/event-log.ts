@@ -1,0 +1,676 @@
+// The board's event log: one JSON object per line in state/events.ndjson of the team folder, which every
+// `orchestra-board watch` reads without asking the board anything. The worker (worker.ts) says what happened; this
+// module turns the board's reads into events (a card added, moved or removed, a review or triage started, a worker
+// that waits), writes each event once, also across reloads, keeps the log bounded, and writes state/cards.json (the
+// cards as the watch reads them) and state/alive (the board's sign of life). Node only.
+import { existsSync } from 'node:fs'
+import { appendFile, mkdir, readFile, rename, rm, stat } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { BoardItem, Column, ItemAttention, MergeView } from './protocol'
+import { roundNumber, type BoardEvent } from './notify'
+import { STATE_DIR } from './board-cli'
+import { writeWhole } from './task-actions'
+import { isTaskCard, latestReportOf, parseTriage, reportedFailed, reviewVerdict, triageSummary } from './shared/model'
+
+export const EVENTS_FILE = 'events.ndjson'
+export const OLD_EVENTS_FILE = 'events.1.ndjson'
+/** The board's own memory of what it wrote; the CLI never reads it. */
+export const SEEN_FILE = 'events-seen.json'
+/** The cards as `orchestra-board watch` reads them: the CLI's contract. */
+export const CARDS_FILE = 'cards.json'
+/** The board's sign of life: the time of its last pass or tick. */
+export const ALIVE_FILE = 'alive'
+
+/** Past this size the log moves to events.1.ndjson; tests make it small with setEventLogLimit. */
+const DEFAULT_LIMIT = 2 * 1024 * 1024
+let limitBytes = DEFAULT_LIMIT
+export function setEventLogLimit(bytes: number | null): void {
+  limitBytes = bytes ?? DEFAULT_LIMIT
+}
+
+/** Keys of events no read derives again (a start, a merge step): a safety cap, the oldest go first. */
+const OTHER_KEYS_LIMIT = 5_000
+/** Keys kept per card: a safety net only, since a card's keys go once it is Done. */
+const CARD_KEYS_LIMIT = 500
+
+export type EventType =
+  | 'added'
+  | 'removed'
+  | 'moved'
+  | 'round-started'
+  | 'reported'
+  | 'review-started'
+  | 'reviewed'
+  | 'triage-started'
+  | 'triaged'
+  | 'sent-back'
+  | 'waits'
+  | 'paused'
+  | 'needs-you'
+  | 'failed'
+  | 'merge-started'
+  | 'merge-step'
+  | 'merge-conflict'
+  | 'resolver-started'
+  | 'resolver-reported'
+  | 'resolver-gone'
+  | 'merged'
+  | 'cleanup'
+
+/** The IDs of the agents an event involves, by their part in it. */
+export type EventAgents = { worker?: string; reviewer?: string; lead?: string; resolver?: string; consultant?: string }
+
+/**
+ * One event of the log, before the log stamps its time. `id`: the event's stable key, written once. `card`: the card's key on the board. `column` and
+ * `label`: the card's after the event, when the event knows them (null otherwise). `text`: one line in the board's
+ * words, without the card's title. The other fields belong to the event's type.
+ */
+export type LogDraft = {
+  id: string
+  type: EventType
+  card: string
+  title: string
+  spec: string | null
+  round: number | null
+  column: Column | null
+  label: string | null
+  agents: EventAgents
+  text: string
+  [field: string]: unknown
+}
+
+/** A line as the log writes it: the event with its time (ISO). */
+export type LogLine = LogDraft & { time: string }
+
+/** What the board remembers of a card between reads, to tell what changed. */
+export type CardView = {
+  title: string
+  spec: string | null
+  column: Column
+  label: string
+  round: number | null
+  worker: string | null
+  /** The card's attention mark (kind and time), so a new one is told once. */
+  mark: string | null
+  /** The keys the board wrote (or found already said) for this card, dropped once the card is Done or removed. */
+  keys: string[]
+}
+
+/**
+ * `renewed`: keys the board said may happen again (a task Retry started again may fail again), with how many times;
+ * an event with that key is written under `<key>#<n>` from then on, so it is written once more.
+ */
+type Memory = { version: 1; seeded: boolean; cards: Record<string, CardView>; other: string[]; renewed: Record<string, number> }
+
+const emptyMemory = (): Memory => ({ version: 1, seeded: false, cards: {}, other: [], renewed: {} })
+
+/** Keys renewed at most: the oldest go first. */
+const RENEWED_LIMIT = 1_000
+
+const ieq = (a: string | null | undefined, b: string | null | undefined) => (a ?? '').trim().toLowerCase() === (b ?? '').trim().toLowerCase()
+
+/** The round of a card's current task, as the board counts it (roundNumber); null before any start. */
+const roundOf = (item: Pick<BoardItem, 'taskId' | 'olderTaskIds'>) => (item.taskId ? roundNumber(item) : null)
+
+const workerOf = (item: Pick<BoardItem, 'persona'>) => (item.persona && item.persona !== '-' ? item.persona : null)
+
+/** What a Merge section's lines say about its card (mergeDrafts); the card's key alone when the board no longer lists it. */
+export function mergeCard(key: string, card: BoardItem | undefined): MergeCard {
+  return { key, title: card?.title ?? key, spec: card?.specFile ?? null, round: card ? roundOf(card) : null, worker: card ? workerOf(card) : null }
+}
+
+export type MergeCard = { key: string; title: string; spec: string | null; round: number | null; worker: string | null }
+
+const markOf = (attention: ItemAttention | null | undefined) => (attention ? `${attention.kind}:${attention.at}` : null)
+
+/** The base of a draft about a task card, from the card as the board read it. */
+export function cardDraft(card: BoardItem, type: EventType, id: string, text: string, extra: Partial<LogDraft> = {}): LogDraft {
+  const worker = workerOf(card)
+  return {
+    id,
+    type,
+    card: card.key,
+    title: card.title,
+    spec: card.specFile,
+    round: roundOf(card),
+    column: card.column,
+    label: card.label,
+    agents: worker ? { worker } : {},
+    text,
+    ...extra
+  }
+}
+
+// ---- links: Follow-up of and Depends on, resolved to card keys ----
+
+export type CardLink = { text: string; key: string | null }
+
+/** The task card a link names: by title, else by spec file (`tasks/<name>.md`), as the board's dependency rule does. */
+function linkedCard(ref: string, cards: BoardItem[], self: string): BoardItem | null {
+  const text = ref.trim()
+  const spec = `tasks/${text.replace(/^tasks\//i, '').replace(/\.md$/i, '')}.md`
+  return cards.find((card) => card.key !== self && ieq(card.title, text)) ?? cards.find((card) => card.key !== self && ieq(card.specFile, spec)) ?? null
+}
+
+/** A card's `**Follow-up of:**` and `**Depends on:**` lines, each with the key of the card it names (null: none on the board). */
+export function linksOf(item: BoardItem, cards: BoardItem[]): { followUpOf: CardLink | null; dependsOn: CardLink[] } {
+  const link = (text: string): CardLink => ({ text, key: linkedCard(text, cards, item.key)?.key ?? null })
+  return { followUpOf: item.followUpOf ? link(item.followUpOf) : null, dependsOn: item.dependsOn.map(link) }
+}
+
+// ---- state/cards.json ----
+
+/** A task card as the watch reads it. `resolver`: the agent resolving its merge conflict now. */
+export type CardRow = {
+  key: string
+  title: string
+  spec: string | null
+  column: Column
+  label: string
+  round: number | null
+  worker: string | null
+  reviewer: string | null
+  followUpOf: CardLink | null
+  dependsOn: CardLink[]
+  resolver: string | null
+}
+
+/** A review, triage or consult of a card, with whether it still runs (`open`). */
+export type TaskRow = { kind: 'review' | 'triage' | 'consult'; key: string; card: string | null; agent: string; column: Column; open: boolean }
+
+export type CardsState = { cards: CardRow[]; tasks: TaskRow[] }
+
+const OVER: ReadonlySet<string> = new Set(['completed', 'failed', 'cancelled', 'canceled'])
+
+/** state/cards.json's content: every task card with its links, then every review, triage and consult. */
+export function cardsState(items: BoardItem[], cardOf: (item: BoardItem) => BoardItem | null, resolvers: Map<string, string>): CardsState {
+  const cards = items.filter(isTaskCard)
+  return {
+    cards: cards.map((item) => ({
+      key: item.key,
+      title: item.title,
+      spec: item.specFile,
+      column: item.column,
+      label: item.label,
+      round: roundOf(item),
+      worker: workerOf(item),
+      reviewer: item.reviewer?.persona ?? null,
+      ...linksOf(item, cards),
+      resolver: resolvers.get(item.key) ?? null
+    })),
+    tasks: items
+      .filter((item) => !isTaskCard(item) && (item.reviews || item.triages || item.consults) && item.taskId)
+      .map((item) => ({
+        kind: item.reviews ? 'review' : item.triages ? 'triage' : 'consult',
+        key: item.key,
+        card: cardOf(item)?.key ?? null,
+        agent: item.persona,
+        column: item.column,
+        open: item.column !== 'Done' && !OVER.has(item.status ?? '') && !item.workerEnded
+      }))
+  }
+}
+
+// ---- what a read says ----
+
+/** The cards of a read, by key: what the next read is compared with. */
+function viewsOf(items: BoardItem[]): Map<string, BoardItem> {
+  return new Map(items.filter(isTaskCard).map((item) => [item.key, item]))
+}
+
+const ATTENTION_TYPE: Record<ItemAttention['kind'], EventType> = { paused: 'paused', escalation: 'needs-you', silent: 'needs-you', stopped: 'failed' }
+
+function attentionText(attention: ItemAttention, name: (id: string) => string): string {
+  const who = name(attention.agent)
+  const said = attention.text.replace(/\s+/g, ' ').trim()
+  switch (attention.kind) {
+    case 'paused':
+      return attention.reason === 'limit' ? `${who} paused at a usage limit${attention.resets ? ` (resets ${attention.resets})` : ''}` : `${who} paused: the turn ended without a report`
+    case 'escalation':
+      return `${who} needs you${said ? `: ${said}` : ''}`
+    case 'silent':
+      return `${who} needs you: no sign of work${said ? ` (${said})` : ''}`
+    case 'stopped':
+      return `${who}'s worker stopped without a report${said ? `: ${said}` : ''}; Retry starts it again`
+  }
+}
+
+/**
+ * A worker that paused, needs the person or stopped, as its card's line. A mark keeps the agent's name, not its ID, so
+ * the agents come from the IDs the board has: the card's worker, its reviewer when the mark is the review's (the mark
+ * names the reviewer), and `lead`, the triage's own agent, for a triage's mark.
+ */
+function attentionDraft(card: BoardItem, attention: ItemAttention, of: string, name: (id: string) => string, lead?: string): LogDraft {
+  const worker = workerOf(card)
+  const reviewer = card.reviewer?.persona
+  const byReviewer = !lead && reviewer && (ieq(attention.agent, reviewer) || ieq(attention.agent, name(reviewer)))
+  const agents = { ...(worker ? { worker } : {}), ...(byReviewer ? { reviewer } : {}), ...(lead ? { lead } : {}) }
+  return cardDraft(card, ATTENTION_TYPE[attention.kind], `attention:${of}:${markOf(attention)}`, attentionText(attention, name), { agents, reason: attention.reason ?? attention.kind })
+}
+
+/** The event a read finds for a review or a triage that started: keyed by its Orca task, written once. */
+function startDraft(task: BoardItem, card: BoardItem, name: (id: string) => string): LogDraft | null {
+  if (!task.taskId) return null
+  if (task.reviews) {
+    const round = task.reviewRound ?? roundOf(card)
+    return cardDraft(card, 'review-started', `review-start:${task.taskId}`, `${name(task.persona)} reviews round ${round}`, {
+      round,
+      agents: { ...(workerOf(card) ? { worker: workerOf(card) as string } : {}), reviewer: task.persona }
+    })
+  }
+  if (task.triages) {
+    const round = task.triageRound ?? roundOf(card)
+    return cardDraft(card, 'triage-started', `triage-start:${task.taskId}`, `${name(task.persona)} triages what round ${round} leaves over`, {
+      round,
+      agents: { ...(workerOf(card) ? { worker: workerOf(card) as string } : {}), lead: task.persona }
+    })
+  }
+  return null
+}
+
+/**
+ * What the board read now says against its last view: a card added (with its links), removed, renamed (the same
+ * title under a new key: no event), moved to another column or label, a review or triage that started, and an
+ * attention mark (a worker paused, needs you, or stopped). `before` holds the last view by key; a card Done in it and
+ * still Done says nothing.
+ */
+export function readDrafts(
+  before: Record<string, CardView>,
+  items: BoardItem[],
+  ctx: { name: (id: string) => string; cardOf: (item: BoardItem) => BoardItem | null; renamedFrom?: Map<string, string> }
+): LogDraft[] {
+  const drafts: LogDraft[] = []
+  const after = viewsOf(items)
+  const cards = [...after.values()]
+  const previous = (key: string): CardView | null => before[key] ?? before[ctx.renamedFrom?.get(key) ?? ''] ?? null
+  for (const card of cards) {
+    const was = previous(card.key)
+    if (!was) {
+      const { followUpOf, dependsOn } = linksOf(card, cards)
+      const parts = [
+        followUpOf ? `follow-up of ${followUpOf.text}` : '',
+        dependsOn.length ? `depends on ${dependsOn.map((link) => link.text).join('; ')}` : ''
+      ].filter(Boolean)
+      drafts.push(
+        cardDraft(card, 'added', `added:${card.key}`, `added to ${card.column}${parts.length ? ` (${parts.join(', ')})` : ''}`, {
+          followUpOf,
+          dependsOn
+        })
+      )
+      continue
+    }
+    if (was.column === 'Done' && card.column === 'Done') continue
+    if (was.column !== card.column || was.label !== card.label) {
+      const round = roundOf(card) ?? '-'
+      drafts.push(
+        cardDraft(card, 'moved', `moved:${card.key}:${round}:${was.column}/${was.label}>${card.column}/${card.label}`, `${was.column === card.column ? '' : `${card.column} · `}${card.label}`, {
+          from: { column: was.column, label: was.label }
+        })
+      )
+    }
+    const mark = markOf(card.attention)
+    if (card.attention && mark !== was.mark && card.column !== 'Done') drafts.push(attentionDraft(card, card.attention, card.key, ctx.name))
+  }
+  for (const item of items) {
+    const card = item.reviews || item.triages ? ctx.cardOf(item) : null
+    if (!card || !after.has(card.key) || (previous(card.key)?.column === 'Done' && card.column === 'Done')) continue
+    const draft = startDraft(item, card, ctx.name)
+    if (draft) drafts.push(draft)
+    // A triage's own mark: the card shows only its own task's and its review's (withAttention). Its id holds the mark's
+    // time, so the same mark read again is the same event.
+    if (item.triages && item.attention && card.column !== 'Done') drafts.push(attentionDraft(card, item.attention, item.key, ctx.name, item.persona))
+  }
+  const renamed = new Set([...(ctx.renamedFrom?.values() ?? [])])
+  for (const [key, was] of Object.entries(before)) {
+    if (after.has(key) || renamed.has(key) || was.column === 'Done') continue
+    drafts.push({ id: `removed:${key}`, type: 'removed', card: key, title: was.title, spec: was.spec, round: was.round, column: null, label: null, agents: was.worker ? { worker: was.worker } : {}, text: 'removed from the board', replacedBy: null })
+  }
+  return drafts
+}
+
+/** Cards that vanished from the last view while a card of the same title appeared: renamed (an assign renames the spec). */
+export function renames(before: Record<string, CardView>, items: BoardItem[]): Map<string, string> {
+  const after = viewsOf(items)
+  const gone = Object.entries(before).filter(([key]) => !after.has(key))
+  const map = new Map<string, string>()
+  for (const card of after.values()) {
+    if (before[card.key]) continue
+    const match = gone.find(([key, view]) => ieq(view.title, card.title) && ![...map.values()].includes(key))
+    if (match) map.set(card.key, match[0])
+  }
+  return map
+}
+
+/**
+ * A BoardEvent the board tells (notify.ts) as a log draft: a round reported (or reported failed), a review finished
+ * with its verdict, a triage finished with its outcomes, a task that failed, a card that waits for the person. Null for
+ * an event the log takes from the read instead (a card Done).
+ */
+export function eventDraft(event: BoardEvent, cardOf: (item: BoardItem) => BoardItem | null): LogDraft | null {
+  const item = event.item
+  if (!item) return null
+  const prefix = event.key.slice(0, event.key.indexOf(':'))
+  const card = item.reviews || item.triages ? cardOf(item) : item
+  if (!card) return null
+  const text = sansTitle(event.body, card.title)
+  const worker = workerOf(card)
+  const base = (type: EventType, extra: Partial<LogDraft> = {}) => cardDraft(card, type, event.key, text, extra)
+  switch (prefix) {
+    case 'report':
+      return base('reported', { subject: item.report?.subject ?? null, failed: false })
+    case 'review':
+      return base('reviewed', { round: item.reviewRound ?? roundOf(card), agents: { ...(worker ? { worker } : {}), reviewer: item.persona }, verdict: reviewVerdict(item.report?.subject) })
+    case 'triage': {
+      const { items: triaged } = parseTriage(latestReportOf(item)?.body)
+      return base('triaged', {
+        round: item.triageRound ?? roundOf(card),
+        agents: { ...(worker ? { worker } : {}), lead: item.persona },
+        summary: triageSummary(triaged),
+        blocks: triaged.filter((entry) => entry.outcome === 'blocks').map((entry) => entry.text),
+        tasks: triaged.filter((entry) => entry.outcome === 'ready-for-agent').map((entry) => entry.task ?? entry.text)
+      })
+    }
+    case 'failed':
+      if (item.reviews) return base('failed', { role: 'review', agents: { ...(worker ? { worker } : {}), reviewer: item.persona } })
+      if (item.triages) return base('failed', { role: 'triage', agents: { ...(worker ? { worker } : {}), lead: item.persona } })
+      if (reportedFailed(item)) return base('reported', { subject: item.report?.subject ?? null, failed: true })
+      return base('failed', { role: 'work' })
+    case 'wait':
+      return base('waits', { why: text })
+    default:
+      return null
+  }
+}
+
+/** The board's sentence without the card's title it starts with ("Ship it: …" or "\"Ship it\" is …"). */
+function sansTitle(body: string, title: string): string {
+  const plain = `${title}: `
+  if (body.startsWith(plain)) return body.slice(plain.length)
+  const quoted = `"${title}" `
+  if (body.startsWith(quoted)) return body.slice(quoted.length)
+  return body
+}
+
+// ---- the Merge section ----
+
+/**
+ * What changed in a card's Merge section, as log drafts: Approve & merge started, a step running or failed, a conflict
+ * with its files, a resolver started, reported or gone, the merge with its commit, and the cleanup. `stamp` (the time
+ * of this publish) makes each key its own: no read derives these again, so each is written once.
+ */
+export function mergeDrafts(before: MergeView | null, next: MergeView, card: MergeCard, stamp: string): LogDraft[] {
+  const drafts: LogDraft[] = []
+  const base = (type: EventType, what: string, text: string, extra: Partial<LogDraft> = {}): LogDraft => ({
+    id: `merge:${card.key}:${stamp}:${what}`,
+    type,
+    card: card.key,
+    title: card.title,
+    spec: card.spec,
+    round: card.round,
+    column: null,
+    label: null,
+    agents: card.worker ? { worker: card.worker } : {},
+    text,
+    ...extra
+  })
+  const phase = before?.phase ?? 'ready'
+  if (next.phase === 'checking' && phase !== 'checking') drafts.push(base('merge-started', 'start', `Approve & merge started${next.base ? ` into ${next.base}` : ''}`))
+  for (const [index, step] of next.steps.entries()) {
+    const was = before?.steps[index]
+    const same = was && was.name === step.name
+    if (step.state === 'running' && !(same && was.state === 'running')) drafts.push(base('merge-step', `step:${index}:running`, `${step.name}: running`, { step: step.name, state: 'running' }))
+    if (step.state === 'failed' && !(same && was.state === 'failed')) {
+      drafts.push(base('merge-step', `step:${index}:failed`, `${step.name}: failed${step.detail ? ` (${oneLine(step.detail)})` : ''}`, { step: step.name, state: 'failed' }))
+    }
+  }
+  if (next.phase === 'failed' && phase !== 'failed' && next.message && !next.steps.some((step) => step.state === 'failed')) {
+    drafts.push(base('merge-step', 'refused', `nothing was merged: ${oneLine(next.message)}`, { step: null, state: 'failed' }))
+  }
+  if (next.phase === 'conflict' && phase !== 'conflict' && phase !== 'resolving') {
+    drafts.push(base('merge-conflict', 'conflict', `conflicts with ${next.base ?? 'the base'}: ${next.conflicts.join(', ') || 'files not listed'}`, { files: [...next.conflicts] }))
+  }
+  const resolver = next.resolver
+  const wasResolver = before?.resolver ?? null
+  if (resolver && next.phase === 'resolving' && (phase !== 'resolving' || wasResolver?.taskId !== resolver.taskId)) {
+    drafts.push(base('resolver-started', `resolver:${resolver.taskId}`, `${resolver.name} resolves the conflicts`, { agents: { ...(card.worker ? { worker: card.worker } : {}), resolver: resolver.agent } }))
+  }
+  if (resolver && next.phase === 'resolving' && wasResolver?.taskId === resolver.taskId) {
+    // A resolver that ended a turn without reporting, and one quiet long enough to wait for the person. A pause that
+    // waits for the person at once is a question it asked, which the board logs with its question (resolverAsks).
+    const agents = { ...(card.worker ? { worker: card.worker } : {}), resolver: resolver.agent }
+    const asked = Boolean(resolver.waiting && resolver.pausedAt && resolver.pausedAt !== wasResolver.pausedAt)
+    if (!asked && resolver.pausedAt && resolver.pausedAt !== wasResolver.pausedAt) {
+      drafts.push(base('paused', `resolver:${resolver.taskId}:paused:${resolver.pausedAt}`, `${resolver.name} paused while resolving the conflicts: the turn ended without a report`, { agents, reason: 'idle' }))
+    }
+    if (!asked && resolver.waiting && !wasResolver.waiting) {
+      drafts.push(base('needs-you', `resolver:${resolver.taskId}:waits:${resolver.pausedAt ?? ''}`, `${resolver.name} needs you: no activity while resolving the conflicts; Continue or Stop it in the Merge section`, { agents, reason: 'idle' }))
+    }
+  }
+  if (resolver && phase === 'resolving' && next.phase !== 'resolving') {
+    const agents = { ...(card.worker ? { worker: card.worker } : {}), resolver: resolver.agent }
+    if (resolver.report) {
+      const ok = next.phase === 'resolved'
+      drafts.push(base('resolver-reported', `resolver:${resolver.taskId}:report`, `${resolver.name} ${ok ? 'resolved the conflicts' : 'could not resolve the conflicts'}: ${oneLine(resolver.report)}`, { agents, ok }))
+    } else {
+      drafts.push(base('resolver-gone', `resolver:${resolver.taskId}:gone`, `${resolver.name} stopped without reporting`, { agents }))
+    }
+  }
+  if (next.merge && !before?.merge) {
+    drafts.push(base('merged', 'merged', `merged into ${next.base ?? 'the base'} at ${next.merge.hash.slice(0, 7)}`, { commit: next.merge.hash, column: 'Done', label: 'Merged' }))
+  }
+  if (next.cleanup && next.cleanup !== before?.cleanup) drafts.push(base('cleanup', 'cleanup', `cleanup: ${oneLine(next.cleanup)}`, { left: next.cleanupLeft }))
+  return drafts
+}
+
+const oneLine = (text: string) => {
+  const line = text.replace(/\s+/g, ' ').trim()
+  return line.length > 300 ? `${line.slice(0, 299)}…` : line
+}
+
+// ---- the writer ----
+
+/** Drafts under their renewed ids (Memory.renewed). */
+function renew(memory: Memory, drafts: LogDraft[]): LogDraft[] {
+  return drafts.map((draft) => (memory.renewed[draft.id] ? { ...draft, id: `${draft.id}#${memory.renewed[draft.id]}` } : draft))
+}
+
+/** A resolver that asks the person something while it resolves a card's conflicts, with its question. */
+export function resolverAsks(card: MergeCard, resolver: { agent: string; name: string; taskId: string }, at: string, question: string): LogDraft {
+  const said = oneLine(question)
+  return {
+    id: `merge:${card.key}:resolver:${resolver.taskId}:asks:${at}`,
+    type: 'needs-you',
+    card: card.key,
+    title: card.title,
+    spec: card.spec,
+    round: card.round,
+    column: null,
+    label: null,
+    agents: { ...(card.worker ? { worker: card.worker } : {}), resolver: resolver.agent },
+    text: `${resolver.name} needs you while resolving the conflicts${said ? `: ${said}` : ''}`,
+    reason: 'escalation'
+  }
+}
+
+const stateFile = (folder: string, name: string) => join(folder, STATE_DIR, name)
+
+/** The ids of the lines in a log file (a cut-off last line is left out). */
+async function idsIn(file: string): Promise<string[]> {
+  if (!existsSync(file)) return []
+  const text = await readFile(file, 'utf8').catch(() => '')
+  const ids: string[] = []
+  for (const line of text.split('\n').slice(0, -1)) {
+    try {
+      const id = (JSON.parse(line) as { id?: unknown }).id
+      if (typeof id === 'string') ids.push(id)
+    } catch {
+      // A line that is not JSON is no event of the board's.
+    }
+  }
+  return ids
+}
+
+/**
+ * The log of each team folder: one writer at a time per folder, so lines never interleave. Each pass's lines go out
+ * in one append, then the memory once; the ids already in the log count as written, so a stop between the two never
+ * writes a line twice.
+ */
+export class EventLog {
+  private readonly memories = new Map<string, Promise<{ memory: Memory; logged: Set<string> }>>()
+  private chain: Promise<void> = Promise.resolve()
+  private readonly saved = new Map<string, string>()
+
+  constructor(private readonly log: (message: string) => void) {}
+
+  private load(folder: string): Promise<{ memory: Memory; logged: Set<string> }> {
+    let loaded = this.memories.get(folder)
+    if (!loaded) {
+      loaded = (async () => {
+        let memory = emptyMemory()
+        try {
+          const parsed = JSON.parse(await readFile(stateFile(folder, SEEN_FILE), 'utf8')) as Memory
+          if (parsed && parsed.version === 1 && parsed.cards && typeof parsed.cards === 'object') memory = { ...emptyMemory(), ...parsed, renewed: parsed.renewed ?? {} }
+        } catch {
+          // No memory, or one cut off: the board seeds again (no lines for what it shows now).
+        }
+        const logged = new Set([...(await idsIn(stateFile(folder, OLD_EVENTS_FILE))), ...(await idsIn(stateFile(folder, EVENTS_FILE)))])
+        return { memory, logged }
+      })()
+      this.memories.set(folder, loaded)
+    }
+    return loaded
+  }
+
+  /** One job at a time. A job that fails is logged, never thrown: the log only tells, so it never fails what the board does. */
+  private queue(job: () => Promise<void>): Promise<void> {
+    const next = this.chain.then(job).catch((error: unknown) => this.log(`The board's event log was not written: ${error instanceof Error ? error.message : String(error)}`))
+    this.chain = next
+    return next
+  }
+
+  /**
+   * After a read: what the cards say against the last view (readDrafts) and what the board tells (`told`, from
+   * boardEvents). The first read of a folder with no memory writes nothing: what it shows is not news.
+   */
+  observe(folder: string, items: BoardItem[], told: LogDraft[], ctx: { name: (id: string) => string; cardOf: (item: BoardItem) => BoardItem | null }): Promise<void> {
+    return this.queue(async () => {
+      const { memory, logged } = await this.load(folder)
+      const renamedFrom = renames(memory.cards, items)
+      const drafts = renew(memory, [...readDrafts(memory.cards, items, { ...ctx, renamedFrom }), ...told])
+      const views = viewsOf(items)
+      const next: Record<string, CardView> = {}
+      for (const [key, card] of views) {
+        const was = memory.cards[key] ?? memory.cards[renamedFrom.get(key) ?? ''] ?? null
+        // A card Done in the last view and still Done keeps no keys; one that leaves Done starts again from what it shows.
+        next[key] = {
+          title: card.title,
+          spec: card.specFile,
+          column: card.column,
+          label: card.label,
+          round: roundOf(card),
+          worker: workerOf(card),
+          mark: markOf(card.attention),
+          keys: was && was.column !== 'Done' ? [...was.keys] : []
+        }
+      }
+      const cardKeyOf = (draft: LogDraft) => (views.has(draft.card) ? draft.card : null)
+      const quiet = (draft: LogDraft) => {
+        const key = cardKeyOf(draft)
+        if (!key) return true
+        const was = memory.cards[key] ?? memory.cards[renamedFrom.get(key) ?? ''] ?? null
+        // A card Done in both views says nothing; one that left Done (or a first read) records its keys silently.
+        return !memory.seeded || (was?.column === 'Done' && draft.type !== 'moved')
+      }
+      const out: LogDraft[] = []
+      const said = new Set<string>()
+      for (const draft of drafts) {
+        if (said.has(draft.id)) continue
+        said.add(draft.id)
+        const key = cardKeyOf(draft)
+        const known = logged.has(draft.id) || (key ? next[key].keys.includes(draft.id) : memory.other.includes(draft.id))
+        if (key) next[key].keys = [...next[key].keys.filter((id) => id !== draft.id), draft.id].slice(-CARD_KEYS_LIMIT)
+        else if (!known) memory.other = [...memory.other, draft.id].slice(-OTHER_KEYS_LIMIT)
+        if (known || (draft.type !== 'removed' && quiet(draft))) continue
+        if (!memory.seeded && draft.type === 'removed') continue
+        out.push(draft)
+      }
+      // A card Done now keeps no keys: no read derives its events again.
+      for (const view of Object.values(next)) if (view.column === 'Done') view.keys = []
+      await this.append(folder, out, logged)
+      memory.cards = next
+      memory.seeded = true
+      await this.save(folder, memory)
+    })
+  }
+
+  /** An event the board saw happen (a start, a send-back, a removal, a Merge section step): written once by its id. */
+  write(folder: string, written: LogDraft[]): Promise<void> {
+    return this.queue(async () => {
+      const { memory, logged } = await this.load(folder)
+      const drafts = renew(memory, written)
+      const out = drafts.filter((draft, index) => !logged.has(draft.id) && !memory.other.includes(draft.id) && !memory.cards[draft.card]?.keys.includes(draft.id) && drafts.findIndex((other) => other.id === draft.id) === index)
+      if (!out.length) return
+      await this.append(folder, out, logged)
+      for (const draft of out) {
+        const view = memory.cards[draft.card]
+        if (view && view.column !== 'Done') view.keys = [...view.keys, draft.id].slice(-CARD_KEYS_LIMIT)
+        else memory.other = [...memory.other, draft.id].slice(-OTHER_KEYS_LIMIT)
+      }
+      await this.save(folder, memory)
+    })
+  }
+
+  /** Keys whose event may happen again (Retry starts a task again): the next one with such a key is written once more. */
+  forget(folder: string, keys: string[]): Promise<void> {
+    return this.queue(async () => {
+      const { memory } = await this.load(folder)
+      const entries = Object.entries({ ...memory.renewed, ...Object.fromEntries(keys.map((key) => [key, (memory.renewed[key] ?? 0) + 1])) })
+      memory.renewed = Object.fromEntries(entries.slice(-RENEWED_LIMIT))
+      await this.save(folder, memory)
+    })
+  }
+
+  /** The board's sign of life: the time now in state/alive. */
+  alive(folder: string): Promise<void> {
+    return writeWhole(stateFile(folder, ALIVE_FILE), `${new Date().toISOString()}\n`)
+  }
+
+  /** state/cards.json, written whole and only when it changed. */
+  async writeCards(folder: string, state: CardsState): Promise<void> {
+    const file = stateFile(folder, CARDS_FILE)
+    const text = `${JSON.stringify(state, null, 1)}\n`
+    if (existsSync(file) && (await readFile(file, 'utf8').catch(() => '')) === text) return
+    await writeWhole(file, text)
+  }
+
+  /** Appends whole lines in one write; past the limit the log first moves to events.1.ndjson. */
+  private async append(folder: string, drafts: LogDraft[], logged: Set<string>): Promise<void> {
+    if (!drafts.length) return
+    const time = new Date().toISOString()
+    const text = drafts.map((draft) => `${JSON.stringify({ ...draft, time })}\n`).join('')
+    const file = stateFile(folder, EVENTS_FILE)
+    await mkdir(join(folder, STATE_DIR), { recursive: true })
+    const size = await stat(file).then(
+      (info) => info.size,
+      () => 0
+    )
+    if (size > 0 && size + Buffer.byteLength(text) > limitBytes) {
+      const old = stateFile(folder, OLD_EVENTS_FILE)
+      await rm(old, { force: true })
+      await rename(file, old)
+      // What the older file held is gone now: its ids no longer count as in the log.
+      logged.clear()
+      for (const id of await idsIn(old)) logged.add(id)
+    }
+    await appendFile(file, text, 'utf8')
+    for (const draft of drafts) logged.add(draft.id)
+  }
+
+  /** The memory, written only when it changed since this log last wrote it. */
+  private async save(folder: string, memory: Memory): Promise<void> {
+    const text = `${JSON.stringify(memory)}\n`
+    if (this.saved.get(folder) === text) return
+    await writeWhole(stateFile(folder, SEEN_FILE), text)
+    this.saved.set(folder, text)
+  }
+}

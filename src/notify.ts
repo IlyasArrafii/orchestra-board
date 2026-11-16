@@ -8,8 +8,9 @@ import { latestReportOf, parseTriage, reportedFailed, reportedFailedText, review
 /**
  * One thing the person hears about. `key` names the Orca task (or the card) and the event, so it is told once;
  * `also` marks other keys told by this one (a report that says it waits for a reviewer is that wait's notice too).
+ * `item`: the task the event is about (a card, its review or its triage), for the board's event log.
  */
-export type BoardEvent = { key: string; kind: NotifyKind; title: string; body: string; tone: 'success' | 'warning'; also?: string[] }
+export type BoardEvent = { key: string; kind: NotifyKind; title: string; body: string; tone: 'success' | 'warning'; also?: string[]; item?: BoardItem }
 
 /** The clock the board's pauses read; tests move it with setClock. */
 export const clock = { now: (): number => Date.now() }
@@ -147,7 +148,7 @@ export function boardEvents(
       // The lead's triage of an approved round: what it made of the leftovers, and whether the card may merge.
       const title = ctx.cardOf(item)?.title ?? item.title
       if (failed) {
-        events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: 'Triage stopped', body: `${title}: ${ctx.name(item.persona)}'s triage stopped without a report; the card waits for you.`, tone: 'warning' })
+        events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: 'Triage stopped', body: `${title}: ${ctx.name(item.persona)}'s triage stopped without a report; the card waits for you.`, tone: 'warning', item })
       } else if (item.status === 'completed') {
         const { items: triaged } = parseTriage(latestReportOf(item)?.body)
         const blocks = triaged.filter((entry) => entry.outcome === 'blocks').length
@@ -156,7 +157,8 @@ export function boardEvents(
           kind: 'results',
           title: 'Triage finished',
           body: `${title}: ${ctx.name(item.persona)} triaged · ${triageSummary(triaged)}; ${blocks ? `${blocks === 1 ? 'an item blocks' : `${blocks} items block`} the merge` : 'ready to merge'}`,
-          tone: blocks ? 'warning' : 'success'
+          tone: blocks ? 'warning' : 'success',
+          item
         })
       }
       continue
@@ -165,7 +167,7 @@ export function boardEvents(
       const card = ctx.cardOf(item)
       const title = card?.title ?? item.title
       if (failed) {
-        events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: 'Review failed', body: `${title}: ${ctx.name(item.persona)}'s review failed without a report.`, tone: 'warning' })
+        events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: 'Review failed', body: `${title}: ${ctx.name(item.persona)}'s review failed without a report.`, tone: 'warning', item })
       } else if (item.status === 'completed') {
         const verdict = reviewVerdict(item.report?.subject)
         const triaged = card && (verdict === 'approve' || verdict === 'approve-with-changes') && ctx.triageFollows?.(card)
@@ -174,7 +176,7 @@ export function boardEvents(
           : verdict
             ? VERDICT_TEXT[verdict]
             : `finished the review${item.report?.subject ? `: ${item.report.subject}` : ''}`
-        events.push({ key: `review:${item.taskId}`, kind: 'results', title: 'Review finished', body: `${title}: ${ctx.name(item.persona)} ${said}`, tone: verdict === 'request-changes' ? 'warning' : 'success' })
+        events.push({ key: `review:${item.taskId}`, kind: 'results', title: 'Review finished', body: `${title}: ${ctx.name(item.persona)} ${said}`, tone: verdict === 'request-changes' ? 'warning' : 'success', item })
       }
       continue
     }
@@ -184,7 +186,7 @@ export function boardEvents(
       const body = reportedFailed(item)
         ? `${item.title}: ${reportedFailedText(ctx.name(item.persona), roundNumber(item), item.report?.subject)}`
         : `${item.title}: ${ctx.name(item.persona)} failed without a report in round ${roundNumber(item)}.`
-      events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: reportedFailed(item) ? 'Worker reported failure' : 'Worker failed', body, tone: 'warning' })
+      events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: reportedFailed(item) ? 'Worker reported failure' : 'Worker failed', body, tone: 'warning', item })
       continue
     }
     if (item.status !== 'completed' || item.column !== 'Under Review') continue
@@ -198,7 +200,8 @@ export function boardEvents(
       title: 'Work finished',
       body: `${item.title}: ${ctx.name(item.persona)} finished round ${roundNumber(item)}; ${next}`,
       tone: 'success',
-      also: waits ? [waitKey('review', item.taskId)] : []
+      also: waits ? [waitKey('review', item.taskId)] : [],
+      item
     })
   }
   return events
@@ -211,7 +214,7 @@ export const waitKey = (what: 'review' | 'assign' | 'start', id: string) => `wai
 export function reviewerWaits(items: BoardItem[], name: (persona: string) => string): BoardEvent[] {
   return items
     .filter((item) => item.taskId)
-    .map((item) => ({ key: waitKey('review', item.taskId as string), kind: 'waits' as const, title: 'Waits for you', body: `${item.title}: ${name(item.persona)} finished; pick a reviewer.`, tone: 'warning' as const }))
+    .map((item) => ({ key: waitKey('review', item.taskId as string), kind: 'waits' as const, title: 'Waits for you', body: `${item.title}: ${name(item.persona)} finished; pick a reviewer.`, tone: 'warning' as const, item }))
 }
 
 /** How the board reads an escalation: Orca's idle turn, a usage limit (with its reset when the text says it), or any other. */

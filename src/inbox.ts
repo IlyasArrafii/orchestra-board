@@ -214,6 +214,9 @@ Show this list, as it is:
     orchestra-board board                        show the board's columns
     orchestra-board tasks                        list the open cards: column, assignee and title
     orchestra-board ready                        list the cards that can start now, in the order the worker queue starts them
+    orchestra-board watch [<task> ...]           follow the board's events as they come, in the background
+        --agent <name or id>, --links            an agent's events; also the cards that follow up or depend on <task>
+        --until done, --since <minutes>, --json  end when the cards are Done; earlier events first; JSON lines
     orchestra-board task <title>                 write a task for the board, as CREATING-TASKS.md says
     orchestra-board assign <task> <agent>        put an agent on a card that has not started
     orchestra-board start <task> [agent]         start a card, as Start on the board does
@@ -292,6 +295,26 @@ Run this and show its output as it is:
 
 It prints Start next…'s list as the board wrote it after its last read: first how many worker slots are busy and free, then one line per card that can start now, in the order the worker queue starts them (place, priority as queued, title, worker, "manual" for a card that waits for a person's Start, how many cards wait for it, and its place when it is queued already), then under "Waiting:" the cards that wait for unfinished tasks, with what each waits for.
 
+## watch [<task> ...]
+
+Follow the board as it moves, without asking it again and again. Run the command in the background, not in the foreground: in Claude Code with the Monitor tool, so each line it prints reaches you as a notice; in another CLI as a background job, if it has one (a shell's \`&\`, or its own way to run a command in the background), and read its new lines from time to time. Pick the filter the work needs:
+
+    ${cli} watch                                     every card that is not Done
+    ${cli} watch "<task>" ["<task>" ...]             those cards only
+    ${cli} watch --agent <name or id>                the events that involve that agent
+    ${cli} watch "<task>" --links                    the card, its follow-ups and the cards that depend on it, and so on
+    ${cli} watch "<task>" --until done               exits 0 once the card is Done (Merged, Closed or removed)
+
+A line shows when it matches any filter given. It first prints one line per watched card that is not Done, with its column and label, then one line per event as the board writes it to its event log (state/events.ndjson in this folder): \`[HH:MM:SS] <card title> · <what happened>\`. The events are a card added or removed, its column or label changed, a round started (by the board or by you), a round reported (or reported failed), a review started or finished with its verdict, the lead's triage started or finished with what blocks and the tasks it wrote, a card sent back (by whom, and whether it used a review round), a card that waits for the person and why, a worker paused, needing the person or failed, and the Merge section: Approve & merge started, a step running or failed, a conflict with its files, a resolver started, reported or gone, the merge with its commit, and the cleanup.
+
+- \`--until done\` ends the watch by itself: with tasks, once each is Done; with no task, once no card is In Progress or Under Review; with \`--agent\`, once that agent has no open work.
+- \`--since <minutes>\` prints the events of those last minutes first, for what happened before the watch started.
+- \`--json\` prints the log's lines as they are, one JSON object per line (time, type, card, title, spec, round, column, label, agents, text and the fields of its type); the first lines are \`{"type":"state",…}\`.
+- A task that matches no card exits 1 and says so; check the name with \`${cli} tasks\`.
+- When the board has given no sign of life for 5 minutes, the watch prints one line saying so (the board may not be running in Orca, so no event comes), and one more when it is back. Silence is not "nothing happened".
+
+Report each line to the person as it comes: the watched cards it is about and what changed, in one sentence (for example "Ship it: Agent B approves; ready to merge"). Do not act on an event unless the person asked you to. Stop the watch when the person no longer needs it, or let \`--until done\` end it.
+
 ## assign <task> <agent>
 
 Run exactly this one command, with the task and the agent as the person typed them (leave out any " \` $ % in them, or name the card by its spec file):
@@ -364,7 +387,7 @@ export function skillText(teamFolder: string): string {
   const folder = basename(teamFolder)
   return `---
 name: orchestra-board
-description: Orchestra Board commands for this repository's agent team. Use when the user types "orchestra-board" with a command (setup, help, agents, agent <name>, board, tasks, ready, task, assign, start, review, remove), or /orchestra-board, or asks to set up the board or call a board agent by name.
+description: Orchestra Board commands for this repository's agent team. Use when the user types "orchestra-board" with a command (setup, help, agents, agent <name>, board, tasks, ready, watch, task, assign, start, review, remove), or /orchestra-board, or asks to set up the board, call a board agent by name, or follow the board's cards as they move.
 ---
 <!-- ${SKILL_MARKER}: written by the Orchestra Board plugin; it rewrites this file. Turn it off in Settings → Board. -->
 

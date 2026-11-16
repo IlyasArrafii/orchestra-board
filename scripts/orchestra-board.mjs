@@ -2,9 +2,11 @@
 // The board writes this file into the team folder with its settings on the BOARD line, next to the launchers that
 // run it (orchestra-board.cmd on Windows, orchestra-board.sh elsewhere), and rewrites them when they change.
 // It reads only the team folder: the board files the worker keeps current (state/board.md, state/tasks.md, state/ready.md,
-// team.json, sessions/<id>.md) and the requests/ the worker serves. Plain JavaScript, no dependencies.
+// state/cards.json, the event log state/events.ndjson, state/alive, team.json, sessions/<id>.md) and the requests/ the
+// worker serves. Plain JavaScript, no dependencies. ORCHESTRA_WATCH_POLL_MS and ORCHESTRA_WATCH_QUIET_SECONDS set how
+// often `watch` reads the log and how long a board without a sign of life stays unremarked (tests shorten both).
 import { spawn } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { delimiter, dirname, extname, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
@@ -19,6 +21,16 @@ const USAGE = `Usage: orchestra-board <command>
   board                                   the board's columns
   tasks [--agent <name or id>]            the open cards, or one agent's cards and reviews
   ready                                   the cards that can start now, in the order the worker queue starts them
+  watch [<task> ...]                      one line per board event as it comes: by default for every card that is not
+                                          Done; with tasks, for those cards only
+      --agent <name or id>                the events that involve that agent
+      --links                             also the cards whose Follow-up of or Depends on names a watched card, and so
+                                          on through those, including cards added while it watches
+      --until done                        exit 0 once the watched cards are Done (Merged, Closed or removed); with no
+                                          task, once no card is In Progress or Under Review; with --agent, once that
+                                          agent has no open work
+      --since <minutes>                   first print the events of those last minutes
+      --json                              print the event log's lines (JSON) as they are
   assign <task> <agent>                   put an agent on a card that has not started
   start <task> [agent]                    start a card, as Start on the board does
   start --next [n]                        start the first n cards of ready (default: one per free worker slot), as
@@ -37,6 +49,9 @@ ${BOARD.noEffort.map((cli) => `${cli} takes no effort flag, so it starts on the 
 steer and session also take --text-file <path> (or --text-file - for stdin): the update or the topic is read from
 that file, as it is. Use it for any text with > < | & ^ % ! or quotes in it, or with line breaks: a shell acts on
 those characters when they are on a command line.
+watch first prints where each watched card stands, then each event as [HH:MM:SS] <card title> · <what happened>, and
+one line when the board has given no sign of life for 5 minutes (it may not be running), and one when it is back. It
+runs until stopped: run it in the background.
 assign, start, start --next, review, steer, remove and session --new-tab wait up to --timeout <seconds> (default ${BOARD.waitSeconds}) for the
 board's outcome. Exit code 0: done. 1: the board refused, or the command was wrong. 2: no outcome in time.`
 
@@ -375,6 +390,321 @@ function run(command, args) {
   })
 }
 
+// ---- watch: the board's events as they come, from state/events.ndjson ----
+
+/** How often a watch reads the log, and how long the board may give no sign of life before the watch says so. */
+const WATCH = {
+  pollMs: Number(process.env.ORCHESTRA_WATCH_POLL_MS) || 1500,
+  quietMs: (Number(process.env.ORCHESTRA_WATCH_QUIET_SECONDS) || 300) * 1000
+}
+const EVENTS = join(TEAM_FOLDER, 'state', 'events.ndjson')
+const OLD_EVENTS = join(TEAM_FOLDER, 'state', 'events.1.ndjson')
+const CARDS = join(TEAM_FOLDER, 'state', 'cards.json')
+const ALIVE = join(TEAM_FOLDER, 'state', 'alive')
+const OPEN_COLUMNS = ['In Progress', 'Under Review']
+/** How much later than an event a cards.json may be written and still not count as newer than it (see columnOf). */
+const CARDS_SKEW_MS = 2000
+
+const folded = (text) => String(text ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
+const specName = (ref) => folded(ref).replace(/\\/g, '/').replace(/^(?:.*\/)?tasks\//, '').replace(/\.md$/, '')
+const isDone = (column) => column === 'Done' || column === 'removed'
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** A time as the person's clock shows it: HH:MM:SS. */
+function clockTime(time = new Date()) {
+  const date = new Date(time)
+  const pad = (value) => String(value).padStart(2, '0')
+  return Number.isNaN(date.getTime()) ? '--:--:--' : `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+/** state/cards.json, or null while it is missing or cut off: the watch keeps the last one it read. */
+function readCards() {
+  try {
+    const state = JSON.parse(readFileSync(CARDS, 'utf8'))
+    return Array.isArray(state?.cards) && Array.isArray(state?.tasks) ? state : null
+  } catch {
+    return null
+  }
+}
+
+/** When cards.json was last written (ms) with its size, to read it again only when it changed. */
+function stampOf(file) {
+  try {
+    const info = statSync(file)
+    return { at: info.mtimeMs, key: `${info.mtimeMs}:${info.size}` }
+  } catch {
+    return null
+  }
+}
+
+/** The card a name gives, as the other commands find one: by spec file, else by title (of several, the one not Done). */
+function findCard(ref, cards) {
+  const file = specName(ref)
+  const byFile = cards.find((card) => card.spec && specName(card.spec) === file)
+  if (byFile) return byFile
+  const titled = cards.filter((card) => folded(card.title) === folded(ref))
+  const open = titled.filter((card) => card.column !== 'Done')
+  const found = open.length ? open : titled
+  if (found.length === 1) return found[0]
+  if (found.length > 1) throw new UsageError(`${found.length} cards are titled "${ref}": ${found.map((card) => card.spec ?? card.key).join(', ')}. Name the spec file instead.`)
+  throw new UsageError(`No card on the board is titled "${ref}" or has that spec file. \`orchestra-board tasks\` lists the cards.`)
+}
+
+const fileSize = (file) => {
+  try {
+    return statSync(file).size
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * The whole lines of a file between `from` and `to` (default: its end), and where the next read starts: after the
+ * last newline, so a line the board is still writing is read once it ends. `next` is -1 when the file is shorter than
+ * `from` (the board started a new one).
+ */
+function readLines(file, from, to = Infinity) {
+  const read = readRange(file, from, to)
+  if (!read) return { lines: [], next: from }
+  if (read.size < from) return { lines: [], next: -1 }
+  const chunk = read.bytes
+  const end = chunk.lastIndexOf(0x0a)
+  if (end < 0) return { lines: [], next: from }
+  const lines = []
+  for (const raw of chunk.subarray(0, end).toString('utf8').split('\n')) {
+    const line = raw.replace(/\r$/, '')
+    if (!line.trim()) continue
+    try {
+      lines.push({ raw: line, event: JSON.parse(line) })
+    } catch {
+      // Not one of the board's lines.
+    }
+  }
+  return { lines, next: from + end + 1 }
+}
+
+/** The bytes of a file from `from` up to `to` (or its end) and its size, read from there only; null when it cannot be read. */
+function readRange(file, from, to = Infinity) {
+  let fd
+  try {
+    fd = openSync(file, 'r')
+  } catch {
+    return null
+  }
+  try {
+    const size = fstatSync(fd).size
+    const length = Math.max(0, Math.min(size, to) - from)
+    const bytes = Buffer.alloc(length)
+    let done = 0
+    while (done < length) {
+      const count = readSync(fd, bytes, done, length - done, from + done)
+      if (!count) break
+      done += count
+    }
+    return { size, bytes: bytes.subarray(0, done) }
+  } catch {
+    return null
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/** The first bytes of the log: they change when the board moves it to events.1.ndjson and starts a new one. */
+function headOf(file) {
+  return readRange(file, 0, 160)?.bytes.toString('utf8') ?? ''
+}
+
+/** The board's last sign of life (state/alive), in ms; 0 when it gave none. */
+function lastSign() {
+  try {
+    const at = Date.parse(readFileSync(ALIVE, 'utf8').trim())
+    return Number.isNaN(at) ? statSync(ALIVE).mtimeMs : at
+  } catch {
+    return 0
+  }
+}
+
+/** The ids of the agents an event names. */
+const agentsOf = (event) => Object.values(event.agents ?? {}).map(folded)
+/** The keys of the cards a card or an added event links to (Follow-up of, Depends on). */
+const linkKeys = (entry) => [entry.followUpOf?.key, ...(entry.dependsOn ?? []).map((link) => link?.key)].filter(Boolean)
+
+/**
+ * watch [<task> ...] [--agent <name or id>] [--links] [--until done] [--since <minutes>] [--json]: first where each
+ * followed card stands, then one line per event of the board's log as it comes, until stopped or, with --until done,
+ * until the followed cards are Done.
+ */
+async function watch(args) {
+  const { values, options } = parseOptions(args, ['agent', 'until', 'since'], ['links', 'json'])
+  if (options.until !== undefined && options.until !== 'done') throw new UsageError('--until takes done: orchestra-board watch --until done.')
+  if (options.links && !values.length) throw new UsageError('--links follows the cards you name: orchestra-board watch <task> --links.')
+  let since = null
+  if (options.since !== undefined) {
+    const minutes = Number(options.since)
+    if (!Number.isFinite(minutes) || minutes <= 0) throw new UsageError('--since needs a number of minutes above 0.')
+    since = Date.now() - minutes * 60_000
+  }
+  if (options.agent !== undefined && !String(options.agent).trim()) throw new UsageError('--agent needs a name or an ID.')
+  const agent = options.agent !== undefined ? folded(agentOf(options.agent, false)?.id ?? options.agent) : null
+  const json = Boolean(options.json)
+  const out = (line) => process.stdout.write(`${line}\n`)
+
+  // The log's end before the cards: what the board appends after the cards were read comes as an event.
+  let offset = fileSize(EVENTS)
+  let head = headOf(EVENTS)
+  let state = readCards()
+  if (!state) throw new UsageError('The board has not written state/cards.json yet: open it in Orca (the palette command "Orchestra Board: Open board"), and it writes the file after its next read.')
+  let cardsStamp = stampOf(CARDS) ?? { at: 0, key: '' }
+
+  // The cards it follows, by key and by title (an assign renames a card's spec, and so its key, not its title).
+  const keys = new Set()
+  const titles = new Set()
+  const follow = (card) => {
+    keys.add(card.key)
+    titles.add(folded(card.title))
+  }
+  for (const name of values) follow(findCard(name, state.cards))
+  const followed = (key, title) => keys.has(key) || titles.has(folded(title))
+  /** --links: the cards whose Follow-up of or Depends on names a followed card, and so on through those. */
+  const addLinked = () => {
+    if (!options.links) return
+    for (let grew = true; grew; ) {
+      grew = false
+      for (const card of state.cards) {
+        if (!followed(card.key, card.title) && linkKeys(card).some((key) => keys.has(key))) {
+          follow(card)
+          grew = true
+        }
+      }
+    }
+  }
+  addLinked()
+
+  // Each card's column as its last event says it ('removed' for a removed card), with the event's time: it counts
+  // until a cards.json written after it, which is the board's whole view. The board writes cards.json at a read and
+  // that read's events after it, so a cards.json written just after an event (CARDS_SKEW_MS, which also covers a file
+  // clock that differs from Date.now) may be from a read that began before it: the event counts over that one.
+  const moved = new Map()
+  const rowOf = (key, title) => state.cards.find((row) => row.key === key) ?? state.cards.find((row) => folded(row.title) === folded(title))
+  const columnOf = (key, title) => {
+    const said = moved.get(key)
+    return said && said.at + CARDS_SKEW_MS >= cardsStamp.at ? said.column : (rowOf(key, title)?.column ?? said?.column ?? null)
+  }
+  const record = (event, columns) => {
+    const column = event.type === 'removed' ? 'removed' : event.column
+    if (column) columns.set(event.card, { column, at: Date.parse(event.time) || Date.now() })
+  }
+
+  /** A line shows when it matches any filter given; with none, when its card was not Done before it (its move to Done shows). */
+  const shows = (event, wasDone) => {
+    if (!values.length && !agent) return !wasDone
+    if (values.length && followed(event.card, event.title)) return true
+    if (options.links && event.type === 'added' && linkKeys(event).some((key) => keys.has(key))) {
+      keys.add(event.card)
+      titles.add(folded(event.title))
+      return true
+    }
+    return Boolean(agent && agentsOf(event).includes(agent))
+  }
+  const print = ({ raw, event }) => out(json ? raw : `[${clockTime(event.time)}] ${event.title} · ${event.text}`)
+
+  // --since: the log's events of those last minutes first, each card's Done-ness as the earlier lines say it.
+  if (since !== null) {
+    const replay = new Map()
+    for (const line of [...readLines(OLD_EVENTS, 0).lines, ...readLines(EVENTS, 0, offset).lines]) {
+      const wasDone = isDone(replay.get(line.event.card)?.column)
+      record(line.event, replay)
+      if (Date.parse(line.event.time) >= since && shows(line.event, wasDone)) print(line)
+    }
+  }
+
+  // Where each followed card stands now.
+  const ownWork = (card) =>
+    [card.worker, card.reviewer, card.resolver].some((id) => folded(id) === agent) || state.tasks.some((task) => task.open && task.card === card.key && folded(task.agent) === agent)
+  const standing = state.cards.filter((card) => {
+    if (isDone(card.column)) return false
+    if (!values.length && !agent) return true
+    return (values.length && followed(card.key, card.title)) || (agent && ownWork(card))
+  })
+  for (const card of standing) {
+    out(json ? JSON.stringify({ type: 'state', card: card.key, title: card.title, spec: card.spec, column: card.column, label: card.label }) : `[${clockTime()}] ${card.title} · ${card.column} · ${card.label}`)
+  }
+
+  /** --until done: every followed card Done; an agent with no open work; with neither, nothing In Progress or Under Review. */
+  const allDone = () => {
+    if (values.length) {
+      // A followed card no longer listed under its key or its title was removed.
+      const open = [...keys].some((key) => {
+        const row = state.cards.find((card) => card.key === key)
+        return row ? !isDone(columnOf(row.key, row.title)) : moved.has(key) && !isDone(moved.get(key).column)
+      })
+      const openByTitle = state.cards.some((card) => titles.has(folded(card.title)) && !isDone(columnOf(card.key, card.title)))
+      if (open || openByTitle) return false
+    }
+    if (agent) {
+      const busy =
+        state.cards.some((card) => (folded(card.worker) === agent && columnOf(card.key, card.title) === 'In Progress') || folded(card.resolver) === agent) ||
+        state.tasks.some((task) => task.open && folded(task.agent) === agent)
+      if (busy) return false
+    }
+    if (!values.length && !agent) return !state.cards.some((card) => OPEN_COLUMNS.includes(columnOf(card.key, card.title)))
+    return true
+  }
+
+  const readNew = () => {
+    let earlier = []
+    if (fileSize(EVENTS) < offset || (offset > 0 && headOf(EVENTS) !== head)) {
+      // The board moved the log to events.1.ndjson: the rest of it is there, then the new file from its start.
+      earlier = readLines(OLD_EVENTS, offset).lines
+      offset = 0
+    }
+    const read = readLines(EVENTS, offset)
+    if (read.next >= 0) offset = read.next
+    head = headOf(EVENTS)
+    for (const line of [...earlier, ...read.lines]) {
+      const wasDone = isDone(columnOf(line.event.card, line.event.title))
+      record(line.event, moved)
+      if (shows(line.event, wasDone)) print(line)
+    }
+  }
+  const rereadCards = () => {
+    const stamp = stampOf(CARDS)
+    if (!stamp || stamp.key === cardsStamp.key) return
+    const next = readCards()
+    // Cut off or being replaced: the last good list stays, and the next tick reads it again.
+    if (!next) return
+    cardsStamp = stamp
+    state = next
+    addLinked()
+  }
+
+  let quiet = false
+  const checkAlive = () => {
+    const silent = Date.now() - lastSign() > WATCH.quietMs
+    if (silent === quiet) return
+    quiet = silent
+    const seconds = Math.round(WATCH.quietMs / 1000)
+    const span = seconds % 60 === 0 ? `${seconds / 60} minute${seconds === 60 ? '' : 's'}` : `${seconds} seconds`
+    if (json) out(JSON.stringify({ type: quiet ? 'quiet' : 'alive', time: new Date().toISOString() }))
+    else if (quiet) out(`[${clockTime()}] The board has given no sign of life for ${span}: it may not be running in Orca, and no event comes until it is back.`)
+    else out(`[${clockTime()}] The board gives signs of life again.`)
+  }
+
+  // A reader that went away (a closed pipe) ends the watch.
+  process.stdout.on('error', () => process.exit(0))
+  for (;;) {
+    readNew()
+    rereadCards()
+    checkAlive()
+    if (options.until === 'done' && allDone()) {
+      // The event that ends it (a merge) may have come with the cards that say Done: it shows first.
+      readNew()
+      return 0
+    }
+    await sleep(WATCH.pollMs)
+  }
+}
+
 async function main() {
   const [command = 'help', ...args] = commandLine()
   switch (command) {
@@ -395,6 +725,8 @@ async function main() {
       return cardRequest(command, args)
     case 'session':
       return session(args)
+    case 'watch':
+      return watch(args)
     case 'help':
     case '--help':
     case '-h':
