@@ -282,6 +282,17 @@ export default function activate(orca: OrcaWorkerApi): void {
    */
   const renamedSinceRead = new Map<string, string>()
   /**
+   * Specs started for a card under their own key since the board's last read (a review, a triage, a consult): spec key
+   * → card key. Their run records hold the card's slot until the read lists the spec (busyCards).
+   */
+  const linkedSinceRead = new Map<string, string>()
+  /**
+   * The board's read that this pass's in-flight steps (send-backs, reviews, triages) saw. A read that lands later in the
+   * pass may show a card whose agent stopped, and whose next step those steps have not seen yet: the card keeps its slot
+   * (slotState) until the next round of the pass's loop runs them on that read. null between passes.
+   */
+  let passRead: Map<string, BoardItem> | null = null
+  /**
    * The last error each card's automatic review reported (see startReviews): a review that fails the same way every
    * pass says so once, and the card waits for you in the decisions bar (the snapshot's reviewFailed).
    */
@@ -477,6 +488,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
       fullItems = new Map(script.items.map((item) => [item.key, item]))
       // A rename the read shows is over; one it does not show yet (the read raced the assign) stays.
       for (const next of [...renamedSinceRead.keys()]) if (fullItems.has(next)) renamedSinceRead.delete(next)
+      for (const spec of [...linkedSinceRead.keys()]) if (fullItems.has(spec)) linkedSinceRead.delete(spec)
       teamState = state
       // What `orchestra-board board` and `tasks` print: a terminal never reads the board itself.
       if (folder) await writeBoardState(folder, script.items, state.config.agents).catch((error) => orca.log(`state/board.md and state/tasks.md were not written: ${errorMessage(error)}`))
@@ -522,10 +534,11 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
   }
 
   /**
-   * The board's own work once a refresh is done, one pass at a time: finish the cards merged outside the board,
-   * import inbox/, ask the picker again about the inbox cards it had no choice for, start the cards whose
-   * dependencies are Done. Card changes go through the card queue like a person's. A refresh during a pass (the
-   * pass's own included) asks for one more pass when it ends. The board's Run is not read here: its mail arrives
+   * The board's own work once a refresh is done, one pass at a time: finish the cards merged outside the board, start
+   * the next steps of cards in flight (send-backs, reviews, triages), then import inbox/, ask the picker again about the
+   * inbox cards it had no choice for, start the cards whose dependencies are Done and the cards the person queued. Card
+   * changes go through the card queue like a person's. A refresh during a pass (the pass's own included) asks for one
+   * more pass when it ends. The board's Run is not read here: its mail arrives
    * through the watch (RunWatcher), so a refresh only reads.
    */
   let automatic: Promise<void> | null = null
@@ -573,20 +586,24 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
         await settleQueue(folder)
         await sweepChecks(folder)
         await finishOutsideMerges(folder)
-        await importInbox(folder)
-        await retryPicks(folder)
-        await startReady(folder)
-        await startQueued(folder)
+        // A card's own next step takes the slot its agent freed before a new card's first start: each start counts
+        // for its card from the moment it starts (whileStarting, linkedSinceRead), so the new cards see it.
+        passRead = fullItems
         await sendBackReviews(folder)
         await startReviews(folder)
         await checkTriages(folder)
         await sendBackTriages(folder)
         await startTriages(folder)
+        await importInbox(folder)
+        await retryPicks(folder)
+        await startReady(folder)
+        await startQueued(folder)
       } while (again && !stopped)
     })()
       .catch((error) => orca.log(`Board work after a refresh failed: ${errorMessage(error)}`))
       .finally(() => {
         automatic = null
+        passRead = null
       })
   }
 
@@ -2827,6 +2844,8 @@ ${section}` }
     // Before recordRun too, for the same reason as the note.
     if (options.picked) await recordStartPick(folder, agent, started.taskId, options.picked)
     const { model, effort } = launchSettings(agent)
+    // Its run record holds its card's slot under the name the read lists, until the read lists this spec.
+    if (options.picked && options.picked.card !== key) linkedSinceRead.set(key, options.picked.card)
     await recordRun(folder, { ...started, key, agent: agent.id, kind, worktree: where, model, effort, ...(options.consult ?? {}), ...(options.before ? { before: options.before } : {}) })
     return { name: agent.name, taskId: started.taskId, reused }
   }
@@ -3885,7 +3904,7 @@ ${section}` }
       .filter((view) => view.phase === 'resolving' && view.resolver && !view.resolver.waiting && !(view.resolver.pausedAt && !view.resolver.activeAt))
       .map((view) => view.key)
     const startingKeys = [...starting.keys(), ...items.filter((item) => cards.busy(item.key, 'start')).map((item) => item.key)]
-    const busy = busyCards({
+    const input = {
       items,
       renamed: config.renamed,
       marks: attention.current(folder),
@@ -3894,8 +3913,11 @@ ${section}` }
       now: Date.now(),
       starting: startingKeys,
       removing: removing.keys,
-      aliases: Object.fromEntries(renamedSinceRead)
-    })
+      aliases: Object.fromEntries([...renamedSinceRead, ...linkedSinceRead])
+    }
+    const busy = busyCards(input)
+    // A card busy in the read the pass's in-flight steps saw keeps its slot until they have seen the newer one (passRead).
+    if (passRead && passRead !== fullItems) for (const key of busyCards({ ...input, items: [...passRead.values()] })) if (fullItems.has(key)) busy.add(key)
     // A card that holds a slot already (a person started it, and the board's read does not show it yet) is not queued.
     const found = await queueCandidates(folder, config)
     const candidates = found.keys.filter((key) => !busy.has(key))
