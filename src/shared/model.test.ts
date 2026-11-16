@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
-import type { Agent, BoardItem, CatalogModel } from '../protocol'
-import { cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves } from './model'
+import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
+import { cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -1669,4 +1669,32 @@ test('a replacement is named by its spec file when another card has its title, a
   assert.deepEqual(moves.gains, ['Gate'], 'Schema is listed already, in another case')
   assert.deepEqual(moves.entries, ['schema', 'Gate'], 'the replacement drops the removed card and keeps its own words')
   assert.equal(replacementMoves(removed, replacement, items.filter((entry) => entry !== namesake)).ref, 'New', 'a unique title names it')
+})
+
+test("Detect again's message names each change among installed and enabled agents, or says nothing changed", () => {
+  const models = (count: number): CatalogModel[] => Array.from({ length: count }, (_, index) => ({ id: `m${index}`, label: `M${index}`, description: '', isDefault: index === 0, efforts: [], defaultEffort: null }))
+  const cli = (id: string, patch: Partial<DetectedAgent> = {}): DetectedAgent => ({ id, label: `<${id}>`, installed: true, enabled: true, isDefault: false, takes: 'model+effort', models: models(2), ...patch })
+  const before = [cli('a'), cli('b'), cli('c', { installed: false })]
+  assert.equal(detectChange(before, before), 'Detected again: no change (2 agents)')
+  assert.equal(detectChange([cli('a')], [cli('a')]), 'Detected again: no change (1 agent)')
+  assert.equal(detectChange(before, [cli('a'), cli('b'), cli('c')]), 'Detected again: found <c>')
+  assert.equal(detectChange(before, [cli('a'), cli('b', { installed: false }), cli('c', { installed: false })]), 'Detected again: <b> is no longer installed or enabled')
+  assert.equal(detectChange(before, [cli('a'), cli('b', { enabled: false }), cli('c', { installed: false })]), 'Detected again: <b> is no longer installed or enabled', 'disabled in Orca')
+  assert.equal(detectChange(before, [cli('a', { models: models(12) }), cli('b'), cli('c', { installed: false })]), 'Detected again: <a> has 12 models (was 2)')
+  assert.equal(detectChange(before, [cli('a', { isDefault: true }), cli('b'), cli('c', { enabled: false })]), 'Detected again: no change (2 agents)', 'only presence and model counts count')
+  assert.equal(
+    detectChange(before, [cli('a', { models: models(1) }), cli('b', { enabled: false }), cli('c')]),
+    'Detected again: found <c>; <b> is no longer installed or enabled; <a> has 1 model (was 2)'
+  )
+  assert.equal(detectChange([], [cli('a')]), 'Detected again: found <a>')
+  assert.equal(detectChange(null, before), 'Detected again: 2 agents', 'no earlier result: nothing to compare')
+  assert.equal(
+    detectChange(before, [cli('a', { models: [] }), cli('b', { models: [] }), cli('c', { installed: false })], 'the catalog is locked'),
+    "Detected again: no change (2 agents); Orca's model list could not be read: the catalog is locked",
+    'without the model list the counts are not compared'
+  )
+  assert.equal(
+    detectChange(before, [cli('a', { models: [] }), cli('c', { models: [] })], 'the catalog is locked'),
+    "Detected again: found <c>; <b> is no longer installed or enabled; Orca's model list could not be read: the catalog is locked"
+  )
 })

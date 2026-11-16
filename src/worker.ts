@@ -935,9 +935,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
         detected = { at: Date.now(), ...(await detectAgents(childEnv(process.env))) }
         if (detected.catalogError) orca.log(`Orca's model list not read: ${detected.catalogError}`)
       }
-      return { agents: detected.agents, error: null, catalogError: detected.catalogError }
+      return { agents: detected.agents, error: null, catalogError: detected.catalogError, detectedAt: detected.at }
     } catch (error) {
-      return { agents: [], error: errorMessage(error), catalogError: null }
+      return { agents: [], error: errorMessage(error), catalogError: null, detectedAt: null }
     }
   })
 

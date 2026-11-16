@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { AlertTriangle, Bot, Gauge, Loader2, Minus, Plus, Sparkles, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { NOTIFY_SETTINGS, type Agent, type BoardPolicy, type DetectedAgent, type JevStatus, type MergeCheckConfig, type NotifyKind, type Team, type TeamState, type WatchStatus } from '@protocol'
-import { MAX_MAX_WORKERS, MAX_REVIEW_ROUNDS, MIN_MAX_WORKERS, MIN_REVIEW_ROUNDS, nameFromId, relativeTime, renamedFrom, reviewRoundsFlow, triageLeadProblem } from '@shared/model'
+import { detectChange, MAX_MAX_WORKERS, MAX_REVIEW_ROUNDS, MIN_MAX_WORKERS, MIN_REVIEW_ROUNDS, nameFromId, relativeTime, renamedFrom, reviewRoundsFlow, triageLeadProblem } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -400,14 +400,34 @@ function AgentsPanel({ state, onState }: { state: TeamState; onState: (state: Te
   const [detected, setDetected] = useState<DetectedAgent[]>([])
   const [detectError, setDetectError] = useState<string | null>(null)
   const [catalogError, setCatalogError] = useState<string | null>(null)
+  const [detectedAt, setDetectedAt] = useState<number | null>(null)
+  const [detecting, setDetecting] = useState(false)
+  // Read inside the callback: the list a Detect again compares with, and whether a run is still out.
+  const detectedRef = useRef<DetectedAgent[] | null>(null)
+  const runningRef = useRef(false)
   const detect = useCallback((refresh: boolean) => {
+    if (runningRef.current) return
+    runningRef.current = true
+    setDetecting(true)
+    const failed = (reason: string) => {
+      setDetectError(reason)
+      if (refresh) toast.error(`Could not detect Orca's agents: ${reason}`)
+    }
     request('agents.detect', { refresh })
       .then((result) => {
         setDetected(result.agents)
-        setDetectError(result.error)
         setCatalogError(result.catalogError ?? null)
+        setDetectedAt(result.detectedAt ?? null)
+        if (result.error) return failed(result.error)
+        setDetectError(null)
+        if (refresh) toast.success(detectChange(detectedRef.current, result.agents, result.catalogError ?? null))
+        detectedRef.current = result.agents
       })
-      .catch((error) => setDetectError(messageOf(error)))
+      .catch((error) => failed(messageOf(error)))
+      .finally(() => {
+        runningRef.current = false
+        setDetecting(false)
+      })
   }, [])
   useEffect(() => detect(false), [detect])
   const teams = new Map(state.config.teams.map((team) => [team.id, team.name]))
@@ -460,6 +480,8 @@ function AgentsPanel({ state, onState }: { state: TeamState; onState: (state: Te
         detected={detected}
         detectError={detectError}
         catalogError={catalogError}
+        detectedAt={detectedAt}
+        detecting={detecting}
         onRedetect={() => detect(true)}
         onClose={() => setEditing(null)}
         onSaved={(next) => {

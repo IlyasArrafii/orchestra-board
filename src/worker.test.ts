@@ -233,3 +233,27 @@ test('with you as picker, a proposed assignee is only a suggestion; export and i
     },
     { picker: 'me', lead: null, branch: 'new' }
   ))
+
+test('agents.detect returns when it read the agents: a cached result keeps its time, a refresh reads them again', () =>
+  withWorker({}, async ({ worker }) => {
+    // An empty user-data folder, so detection reads no real Orca settings or catalog.
+    const userData = mkdtempSync(join(tmpdir(), 'orchestra-userdata-'))
+    const saved = process.env.ORCA_USER_DATA_PATH
+    process.env.ORCA_USER_DATA_PATH = userData
+    try {
+      type Detect = { agents: unknown[]; error: string | null; catalogError: string | null; detectedAt: number | null }
+      const before = Date.now()
+      const first = (await worker.request('agents.detect', {})) as Detect
+      assert.equal(first.error, null)
+      assert.ok(first.detectedAt !== null && first.detectedAt >= before && first.detectedAt <= Date.now())
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const cached = (await worker.request('agents.detect', {})) as Detect
+      assert.equal(cached.detectedAt, first.detectedAt, 'a cached result shows when it was read, not when it was asked for')
+      const refreshed = (await worker.request('agents.detect', { refresh: true })) as Detect
+      assert.ok(refreshed.detectedAt !== null && refreshed.detectedAt > (first.detectedAt as number), 'a refresh reads the agents again')
+    } finally {
+      if (saved === undefined) delete process.env.ORCA_USER_DATA_PATH
+      else process.env.ORCA_USER_DATA_PATH = saved
+      await removeDir(userData)
+    }
+  }))
