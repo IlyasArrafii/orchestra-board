@@ -103,10 +103,10 @@ export function guideText(teamFolder: string, team: GuideTeam): string {
   const byLead = team.board.picker === 'lead'
   const who =
     team.board.picker === 'lead'
-      ? `the board assigns the agent on its **Assignee:** line, as the lead${lead ? ` (${lead.name})` : ''} picked, and starts it at once. Without a valid **Assignee:** line the card waits in Backlog until a person picks.`
+      ? `the board assigns the agent on its **Assignee:** line, as the lead${lead ? ` (${lead.name})` : ''} picked, and starts it at once. The start waits for a free worker slot (Settings → Decisions → Max concurrent workers): while every slot is taken the card waits in Backlog, assigned and "Queued for a worker slot", and starts by itself as slots free up. A person's Start never waits. Without a valid **Assignee:** line the card waits in Backlog until a person picks.`
       : team.board.picker === 'me'
         ? 'a person picks who does it, on the board. An **Assignee:** line is shown to them as a suggestion.'
-        : "Jev, the board's judge, picks the agent that fits it best. When Jev is sure, the board starts that agent at once; otherwise the card waits in Backlog until a person picks."
+        : "Jev, the board's judge, picks the agent that fits it best. When Jev is sure, the board starts that agent at once; otherwise the card waits in Backlog until a person picks. The start waits for a free worker slot (Settings → Decisions → Max concurrent workers): while every slot is taken the card waits in Backlog, assigned and \"Queued for a worker slot\", and starts by itself as slots free up. A person's Start never waits."
   const brief = team.template
     ? `Fill in the team's brief template (${TEMPLATE_FILE.replace(/\\/g, '/')}), every section:\n\n${indent(team.template)}`
     : `Use this brief:\n\n${indent(DEFAULT_BRIEF)}`
@@ -137,7 +137,7 @@ Under the **Priority:** line, add the lines that apply:
     **Start:** manual
     **Follow-up of:** <exact title of the task this one follows up>
 
-- **Depends on:** the card waits in Backlog and the board starts it once every task named there is Done. The board reads only these lines, not a Dependencies section. When a task named there is removed with a replacement (\`orchestra-board remove <old> --replaced-by <new>\`), the board rewrites the line of a card that has not started to name the replacement; a started card keeps its line.
+- **Depends on:** the card waits in Backlog and the board starts it once every task named there is Done and a worker slot is free; while every slot is taken it waits, \"Queued for a worker slot\", and starts by itself as slots free up. The board reads only these lines, not a Dependencies section. When a task named there is removed with a replacement (\`orchestra-board remove <old> --replaced-by <new>\`), the board rewrites the line of a card that has not started to name the replacement; a started card keeps its line.
 - **Start:** manual: the card waits in Backlog until a person presses Start (on its card, or by ticking it in the board's Start next… or with \`orchestra-board start --next\`; \`orchestra-board ready\` lists the cards that can start now). The import, the picker and a **Depends on:** line never start it, even when the picker is sure; an **Assignee:** line is assigned and preselected, not started. Once a person ticks it beyond the free worker slots, it is queued and the board starts it by itself when a slot frees up; its line stays as it is.
 - **Follow-up of:** the task this one follows up, by its exact title (a lead's triage writes it). The card is marked as that task's follow-up and links back to it; a follow-up always waits for Start, as if it said **Start:** manual.
 - **Branch:** ${team.board.branch === 'new' ? 'leave it out and the task gets a new branch and worktree of its own; current runs it in the current checkout.' : 'leave it out and the task runs in the current checkout; name a branch to run it there.'}
@@ -253,7 +253,7 @@ Open with the agent's own work: run this with the agent's ID and list the lines 
 
     ${cli} tasks --agent <id>
 
-Say which need the agent now: those labeled "Not started" or "Changes requested", and those it reviews labeled "Review not started". A card in progress runs in a worker session of its own: list it, do not work on it here. When it prints "No open cards.", say "No open cards for <name>." Then start on the topic if there is one; otherwise ask what we are working on.
+Say which need the agent now: those labeled "Not started" or "Changes requested", and those it reviews labeled "Review not started". A card in progress runs in a worker session of its own: list it, do not work on it here. A card labeled "Queued for a worker slot" (with its place in line) does not need the agent now either: the board starts it by itself, in a worker session of its own, once a worker slot frees up; list it, do not work on it here. When it prints "No open cards.", say "No open cards for <name>." Then start on the topic if there is one; otherwise ask what we are working on.
 
 Before the session ends (the person says goodbye, or the work agreed here is done), run the same command again and say which of the agent's cards are still open, so no work is missed. Start, assign, review and steer only with the commands below, never with \`orca orchestration\`.
 
@@ -489,7 +489,7 @@ export function sessionBrief(input: SessionAgent): string {
     'This is a working session with the person in this terminal: brainstorm, plan and investigate as they ask.',
     `When you agree on work for the team, write it as board tasks as ${join(teamFolder, GUIDE_FILE)} describes, with "**From:** ${agent.id}".`,
     input.picksAgents
-      ? 'You pick the worker and the reviewer of each task (the **Assignee:** and **Reviewer:** lines); the board starts the worker at once.'
+      ? 'You pick the worker and the reviewer of each task (the **Assignee:** and **Reviewer:** lines); the board starts the worker once a worker slot is free (Settings → Decisions → Max concurrent workers), and a queued card starts by itself as slots free up.'
       : 'The board picks the worker of each task and starts it, so write each brief for a worker who has not seen this conversation.',
     START_RULE,
     CHAT_SESSION_RULE,

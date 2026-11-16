@@ -502,8 +502,6 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
       for (const next of [...renamedSinceRead.keys()]) if (fullItems.has(next)) renamedSinceRead.delete(next)
       for (const spec of [...linkedSinceRead.keys()]) if (fullItems.has(spec)) linkedSinceRead.delete(spec)
       teamState = state
-      // What `orchestra-board board` and `tasks` print: a terminal never reads the board itself.
-      if (folder) await writeBoardState(folder, script.items, state.config.agents).catch((error) => orca.log(`state/board.md and state/tasks.md were not written: ${errorMessage(error)}`))
       // What `orchestra-board watch` reads: the cards with their links, and the board's sign of life.
       if (folder) await writeWatchState(folder)
       // The marks of tasks that reported, settled or left the board go (the board's memory, not a card change).
@@ -511,6 +509,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
       await engine.setContext(script.items, state.config.agents, state.prompts.agents)
       const queue = folder ? await queueView(folder, state.config) : null
       slotView = queue?.marks ?? new Map()
+      // What `orchestra-board board` and `tasks` print, once the queue is known: a terminal never reads the board itself.
+      if (folder) await writeBoardState(folder, withSlots(script.items), state.config.agents).catch((error) => orca.log(`state/board.md and state/tasks.md were not written: ${errorMessage(error)}`))
       // What `orchestra-board ready` prints: Start next…'s list as of this read.
       if (folder && queue) await writeReadyState(folder, queue.list, state.config.agents).catch((error) => orca.log(`state/ready.md was not written: ${errorMessage(error)}`))
       result = { ok: true, snapshot: snapshotFrom(script, state, folder), loadedAt: Date.now() }

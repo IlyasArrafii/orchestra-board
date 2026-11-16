@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { BOARD_STATE_FILE, boardText, CLI_SCRIPT, cliCommand, cliScriptText, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState, writeReadyState } from './board-cli'
-import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, SESSION_NEW_TAB_RULE, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, START_RULE, TEXT_RULE } from './inbox'
+import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, commandsText, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, SESSION_NEW_TAB_RULE, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, START_RULE, TEXT_RULE } from './inbox'
 import { ensureLauncher, launcherName, launcherText } from './node-launcher'
 import type { Agent, BoardItem, ReadyList } from './protocol'
 
@@ -616,6 +616,47 @@ test('a steer update and a topic with shell characters and a line break reach th
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('the guides say that a start by the board waits for a free worker slot, and that a queued card is not work for the agent now', () => {
+  const slotRule = /The start waits for a free worker slot \(Settings → Decisions → Max concurrent workers\): while every slot is taken the card waits in Backlog, assigned and "Queued for a worker slot", and starts by itself as slots free up\. A person's Start never waits\./
+  const byJev = guideText('team', { ...jevTeam, template: null })
+  assert.match(byJev, new RegExp(`When Jev is sure, the board starts that agent at once; otherwise the card waits in Backlog until a person picks\\. ${slotRule.source}`))
+  assert.match(byJev, /- \*\*Depends on:\*\* the card waits in Backlog and the board starts it once every task named there is Done and a worker slot is free; while every slot is taken it waits, "Queued for a worker slot", and starts by itself as slots free up\./)
+  const byLead = guideText('team', { board: { ...jevTeam.board, picker: 'lead', lead: 'ana' }, agents: [ana, bagas], template: null })
+  assert.match(byLead, new RegExp(`as the lead \\(Ana\\) picked, and starts it at once\\. ${slotRule.source} Without a valid`))
+  assert.match(byLead, /- \*\*Depends on:\*\* [^\n]*once every task named there is Done and a worker slot is free/)
+  const byPerson = guideText('team', { board: { ...jevTeam.board, picker: 'me' }, agents: [ana], template: null })
+  assert.match(byPerson, /a person picks who does it, on the board\. An \*\*Assignee:\*\* line is shown to them as a suggestion\./)
+  assert.doesNotMatch(byPerson, slotRule, "a person's pick is unchanged")
+
+  const agentSection = commandsText('team').split('## agent <name> [topic]\n')[1]
+  assert.match(agentSection, /A card labeled "Queued for a worker slot" \(with its place in line\) does not need the agent now either: the board starts it by itself, in a worker session of its own, once a worker slot frees up; list it, do not work on it here\./)
+
+  const picks = sessionBrief({ agent: ana, teamFolder: 'team', hasTeamPrompt: false, picksAgents: true })
+  assert.match(picks, /the board starts the worker once a worker slot is free \(Settings → Decisions → Max concurrent workers\), and a queued card starts by itself as slots free up\./)
+  assert.doesNotMatch(picks, /starts the worker at once/)
+})
+
+test("board and tasks show a card queued for a worker slot with the board's label and its place; every other line is unchanged", () => {
+  const card = (fields: Partial<BoardItem>): BoardItem => ({ key: `spec:${String(fields.title)}`, column: 'Backlog', label: 'Not started', persona: 'agent-a', priority: 'P2', time: '2026-11-01T00:00:00Z', name: String(fields.title), specFile: `tasks/${String(fields.title)}.md`, reviews: null, consults: null, triages: null, reviewer: null, taskId: null, ...fields }) as BoardItem
+  const slot = { place: 2, busy: 3, max: 3, as: null, waiting: 0, ahead: false }
+  const items = [
+    card({ title: 'queued', label: 'Queued for a worker slot', slot }),
+    card({ title: 'by-hand' }),
+    card({ title: 'checkout', label: 'Queued: waits for a clean checkout', slot: { ...slot, place: 0, byYou: { agent: 'agent-a' }, checkout: true } })
+  ]
+  const agents = [{ id: 'agent-a' }]
+  assert.deepEqual(tasksText(items, agents).split('\n').slice(0, 3), [
+    'Backlog | agent-a | Queued for a worker slot · 2nd in line | queued | tasks/queued.md',
+    'Backlog | agent-a | Not started | by-hand | tasks/by-hand.md',
+    'Backlog | agent-a | Queued: waits for a clean checkout | checkout | tasks/checkout.md'
+  ])
+  assert.deepEqual(boardText(items).split('\n').slice(1, 4), [
+    `  P2  Agent-A${'queued'.padEnd(44)} Queued for a worker slot · 2nd in line`,
+    `  P2  Agent-A${'by-hand'.padEnd(44)} Not started`,
+    `  P2  Agent-A${'checkout'.padEnd(44)} Queued: waits for a clean checkout`
+  ])
 })
 
 test('state/board.md and state/tasks.md hold what board and tasks print, rewritten only when their text changes; the CLI prints them with the time', async () => {
