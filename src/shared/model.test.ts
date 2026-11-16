@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange } from './model'
+import { boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange, watchStatusLine } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -1879,4 +1879,19 @@ test('with Start reviews ask, a round 1 and the rework of the person\'s Send bac
   const held = reported(2, boardRound(1))
   assert.ok(roundsUsedHold(held, 1))
   assert.deepEqual(cardsNeedingReviewer(askSnapshot([held, reviewOf(1, 'Request changes: fix it')], 1)), [])
+})
+
+test('Worker messages shows a terminal the watch replaced after the last message as news, not as an error', () => {
+  const at = (ms: number | null) => `at ${ms}`
+  const watching = { state: 'watching' as const, runId: 'run_board', lastMessageAt: 100, lastError: null, lastErrorAt: null, lastReopenAt: null }
+  assert.deepEqual(watchStatusLine(watching, at), { text: "Watching the board's Run · last message at 100", error: false })
+  assert.deepEqual(watchStatusLine({ ...watching, lastReopenAt: 200 }, at), {
+    text: "Watching the board's Run · last message at 100 · its terminal was closed or gone, so the Run moved to another one at 200",
+    error: false
+  })
+  assert.deepEqual(watchStatusLine({ ...watching, lastMessageAt: null, lastReopenAt: 200 }, at).text, "Watching the board's Run · no message yet · its terminal was closed or gone, so the Run moved to another one at 200")
+  // A message after the move is the latest news.
+  assert.equal(watchStatusLine({ ...watching, lastMessageAt: 300, lastReopenAt: 200 }, at).text, "Watching the board's Run · last message at 300")
+  assert.equal(watchStatusLine({ ...watching, state: 'error', lastError: 'Orca is not answering', lastErrorAt: 50, lastReopenAt: 200 }, at).error, true)
+  assert.equal(watchStatusLine(null, at).text, 'Reading the watch…')
 })

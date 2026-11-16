@@ -69,7 +69,7 @@ import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, p
 import { claimRequest, finishRequest, findRequestCard, readyRequests, recoverRequests, REQUESTS_DIR, type BoardRequest, type RequestOutcome } from './requests'
 import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
-import { AttentionStore, settleFailedStop, dispatchHealth, workerEnded, hiddenMark, readKilledCheck, RunWatcher, watchTiming, withAttention, type AttentionEntry, type DispatchHealth } from './run-watch'
+import { AttentionStore, settleFailedStop, dispatchHealth, workerEnded, hiddenMark, readKilledCheck, RunWatcher, terminalClosed, watchTiming, withAttention, type AttentionEntry, type DispatchHealth } from './run-watch'
 import { cardDraft, cardsState, eventDraft, EventLog, mergeCard, mergeDrafts, resolverAsks } from './event-log'
 import { boardEvents, classifyEscalation, clock, CONTINUE_NOTE, pauseTiming, reviewerWaits, roundNumber, SentLog, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
@@ -1003,6 +1003,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
     log: (message) => orca.log(message),
     status: (status) => orca.panels.post('watch.changed', status),
     env: () => childEnv(process.env),
+    terminalClosed: (terminal) => terminalClosed((args, timeoutMs) => runOrca(args, childEnv(process.env), timeoutMs), terminal),
     // In the plugin's storage, so a check killed by deactivate is replayed by the next activation.
     killed: {
       load: async () => readKilledCheck(await orca.storage.get(KILLED_CHECK_KEY)),

@@ -644,9 +644,10 @@ export type BoardSnapshot = {
 
 /**
  * The board's watch on its Run's mail (Settings → Board): `idle` until the board has a Run, `error` after a failed
- * check (it tries again after a short back-off). Times are epoch milliseconds.
+ * check (it tries again after a short back-off). `lastReopenAt`: when the watch last found the board's terminal closed
+ * or gone and moved the board's Run to another one. Times are epoch milliseconds.
  */
-export type WatchStatus = { state: 'watching' | 'idle' | 'error' | 'stopped'; runId: string | null; lastMessageAt: number | null; lastError: string | null; lastErrorAt: number | null }
+export type WatchStatus = { state: 'watching' | 'idle' | 'error' | 'stopped'; runId: string | null; lastMessageAt: number | null; lastError: string | null; lastErrorAt: number | null; lastReopenAt: number | null }
 export type BoardCounts = Record<Column, number>
 
 export type BoardResult =
