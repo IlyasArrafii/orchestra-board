@@ -1,0 +1,241 @@
+// `orchestra-board watch` on a prepared team folder: the CLI as the board writes it, run on this Node, reading a
+// state/cards.json and a state/events.ndjson the test writes and appends to while the watch runs.
+import { spawn, type ChildProcess } from 'node:child_process'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { assert, test } from 'orca/testing'
+import { CLI_SCRIPT, cliScriptText } from './board-cli'
+import type { CardRow, CardsState, LogLine, TaskRow } from './event-log'
+
+const WAIT_MS = 30_000
+
+async function waitFor<T>(read: () => T | undefined | false, what: string, ms = WAIT_MS): Promise<T> {
+  const end = Date.now() + ms
+  for (;;) {
+    const value = read()
+    if (value) return value
+    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+}
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const row = (key: string, title: string, column: CardRow['column'], patch: Partial<CardRow> = {}): CardRow => ({
+  key, title, spec: `tasks/${key.replace(/^spec:/, '')}.md`, column, label: column === 'Done' ? 'Merged' : column === 'Backlog' ? 'Not started' : 'Running', round: column === 'Backlog' ? null : 1,
+  worker: 'agent-a', reviewer: null, followUpOf: null, dependsOn: [], resolver: null, ...patch
+})
+
+/** Ship it runs; Old work is Done; a follow-up of Ship it and a card that depends on it wait; Other is under review by Agent B. */
+const CARDS: CardsState = {
+  cards: [
+    row('spec:ship', 'Ship it', 'In Progress'),
+    row('spec:old', 'Old work', 'Done'),
+    row('spec:retry', 'Retry the upload', 'Backlog', { followUpOf: { text: 'Ship it', key: 'spec:ship' } }),
+    row('spec:docs', 'Document it', 'Backlog', { dependsOn: [{ text: 'Ship it', key: 'spec:ship' }] }),
+    row('spec:other', 'Other', 'Under Review', { worker: 'agent-d', label: 'In review: Agent B', reviewer: 'agent-b' })
+  ],
+  tasks: [{ kind: 'review', key: 'spec:review-other', card: 'spec:other', agent: 'agent-b', column: 'In Progress', open: true } satisfies TaskRow]
+}
+
+let serial = 0
+function event(card: string, title: string, text: string, patch: Partial<LogLine> = {}): LogLine {
+  serial += 1
+  return { id: `e${serial}`, time: new Date().toISOString(), type: 'reported', card, title, spec: null, round: 1, column: null, label: null, agents: { worker: 'agent-a' }, text, ...patch }
+}
+const line = (entry: LogLine) => `${JSON.stringify(entry)}\n`
+
+type Team = { dir: string; append: (...entries: LogLine[]) => void; cards: (state: CardsState | string) => void; alive: (at: Date) => void }
+
+function team(): Team {
+  const dir = mkdtempSync(join(tmpdir(), 'watch-cli-'))
+  mkdirSync(join(dir, 'state'), { recursive: true })
+  writeFileSync(join(dir, CLI_SCRIPT), cliScriptText(), 'utf8')
+  writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, agents: ['Agent A', 'Agent B', 'Agent C', 'Agent D'].map((name) => ({ id: name.toLowerCase().replace(' ', '-'), name })) }), 'utf8')
+  const t: Team = {
+    dir,
+    append: (...entries) => appendFileSync(join(dir, 'state', 'events.ndjson'), entries.map(line).join(''), 'utf8'),
+    cards: (state) => writeFileSync(join(dir, 'state', 'cards.json'), typeof state === 'string' ? state : JSON.stringify(state), 'utf8'),
+    alive: (at) => writeFileSync(join(dir, 'state', 'alive'), `${at.toISOString()}\n`, 'utf8')
+  }
+  t.cards(CARDS)
+  t.alive(new Date())
+  writeFileSync(join(dir, 'state', 'events.ndjson'), '', 'utf8')
+  return t
+}
+
+type Watch = { lines: string[]; errors: () => string; exit: Promise<number>; stop: () => void; child: ChildProcess }
+
+function watch(dir: string, args: string[], env: Record<string, string> = {}): Watch {
+  const child = spawn(process.execPath, [join(dir, CLI_SCRIPT), 'watch', ...args], {
+    env: { ...process.env, ORCHESTRA_WATCH_POLL_MS: '40', ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true
+  })
+  const lines: string[] = []
+  let rest = ''
+  let errors = ''
+  child.stdout?.on('data', (chunk: Buffer) => {
+    rest += chunk.toString('utf8')
+    const parts = rest.split('\n')
+    rest = parts.pop() ?? ''
+    lines.push(...parts.map((part) => part.replace(/\r$/, '')))
+  })
+  child.stderr?.on('data', (chunk: Buffer) => (errors += chunk.toString('utf8')))
+  const exit = new Promise<number>((resolve) => child.on('exit', (code) => resolve(code ?? -1)))
+  return { lines, errors: () => errors, exit, stop: () => child.kill(), child }
+}
+
+/** The watch's exit code; a watch that does not end in time fails the test instead of hanging it. */
+const exited = (w: Watch) => Promise.race([w.exit, sleep(WAIT_MS).then(() => Promise.reject(new Error('The watch did not exit in time.')))])
+
+/** The text after "[HH:MM:SS] " of each line. */
+const shown = (w: Watch) => w.lines.map((text) => text.replace(/^\[\d\d:\d\d:\d\d\] /, ''))
+const has = (w: Watch, text: string) => shown(w).includes(text)
+
+async function withTeam(run: (t: Team, started: Watch[]) => Promise<void>): Promise<void> {
+  const t = team()
+  const started: Watch[] = []
+  try {
+    await run(t, started)
+  } finally {
+    for (const w of started) w.stop()
+    await Promise.all(started.map((w) => Promise.race([w.exit, sleep(2000)])))
+    rmSync(t.dir, { recursive: true, force: true })
+  }
+}
+
+test("watch shows the events of cards not Done and leaves out a Done card's later lines; watch <task> shows that card only; --agent the events naming the agent", () =>
+  withTeam(async (t, started) => {
+    t.append(event('spec:ship', 'Ship it', 'before the watch'))
+    const all = watch(t.dir, [])
+    const one = watch(t.dir, ['Ship it'])
+    const agent = watch(t.dir, ['--agent', 'Agent B'])
+    started.push(all, one, agent)
+    // Where each card stands first: every card not Done; the named card; the cards Agent B has work on.
+    await waitFor(() => all.lines.length >= 4 && one.lines.length >= 1 && agent.lines.length >= 1, 'the first lines')
+    await sleep(300)
+    assert.deepEqual(shown(all), ['Ship it · In Progress · Running', 'Retry the upload · Backlog · Not started', 'Document it · Backlog · Not started', 'Other · Under Review · In review: Agent B'])
+    assert.deepEqual(shown(one), ['Ship it · In Progress · Running'])
+    assert.deepEqual(shown(agent), ['Other · Under Review · In review: Agent B'])
+
+    t.append(
+      event('spec:ship', 'Ship it', 'Agent A finished round 1; the review starts', { column: 'Under Review', label: 'Reported' }),
+      event('spec:old', 'Old work', 'cleanup: Removed the worktree', { type: 'cleanup' }),
+      event('spec:other', 'Other', 'Agent B needs you: Which base?', { type: 'needs-you', agents: { worker: 'agent-d', reviewer: 'agent-b' } }),
+      event('spec:other', 'Other', 'Agent B approves; ready to merge', { type: 'reviewed', agents: { worker: 'agent-d', reviewer: 'agent-b' } }),
+      event('spec:other', 'Other', 'Done · Merged', { type: 'moved', column: 'Done', label: 'Merged', agents: { worker: 'agent-d' } }),
+      event('spec:other', 'Other', 'cleanup: Closed 2 sessions', { type: 'cleanup', agents: { worker: 'agent-d' } })
+    )
+    t.append(event('spec:ship', 'Ship it', 'Agent B reviews round 1', { type: 'review-started', agents: { worker: 'agent-a', reviewer: 'agent-b' } }))
+    const last = 'Ship it · Agent B reviews round 1'
+    await waitFor(() => has(all, last) && has(one, last) && has(agent, last), 'the last event in each watch')
+    assert.deepEqual(shown(all).slice(4), ['Ship it · Agent A finished round 1; the review starts', 'Other · Agent B needs you: Which base?', 'Other · Agent B approves; ready to merge', 'Other · Done · Merged', last], "Old work's line and Other's line after Done are left out")
+    assert.deepEqual(shown(one).slice(1), ['Ship it · Agent A finished round 1; the review starts', last])
+    assert.deepEqual(shown(agent).slice(1), ['Other · Agent B needs you: Which base?', 'Other · Agent B approves; ready to merge', last], "the reviewer's question too")
+    assert.ok(!all.lines.some((text) => text.includes('before the watch')), 'without --since, only what comes')
+    assert.match(all.lines[0], /^\[\d\d:\d\d:\d\d\] /)
+  }))
+
+test('watch <task> --links shows its follow-up and its dependent, and a follow-up added while it watches joins', () =>
+  withTeam(async (t, started) => {
+    const w = watch(t.dir, ['Ship it', '--links'])
+    started.push(w)
+    await waitFor(() => w.lines.length >= 3, 'the first lines')
+    assert.deepEqual(shown(w), ['Ship it · In Progress · Running', 'Retry the upload · Backlog · Not started', 'Document it · Backlog · Not started'])
+    t.append(
+      event('spec:retry', 'Retry the upload', 'Agent A starts round 1, started by you', { type: 'round-started' }),
+      event('spec:docs', 'Document it', 'In Progress · Running', { type: 'moved' }),
+      event('spec:other', 'Other', 'Agent B approves; ready to merge', { type: 'reviewed' }),
+      event('spec:cache', 'Cache the list', 'added to Backlog (follow-up of Ship it)', { type: 'added', followUpOf: { text: 'Ship it', key: 'spec:ship' }, dependsOn: [] }),
+      event('spec:after-cache', 'After the cache', 'added to Backlog (depends on Cache the list)', { type: 'added', followUpOf: null, dependsOn: [{ text: 'Cache the list', key: 'spec:cache' }] }),
+      event('spec:cache', 'Cache the list', 'Agent A starts round 1, started by the board', { type: 'round-started' })
+    )
+    const last = 'Cache the list · Agent A starts round 1, started by the board'
+    await waitFor(() => has(w, last), 'the joined card')
+    assert.deepEqual(shown(w).slice(3), [
+      'Retry the upload · Agent A starts round 1, started by you',
+      'Document it · In Progress · Running',
+      'Cache the list · added to Backlog (follow-up of Ship it)',
+      'After the cache · added to Backlog (depends on Cache the list)',
+      last
+    ])
+  }))
+
+test('--until done exits 0 once the watched cards are Done, also when only cards.json says so; a name that matches no card exits 1 with a message', () =>
+  withTeam(async (t, started) => {
+    const unknown = watch(t.dir, ['No such card', '--until', 'done'])
+    started.push(unknown)
+    assert.equal(await exited(unknown), 1)
+    assert.match(unknown.errors(), /No card on the board is titled "No such card" or has that spec file/)
+
+    const ship = watch(t.dir, ['Ship it', '--until', 'done'])
+    const docs = watch(t.dir, ['tasks/docs.md', '--until', 'done'])
+    const everything = watch(t.dir, ['--until', 'done'])
+    started.push(ship, docs, everything)
+    await waitFor(() => ship.lines.length >= 1 && docs.lines.length >= 1 && everything.lines.length >= 4, 'the first lines')
+
+    // A cards.json cut off in the middle of a write: no crash, no false end.
+    t.cards(JSON.stringify(CARDS).slice(0, 40))
+    await sleep(400)
+    assert.equal(ship.child.exitCode, null, 'still running')
+    t.cards(CARDS)
+
+    t.append(event('spec:ship', 'Ship it', `merged into main at 0123456`, { type: 'merged', column: 'Done', label: 'Merged' }))
+    assert.equal(await exited(ship), 0)
+    assert.equal(shown(ship).at(-1), 'Ship it · merged into main at 0123456', 'the event that ends it shows first')
+    assert.equal(docs.child.exitCode, null, 'Document it is not Done')
+    assert.equal(everything.child.exitCode, null, 'Other is still under review')
+
+    // The board rewrites cards.json with the cards Done, and writes no event about it.
+    t.cards({ ...CARDS, cards: CARDS.cards.map((card) => ({ ...card, column: card.key === 'spec:docs' || card.key === 'spec:ship' || card.key === 'spec:other' ? 'Done' : card.column })) })
+    assert.equal(await exited(docs), 0)
+    assert.equal(await exited(everything), 0, 'nothing In Progress or Under Review')
+  }))
+
+test('--since prints the earlier events first, --json prints the log lines as they are, and a last line without a newline shows once it ends', () =>
+  withTeam(async (t, started) => {
+    const old = event('spec:ship', 'Ship it', 'an hour ago', { time: new Date(Date.now() - 60 * 60_000).toISOString() })
+    const recent = event('spec:ship', 'Ship it', 'two minutes ago', { time: new Date(Date.now() - 2 * 60_000).toISOString() })
+    const otherCard = event('spec:other', 'Other', 'a minute ago', { time: new Date(Date.now() - 60_000).toISOString() })
+    t.append(old, recent, otherCard)
+    const since = watch(t.dir, ['Ship it', '--since', '10'])
+    const json = watch(t.dir, ['Ship it', '--json'])
+    started.push(since, json)
+    await waitFor(() => since.lines.length >= 2 && json.lines.length >= 1, 'the first lines')
+    assert.deepEqual(shown(since), ['Ship it · two minutes ago', 'Ship it · In Progress · Running'])
+    assert.deepEqual(JSON.parse(json.lines[0]), { type: 'state', card: 'spec:ship', title: 'Ship it', spec: 'tasks/ship.md', column: 'In Progress', label: 'Running' })
+
+    // Half a line: nothing until its newline is written.
+    const next = event('spec:ship', 'Ship it', 'Agent B reviews round 1', { type: 'review-started' })
+    const whole = line(next)
+    appendFileSync(join(t.dir, 'state', 'events.ndjson'), whole.slice(0, 30), 'utf8')
+    await sleep(400)
+    assert.equal(since.lines.length, 2)
+    assert.equal(json.lines.length, 1)
+    appendFileSync(join(t.dir, 'state', 'events.ndjson'), whole.slice(30), 'utf8')
+    await waitFor(() => since.lines.length === 3 && json.lines.length === 2, 'the completed line')
+    await sleep(300)
+    assert.deepEqual(shown(since).slice(2), ['Ship it · Agent B reviews round 1'], 'once')
+    assert.equal(json.lines[1], whole.trimEnd(), 'the log line as it is')
+    assert.equal(json.lines.length, 2)
+  }))
+
+test('with no sign of life from the board for the set time the watch says so once, and once more when the board is back', () =>
+  withTeam(async (t, started) => {
+    t.alive(new Date(Date.now() - 10_000))
+    const w = watch(t.dir, ['Ship it'], { ORCHESTRA_WATCH_QUIET_SECONDS: '2' })
+    started.push(w)
+    const quiet = 'The board has given no sign of life for 2 seconds: it may not be running in Orca, and no event comes until it is back.'
+    await waitFor(() => has(w, quiet), 'the warning')
+    await sleep(500)
+    assert.equal(shown(w).filter((text) => text === quiet).length, 1, 'one warning')
+    t.alive(new Date())
+    await waitFor(() => has(w, 'The board gives signs of life again.'), 'the line when it is back')
+    // A board that keeps giving signs says nothing more.
+    for (let tick = 0; tick < 5; tick += 1) {
+      t.alive(new Date())
+      await sleep(200)
+    }
+    assert.deepEqual(shown(w), ['Ship it · In Progress · Running', quiet, 'The board gives signs of life again.'])
+  }))

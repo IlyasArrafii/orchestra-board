@@ -1,0 +1,351 @@
+// The board's event log: each event written once with its fields, also after a reload, nothing written for what a
+// board shows the first time, a Done card's events never written again, and the log moved aside past its limit.
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { assert, test } from 'orca/testing'
+import type { BoardItem, MergeStep, MergeView } from './protocol'
+import type { BoardEvent } from './notify'
+import { cardDraft, cardsState, eventDraft, EventLog, mergeDrafts, resolverAsks, setEventLogLimit, type LogDraft, type LogLine } from './event-log'
+
+function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
+  return {
+    column: 'Backlog', state: 'not-started', label: 'Not started', priority: 'P2', persona: 'agent-a', name: patch.key, title: patch.key, specFile: null, specModified: null,
+    taskId: null, olderTaskIds: [], runId: null, runObjective: null, status: null, deps: [], createdAt: null, completedAt: null, time: '', report: null,
+    review: null, proposedAssignee: null, proposedReviewer: null, dependsOn: [], waitingFor: [], branch: null, reviews: null, reviewRound: null, reviewer: null,
+    ...patch
+  }
+}
+
+/** Task card "Ship it" (tasks/agent-a-ship-it.md) as it is at a step of its way. */
+const ship = (patch: Partial<BoardItem> = {}) => item({ key: 'spec:agent-a-ship-it', title: 'Ship it', specFile: 'tasks/agent-a-ship-it.md', ...patch })
+const review = (patch: Partial<BoardItem> = {}) =>
+  item({ key: 'spec:agent-b-review-ship-it', title: 'Review — Ship it', persona: 'agent-b', specFile: 'tasks/agent-b-review-ship-it.md', reviews: 'tasks/agent-a-ship-it.md', reviewRound: 1, taskId: 'task_2', column: 'In Progress', status: 'dispatched', ...patch })
+const triage = (patch: Partial<BoardItem> = {}) =>
+  item({ key: 'spec:agent-c-triage-ship-it', title: 'Triage — Ship it', persona: 'agent-c', specFile: 'tasks/agent-c-triage-ship-it.md', triages: 'tasks/agent-a-ship-it.md', triageRound: 1, taskId: 'task_3', column: 'In Progress', status: 'dispatched', ...patch })
+
+const NAMES: Record<string, string> = { 'agent-a': 'Agent A', 'agent-b': 'Agent B', 'agent-c': 'Agent C' }
+const name = (id: string) => NAMES[id] ?? id
+
+function tempFolder(): string {
+  return mkdtempSync(join(tmpdir(), 'event-log-'))
+}
+
+function lines(folder: string, file = 'events.ndjson'): LogLine[] {
+  const path = join(folder, 'state', file)
+  if (!existsSync(path)) return []
+  const text = readFileSync(path, 'utf8')
+  assert.ok(text === '' || text.endsWith('\n'), 'whole lines only')
+  return text.split('\n').filter(Boolean).map((line) => JSON.parse(line) as LogLine)
+}
+
+/** The board's read: the card of a review or a triage is Ship it, by its spec. */
+function observer(log: EventLog, folder: string) {
+  return (items: BoardItem[], told: BoardEvent[] = []) => {
+    const cardOf = (task: BoardItem) => items.find((entry) => entry.specFile && entry.specFile === (task.reviews ?? task.triages)) ?? null
+    const drafts = told.flatMap((event) => eventDraft(event, cardOf) ?? [])
+    return log.observe(folder, items, drafts, { name, cardOf })
+  }
+}
+
+const told = (key: string, body: string, about: BoardItem): BoardEvent => ({ key, kind: 'results', title: '', body, tone: 'success', item: about })
+
+const step = (name: string, state: MergeStep['state'], detail = ''): MergeStep => ({ kind: 'check', name, command: null, state, detail, output: '', ms: null, worker: true })
+const view = (patch: Partial<MergeView>): MergeView => ({
+  key: 'spec:agent-a-ship-it', phase: 'ready', base: 'main', branch: 'orchestra/agent-a-ship-it', commit: null, totals: null, steps: [], conflicts: [], message: null, merge: null, cleanup: null, cleanupLeft: false, resolver: null, updatedAt: '',
+  ...patch
+})
+const SHIP_CARD = { key: 'spec:agent-a-ship-it', title: 'Ship it', spec: 'tasks/agent-a-ship-it.md', round: 1, worker: 'agent-a' }
+
+test('each event is written once with its fields, and a reload in the middle writes none of them again', async () => {
+  const folder = tempFolder()
+  try {
+    const log = new EventLog(() => undefined)
+    const observe = observer(log, folder)
+    // The first read of a board is not news.
+    const parent = ship()
+    await observe([parent, item({ key: 'spec:gone', title: 'Old idea', specFile: 'tasks/gone.md' })])
+    assert.deepEqual(lines(folder), [], 'no line for what the board shows the first time')
+
+    // A follow-up and a dependent are added; the old idea is removed by Remove card, which names its replacement.
+    const followUp = item({ key: 'spec:retry', title: 'Retry the upload', specFile: 'tasks/retry.md', followUpOf: 'Ship it' })
+    const dependent = item({ key: 'spec:docs', title: 'Document it', specFile: 'tasks/docs.md', dependsOn: ['Ship it', 'Nothing like it'] })
+    await log.write(folder, [cardDraft(item({ key: 'spec:gone', title: 'Old idea', specFile: 'tasks/gone.md' }), 'removed', 'removed:spec:gone', 'removed from the board; Document it replaces it', { column: null, label: null, replacedBy: 'Document it' })])
+    await observe([parent, followUp, dependent])
+
+    // A round starts (the person's Start), the card moves, the worker pauses.
+    await log.write(folder, [cardDraft(ship(), 'round-started', 'round:task_1', 'Agent A starts round 1, started by you', { round: 1, column: 'In Progress', label: null, by: 'person' })])
+    const running = ship({ column: 'In Progress', label: 'Running', taskId: 'task_1', status: 'dispatched' })
+    await observe([running, followUp, dependent])
+    // A mark names its agent as the board shows it, by name; the line carries IDs.
+    const paused = { ...running, attention: { kind: 'paused' as const, agent: 'Agent A', text: 'The turn ended', at: '2026-11-16T10:00:00Z', reason: 'idle' as const } }
+    await observe([paused, followUp, dependent])
+
+    // The round reports; its review starts and finishes; the lead's triage starts and finishes.
+    const reported = ship({ column: 'Under Review', label: 'Reported', taskId: 'task_1', status: 'completed', report: { subject: 'feat: ship it', body: '', outcome: 'succeeded' } as BoardItem['report'] })
+    await observe([reported, followUp, dependent, review()], [told('report:task_1', 'Ship it: Agent A finished round 1; the review starts', reported)])
+    // The reviewer asks the person something: the card shows its review's mark, and the line names the reviewer.
+    const asking = { ...reported, reviewer: { key: 'spec:agent-b-review-ship-it', persona: 'agent-b', round: 1, status: 'dispatched' }, attention: { kind: 'escalation' as const, agent: 'Agent B', text: 'Which base?', at: '2026-11-16T11:00:00Z' } }
+    await observe([asking, followUp, dependent, review()])
+    const reviewed = review({ column: 'Done', status: 'completed', report: { subject: 'Approve with changes: one name', body: '', outcome: 'succeeded' } as BoardItem['report'] })
+    await observe([reported, followUp, dependent, reviewed, triage()], [told('review:task_2', 'Ship it: Agent B approves with changes', reviewed)])
+    // The lead's triage pauses: its own mark, which the card does not show.
+    const triagePaused = triage({ attention: { kind: 'paused', agent: 'Agent C', text: 'The turn ended', at: '2026-11-16T12:00:00Z', reason: 'idle' } })
+    await observe([reported, followUp, dependent, reviewed, triagePaused])
+    const triaged = triage({
+      column: 'Done',
+      status: 'completed',
+      report: { subject: 'Triaged', body: '- [blocks] The name — it misleads\n- [ready-for-agent] Retry — enhancement — task: Retry the upload\n- [wontfix] Cache — no', outcome: 'succeeded' } as BoardItem['report']
+    })
+    const afterTriage = [reported, followUp, dependent, reviewed, triaged]
+    const triageEvent = told('triage:task_3', 'Ship it: Agent C triaged · 3 items: 1 blocker, 1 task, 1 wontfix; an item blocks the merge', triaged)
+    await observe(afterTriage, [triageEvent])
+
+    // The triage sends it back; a reviewer pick waits for the person; a review that failed.
+    await log.write(folder, [cardDraft(reported, 'sent-back', 'sent-back:task_4', "sent back to Agent A by Agent C's triage, using no review round; round 2 starts", { round: 2, agents: { worker: 'agent-a', lead: 'agent-c' }, by: 'agent-c', via: 'triage', reviewRound: false })])
+    const failedReview = review({ key: 'spec:agent-b-review-ship-it-2', taskId: 'task_5', status: 'failed', reviewRound: 2 })
+    await observe([...afterTriage, failedReview], [triageEvent, told('wait:review:task_1', 'Ship it: Agent A finished; pick a reviewer.', reported), told('failed:task_5', "Ship it: Agent B's review failed without a report.", failedReview)])
+
+    // Approve & merge: started, a step running, a conflict, a resolver that reports, the merge and its cleanup.
+    const checking = view({ phase: 'checking', steps: [step('The tests', 'running')] })
+    await log.write(folder, mergeDrafts(null, checking, SHIP_CARD, 's1'))
+    const conflict = view({ phase: 'conflict', steps: [step('The tests', 'passed')], conflicts: ['src/a.ts'] })
+    await log.write(folder, mergeDrafts(checking, conflict, SHIP_CARD, 's2'))
+    const resolver = { agent: 'agent-a', name: 'Agent A', taskId: 'task_9', startedAt: '', report: null }
+    const resolving = view({ phase: 'resolving', conflicts: ['src/a.ts'], resolver })
+    await log.write(folder, mergeDrafts(conflict, resolving, SHIP_CARD, 's3'))
+    // The resolver ends a turn without reporting, then stays quiet long enough to wait for the person.
+    const pausedResolving = view({ phase: 'resolving', conflicts: ['src/a.ts'], resolver: { ...resolver, pausedAt: '2026-11-16T13:00:00Z' } })
+    await log.write(folder, mergeDrafts(resolving, pausedResolving, SHIP_CARD, 's3a'))
+    const waitingResolver = view({ phase: 'resolving', conflicts: ['src/a.ts'], resolver: { ...resolver, pausedAt: '2026-11-16T13:00:00Z', waiting: true } })
+    await log.write(folder, mergeDrafts(pausedResolving, waitingResolver, SHIP_CARD, 's3b'))
+    await log.write(folder, mergeDrafts(waitingResolver, waitingResolver, SHIP_CARD, 's3c'))
+    const resolved = view({ phase: 'resolved', resolver: { ...resolver, report: 'Rebased on main' } })
+    await log.write(folder, mergeDrafts(waitingResolver, resolved, SHIP_CARD, 's4'))
+    // A second resolver is gone without a report: the card is back at its conflict.
+    const second = { ...resolver, taskId: 'task_10' }
+    const resolvingAgain = view({ phase: 'resolving', conflicts: ['src/a.ts'], resolver: second })
+    await log.write(folder, mergeDrafts(resolved, resolvingAgain, SHIP_CARD, 's4a'))
+    await log.write(folder, mergeDrafts(resolvingAgain, view({ phase: 'conflict', conflicts: ['src/a.ts'], resolver: second }), SHIP_CARD, 's4b'))
+    const merged = view({ phase: 'merged', merge: { hash: '0123456789abcdef', at: '' }, cleanup: 'Removed the worktree.' })
+    await log.write(folder, mergeDrafts(view({ phase: 'checking' }), merged, SHIP_CARD, 's5'))
+    const done = ship({ column: 'Done', label: 'Merged', taskId: 'task_4', olderTaskIds: ['task_1'], status: 'completed' })
+    await observe([done, followUp, dependent, reviewed, triaged, failedReview], [triageEvent])
+
+    const written = lines(folder)
+    const byType = (type: string) => written.filter((line) => line.type === type)
+    assert.deepEqual(
+      [...new Set(written.map((line) => line.type))].sort(),
+      ['added', 'cleanup', 'failed', 'merge-conflict', 'merge-started', 'merge-step', 'merged', 'moved', 'needs-you', 'paused', 'removed', 'reported', 'resolver-gone', 'resolver-reported', 'resolver-started', 'review-started', 'reviewed', 'round-started', 'sent-back', 'triage-started', 'triaged', 'waits'].sort()
+    )
+    for (const line of written) {
+      assert.ok(!Number.isNaN(Date.parse(line.time)), `${line.id} has an ISO time`)
+      assert.ok(line.id && line.card && line.title && typeof line.text === 'string' && line.text && line.agents, `${line.id} has its fields`)
+      assert.ok(!line.text.startsWith('Ship it'), 'the text leaves the title out')
+    }
+    assert.equal(new Set(written.map((line) => line.id)).size, written.length, 'each event once')
+
+    const added = byType('added')
+    assert.deepEqual(added.map((line) => line.title), ['Retry the upload', 'Document it'])
+    assert.deepEqual(added[0].followUpOf, { text: 'Ship it', key: 'spec:agent-a-ship-it' })
+    assert.deepEqual(added[1].dependsOn, [{ text: 'Ship it', key: 'spec:agent-a-ship-it' }, { text: 'Nothing like it', key: null }])
+    assert.deepEqual([byType('removed').length, byType('removed')[0].replacedBy], [1, 'Document it'], 'one removal, with its replacement, though the read found it gone too')
+    assert.deepEqual(byType('round-started').map((line) => [line.round, line.by, line.agents.worker]), [[1, 'person', 'agent-a']])
+    assert.deepEqual(byType('moved').map((line) => [line.column, line.label, (line.from as { column: string }).column]), [['In Progress', 'Running', 'Backlog'], ['Under Review', 'Reported', 'In Progress'], ['Done', 'Merged', 'Under Review']])
+    assert.deepEqual(
+      byType('paused').map((line) => [line.agents, line.text]),
+      [
+        [{ worker: 'agent-a' }, 'Agent A paused: the turn ended without a report'],
+        [{ worker: 'agent-a', lead: 'agent-c' }, 'Agent C paused: the turn ended without a report'],
+        [{ worker: 'agent-a', resolver: 'agent-a' }, 'Agent A paused while resolving the conflicts: the turn ended without a report']
+      ]
+    )
+    assert.deepEqual(
+      byType('needs-you').map((line) => [line.agents, line.text]),
+      [
+        [{ worker: 'agent-a', reviewer: 'agent-b' }, 'Agent B needs you: Which base?'],
+        [{ worker: 'agent-a', resolver: 'agent-a' }, 'Agent A needs you: no activity while resolving the conflicts; Continue or Stop it in the Merge section']
+      ],
+      "the reviewer's question names the reviewer; the waiting resolver is told once"
+    )
+    assert.deepEqual(byType('resolver-gone').map((line) => [line.agents.resolver, line.text]), [['agent-a', 'Agent A stopped without reporting']])
+    assert.deepEqual(byType('reported').map((line) => [line.round, line.subject, line.failed]), [[1, 'feat: ship it', false]])
+    assert.deepEqual(byType('review-started').map((line) => [line.agents.reviewer, line.round]), [['agent-b', 1], ['agent-b', 2]])
+    assert.deepEqual(byType('reviewed').map((line) => [line.verdict, line.agents.reviewer, line.text]), [['approve-with-changes', 'agent-b', 'Agent B approves with changes']])
+    assert.deepEqual(byType('triage-started').map((line) => line.agents.lead), ['agent-c'])
+    const [triageLine] = byType('triaged')
+    assert.deepEqual([triageLine.summary, triageLine.blocks, triageLine.tasks, triageLine.agents.lead], ['3 items: 1 blocker, 1 task, 1 wontfix', ['The name'], ['Retry the upload'], 'agent-c'])
+    assert.deepEqual(byType('sent-back').map((line) => [line.by, line.via, line.reviewRound, line.agents.lead]), [['agent-c', 'triage', false, 'agent-c']])
+    assert.deepEqual(byType('waits').map((line) => line.why), ['Agent A finished; pick a reviewer.'])
+    assert.deepEqual(byType('failed').map((line) => [line.role, line.agents.reviewer]), [['review', 'agent-b']])
+    assert.deepEqual(byType('merge-step').map((line) => [line.step, line.state]), [['The tests', 'running']])
+    assert.deepEqual(byType('merge-conflict').map((line) => line.files), [['src/a.ts']], 'back at its conflict after a resolver: no second conflict line')
+    assert.deepEqual(byType('resolver-started').map((line) => line.agents.resolver), ['agent-a', 'agent-a'])
+    assert.deepEqual(byType('resolver-reported').map((line) => [line.ok, line.text]), [[true, 'Agent A resolved the conflicts: Rebased on main']])
+    assert.deepEqual(byType('merged').map((line) => [line.commit, line.column]), [['0123456789abcdef', 'Done']])
+    assert.equal(byType('cleanup').length, 1)
+
+    // A reload: a new log reads the same board again, and what the board tells again, and writes nothing.
+    const reloaded = new EventLog(() => undefined)
+    const again = observer(reloaded, folder)
+    await again([done, followUp, dependent, reviewed, triaged, failedReview], [triageEvent, told('review:task_2', 'Ship it: Agent B approves with changes', reviewed)])
+    await reloaded.write(folder, [cardDraft(ship(), 'round-started', 'round:task_1', 'Agent A starts round 1, started by you')])
+    assert.equal(lines(folder).length, written.length, 'nothing again after the reload')
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test('with no memory on a board with history nothing is written; one new report after that is one line', async () => {
+  const folder = tempFolder()
+  try {
+    const log = new EventLog(() => undefined)
+    const observe = observer(log, folder)
+    const merged = item({ key: 'spec:old', title: 'Old work', specFile: 'tasks/old.md', column: 'Done', label: 'Merged', taskId: 'task_1', status: 'completed' })
+    const oldReview = review({ key: 'spec:review-old', reviews: 'tasks/old.md', taskId: 'task_2', column: 'Done', status: 'completed', report: { subject: 'Approve', body: '', outcome: 'succeeded' } as BoardItem['report'] })
+    const reported = ship({ column: 'Under Review', label: 'Reported', taskId: 'task_3', status: 'completed' })
+    const history = [merged, oldReview, reported, ship({ key: 'spec:next', title: 'Next', specFile: 'tasks/next.md' })]
+    const oldTold = [told('review:task_2', 'Old work: Agent B approves; ready to merge', oldReview), told('report:task_3', 'Ship it: Agent A finished round 1; it is under review', reported)]
+    await observe(history, oldTold)
+    assert.deepEqual(lines(folder), [])
+
+    const working = ship({ key: 'spec:next', title: 'Next', specFile: 'tasks/next.md', column: 'Under Review', label: 'Reported', taskId: 'task_4', status: 'completed' })
+    await observe([merged, oldReview, reported, working], [...oldTold, told('report:task_4', 'Next: Agent A finished round 1; it is under review', working)])
+    assert.deepEqual(lines(folder).map((line) => line.id), ['moved:spec:next:1:Backlog/Not started>Under Review/Reported', 'report:task_4'])
+
+    // A Done card's review keeps coming from the read: never written again, also after a reload.
+    for (let pass = 0; pass < 3; pass += 1) await observer(new EventLog(() => undefined), folder)([merged, oldReview, reported, working], oldTold)
+    assert.equal(lines(folder).length, 2)
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test("a Done card's past review is never written: not on the first read with no memory, not on later reads, not after its line left both log files", async () => {
+  const folder = tempFolder()
+  setEventLogLimit(700)
+  try {
+    const cardOf = (task: BoardItem, items: BoardItem[]) => items.find((entry) => entry.specFile && entry.specFile === (task.reviews ?? task.triages)) ?? null
+    /** One refresh as the worker runs it: notifyBoard hands the read and every told event to observe, and only to it. */
+    const refresh = (log: EventLog, items: BoardItem[], events: BoardEvent[]) =>
+      log.observe(folder, items, events.flatMap((event) => eventDraft(event, (task) => cardOf(task, items)) ?? []), { name, cardOf: (task) => cardOf(task, items) })
+    const merged = ship({ column: 'Done', label: 'Merged', taskId: 'task_1', status: 'completed' })
+    const doneReview = review({ column: 'Done', status: 'completed', report: { subject: 'Approve: fine', body: '', outcome: 'succeeded' } as BoardItem['report'] })
+    const reviewTold = told('review:task_2', 'Ship it: Agent B approves; ready to merge', doneReview)
+
+    // The upgrade: a board with history and no memory. The first refresh seeds; the next ones write nothing.
+    let log = new EventLog(() => undefined)
+    for (let pass = 0; pass < 3; pass += 1) await refresh(log, [merged, doneReview], [reviewTold])
+    assert.deepEqual(lines(folder), [])
+
+    // A new card's report is one line.
+    const other = item({ key: 'spec:other', title: 'Other', specFile: 'tasks/other.md', column: 'Under Review', label: 'Reported', taskId: 'task_3', status: 'completed' })
+    await refresh(log, [merged, doneReview, other], [reviewTold, told('report:task_3', 'Other: Agent A finished round 1; it is under review', other)])
+    assert.deepEqual(lines(folder).filter((line) => line.type === 'reported').map((line) => line.id), ['report:task_3'])
+
+    // Other's review is written while it is open; Other is merged; enough lines follow that its review leaves both files.
+    const otherReview = review({ key: 'spec:agent-b-review-other', reviews: 'tasks/other.md', taskId: 'task_4', column: 'Done', status: 'completed', report: { subject: 'Approve: fine', body: '', outcome: 'succeeded' } as BoardItem['report'] })
+    const otherTold = told('review:task_4', 'Other: Agent B approves; ready to merge', otherReview)
+    await refresh(log, [merged, doneReview, other, otherReview], [reviewTold, otherTold])
+    const otherDone = { ...other, column: 'Done' as const, label: 'Merged' }
+    await refresh(log, [merged, doneReview, otherDone, otherReview], [reviewTold, otherTold])
+    assert.equal([...lines(folder, 'events.1.ndjson'), ...lines(folder)].filter((line) => line.id === 'review:task_4').length, 1, 'written once while Other was open')
+    for (let n = 10; n < 16; n += 1) await log.write(folder, [cardDraft(ship(), 'round-started', `round:task_${n}`, 'Agent A starts a round, started by the board')])
+    assert.ok(![...lines(folder), ...lines(folder, 'events.1.ndjson')].some((line) => line.id === 'review:task_4'), 'the line is gone from both files')
+    log = new EventLog(() => undefined)
+    for (let pass = 0; pass < 2; pass += 1) await refresh(log, [merged, doneReview, otherDone, otherReview], [reviewTold, otherTold])
+    assert.ok(![...lines(folder), ...lines(folder, 'events.1.ndjson')].some((line) => line.type === 'reviewed'), 'no review of a Done card comes back')
+  } finally {
+    setEventLogLimit(null)
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test('past the size limit the log moves to events.1.ndjson, and the next event starts a new events.ndjson', async () => {
+  const folder = tempFolder()
+  setEventLogLimit(600)
+  try {
+    const log = new EventLog(() => undefined)
+    const draft = (n: number): LogDraft => cardDraft(ship(), 'round-started', `round:task_${n}`, `Agent A starts round ${n}, started by the board`, { round: n })
+    await log.write(folder, [draft(1), draft(2)])
+    const first = lines(folder)
+    assert.equal(first.length, 2)
+    assert.ok(!existsSync(join(folder, 'state', 'events.1.ndjson')))
+    await log.write(folder, [draft(3), draft(4)])
+    assert.deepEqual(lines(folder, 'events.1.ndjson').map((line) => line.id), ['round:task_1', 'round:task_2'], 'the full log moved whole')
+    assert.deepEqual(lines(folder).map((line) => line.id), ['round:task_3', 'round:task_4'], 'a new log')
+    await log.write(folder, [draft(5), draft(6)])
+    assert.deepEqual(lines(folder, 'events.1.ndjson').map((line) => line.id), ['round:task_3', 'round:task_4'], 'the older one replaced')
+    assert.deepEqual(lines(folder).map((line) => line.id), ['round:task_5', 'round:task_6'])
+    // An event in the moved log is still written once.
+    await new EventLog(() => undefined).write(folder, [draft(4)])
+    assert.equal(lines(folder).length, 2)
+  } finally {
+    setEventLogLimit(null)
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test("cards.json lists each card with its links as card keys, and each review, triage and consult with whether it is open", () => {
+  const parent = ship({ column: 'Under Review', taskId: 'task_1', reviewer: { key: 'spec:agent-b-review-ship-it', persona: 'agent-b', round: 1, status: 'dispatched' } })
+  const followUp = item({ key: 'spec:retry', title: 'Retry the upload', specFile: 'tasks/retry.md', followUpOf: 'Ship it' })
+  const dependent = item({ key: 'spec:docs', title: 'Document it', specFile: 'tasks/docs.md', dependsOn: ['tasks/agent-a-ship-it.md'] })
+  const running = review()
+  const finished = triage({ column: 'Done', status: 'completed' })
+  const state = cardsState([parent, followUp, dependent, running, finished], (task) => (task.reviews || task.triages ? parent : null), new Map([['spec:agent-a-ship-it', 'agent-c']]))
+  assert.deepEqual(
+    state.cards.map((card) => [card.key, card.column, card.worker, card.reviewer, card.followUpOf?.key ?? null, card.dependsOn.map((link) => link.key), card.resolver]),
+    [
+      ['spec:agent-a-ship-it', 'Under Review', 'agent-a', 'agent-b', null, [], 'agent-c'],
+      ['spec:retry', 'Backlog', 'agent-a', null, 'spec:agent-a-ship-it', [], null],
+      ['spec:docs', 'Backlog', 'agent-a', null, null, ['spec:agent-a-ship-it'], null]
+    ]
+  )
+  assert.deepEqual(
+    state.tasks.map((task) => [task.kind, task.card, task.agent, task.open]),
+    [
+      ['review', 'spec:agent-a-ship-it', 'agent-b', true],
+      ['triage', 'spec:agent-a-ship-it', 'agent-c', false]
+    ]
+  )
+})
+
+test('the Merge section: a failed step, a refusal with no step and a resolver gone are each told once', () => {
+  const checking = view({ phase: 'checking', steps: [step('The tests', 'running')] })
+  const failed = view({ phase: 'failed', steps: [step('The tests', 'failed', 'exit 1')] })
+  assert.deepEqual(mergeDrafts(checking, failed, SHIP_CARD, 's').map((draft) => [draft.type, draft.text]), [['merge-step', 'The tests: failed (exit 1)']])
+  assert.deepEqual(mergeDrafts(failed, failed, SHIP_CARD, 't'), [], 'the same section again says nothing')
+  const refused = view({ phase: 'failed', message: 'The checkout is dirty.' })
+  assert.deepEqual(mergeDrafts(view({ phase: 'checking' }), refused, SHIP_CARD, 's').map((draft) => [draft.type, draft.text]), [['merge-step', 'nothing was merged: The checkout is dirty.']])
+  const resolver = { agent: 'agent-a', name: 'Agent A', taskId: 'task_9', startedAt: '', report: null }
+  const gone = mergeDrafts(view({ phase: 'resolving', resolver }), view({ phase: 'conflict', resolver, conflicts: ['a.ts'] }), SHIP_CARD, 's')
+  assert.deepEqual(gone.map((draft) => [draft.type, draft.agents.resolver]), [['resolver-gone', 'agent-a']], 'back at its conflict: no second conflict line')
+
+  // A resolver's question pauses it and makes it wait for the person at once: no idle lines, the board logs the question.
+  const asked = view({ phase: 'resolving', resolver: { ...resolver, pausedAt: '2026-11-16T13:00:00Z', waiting: true } })
+  assert.deepEqual(mergeDrafts(view({ phase: 'resolving', resolver }), asked, SHIP_CARD, 's'), [])
+  const question = resolverAsks(SHIP_CARD, resolver, '2026-11-16T13:00:00Z', 'Keep which side of src/a.ts?')
+  assert.deepEqual([question.type, question.agents, question.text], ['needs-you', { worker: 'agent-a', resolver: 'agent-a' }, 'Agent A needs you while resolving the conflicts: Keep which side of src/a.ts?'])
+})
+
+test("a task Retry starts again that fails again is written again, once, also after a reload", async () => {
+  const folder = tempFolder()
+  try {
+    const log = new EventLog(() => undefined)
+    const observe = observer(log, folder)
+    const running = ship({ column: 'In Progress', label: 'Running', taskId: 'task_1', status: 'dispatched' })
+    await observe([running])
+    const failed = ship({ column: 'In Progress', label: 'Failed', taskId: 'task_1', status: 'failed' })
+    const failure = told('failed:task_1', 'Ship it: Agent A failed without a report in round 1.', failed)
+    await observe([failed], [failure])
+    await observe([failed], [failure])
+    // Retry: the same Orca task runs again, and fails again.
+    await log.forget(folder, ['failed:task_1'])
+    await observe([running])
+    await observe([failed], [failure])
+    await observer(new EventLog(() => undefined), folder)([failed], [failure])
+    assert.deepEqual(lines(folder).filter((line) => line.type === 'failed').map((line) => line.id), ['failed:task_1', 'failed:task_1#1'])
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})

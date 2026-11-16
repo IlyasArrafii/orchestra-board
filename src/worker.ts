@@ -70,6 +70,7 @@ import { claimRequest, finishRequest, findRequestCard, readyRequests, recoverReq
 import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
 import { AttentionStore, settleFailedStop, dispatchHealth, workerEnded, hiddenMark, readKilledCheck, RunWatcher, watchTiming, withAttention, type AttentionEntry, type DispatchHealth } from './run-watch'
+import { cardDraft, cardsState, eventDraft, EventLog, mergeCard, mergeDrafts, resolverAsks } from './event-log'
 import { boardEvents, classifyEscalation, clock, CONTINUE_NOTE, pauseTiming, reviewerWaits, roundNumber, SentLog, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
@@ -176,6 +177,8 @@ import {
 import { agentIdAfterSave, DEFAULT_BOARD, deleteAgent, deleteTeam, exportTeam, importTeam, normalizeAgent, readConfig, readTeamState, saveAgent, saveBoard, saveTeam } from './team-store'
 
 const CACHE_MS = 5_000
+/** How often the board writes its sign of life (state/alive) between reads. */
+const ALIVE_MS = 60_000
 const AGENT_EVENT_DELAY_MS = 5_000
 const FILE_EVENT_DELAY_MS = 1_500
 const DEFAULT_REFRESH_SECONDS = 60
@@ -304,6 +307,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   const attention = new AttentionStore(orca.storage as never, (message) => orca.log(message))
   /** The events the board told the person (notify), kept across reloads so none is told twice. */
   const sent = new SentLog(orca.storage as never, (message) => orca.log(message))
+  /** The board's event log (state/events.ndjson), which `orchestra-board watch` reads: each event once, also across reloads. */
+  const events = new EventLog((message) => orca.log(message))
 
   /**
    * The files the team folder keeps for agents: CREATING-TASKS.md, sessions/, ORCHESTRA.md (the orchestra-board
@@ -318,11 +323,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   let stopped = false
   let workerCheck: ReturnType<typeof setInterval> | null = null
   let pauseCheck: ReturnType<typeof setInterval> | null = null
+  /** The board's sign of life for `orchestra-board watch`, written on its own timer: a long refresh interval is no silence. */
+  let aliveTick: ReturnType<typeof setInterval> | null = null
   disposers.push(() => {
     stopped = true
     watcher.stop()
     if (workerCheck) clearInterval(workerCheck)
     if (pauseCheck) clearInterval(pauseCheck)
+    if (aliveTick) clearInterval(aliveTick)
     if (pending) clearTimeout(pending)
     if (interval) clearInterval(interval)
     for (const watcher of watchers.splice(0)) watcher.close()
@@ -495,6 +503,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
       teamState = state
       // What `orchestra-board board` and `tasks` print: a terminal never reads the board itself.
       if (folder) await writeBoardState(folder, script.items, state.config.agents).catch((error) => orca.log(`state/board.md and state/tasks.md were not written: ${errorMessage(error)}`))
+      // What `orchestra-board watch` reads: the cards with their links, and the board's sign of life.
+      if (folder) await writeWatchState(folder)
       // The marks of tasks that reported, settled or left the board go (the board's memory, not a card change).
       if (folder) await attention.settle(folder, script.items)
       await engine.setContext(script.items, state.config.agents, state.prompts.agents)
@@ -1003,6 +1013,21 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
   /** A refresh that reads the board after now: one already running may have read it before the news. */
   async function freshLoad(): Promise<BoardResult> {
     return load(true)
+  }
+
+  /** state/cards.json and state/alive after a read; a failed write is logged, the read goes on. */
+  async function writeWatchState(folder: string): Promise<void> {
+    const resolvers = new Map(mergeViews.current(folder).flatMap((view) => (view.phase === 'resolving' && view.resolver ? [[view.key, view.resolver.agent] as const] : [])))
+    const items = [...fullItems.values()]
+    await events.writeCards(folder, cardsState(items, (item) => cardOf(item), resolvers)).catch((error) => orca.log(`state/cards.json was not written: ${errorMessage(error)}`))
+    await events.alive(folder).catch((error) => orca.log(`state/alive was not written: ${errorMessage(error)}`))
+    if (!aliveTick && !stopped) {
+      aliveTick = setInterval(() => {
+        void teamFolder()
+          .then((current) => (current && !stopped ? events.alive(current) : undefined))
+          .catch(() => undefined)
+      }, ALIVE_MS)
+    }
   }
 
   /** The card a task belongs to: the card itself, for a review task the card it reviews, for a consult the card that asked, for a triage the card it triages. */
@@ -1721,8 +1746,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
       const started = await whileStarting(lock.key, async () => {
         const again = await retryWorker(childEnv(process.env), { agent, taskId, retryOf, worktree, home })
         await attention.delete(folder, taskId)
-        // The task may fail again: that is news again.
+        // The task may fail again: that is news again, for the person and in the log.
         await sent.forget(folder, [`failed:${taskId}`])
+        await events.forget(folder, [`failed:${taskId}`])
         const { model, effort } = launchSettings(agent)
         await recordRun(folder, { ...again, key: run?.key ?? ran.key, agent: agent.id, kind: run?.kind ?? (ran.reviews ? 'review' : ran.triages ? 'triage' : 'work'), worktree, model, effort })
         return again
@@ -1918,6 +1944,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
   /** Keeps a card's Merge section and shows it in every open editor. */
   function publishMerge(folder: string, view: MergeView): void {
     const copy: MergeView = { ...view, steps: view.steps.map((entry) => ({ ...entry })), conflicts: [...view.conflicts], updatedAt: new Date().toISOString() }
+    // What changed in the section goes to the event log, against the section as it was.
+    const before = mergeViews.current(folder).find((entry) => entry.key === view.key) ?? null
+    const drafts = mergeDrafts(before, copy, mergeCard(view.key, fullItems.get(view.key)), copy.updatedAt)
+    if (drafts.length) void events.write(folder, drafts)
     void mergeViews.set(folder, copy)
     orca.panels.post('merge.changed', copy)
   }
@@ -2418,8 +2448,14 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
     const name = view.resolver.name
     const title = fullItems.get(view.key)?.title ?? view.key
     orca.log(`${name} ended a turn without reporting while resolving the conflicts of "${title}"; the Merge section shows it paused.`)
-    if (read.kind !== 'idle') notice(`${name} needs you while resolving the conflicts of "${title}": ${clip((message.subject || '').trim() || 'needs you', 200)}`, 'warning')
-    publishMerge(folder, { ...view, resolver: { ...view.resolver, pausedAt: new Date(clock.now()).toISOString(), activeAt: null, waiting: read.kind !== 'idle' } })
+    const pausedAt = new Date(clock.now()).toISOString()
+    if (read.kind !== 'idle') {
+      const question = (message.subject || '').trim()
+      notice(`${name} needs you while resolving the conflicts of "${title}": ${clip(question || 'needs you', 200)}`, 'warning')
+      // The log has its question; the Merge section's own lines would read as an idle pause.
+      await events.write(folder, [resolverAsks(mergeCard(view.key, fullItems.get(view.key)), view.resolver, pausedAt, question)])
+    }
+    publishMerge(folder, { ...view, resolver: { ...view.resolver, pausedAt, activeAt: null, waiting: read.kind !== 'idle' } })
     slotFreed()
     return true
   }
@@ -2680,7 +2716,15 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
    * takes the `start` label here, once it knows it starts the card. A worker that is stopping changes nothing: the
    * launch would refuse after `prepare`, and the card would be left assigned and not started.
    */
-  async function startCard(folder: string, lock: CardLock, item: BoardItem, agentId: string, kind: 'start' | 'rework', prepare: () => Promise<void>): Promise<{ name: string; taskId: string; reused: boolean }> {
+  async function startCard(
+    folder: string,
+    lock: CardLock,
+    item: BoardItem,
+    agentId: string,
+    kind: 'start' | 'rework',
+    prepare: () => Promise<void>,
+    by: 'board' | 'person' = 'board'
+  ): Promise<{ name: string; taskId: string; reused: boolean }> {
     lock.relabel('start')
     const home = await boardHome(folder)
     let tasks: OrcaTaskRow[]
@@ -2698,7 +2742,12 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
     const picked: StartPick = { card: lock.key, task: { kind: 'work', round }, how: await workPick(folder, lock.key, item, agentId, await readConfig(folder)) }
     // A rework goes to the session that did the last round when its terminal is still open, so the worker keeps its context.
     const terminal = kind === 'rework' ? await openSession(folder, 'work', lock.names, agentId) : null
-    return launch(folder, agentId, lock.key, 'work', item.title, { home, start: kind, picked, ...(note ? { note } : {}), ...(terminal ? { terminal } : {}) })
+    const started = await launch(folder, agentId, lock.key, 'work', item.title, { home, start: kind, picked, ...(note ? { note } : {}), ...(terminal ? { terminal } : {}) })
+    const text = `${started.name} ${kind === 'rework' ? 'works on' : 'starts'} round ${round}, started by ${by === 'person' ? 'you' : 'the board'}`
+    await events.write(folder, [
+      cardDraft({ ...item, key: lock.key, persona: agentId }, 'round-started', `round:${started.taskId}`, text, { round, column: 'In Progress', label: null, by, taskId: started.taskId })
+    ])
+    return started
   }
 
   /** The open terminal of the agent's last start of a kind on these spec names (state/orchestra-runs.json), if any. */
@@ -2718,17 +2767,31 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
     lock: CardLock,
     item: BoardItem,
     note: string,
-    automatic?: { by: string; pending: boolean }
+    automatic?: { by: string; pending: boolean; via: 'review' | 'triage' }
   ): Promise<{ name: string; taskId: string; reused: boolean }> {
     if (item.persona === '-') throw codedError('invalid_params', 'This card has no agent to send the changes to.')
     const config = await readConfig(folder)
-    const name = config.agents.find((agent) => agent.id === item.persona)?.name ?? item.persona
-    return startCard(folder, lock, item, item.persona, 'rework', async () => {
+    const nameOf = (id: string) => config.agents.find((agent) => agent.id === id)?.name ?? id
+    const name = nameOf(item.persona)
+    const person = !automatic || automatic.by === PERSON_AUTHOR
+    const prepare = async () => {
       if (automatic?.pending) return
       const now = new Date()
       await appendReview(folder, lock.key, 'Changes requested', note, now, automatic?.by)
       await appendReview(folder, lock.key, 'Rework', reworkLine(name), now, automatic?.by)
-    })
+    }
+    const started = await startCard(folder, lock, item, item.persona, 'rework', prepare, person ? 'person' : 'board')
+    // The lead's triage sends a card back once, using no review round; every other send-back is a round of review.
+    const via = automatic?.via ?? 'review'
+    const by = person ? 'person' : (automatic?.by as string)
+    const who = person ? 'you' : `${nameOf(by)}'s ${via}`
+    const round = roundOf(item) + 1
+    const agents = { worker: item.persona, ...(person ? {} : via === 'triage' ? { lead: by } : { reviewer: by }) }
+    const text = `sent back to ${name} by ${who}${via === 'triage' ? ', using no review round' : ''}; round ${round} starts`
+    await events.write(folder, [
+      cardDraft({ ...item, key: lock.key }, 'sent-back', `sent-back:${started.taskId}`, text, { round, column: 'In Progress', label: null, agents, by, via, reviewRound: via !== 'triage' })
+    ])
+    return started
   }
 
   /** What a rework says it did: the same session goes on, or the worker starts again. */
@@ -3005,7 +3068,7 @@ ${section}` }
               const agentId = choice.agent
               if (!agentId) {
                 // The import's own notice lists it; the person also hears it with the board closed.
-                await notify(folder, { key: waitKey('assign', lock.key), kind: 'waits', title: 'Waits for you', body: `${task.title}: no clear assignee (${choice.why}); pick one.`, tone: 'warning' }, false)
+                await notifyWait(folder, { key: waitKey('assign', lock.key), kind: 'waits', title: 'Waits for you', body: `${task.title}: no clear assignee (${choice.why}); pick one.`, tone: 'warning', item: { ...item, key: lock.key } }, false)
                 return { list: parked, line: `"${task.title}" (${choice.why})` }
               }
               // Assigned only: the starts follow, in the queue's order.
@@ -3452,7 +3515,7 @@ ${section}` }
         const started = await onCard(seen.key, 'start', seen, async (item, lock) => {
           // The card as it is now: a person's verdict or Changes requested got there first, and nothing more goes back.
           const now = plan(item)
-          return now ? { ...(await reworkCard(folder, lock, item, now.note, { by: now.by, pending: now.pending })), person: now.by === PERSON_AUTHOR } : null
+          return now ? { ...(await reworkCard(folder, lock, item, now.note, { by: now.by, pending: now.pending, via: 'review' })), person: now.by === PERSON_AUTHOR } : null
         })
         if (started) (started.person ? finished : sent).push(`"${seen.title}": ${reworkMessage(started)}`)
       } catch (error) {
@@ -3766,7 +3829,7 @@ ${section}` }
         }
         const started = await onCard(seen.key, 'start', seen, async (item, lock) => {
           const now = plan(item)
-          return now ? reworkCard(folder, lock, item, now.note, { by: now.by, pending: now.pending }) : null
+          return now ? reworkCard(folder, lock, item, now.note, { by: now.by, pending: now.pending, via: 'triage' }) : null
         })
         if (started) sent.push(`"${seen.title}": ${reworkMessage(started)}`)
       } catch (error) {
@@ -4129,7 +4192,7 @@ ${section}` }
           const agentId = choice.agent
           if (!agentId) {
             tried()
-            await notify(folder, { key: waitKey('assign', lock.key), kind: 'waits', title: 'Waits for you', body: `"${item.title}" is ready (its dependencies are Done) but has no assignee: ${choice.why}.`, tone: 'warning' })
+            await notifyWait(folder, { key: waitKey('assign', lock.key), kind: 'waits', title: 'Waits for you', body: `"${item.title}" is ready (its dependencies are Done) but has no assignee: ${choice.why}.`, tone: 'warning', item })
             return null
           }
           const wasHeld = (await readySince.entries(folder))[lock.key]?.held === true
@@ -4157,7 +4220,7 @@ ${section}` }
         // A card already refused was told about once; trying it again in a race with a new change only logs.
         if (flags.started || (flags.uncommitted && retry)) orca.log(errorMessage(error))
         else if (flags.uncommitted) notice(`Not started: "${seen.title}" (${errorMessage(error).replace(/\.$/, '')}). ${startsOnceClean(1)}`, 'warning')
-        else await notify(folder, { key: waitKey('start', seen.key), kind: 'waits', title: 'Waits for you', body: `"${seen.title}" is ready but did not start: ${errorMessage(error)}`, tone: 'warning' })
+        else await notifyWait(folder, { key: waitKey('start', seen.key), kind: 'waits', title: 'Waits for you', body: `"${seen.title}" is ready but did not start: ${errorMessage(error)}`, tone: 'warning', item: seen })
       }
     }
     if (started.length) notice(`Dependencies done. Started ${started.join(', ')}.`, 'success')
@@ -4197,6 +4260,16 @@ ${section}` }
   }
 
   /**
+   * A wait the board raises outside a read (a card that cannot start or has no assignee), told and logged. The log does
+   * not follow the notification settings or what was told; notifyBoard logs what a read says through the log's own diff.
+   */
+  async function notifyWait(folder: string, event: BoardEvent, toast = true): Promise<void> {
+    const draft = eventDraft(event, (item) => cardOf(item))
+    if (draft) await events.write(folder, [draft])
+    await notify(folder, event, toast)
+  }
+
+  /**
    * After each refresh, what the cards say that the person has not been told yet: a worker's report, a review's
    * verdict, a task that failed, a card whose reviewer the person picks. The first time the board reads a team
    * folder, what it shows is not news: it is recorded as told.
@@ -4210,7 +4283,7 @@ ${section}` }
     const pending = await reviewWait.entries(folder)
     const asked = new Set(cardsNeedingReviewer({ items, board: config.board, agents: config.agents, decisions: decided, renamed: config.renamed, reviewFailed: [...reviewErrors.keys()] }).map((item) => item.key))
     const name = (persona: string) => findAgent(persona, config.agents, config.renamed)?.name ?? persona
-    const events = [
+    const told = [
       ...boardEvents(items, {
         name,
         cardOf: (item) => cardOf(item),
@@ -4230,11 +4303,15 @@ ${section}` }
       }),
       ...reviewerWaits(items.filter((item) => asked.has(item.key)), name)
     ]
+    // The event log first, whatever was told before: the read against the board's last view, and what the board tells.
+    const drafts = told.flatMap((event) => eventDraft(event, (item) => cardOf(item)) ?? [])
+    // A card being removed stays in the log's view: its removal is written by Remove card, with what replaces it.
+    await events.observe(folder, withAttention([...fullItems.values()], attention.current(folder)), drafts, { name, cardOf: (item) => cardOf(item) })
     if (!(await sent.seeded(folder))) {
-      await sent.add(folder, events.flatMap((event) => [event.key, ...(event.also ?? [])]), true)
+      await sent.add(folder, told.flatMap((event) => [event.key, ...(event.also ?? [])]), true)
       return
     }
-    for (const event of events) {
+    for (const event of told) {
       if (stopped) return
       await notify(folder, event)
     }
@@ -4608,6 +4685,8 @@ ${section}` }
       )
       if (!outcome.ok) throw codedError('action_failed', outcome.message)
       await forgetRemoved(folder, keys, taskIds)
+      const text = `removed from the board${replacement ? `; ${replacement.title} replaces it` : ''}`
+      await events.write(folder, [cardDraft({ ...item, key: lock.key }, 'removed', `removed:${lock.key}`, text, { column: null, label: null, replacedBy: replacement?.title ?? null })])
       return { message: outcome.message }
     } finally {
       // A refresh started while the steps ran (the stop's agent event starts one) read the board before the record:
@@ -4701,7 +4780,7 @@ ${section}` }
   async function personStart(folder: string, lock: CardLock, item: BoardItem, chosen?: string): Promise<{ name: string; taskId: string; reused: boolean }> {
     const config = await readConfig(folder)
     const { agent: agentId, how } = await pickAssignee(item, config, chosen)
-    const started = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId, how))
+    const started = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId, how), 'person')
     await startQueue.delete(folder, ...lock.names)
     return started
   }

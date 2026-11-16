@@ -6750,3 +6750,117 @@ test('a ticked card refused for uncommitted work waits for a clean checkout out 
     },
     { board: { branch: 'new', maxWorkers: 2 }, git: true, uncommitted: { 'src/timing.ts': 'export {}\n' } }
   ))
+
+/** The board's event log (state/events.ndjson), line by line. */
+const logLines = (dir: string): Array<{ id: string; type: string; card: string; title: string; round: number | null; agents: Record<string, string>; text: string }> =>
+  existsSync(join(dir, 'state', 'events.ndjson'))
+    ? readFileSync(join(dir, 'state', 'events.ndjson'), 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+    : []
+
+/** Agent A's Ship it in its own branch, orchestra/agent-a-ship-it, with its one commit `feat: ship it` in a worktree next to the checkout. */
+const TASK_A_OWN = `# Agent A\nYou build.\n\n---\n\n# Task: Ship it\n\n**Priority:** P1\n**Branch:** orchestra/agent-a-ship-it\n\nShip it.\n`
+function taskACommit(repo: string, fake: FakeOrca): string {
+  const wt = `${repo}-agent-a-ship-it`
+  git(repo, 'worktree', 'add', '-q', '-b', 'orchestra/agent-a-ship-it', wt)
+  writeFileSync(join(wt, 'README.md'), '# Repo, shipped\n')
+  git(wt, 'commit', '-q', '-am', 'feat: ship it')
+  fake.worktrees.push({ id: `repo1::${wt}`, repoId: 'repo1', path: wt, branch: 'refs/heads/orchestra/agent-a-ship-it', baseRef: 'main' })
+  return wt
+}
+
+test("the event log holds a card's way from its start through its report, review and triage to Approve & merge, in order and each once, also after a reload in the middle", () => {
+  let wt = ''
+  return withBoard(
+    { 'agent-a-ship-it.md': TASK_A_OWN },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = taskACommit(repo, fake)
+      // The first read is not news: the board writes what it remembers and no line.
+      await worker.request('board.load', { force: true })
+      await waitFor(() => existsSync(join(dir, 'state', 'events-seen.json')) || undefined)
+      assert.deepEqual(logLines(dir), [])
+      assert.ok(existsSync(join(dir, 'state', 'cards.json')) && existsSync(join(dir, 'state', 'alive')), "the watch's card list and the board's sign of life")
+
+      // The person's Start, then the round's report.
+      await worker.request('task.move', { key: TASK_A_KEY, to: 'In Progress', agent: 'agent-a' })
+      await startRecorded(dir, 'task_1')
+      boardSees(bin, fake.tasks)
+      finish(fake.tasks[0], 'feat: ship it', TWO_FOLLOW_UPS)
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => logLines(dir).find((line) => line.type === 'reported'))
+
+      // The board reloads in the middle; the reloaded board reads the same cards and writes none of it again.
+      await worker.deactivate()
+      const reloaded = await mountWorker(workerModule, { host: boardHost(dir) })
+      try {
+        await settle(reloaded, 2)
+        await reloaded.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
+        boardSees(bin, fake.tasks)
+        await refreshUntil(reloaded, () => logLines(dir).find((line) => line.type === 'review-started'))
+        finish(fake.tasks[1], 'Approve: clean', NO_FOLLOW_UPS)
+        boardSees(bin, fake.tasks)
+        // The approving review leaves two follow-ups over: the lead triages them.
+        await refreshUntil(reloaded, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+        await startRecorded(dir, fake.tasks[2].id)
+        boardSees(bin, fake.tasks)
+        finish(fake.tasks[2], 'Triaged: 1 task, 1 wontfix', '- [ready-for-agent] Retry on timeout — enhancement — task: Retry the upload on a timeout\n- [wontfix] Cache the list — not worth it')
+        boardSees(bin, fake.tasks)
+        await refreshUntil(reloaded, () => logLines(dir).find((line) => line.type === 'triaged'))
+
+        await reloaded.request('task.merge', { key: TASK_A_KEY })
+        const done = await mergeEnd(reloaded)
+        assert.equal(done.phase, 'merged', `${done.message} ${JSON.stringify(done.steps)}`)
+        await refreshUntil(reloaded, () => logLines(dir).find((line) => line.type === 'moved' && line.text.startsWith('Done')))
+        await settle(reloaded, 2)
+      } finally {
+        await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
+
+      const lines = logLines(dir)
+      assert.equal(new Set(lines.map((line) => line.id)).size, lines.length, `each event once: ${lines.map((line) => line.id).join(', ')}`)
+      const way = ['round-started', 'reported', 'review-started', 'reviewed', 'triage-started', 'triaged', 'merge-started', 'merged', 'cleanup']
+      assert.deepEqual(
+        lines.filter((line) => way.includes(line.type)).map((line) => line.type),
+        way,
+        lines.map((line) => `${line.type}: ${line.text}`).join('\n')
+      )
+      const of = (type: string) => lines.find((line) => line.type === type)
+      assert.ok(lines.every((line) => line.card === TASK_A_KEY && line.title === 'Ship it'))
+      assert.match(of('round-started')?.text ?? '', /^Agent A starts round 1, started by you$/)
+      assert.deepEqual([of('review-started')?.agents.reviewer, of('reviewed')?.agents.reviewer, of('triaged')?.agents.lead], ['agent-b', 'agent-b', 'agent-c'])
+      assert.ok(lines.every((line) => line.agents.worker === 'agent-a'))
+      assert.equal(lines.filter((line) => line.type === 'moved').at(-1)?.text.split(' · ')[0], 'Done', 'the move to Done comes last of the moves')
+    },
+    { git: true, agents: [AGENT_A, AGENT_B, AGENT_C], workers: [retained('task_1'), retained('task_2'), retained('task_3')], board: { picker: 'me', reviews: 'ask', reviewRounds: 1, lead: 'agent-c' } }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test("on a board with history and no event memory, a Done card's finished review is not written, on the first refresh or later ones", () =>
+  withBoard(
+    {
+      'agent-a-ship-it.md': `${TASK_A.trimEnd()}\n\n## Review\nApproved — 2026-11-08 (user via Orchestra Board).\n`,
+      'agent-b-review-ship-it.md': '# Agent B\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/agent-a-ship-it.md (round 1)\n\nReview it.\n'
+    },
+    async ({ dir, bin, fake, worker }) => {
+      fake.tasks.push(finish(taskA('task_1'), 'feat: ship it', NO_FOLLOW_UPS), {
+        id: 'task_2',
+        spec: '# Agent B\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/agent-a-ship-it.md (round 1)\n\nReview it.\n',
+        status: 'completed',
+        task_title: 'Agent B: Review — Ship it',
+        created_at: '2026-11-09 10:00:00',
+        result: JSON.stringify({ outcome: 'succeeded', subject: 'Approve: fine', body: 'Read it all.' })
+      } as OrcaTaskRow)
+      boardSees(bin, fake.tasks)
+      const card = await taskACard(worker)
+      assert.equal(card?.column, 'Done')
+      // The first refresh seeds the log's memory and the told events; the later ones tell what is new, and nothing is.
+      await settle(worker, 3)
+      assert.ok(existsSync(join(dir, 'state', 'events-seen.json')))
+      assert.deepEqual(logLines(dir), [])
+    },
+    { agents: [AGENT_A, AGENT_B], board: { reviews: 'ask', reviewRounds: 1 } }
+  ))
