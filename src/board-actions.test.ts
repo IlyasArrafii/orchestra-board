@@ -13,7 +13,7 @@ import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, ST
 import { pathOrca, setBoardOrca } from './board-read'
 import { setWaitSpawner, setWatchTiming, type AttentionEntry, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
-import type { Agent, BoardItem, BoardResult, CleanupResult, MergeView, ReadyList, RemovalPlan, StartNextResult, TeamState, WatchStatus } from './protocol'
+import type { Agent, BoardItem, BoardResult, CleanupResult, MergeView, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { readyText } from './board-cli'
 import { cardsNeedingYou, firstTicks, historySteps, nextStep, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold } from './shared/model'
@@ -2489,6 +2489,39 @@ test("Stop, a failed report and a dead resolver each abort the rebase the resolv
       assert.match(gone.message ?? '', /^Tris stopped without reporting\. /)
       assert.match(gone.message ?? '', aborted)
       atReviewed(wt, reviewed)
+    },
+    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test("View conflicts reads the conflict as it is now without touching the checkout or the task's worktree, and the person's note reaches the resolver's brief", () => {
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = await shipConflict(repo, bin, fake, worker)
+      const state = () => [git(repo, 'status', '--porcelain=v1', '--branch'), git(wt, 'status', '--porcelain=v1', '--branch'), git(repo, 'for-each-ref', '--format=%(refname) %(objectname)')].map(String)
+      const before = state()
+      const read = async () => ((await worker.request('task.conflicts', { key: SHIP_KEY })) as { conflicts: TaskConflicts }).conflicts
+      const answer = await read()
+      assert.equal(answer.state, 'conflicts', JSON.stringify(answer))
+      assert.ok(answer.state === 'conflicts')
+      assert.deepEqual([answer.base, answer.files.map((file) => [file.path, file.conflicts])], ['main', [['README.md', 1]]])
+      const hunk = answer.files[0].parts.find((part) => part.kind === 'conflict')
+      assert.ok(hunk?.kind === 'conflict')
+      assert.deepEqual(hunk.base.lines, ['# Repo, elsewhere'])
+      assert.deepEqual(state(), before, 'no branch, index or worktree changed')
+      await assert.rejects(() => worker.request('task.conflicts', { key: SHIP_KEY, path: '../outside' }), /path must be a file of the repository/)
+
+      await assert.rejects(() => worker.request('task.resolve', { key: SHIP_KEY, note: 'x'.repeat(4001) }), /4,001 characters; keep it to 4,000 or fewer/)
+      assert.equal((await resolveStatus(worker)).phase, 'conflict', 'a refused note starts nothing')
+      await worker.request('task.resolve', { key: SHIP_KEY, note: '  Keep both headings in README.md.  ' })
+      const args = fake.starts.at(-1) as string[]
+      const spec = readFileSync(args[args.indexOf('--spec-file') + 1], 'utf8')
+      assert.ok(spec.includes('## Note from the person merging\nThe person who merges this task wrote this for you after looking at the conflicts, as they wrote it:\n\n> Keep both headings in README.md.\n'), spec)
+      assert.ok(spec.indexOf('## Note from the person merging') < spec.indexOf('## Procedure'))
+      assert.equal((await read()).state, 'conflicts', 'still readable while the resolver works')
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
   ).finally(() => rmSync(wt, { recursive: true, force: true }))

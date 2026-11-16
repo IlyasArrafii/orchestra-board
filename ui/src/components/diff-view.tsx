@@ -1,6 +1,6 @@
 // View changes: a task's whole change against its base, as a pull request shows its files changed. The header
 // has the totals and the controls; each file opens to its diff, split or unified, with folded unchanged lines.
-import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { ChevronRight, ChevronsDownUp, ChevronsUpDown, Columns2, File, FileBraces, FileCode, FileImage, FileText, Rows2, Search, UnfoldVertical, X } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, DiffFile, TaskDiff } from '@protocol'
@@ -13,7 +13,7 @@ import { languageOf } from '@/lib/syntax'
 import { cn } from '@/lib/utils'
 import { filterDiffFiles, relativeTime } from '@shared/model'
 
-type Mode = 'split' | 'unified'
+export type Mode = 'split' | 'unified'
 
 /** Files open on first view up to this many; a larger change opens with every file collapsed. */
 const OPEN_UP_TO = 10
@@ -21,7 +21,8 @@ const MODE_KEY = 'orchestra-board.diff-mode'
 /** Browser storage can be missing or refuse (a private window, blocked site data): the choice then lasts this session. */
 let sessionMode: Mode = 'split'
 
-function readMode(): Mode {
+/** The layout the person picked last (Split or Unified), shared by View changes and View conflicts. */
+export function readMode(): Mode {
   try {
     const saved = window.localStorage.getItem(MODE_KEY)
     if (saved === 'split' || saved === 'unified') return saved
@@ -31,7 +32,7 @@ function readMode(): Mode {
   return sessionMode
 }
 
-function saveMode(mode: Mode): void {
+export function saveMode(mode: Mode): void {
   sessionMode = mode
   try {
     window.localStorage.setItem(MODE_KEY, mode)
@@ -49,7 +50,7 @@ const STATUS: Record<DiffFile['status'], { label: string; className: string }> =
 
 const fileKey = (file: DiffFile) => `${file.oldPath ?? ''}\u0000${file.path}`
 
-function FileIcon({ path }: { path: string }) {
+export function FileIcon({ path }: { path: string }) {
   const extension = path.split('.').pop()?.toLowerCase() ?? ''
   const Icon = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'bmp', 'avif'].includes(extension)
     ? FileImage
@@ -87,7 +88,7 @@ function Blocks({ added, removed }: { added: number; removed: number }) {
 }
 
 /** A line's text: syntax colors, and the changed words in a stronger shade. */
-const Code = memo(function Code({ line }: { line: Line }) {
+export const Code = memo(function Code({ line }: { line: Line }) {
   const pieces = markedPieces(line)
   const word = line.kind === 'add' ? 'bg-status-done/35' : 'bg-destructive/35'
   return (
@@ -105,9 +106,9 @@ const LINE_BG: Record<Line['kind'], string> = { ctx: '', add: 'bg-status-done/12
 const NUMBER_BG: Record<Line['kind'], string> = { ctx: '', add: 'bg-status-done/20', del: 'bg-destructive/20' }
 const SIGN: Record<Line['kind'], string> = { ctx: ' ', add: '+', del: '−' }
 
-const numberCell = 'select-none px-2 text-right align-top text-muted-foreground tabular-nums'
+export const numberCell = 'select-none px-2 text-right align-top text-muted-foreground tabular-nums'
 /** Unified lines keep their length and scroll sideways; split halves wrap, so both sides stay in view. */
-const codeCell = { unified: 'whitespace-pre pr-4 align-top', split: 'whitespace-pre-wrap pr-2 align-top [overflow-wrap:anywhere]' }
+export const codeCell = { unified: 'whitespace-pre pr-4 align-top', split: 'whitespace-pre-wrap pr-2 align-top [overflow-wrap:anywhere]' }
 
 function SplitSide({ line, side }: { line: Line | null; side: 'old' | 'new' }) {
   if (!line) return <td colSpan={2} className="bg-muted/40" />
@@ -251,7 +252,7 @@ function FileBody({ source, file, mode }: { source: Source; file: DiffFile; mode
   )
 }
 
-function Note({ children }: { children: ReactNode }) {
+export function Note({ children }: { children: ReactNode }) {
   return <div className="flex flex-wrap items-center gap-2 px-3 py-3 text-xs text-muted-foreground">{children}</div>
 }
 
@@ -274,9 +275,6 @@ function FileBlock({
 }) {
   const [loading, setLoading] = useState(false)
   const status = STATUS[file.status]
-  const slash = file.path.lastIndexOf('/')
-  const name = file.path.slice(slash + 1)
-  const folder = slash >= 0 ? file.path.slice(0, slash) : ''
   const openable = canOpen && file.status !== 'D'
 
   async function load() {
@@ -309,20 +307,63 @@ function FileBlock({
   else body = <FileBody source={source} file={file} mode={mode} />
 
   return (
-    <section className="rounded-md border bg-card">
+    <FileShell
+      path={file.path}
+      oldPath={file.oldPath}
+      open={open}
+      onToggle={onToggle}
+      badge={
+        <span className={cn('w-3 font-mono text-xs font-semibold', status.className)} title={status.label}>
+          {file.status}
+        </span>
+      }
+      onOpen={openable ? openFile : undefined}
+      end={<Counts added={file.added} removed={file.removed} />}
+    >
+      {body}
+    </FileShell>
+  )
+}
+
+/**
+ * A file's row: its header (the fold toggle with `badge`, the file's icon, name and folder, `end` on the right), and
+ * `children` under it while open. `onOpen` makes the name a button that opens the file in the editor.
+ */
+export function FileShell({
+  path,
+  oldPath = null,
+  open,
+  onToggle,
+  badge,
+  onOpen,
+  end,
+  children
+}: {
+  path: string
+  oldPath?: string | null
+  open: boolean
+  onToggle: () => void
+  badge: ReactNode
+  onOpen?: () => void
+  end: ReactNode
+  children: ReactNode
+}) {
+  const slash = path.lastIndexOf('/')
+  const name = path.slice(slash + 1)
+  const folder = slash >= 0 ? path.slice(0, slash) : ''
+  return (
+    <section className="rounded-md border bg-card" data-path={path}>
       <header className={cn('sticky top-0 z-10 flex min-w-0 items-center gap-2 rounded-t-md bg-card px-2 py-1.5', open ? 'border-b' : 'rounded-b-md')}>
-        <button type="button" aria-expanded={open} aria-label={open ? `Collapse ${file.path}` : `Expand ${file.path}`} onClick={onToggle} className="flex shrink-0 items-center gap-1.5 rounded-sm p-0.5 text-muted-foreground hover:text-foreground">
+        <button type="button" aria-expanded={open} aria-label={open ? `Collapse ${path}` : `Expand ${path}`} onClick={onToggle} className="flex shrink-0 items-center gap-1.5 rounded-sm p-0.5 text-muted-foreground hover:text-foreground">
           <ChevronRight className={cn('size-3.5 transition-transform', open && 'rotate-90')} />
-          <span className={cn('w-3 font-mono text-xs font-semibold', status.className)} title={status.label}>
-            {file.status}
-          </span>
+          {badge}
         </button>
-        <FileIcon path={file.path} />
-        <div className="flex min-w-0 flex-1 items-baseline gap-1.5 text-[13px]" title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}>
-          {file.oldPath && <span className="min-w-0 shrink truncate text-muted-foreground line-through decoration-muted-foreground/50">{file.oldPath}</span>}
-          {file.oldPath && <span className="shrink-0 text-muted-foreground">→</span>}
-          {openable ? (
-            <button type="button" onClick={openFile} title={`Open ${file.path} in the editor`} className="min-w-0 max-w-full shrink truncate font-medium hover:underline">
+        <FileIcon path={path} />
+        <div className="flex min-w-0 flex-1 items-baseline gap-1.5 text-[13px]" title={oldPath ? `${oldPath} → ${path}` : path}>
+          {oldPath && <span className="min-w-0 shrink truncate text-muted-foreground line-through decoration-muted-foreground/50">{oldPath}</span>}
+          {oldPath && <span className="shrink-0 text-muted-foreground">→</span>}
+          {onOpen ? (
+            <button type="button" onClick={onOpen} title={`Open ${path} in the editor`} className="min-w-0 max-w-full shrink truncate font-medium hover:underline">
               {name}
             </button>
           ) : (
@@ -330,14 +371,14 @@ function FileBlock({
           )}
           {folder && <span className="min-w-0 shrink-[1000] truncate text-xs text-muted-foreground">{folder}</span>}
         </div>
-        <Counts added={file.added} removed={file.removed} />
+        {end}
       </header>
-      {open && body}
+      {open && children}
     </section>
   )
 }
 
-function ViewToggle({ mode, onMode }: { mode: Mode; onMode: (mode: Mode) => void }) {
+export function ViewToggle({ mode, onMode }: { mode: Mode; onMode: (mode: Mode) => void }) {
   const option = (value: Mode, label: string, icon: ReactNode) => (
     <button
       type="button"
@@ -501,50 +542,87 @@ export function DiffDialog({ card, now, onClose }: { card: BoardItem; now: numbe
             </DialogClose>
           </div>
           {diff && files.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative w-full sm:w-72">
-                <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-                <Input
-                  ref={filterInput}
-                  value={filter}
-                  onChange={(event) => setFilter(event.target.value)}
-                  onKeyDown={(event) => event.key === 'Escape' && filter && setFilter('')}
-                  placeholder="Filter files…"
-                  aria-label="Filter files"
-                  className="h-8 pr-8 pl-7 text-xs md:text-xs"
-                />
-                {filter && (
-                  <button
-                    type="button"
-                    aria-label="Clear the filter"
-                    title="Clear the filter"
-                    onClick={() => {
-                      setFilter('')
-                      filterInput.current?.focus()
-                    }}
-                    className="absolute top-1/2 right-1 flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
-                  >
-                    <X className="size-3.5" />
-                  </button>
-                )}
-              </div>
-              <span className="text-xs whitespace-nowrap text-muted-foreground">
-                {shown.length === files.length ? `${files.length} ${files.length === 1 ? 'file' : 'files'}` : `${shown.length} of ${files.length} files`}
-              </span>
-              {shown.length > 0 && (
-                <Button variant="ghost" size="xs" onClick={() => setAll(!allOpen)}>
-                  {allOpen ? <ChevronsDownUp /> : <ChevronsUpDown />}
-                  {allOpen ? 'Collapse all' : `Expand all ${shown.length} ${shown.length === 1 ? 'file' : 'files'}`}
-                </Button>
-              )}
-              <div className="ml-auto">
-                <ViewToggle mode={mode} onMode={setMode} />
-              </div>
-            </div>
+            <FilesToolbar
+              filterInput={filterInput}
+              filter={filter}
+              onFilter={setFilter}
+              total={files.length}
+              shown={shown.length}
+              allOpen={allOpen}
+              onSetAll={setAll}
+              mode={mode}
+              onMode={setMode}
+            />
           )}
         </header>
         {content}
       </DialogContent>
     </Dialog>
+  )
+}
+
+/** The row under a view's title: the file filter (its × or Escape clears it), the count, Expand all / Collapse all, and Split / Unified. */
+export function FilesToolbar({
+  filterInput,
+  filter,
+  onFilter,
+  total,
+  shown,
+  allOpen,
+  onSetAll,
+  mode,
+  onMode
+}: {
+  filterInput: RefObject<HTMLInputElement | null>
+  filter: string
+  onFilter: (filter: string) => void
+  total: number
+  shown: number
+  allOpen: boolean
+  onSetAll: (open: boolean) => void
+  mode: Mode
+  onMode: (mode: Mode) => void
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <div className="relative w-full sm:w-72">
+        <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+        <Input
+          ref={filterInput}
+          value={filter}
+          onChange={(event) => onFilter(event.target.value)}
+          onKeyDown={(event) => event.key === 'Escape' && filter && onFilter('')}
+          placeholder="Filter files…"
+          aria-label="Filter files"
+          className="h-8 pr-8 pl-7 text-xs md:text-xs"
+        />
+        {filter && (
+          <button
+            type="button"
+            aria-label="Clear the filter"
+            title="Clear the filter"
+            onClick={() => {
+              onFilter('')
+              filterInput.current?.focus()
+            }}
+            className="absolute top-1/2 right-1 flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+          >
+            <X className="size-3.5" />
+          </button>
+        )}
+      </div>
+      <span className="text-xs whitespace-nowrap text-muted-foreground">
+        {shown === total ? `${total} ${total === 1 ? 'file' : 'files'}` : `${shown} of ${total} files`}
+      </span>
+      {shown > 0 && (
+        <Button variant="ghost" size="xs" onClick={() => onSetAll(!allOpen)}>
+          {allOpen ? <ChevronsDownUp /> : <ChevronsUpDown />}
+          {allOpen ? 'Collapse all' : `Expand all ${shown} ${shown === 1 ? 'file' : 'files'}`}
+        </Button>
+      )}
+      <div className="ml-auto">
+        <ViewToggle mode={mode} onMode={onMode} />
+      </div>
+    </div>
   )
 }

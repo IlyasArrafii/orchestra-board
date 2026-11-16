@@ -20,6 +20,7 @@ import {
   openCheckWorktree,
   readTaskCommit,
   resolveBrief,
+  resolveNote,
   restoreTaskWorktree,
   runCheck,
   shapeSteps,
@@ -28,7 +29,7 @@ import {
   worktreeOperation
 } from './merge'
 import type { BoardItem, MergeView } from './protocol'
-import { approveWithChanges, mergeBlocker, recordedMerge, reportedFailedText, roundsHoldMergeText, roundsUsedHold } from './shared/model'
+import { approveWithChanges, RESOLVE_NOTE_LIMIT, mergeBlocker, recordedMerge, reportedFailedText, roundsHoldMergeText, roundsUsedHold } from './shared/model'
 import { gitCall } from './task-actions'
 import { normalizeBoard, validateBoard } from './team-store'
 
@@ -408,6 +409,40 @@ test("the resolve brief embeds the procedure, names the conflict and the checks,
   ]) {
     assert.ok(brief.includes(part), part)
   }
+})
+
+const NOTE_BRIEF = {
+  title: 'A task',
+  specFile: 'tasks/a-task.md',
+  specPath: 'C:\\team\\tasks\\a-task.md',
+  branch: 'feature/a-task',
+  base: 'main',
+  conflicts: ['src/app.ts'],
+  checks: [],
+  reviewSpecs: [],
+  checkout: 'C:\\repo'
+}
+
+test("the person's note goes into the resolve brief under its own heading, before the procedure, quoted as written", () => {
+  const brief = resolveBrief({ ...NOTE_BRIEF, note: 'Keep both sides in src/app.ts.\n\nTake the base\'s version of README.md.' })
+  const heading = brief.indexOf('## Note from the person merging')
+  assert.ok(heading > 0, 'the note has its own heading')
+  assert.ok(heading < brief.indexOf('## Procedure'), 'before the procedure')
+  assert.ok(brief.includes('> Keep both sides in src/app.ts.\n>\n> Take the base\'s version of README.md.'), 'quoted line by line, as written')
+  assert.match(brief, /^3\. .*Where the note from the person merging says how to resolve a file, follow it\.$/m)
+})
+
+test('an empty note writes the same resolve brief as none, and a note over 4,000 characters is refused', () => {
+  const plain = resolveBrief(NOTE_BRIEF)
+  assert.equal(resolveBrief({ ...NOTE_BRIEF, note: null }), plain)
+  assert.ok(!plain.includes('## Note from the person merging'))
+  assert.ok(!plain.includes('follow it.'), 'the procedure does not mention a note')
+  assert.deepEqual(resolveNote('   \n '), { note: null }, 'blank is none')
+  assert.deepEqual(resolveNote(undefined), { note: null })
+  assert.deepEqual(resolveNote('  keep both  '), { note: 'keep both' }, 'trimmed')
+  assert.deepEqual(resolveNote('x'.repeat(RESOLVE_NOTE_LIMIT)), { note: 'x'.repeat(RESOLVE_NOTE_LIMIT) }, 'exactly the limit passes')
+  const refused = resolveNote('x'.repeat(RESOLVE_NOTE_LIMIT + 1))
+  assert.ok('refused' in refused && /4,001 characters; keep it to 4,000 or fewer/.test(refused.refused), JSON.stringify(refused))
 })
 
 test("a rebase or merge left half done in the task's worktree is found and aborted, back at the branch's commit; a clean worktree is left alone", async () => {
