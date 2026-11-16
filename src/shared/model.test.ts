@@ -1842,3 +1842,41 @@ test("History marks the lead's hand-back as using no review round", () => {
   const steps = historySteps(card, [agent('a', 'Agent A')]).filter((step) => step.title === 'Changes requested')
   assert.deepEqual(steps.map((step) => step.aside), ['', 'uses no review round'])
 })
+
+// ── A rework the board reviews by itself does not wait for a reviewer pick ──────────────────────────────────────────
+
+/** A snapshot of these items with Start reviews `ask`, these review rounds and these failed board starts. */
+const askSnapshot = (items: BoardItem[], reviewRounds: number, reviewFailed: string[] = []) => ({
+  items,
+  board: { picker: 'lead' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'ask' as const, consults: 'board' as const, leadTriage: false, reviewRounds, maxWorkers: 3, checks: [], resolver: null },
+  agents: LEAD_TEAM,
+  decisions: {},
+  renamed: {},
+  reviewFailed
+})
+
+test("with Start reviews ask, a rework of a review the board sent back by itself does not wait for a reviewer pick, unless the board's start failed", () => {
+  const card = reported(2, boardRound(1))
+  const items = [card, reviewOf(1, 'Request changes: fix it')]
+  assert.deepEqual(cardsNeedingReviewer(askSnapshot(items, 2)), [])
+  assert.ok(!cardsNeedingYou(askSnapshot(items, 2)).some((entry) => entry.item.key === card.key), 'the status bar does not count it')
+  assert.deepEqual(cardsNeedingReviewer(askSnapshot(items, 2, [card.key])).map((entry) => entry.key), [card.key])
+  assert.deepEqual(cardsNeedingYou(askSnapshot(items, 2, [card.key])).map((entry) => entry.why), ['pick a reviewer'])
+})
+
+test("with Start reviews ask, the fix of the lead's blocking send-back does not wait for a reviewer pick, unless the board's start failed", () => {
+  const card = reported(2, leadRound(1))
+  const items = [card, reviewOf(1, 'Approve: clean')]
+  assert.deepEqual(cardsNeedingReviewer(askSnapshot(items, 1)), [])
+  assert.deepEqual(cardsNeedingReviewer(askSnapshot(items, 1, [card.key])).map((entry) => entry.key), [card.key])
+})
+
+test('with Start reviews ask, a round 1 and the rework of the person\'s Send back wait for a reviewer pick, and a held rework does not', () => {
+  const first = reported(1, [])
+  assert.deepEqual(cardsNeedingReviewer(askSnapshot([first], 2)).map((entry) => entry.key), [first.key])
+  const person = reported(2, personRound(1))
+  assert.deepEqual(cardsNeedingReviewer(askSnapshot([person, reviewOf(1, 'Request changes: fix it')], 2)).map((entry) => entry.key), [person.key])
+  const held = reported(2, boardRound(1))
+  assert.ok(roundsUsedHold(held, 1))
+  assert.deepEqual(cardsNeedingReviewer(askSnapshot([held, reviewOf(1, 'Request changes: fix it')], 1)), [])
+})
