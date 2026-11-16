@@ -1088,47 +1088,70 @@ test('with Review rounds 2, the card gets two reviews and two reworks by itself,
       boardSees(bin, fake.tasks)
       fake.shows.ctx_task_1 = openShow('task_1', 'term_agent_a')
       fake.shows.ctx_task_2 = openShow('task_2', 'term_agent_b')
+      // Each wait finds its start by what it starts, the Orca task with that spec, not by how many tasks there are: on a
+      // busy machine a start too many would be read in its place. The count of starts is asserted after each one. The
+      // fake makes one task per start, in order, after the card's first round (task_1): fake.made[i - 1] made fake.tasks[i].
+      // A wait that times out and a start count that is off both list Orca's tasks, so a start too many is named.
+      const orcaTasks = () =>
+        fake.tasks
+          .map((row, index) => {
+            const kind = row.spec?.match(/^\*\*Reviews:\*\* .+$/m)?.[0] ?? `${(row.spec?.match(/^Rework — /gm) ?? []).length} rework lines`
+            return `${row.id}: ${kind}${index > 0 && fake.made[index - 1] ? ` (started with ${specArg(fake.made[index - 1])})` : ''}`
+          })
+          .join('; ')
+      const startCount = (expected: number, what: string) => assert.equal(fake.starts.length, expected, `${what}; Orca's tasks: ${orcaTasks()}`)
+      const startOf = async (what: string, matches: (taskSpec: string) => boolean) => {
+        const task = await refreshUntil(worker, () => fake.tasks.slice(1).find((row) => matches(row.spec ?? ''))).catch(() => {
+          throw new Error(`The board did not start ${what} within ${WAIT_MS / 1000} seconds. Orca's tasks: ${orcaTasks()}`)
+        })
+        await startRecorded(dir, task.id)
+        return { task, args: fake.made[fake.tasks.indexOf(task) - 1] }
+      }
+      const reviewOf = (round: number) => (taskSpec: string) => taskSpec.includes(`**Reviews:** tasks/agent-a-ship-it.md (round ${round})`)
+      const rework = (count: number) => (taskSpec: string) => !taskSpec.includes('**Reviews:**') && (taskSpec.match(/^Rework — /gm) ?? []).length === count
+
       // Round 1 reported: its review starts by itself.
-      await refreshUntil(worker, () => fake.tasks.length === 2 || undefined)
-      assert.equal(specArg(fake.starts[0]), 'agent-b-review-ship-it.md')
+      const review1 = await startOf("Agent B's review of round 1", reviewOf(1))
+      startCount(1, 'one review')
+      assert.equal(specArg(review1.args), 'agent-b-review-ship-it.md')
 
       // Round 1's review asks for changes: Agent A gets them in its open session.
-      finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.\n2. Add a test.')
+      finish(review1.task, 'Request changes: the header wraps', '1. Wrap the header.\n2. Add a test.')
       boardSees(bin, fake.tasks)
-      await refreshUntil(worker, () => fake.tasks.length === 3 || undefined)
-      await startRecorded(dir, fake.tasks[2].id)
-      assert.equal(specArg(fake.starts[1]), 'agent-a-ship-it.md')
-      assert.equal(flagOf(fake.starts[1], '--terminal'), 'term_agent_a')
+      const rework1 = await startOf("Agent A's first rework", rework(1))
+      startCount(2, 'a review and a rework')
+      assert.equal(specArg(rework1.args), 'agent-a-ship-it.md')
+      assert.equal(flagOf(rework1.args, '--terminal'), 'term_agent_a')
       assert.match(
         spec(),
         /\nChanges requested — .+ \(Agent B via Orchestra Board\)\. Agent B's review of round 1:\n {2}Request changes: the header wraps\n {2}1\. Wrap the header\.\n {2}2\. Add a test\.\nRework — .+ \(Agent B via Orchestra Board\)\. Agent A continues with the changes above: amend the task's commit, add no commit\.\n/
       )
       await waitFor(() => sendBackNotices(worker)[0])
-      assert.equal(sendBackNotices(worker)[0], 'Review sent back by itself: "Ship it": Agent A continues in the same session (Orca task task_3).')
+      assert.equal(sendBackNotices(worker)[0], `Review sent back by itself: "Ship it": Agent A continues in the same session (Orca task ${rework1.task.id}).`)
 
       // Round 2 reports: its review starts by itself, by Agent B in its open session, and reviews round 2.
-      finish(fake.tasks[2])
+      finish(rework1.task)
       boardSees(bin, fake.tasks)
-      await refreshUntil(worker, () => fake.tasks.length === 4 || undefined)
-      await startRecorded(dir, fake.tasks[3].id)
-      assert.equal(flagOf(fake.starts[2], '--terminal'), 'term_agent_b')
-      assert.match(fake.tasks[3].spec ?? '', /\*\*Reviews:\*\* tasks\/agent-a-ship-it\.md \(round 2\)/)
+      const review2 = await startOf("Agent B's review of round 2", reviewOf(2))
+      startCount(3, 'two reviews and a rework')
+      assert.equal(flagOf(review2.args, '--terminal'), 'term_agent_b')
+      assert.match(review2.task.spec ?? '', /\*\*Reviews:\*\* tasks\/agent-a-ship-it\.md \(round 2\)/)
       boardSees(bin, fake.tasks)
       const reviewed = await taskACard(worker)
       assert.equal(reviewed?.reviewer?.round, 2, 'the next review links to the new round')
 
       // Approve with changes goes back too: the second automatic round.
-      finish(fake.tasks[3], 'Approve with changes: one nit', 'Rename the helper.')
+      finish(review2.task, 'Approve with changes: one nit', 'Rename the helper.')
       boardSees(bin, fake.tasks)
-      await refreshUntil(worker, () => fake.tasks.length === 5 || undefined)
-      await startRecorded(dir, fake.tasks[4].id)
-      assert.equal(specArg(fake.starts[3]), 'agent-a-ship-it.md')
+      const rework2 = await startOf("Agent A's second rework", rework(2))
+      startCount(4, 'two reviews and two reworks')
+      assert.equal(specArg(rework2.args), 'agent-a-ship-it.md')
 
       // Round 3 reports the second rework: the two rounds are used up, so no third review starts and the card waits.
-      finish(fake.tasks[4])
+      finish(rework2.task)
       boardSees(bin, fake.tasks)
       await settle(worker)
-      assert.equal(fake.starts.length, 4, 'two reviews and two reworks')
+      startCount(4, 'two reviews and two reworks')
       assert.equal((spec().match(/^Changes requested — .+ \(Agent B via Orchestra Board\)/gm) ?? []).length, 2)
       assert.equal((spec().match(/^Rework — /gm) ?? []).length, 2)
       assert.ok(!/^(Merged|Approved) — /m.test(spec()), 'no round writes a verdict')
