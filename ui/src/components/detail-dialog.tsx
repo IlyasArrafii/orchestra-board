@@ -30,6 +30,8 @@ import {
   planMove,
   rankedFits,
   removalBlocked,
+  reportedFailed,
+  reportedFailedText,
   reviewHandbackNote,
   reviewVerdict,
   roundsHoldMergeText,
@@ -419,6 +421,8 @@ export function DetailDialog({
   const merge = {
     shown: !isReview && (item.state === 'merged' || mergeBlocker(item, reviewCard, snapshot.board.reviewRounds) === null),
     roundsUsed: hold ? roundsHoldMergeText(hold) : null,
+    // A round its worker reported as failed merges once its review approves: the section says what the worker reported.
+    reportedFailed: !isReview && reportedFailed(item) ? reportedFailedText(personaName(item.persona, agents), item.taskId ? item.olderTaskIds.length + 1 : 1, item.report?.subject) : null,
     resolverName: personaName(snapshot.board.resolver ?? item.persona, agents),
     workerName: personaName(item.persona, agents),
     onSendBack: (note: string) => onMove(item, 'In Progress', note),
@@ -579,8 +583,8 @@ export function DetailDialog({
           </TipButton>
         )
       case 'send-back':
-        // A held rework has reworked the last review already: Send back asks for your note.
-        if (hold) {
+        // A held rework has reworked the last review already, and a round reported as failed has no review yet: Send back asks for your note.
+        if (hold || step?.case === 'reported-failed') {
           return (
             <TipButton key="send-back" {...common} disabled={busy !== null} tip={`Send the card back to ${worker} with a note`} onClick={() => onMove(item, 'In Progress')}>
               <Undo2 /> Send back

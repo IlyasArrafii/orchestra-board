@@ -25,6 +25,11 @@ export type MergeProps = {
    * section shows above the steps ("Round 2 reworked …'s review of round 1 and was not reviewed again …"), else null.
    */
   roundsUsed: string | null
+  /**
+   * The latest round's worker reported it as failed (reportedFailed), and its review approves: the line the section
+   * shows above the steps ("Bagas reported round 1 as failed: …"), else null. The merge checks still decide the merge.
+   */
+  reportedFailed: string | null
   /** The task's worker, for Send back. */
   workerName: string
   /** Sends the card back to its worker with this note (the same confirm as moving it to In Progress). */
@@ -354,6 +359,7 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
         </div>
       )}
       {merge.roundsUsed && !merged && <p className="text-xs text-status-review [overflow-wrap:anywhere]">{merge.roundsUsed}</p>}
+      {merge.reportedFailed && !merged && <p className="text-xs text-destructive [overflow-wrap:anywhere]">{merge.reportedFailed}</p>}
       {merge.triage && !merged && (
         merge.triage.running ? (
           <p className="flex items-center gap-1.5 text-xs text-muted-foreground">

@@ -134,6 +134,8 @@ function seed(team: string, cards: CardSeed[], inline: Array<TaskSeed & { run: s
 }
 
 const completed = (id: string, subject = 'Done', extra: Partial<TaskSeed> = {}): TaskSeed => ({ id, status: 'completed', completed: '2026-11-09T09:30:00.419Z', result: done(subject), ...extra })
+/** A round its worker reported as failed: Orca marks the task failed and keeps the worker's report. */
+const reportedFailed = (id: string): TaskSeed => ({ id, status: 'failed', completed: '2026-11-09T09:30:00.419Z', result: done('A check outside the change fails', { outcome: 'failed' }) })
 
 /** The main fixture: a card in every column and state, every link kind, paging, and Orca's blocked cases. */
 function mainFixture(team: string): Answers {
@@ -194,6 +196,18 @@ function mainFixture(team: string): Answers {
     { file: 'tris-review-rounds-r3.md', agent: 'Tris', title: 'Review — Rounds', lines: ['**Reviews:** tasks/bagas-rounds.md (round 3)'], tasks: [completed('task_rev_r3')] },
     { file: 'bagas-oldname.md', agent: 'Bagas', title: 'Old name', tasks: [completed('task_oldname')] },
     { file: 'tris-review-oldname.md', agent: 'Tris', title: 'Review — Old name', lines: ['**Reviews:** tasks/bgs-oldname.md (round 1)'], tasks: [completed('task_rev_oldname')] },
+    // Rounds their worker reported as failed: a review not started yet keeps the failure; a started review, running or
+    // finished, shows as it does for a completed round; a merged one reads Merged.
+    { file: 'bagas-flagged.md', agent: 'Bagas', title: 'Flagged', tasks: [reportedFailed('task_flagged')] },
+    { file: 'tris-review-flagged.md', agent: 'Tris', title: 'Review — Flagged', lines: ['**Reviews:** tasks/bagas-flagged.md (round 1)'] },
+    { file: 'bagas-flagged-inrev.md', agent: 'Bagas', title: 'Flagged in rev', tasks: [reportedFailed('task_flagged_inrev')] },
+    { file: 'tris-review-flagged-inrev.md', agent: 'Tris', title: 'Review — Flagged in rev', lines: ['**Reviews:** tasks/bagas-flagged-inrev.md (round 1)'], tasks: [{ id: 'task_rev_flagged_inrev', status: 'dispatched' }] },
+    { file: 'bagas-flagged-rev.md', agent: 'Bagas', title: 'Flagged rev', tasks: [reportedFailed('task_flagged_rev')] },
+    { file: 'tris-review-flagged-rev.md', agent: 'Tris', title: 'Review — Flagged rev', lines: ['**Reviews:** tasks/bagas-flagged-rev.md (round 1)'], tasks: [completed('task_rev_flagged_rev', 'Approve')] },
+    { file: 'bagas-flagged-merged.md', agent: 'Bagas', title: 'Flagged merged', lines: ['**Branch:** orchestra/bagas-flagged-merged'], review: ['Merged — 2026-11-09 10:00 UTC (user via Orchestra Board).'], tasks: [reportedFailed('task_flagged_merged')] },
+    { file: 'bagas-flagged-approved.md', agent: 'Bagas', title: 'Flagged approved', review: ['Approved — 2026-11-09 (user). PR open.'], tasks: [reportedFailed('task_flagged_approved')] },
+    // A round that failed with no report stays a failure resolved, whatever the verdict.
+    { file: 'bagas-broke-merged.md', agent: 'Bagas', title: 'Broke merged', review: ['Merged — 2026-11-09 10:00 UTC (user via Orchestra Board).'], tasks: [{ id: 'task_broke_merged', status: 'failed', result: 'worker crashed' }] },
     { file: 'bagas-odd.md', agent: 'Bagas', title: 'Odd', tasks: [{ id: 'task_odd', status: 'paused' }] },
     // Started as P2, edited to P1 since: linked by its heading.
     { file: 'bagas-edited.md', agent: 'Bagas', title: 'Edited', lines: ['**Priority:** P1'], startedAs: specText({ agent: 'Bagas', title: 'Edited' }), tasks: [{ id: 'task_edited', status: 'dispatched' }] },
@@ -244,6 +258,19 @@ test('the Node reader builds the board board.ps1 built: every column and state, 
     assert.deepEqual(card('spec:bagas-later').waitingFor, ['Idle', 'tasks/missing.md (no such task)'])
     assert.deepEqual([card('spec:bagas-renamed-dep').state, card('spec:bagas-oldname').state], ['waiting', 'reviewed'])
     assert.deepEqual([card('spec:bagas-gated2').state, card('spec:bagas-unread').state, card('spec:bagas-ended').state], ['blocked', 'blocked', 'failed'])
+    assert.deepEqual(
+      ['bagas-flagged', 'bagas-flagged-inrev', 'bagas-flagged-rev', 'bagas-flagged-merged', 'bagas-flagged-approved', 'bagas-gaveup', 'bagas-broke-merged'].map((name) => [card(`spec:${name}`).state, card(`spec:${name}`).label]),
+      [
+        ['failed', 'Failed: needs a look'],
+        ['reviewing', 'In review: Tris'],
+        ['reviewed', 'Reviewed by Tris'],
+        ['merged', 'Merged'],
+        ['approved', 'Approved'],
+        ['failed-resolved', 'Failed, resolved'],
+        ['failed-resolved', 'Failed, resolved']
+      ],
+      'a round reported as failed shows its started review and reads its verdict once taken; closed, or with no report, it is a failure resolved'
+    )
     assert.equal(card('task:task_inline').persona, 'bagas')
     assert.ok(!snapshot.items.some((item) => item.key === 'task:task_resolver' || item.key === 'task:task_legacy'))
   })

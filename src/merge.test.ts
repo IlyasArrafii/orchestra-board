@@ -28,7 +28,7 @@ import {
   worktreeOperation
 } from './merge'
 import type { BoardItem, MergeView } from './protocol'
-import { approveWithChanges, mergeBlocker, recordedMerge, roundsHoldMergeText, roundsUsedHold } from './shared/model'
+import { approveWithChanges, mergeBlocker, recordedMerge, reportedFailedText, roundsHoldMergeText, roundsUsedHold } from './shared/model'
 import { gitCall } from './task-actions'
 import { normalizeBoard, validateBoard } from './team-store'
 
@@ -464,6 +464,33 @@ test('the Merge section shows only on a final card: its own branch, the latest r
   assert.match(mergeBlocker({ ...card, reviewer: { ...card.reviewer!, round: 1 } }, review('Approve'), 1) ?? '', /Round 2 has no review yet/, "an earlier round's review does not count")
   assert.match(mergeBlocker({ ...card, branch: 'main' }, review('Approve'), 1) ?? '', /branch of its own/)
   assert.match(mergeBlocker({ ...card, column: 'In Progress' }, review('Approve'), 1) ?? '', /Under Review/)
+})
+
+test('a round its worker reported as failed merges once its review approves; one that failed with no report never does', () => {
+  const reported = { outcome: 'failed', subject: 'The typecheck fails outside the change', body: '', filesModified: [] }
+  const card = {
+    column: 'Under Review',
+    specFile: 'tasks/agent-a-ship-it.md',
+    reviews: null,
+    branch: BRANCH,
+    status: 'failed',
+    taskId: 'task_2',
+    olderTaskIds: ['task_1'],
+    report: reported,
+    reviewer: { key: 'spec:agent-b-review', persona: 'agent-b', round: 2, status: 'completed' }
+  } as unknown as BoardItem
+  const review = (subject: string) => ({ report: { outcome: 'succeeded', subject, body: '', filesModified: [] } })
+  assert.equal(mergeBlocker(card, review('Approve'), 1), null)
+  assert.equal(mergeBlocker(card, review('Approve with changes: one nit'), 1), null)
+  assert.equal(mergeBlocker({ ...card, status: 'blocked', workerEnded: true } as BoardItem, review('Approve'), 1), null, 'a blocked worker that ended counts as failed')
+  assert.match(mergeBlocker(card, review('Request changes: fix the check'), 1) ?? '', /asks for changes/)
+  assert.match(mergeBlocker({ ...card, reviewer: { ...card.reviewer!, status: 'dispatched' } }, review('Approve'), 1) ?? '', /has not finished/)
+  assert.match(mergeBlocker({ ...card, reviewer: { ...card.reviewer!, status: 'failed' } }, review('Approve'), 1) ?? '', /has not finished/, 'a stopped review')
+  assert.match(mergeBlocker({ ...card, reviewer: null }, review('Approve'), 1) ?? '', /Round 2 has no review yet/)
+  assert.equal(mergeBlocker({ ...card, report: null }, review('Approve'), 1), 'The latest round failed without a report.')
+  assert.equal(mergeBlocker({ ...card, status: 'blocked', workerEnded: true, report: null } as BoardItem, review('Approve'), 1), 'The latest round failed without a report.')
+  assert.equal(mergeBlocker({ ...card, status: 'dispatched' }, review('Approve'), 1), 'The latest round has not reported.')
+  assert.equal(reportedFailedText('Agent A', 2, reported.subject), 'Agent A reported round 2 as failed: The typecheck fails outside the change')
 })
 
 test('Approve & merge runs on a rework the board does not review again, and the Merge section says so', () => {

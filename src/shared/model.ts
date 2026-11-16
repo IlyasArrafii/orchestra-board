@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, Column, DiffFile, Decision, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, Verdict, WorkerSlot } from '../protocol'
+import type { Agent, BoardItem, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, Column, DiffFile, Decision, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, Verdict, WorkerSlot } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -284,7 +284,8 @@ export const isTaskBranch = (branch: string | null | undefined): boolean => /^or
 
 /**
  * Why a card is not ready for Approve & merge, or null when it is: an Under Review task in its own branch whose
- * latest round reported and whose review of that round approves (with or without changes). `review` is the card of
+ * latest round reported (completed, or reported as failed: roundReported) and whose review of that round approves
+ * (with or without changes). `review` is the card of
  * that review (`item.reviewer.key`), which carries its report. While a review asks for changes or still runs, the
  * card is not final, unless the latest round is the rework of the last review round (roundsUsedHold): the board
  * reviews it no more, so it waits for the person, who may merge it. A lead's triage that is still running, or says an
@@ -293,7 +294,7 @@ export const isTaskBranch = (branch: string | null | undefined): boolean => /^or
 export function mergeBlocker(item: BoardItem, review: Pick<BoardItem, 'report'> | null | undefined, reviewRounds: number): string | null {
   if (item.column !== 'Under Review' || !isTaskCard(item)) return 'Only a task card in Under Review is merged.'
   if (!isTaskBranch(item.branch)) return 'The task did not run in a branch of its own (orchestra/…), so the board does not merge it.'
-  if (item.status !== 'completed') return 'The latest round has not reported.'
+  if (!roundReported(item)) return countsAsFailed(item) ? 'The latest round failed without a report.' : 'The latest round has not reported.'
   // The last round's rework, which the board does not review again (roundsUsedHold), is the person's to merge.
   if (roundsUsedHold(item, reviewRounds)) return null
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
@@ -589,7 +590,7 @@ export function roundReviewerId(item: BoardItem, items: Iterable<BoardItem>, rou
 
 /**
  * Whether the board sends the card's current review back to its worker by itself (Settings → Decisions → Review
- * rounds), and with which note and author. Only a task card in Under Review whose worker completed, with no
+ * rounds), and with which note and author. Only a task card in Under Review whose worker reported (roundReported), with no
  * verdict of the person's, whose review of this round completed with request changes or approve with changes, and
  * while fewer automatic rounds than `reviewRounds` (1 to 5, reviewRoundsOf) have run. Anything else waits for the
  * person: approve, an unclear verdict, rounds used up, and every Merged. The rework of the last round is not
@@ -605,7 +606,7 @@ export function automaticSendBack(
   reviewer: { id: string; name: string }
 ): { note: string; by: string; pending: boolean } | null {
   if (item.column !== 'Under Review' || !isTaskCard(item) || item.persona === '-') return null
-  if (item.status !== 'completed' || item.review?.verdict) return null
+  if (!roundReported(item) || item.review?.verdict) return null
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
   if (!review || !item.reviewer || item.reviewer.key !== review.key || item.reviewer.round !== round || review.status !== 'completed') return null
   const lines = item.review?.lines ?? []
@@ -728,7 +729,7 @@ export function latestReportOf(task: Pick<BoardItem, 'rounds' | 'report'>): Boar
 
 /**
  * Whether the board starts the lead's triage of a card now, and with which items: a task card in Under Review whose
- * worker reported, with no verdict of the person's, whose review of this round completed with approve or approve with
+ * worker reported (roundReported), with no verdict of the person's, whose review of this round completed with approve or approve with
  * changes, with no automatic round pending (automaticSendBack null), and with something left over (leftOvers). Null
  * otherwise: the card goes to the person as it is. `review` is the card's current review in full.
  */
@@ -744,7 +745,7 @@ export function triagePlan(
   const lead = triageLead(board, agents)
   if (!lead) return null
   if (item.column !== 'Under Review' || !isTaskCard(item) || item.persona === '-') return null
-  if (item.status !== 'completed' || item.review?.verdict) return null
+  if (!roundReported(item) || item.review?.verdict) return null
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
   if (!review || !item.reviewer || item.reviewer.key !== review.key || item.reviewer.round !== round || review.status !== 'completed') return null
   const subject = latestReportOf(review)?.subject
@@ -831,7 +832,7 @@ function triageBlocks(triage: BoardItem): TriageItem[] {
 /**
  * Whether the board sends a card back to its worker by itself for what its lead's triage says blocks the merge, and
  * with which note and author: as automaticSendBack does for a review, within the same review rounds (the lines are
- * signed by the lead, so they count as one, and the rework of the last round is not reviewed again: roundsUsedHold). Only a task card in Under Review whose worker completed, with no
+ * signed by the lead, so they count as one, and the rework of the last round is not reviewed again: roundsUsedHold). Only a task card in Under Review whose worker reported (roundReported), with no
  * verdict of the person's, whose triage of this very round completed with at least one blocking item in the board's
  * format. `pending`: the lines are written already and only the worker's start is left (sendBackPending); a pending
  * send back of the person's (Send back with the lead's reasons) is retried whatever the rounds used.
@@ -844,7 +845,7 @@ export function triageSendBack(
 ): { note: string; by: string; pending: boolean } | null {
   if (!triage) return null
   if (item.column !== 'Under Review' || !isTaskCard(item) || item.persona === '-') return null
-  if (item.status !== 'completed' || item.review?.verdict) return null
+  if (!roundReported(item) || item.review?.verdict) return null
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
   if (triage.triageRound !== round || triage.status !== 'completed') return null
   const blocks = triageBlocks(triage)
@@ -1207,6 +1208,7 @@ export function cardsNaming(id: string, items: BoardItem[], agents: Agent[], ren
 /**
  * A card that waits for a reviewer: the worker reported, and no review of this round started yet. A review spec
  * written for the round that no Orca task runs (a start cut off by a reload) still waits: its start reuses that spec.
+ * A round reported as failed (reportedFailed) never waits here: the person decides whether it is worth a review.
  */
 export function needsReviewer(item: BoardItem): boolean {
   if (item.column !== 'Under Review' || !isTaskCard(item)) return false
@@ -1387,7 +1389,9 @@ export function cardsNeedingYou(snapshot: Pick<BoardSnapshot, 'items' | 'board' 
     const why = markNeedsYou(item.attention)
       ? `${item.attention?.agent}: ${item.attention?.text}`
       : item.state === 'failed'
-        ? 'its worker failed'
+        ? reportedFailed(item)
+          ? 'its worker reported the round as failed'
+          : 'its worker failed'
         : reviewer.has(item.key)
           ? 'pick a reviewer'
           : roundsUsed.has(item.key)
@@ -1525,6 +1529,7 @@ export type NextCase =
   | 'pick-assignee'
   | 'working'
   | 'failed'
+  | 'reported-failed'
   | 'needs-you'
   | 'review-starts'
   | 'rounds-used'
@@ -1671,9 +1676,14 @@ export function nextStep(input: NextStepInput): NextStep | null {
     }
   }
 
-  // A worker that failed without a report (the board shows it in Under Review) and that the board did not mark for Retry.
+  // A worker that failed (the board shows it in Under Review) and that the board did not mark for Retry. Without a
+  // report there is nothing to review. A round reported as failed waits for the person to start its review or send
+  // it back (the board starts none by itself); once its review started, the card follows that review below.
   if (countsAsFailed(item) || item.state === 'failed') {
-    return { case: 'failed', waiter: 'you', text: `${worker}'s round ${round} failed without a report.`, actions: done(), round }
+    if (!reportedFailed(item)) return { case: 'failed', waiter: 'you', text: `${worker}'s round ${round} failed without a report.`, actions: done(), round }
+    if (!(item.reviewer && item.reviewer.round === round && item.reviewer.status)) {
+      return { case: 'reported-failed', waiter: 'you', text: reportedFailedText(worker, round, item.report?.subject), actions: [{ kind: 'review' }, { kind: 'send-back' }, ...done()], round }
+    }
   }
 
   if (item.column === 'In Progress') return { case: 'working', waiter: 'agent', agent: item.persona, text: `${worker} is working on round ${round}`, actions: [], round, since: parseUtc(item.createdAt) }
@@ -1949,6 +1959,27 @@ export function briefField(brief: string | undefined, name: string): string | nu
  */
 export function countsAsFailed(task: { status: string | null; workerEnded?: boolean } | null | undefined): boolean {
   return task?.status === 'failed' || (task?.status === 'blocked' && task.workerEnded === true)
+}
+
+/**
+ * A round its worker reported as failed: the board handles its task as failed (countsAsFailed), and the worker's
+ * report is there (a worker that marks its round failed, for example because a check outside its change fails). The
+ * worker did the work and said what is wrong, so once a person starts its review it is reviewed, sent back and merged
+ * like a completed round (roundReported). The board starts no review of it by itself (needsReviewer).
+ */
+export function reportedFailed(task: { status: string | null; workerEnded?: boolean; report?: BoardReport | null } | null | undefined): boolean {
+  return countsAsFailed(task) && Boolean(task?.report)
+}
+
+/** Whether a round's worker reported: it completed, or it reported the round as failed (reportedFailed). */
+export function roundReported(task: { status: string | null; workerEnded?: boolean; report?: BoardReport | null } | null | undefined): boolean {
+  return task?.status === 'completed' || reportedFailed(task)
+}
+
+/** How the card says a round reported as failed: "Bagas reported round 2 as failed: The typecheck fails outside the change". */
+export function reportedFailedText(worker: string, round: number, subject: string | null | undefined): string {
+  const said = subject?.trim()
+  return said ? `${worker} reported round ${round} as failed: ${said}` : `${worker} reported round ${round} as failed, with no subject.`
 }
 
 /** How a round ended, or where it is: "succeeded", "failed", "working", … */
