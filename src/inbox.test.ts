@@ -3,10 +3,10 @@ import { tmpdir } from 'node:os'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { BOARD_STATE_FILE, boardText, CLI_SCRIPT, cliCommand, cliScriptText, LEGACY_SCRIPTS, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState } from './board-cli'
+import { BOARD_STATE_FILE, boardText, CLI_SCRIPT, cliCommand, cliScriptText, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState, writeReadyState } from './board-cli'
 import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, START_RULE, TEXT_RULE } from './inbox'
 import { ensureLauncher, launcherName, launcherText } from './node-launcher'
-import type { Agent, BoardItem } from './protocol'
+import type { Agent, BoardItem, ReadyList } from './protocol'
 
 const ana: Agent = { id: 'ana', name: 'Ana', role: 'Project Manager', team: 'core', agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' }
 
@@ -615,6 +615,66 @@ test('state/board.md and state/tasks.md hold what board and tasks print, rewritt
     const columns = await cli(dir, ['board']).done
     assert.equal(columns.code, 0)
     assert.equal(columns.stdout.replace(stamp, ''), boardText(items).trimEnd())
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('ready prints Start next…\'s list as the board wrote it; start --next [n] asks the board for it; the command lists name both', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-ready-'))
+  try {
+    const slot = { place: 1, busy: 3, max: 3, as: null, waiting: 0, ahead: false }
+    const list: ReadyList = {
+      busy: 1,
+      max: 3,
+      free: 2,
+      cards: [
+        { key: 'a', title: 'Groundwork', place: 1, priority: 'P1', ownPriority: 'P3', as: { priority: 'P1', title: 'Ship the release' }, waiting: 2, agent: 'ana', suggested: false, manual: true, slot: null },
+        { key: 'b', title: 'Write docs', place: 2, priority: 'P2', ownPriority: 'P2', as: null, waiting: 0, agent: 'bagas', suggested: true, manual: false, slot: { ...slot, byYou: { agent: 'bagas' } } },
+        { key: 'c', title: 'Fix it', place: 3, priority: 'P2', ownPriority: 'P2', as: null, waiting: 1, agent: null, suggested: true, manual: false, slot: null }
+      ],
+      waiting: [{ key: 'd', title: 'Ship the release', priority: 'P1', agent: 'ana', waitsFor: ['Groundwork', 'Fix it'] }]
+    }
+    const agents = [ana, { ...ana, id: 'bagas', name: 'Bagas' }]
+    const expected = [
+      '1 of 3 workers busy: 2 free',
+      '',
+      '1. P1 (P3, as P1 for Ship the release) | Groundwork | Ana | manual | 2 cards wait for it',
+      '2. P2 | Write docs | Bagas (suggested) | queued by you, 1st in line',
+      '3. P2 | Fix it | no worker: pick one first | 1 card waits for it',
+      '',
+      'Waiting:',
+      '- P1 | Ship the release | Ana | waits for Groundwork; Fix it',
+      ''
+    ].join('\n')
+    assert.equal(readyText(list, agents), expected)
+    assert.equal(readyText({ busy: 3, max: 3, free: 0, cards: [], waiting: [] }, agents), '3 of 3 workers busy: 0 free\n\nNo card can start now.\n')
+
+    await ensureGuide(dir, jevTeam)
+    writeFileSync(join(dir, 'team.json'), JSON.stringify({ agents: [ana] }))
+    const missing = await cli(dir, ['ready']).done
+    assert.deepEqual([missing.code, /^The board has not written state\/ready\.md yet/.test(missing.stderr)], [1, true])
+    await writeReadyState(dir, list, agents)
+    assert.equal(readFileSync(join(dir, STATE_DIR, READY_STATE_FILE), 'utf8'), expected)
+    const printed = await cli(dir, ['ready']).done
+    assert.equal(printed.code, 0)
+    assert.equal(printed.stdout.replace(/^As the board wrote it at [^\n]+\n\n/, ''), expected.trimEnd())
+
+    const next = await runRequest(dir, ['start', '--next'], { ok: true, message: 'Started "Groundwork" by Ana, "Write docs" by Bagas.' })
+    assert.deepEqual([next.code, next.stdout, next.request], [0, 'Started "Groundwork" by Ana, "Write docs" by Bagas.', { action: 'next', count: null }])
+    const four = await runRequest(dir, ['start', '--next', '4'], { ok: true, message: 'Started "A" by Ana. Queued "B" (1st in line).' })
+    assert.deepEqual([four.code, four.request], [0, { action: 'next', count: 4 }])
+    for (const bad of [['start', '--next', '0'], ['start', '--next', 'two'], ['start', '--next', '1', '2']]) {
+      const refused = await runRequest(dir, bad, null)
+      assert.deepEqual([refused.code, refused.request], [1, null], bad.join(' '))
+    }
+    const usage = await cli(dir, ['help']).done
+    assert.match(usage.stdout, /\n {2}ready {3,}the cards that can start now/)
+    assert.match(usage.stdout, /\n {2}start --next \[n\] {3,}start the first n cards of ready/)
+    const commands = readFileSync(join(dir, COMMANDS_FILE), 'utf8')
+    for (const text of ['orchestra-board ready ', 'orchestra-board start --next [n] ', '## ready\n', '## start --next [n]\n', 'Start next…']) assert.ok(commands.includes(text), `ORCHESTRA.md names ${text}`)
+    const guide = readFileSync(join(dir, GUIDE_FILE), 'utf8')
+    for (const text of ['Start next…', '`orchestra-board start --next`', '`orchestra-board ready`']) assert.ok(guide.includes(text), `CREATING-TASKS.md names ${text}`)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

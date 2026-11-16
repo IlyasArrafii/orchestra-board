@@ -13,9 +13,10 @@ import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, ST
 import { pathOrca, setBoardOrca } from './board-read'
 import { setWaitSpawner, setWatchTiming, type AttentionEntry, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
-import type { Agent, BoardItem, BoardResult, CleanupResult, MergeView, RemovalPlan, TeamState, WatchStatus } from './protocol'
+import type { Agent, BoardItem, BoardResult, CleanupResult, MergeView, ReadyList, RemovalPlan, StartNextResult, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
-import { cardsNeedingYou, historySteps, nextStep, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold } from './shared/model'
+import { readyText } from './board-cli'
+import { cardsNeedingYou, firstTicks, historySteps, nextStep, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
 
@@ -38,6 +39,8 @@ type FakeOrca = {
   terminals: TerminalRow[]
   runs: Array<{ id: string; coordinator_handle: string | null }>
   failStart?: string
+  /** worker-start fails for this spec file (by its name) only, before it makes a task. */
+  failSpec?: string
   /** Orca's supervised workers in every Run (worker-list); worker-release marks one released. */
   workers: WorkerRow[]
   /** What worker-release answers for a dispatch instead of releasing it (`retained` with Orca's reason). */
@@ -176,6 +179,7 @@ function fakeOrca(fake: FakeOrca): OrcaRunner {
       // Long enough for a second request to arrive while this one runs.
       await new Promise((resolve) => setTimeout(resolve, 300))
       if (fake.failStart) throw new Error(fake.failStart)
+      if (fake.failSpec && basename(flag('--spec-file')) === fake.failSpec) throw new Error('Orca refused to start this spec.')
       if (args.includes('--task')) {
         // A retry on the same task: Orca keeps its spec and dispatches it again.
         const task = fake.tasks.find((entry) => entry.id === flag('--task'))
@@ -218,6 +222,8 @@ type BoardOptions = {
   uncommitted?: Record<string, string>
   /** Inbox cards the plugin's storage holds as waiting for the picker (an import before the worker started). */
   pickWait?: string[]
+  /** FakeOrca.failSpec from the start. */
+  failSpec?: string
   /** FakeOrca.failStart from the start. */
   failStart?: string
   /** FakeOrca.workers from the start. */
@@ -465,6 +471,7 @@ async function withBoard(
     terminals: options.terminals?.(repo) ?? [{ handle: 'term_board', connected: true, orphaned: false }],
     runs: [{ id: 'run_board', coordinator_handle: 'term_board' }],
     failStart: options.failStart,
+    failSpec: options.failSpec,
     workers: [...(options.workers ?? [])],
     releases: {},
     sent: [],
@@ -6011,4 +6018,300 @@ test('an inbox card refused for uncommitted work, held back once the checkout is
       uncommitted: { 'src/timing.ts': 'export {}\n' },
       inbox: { 'a.md': slotTask('Docs') }
     }
+  ))
+
+// ---- Start next…: the cards that can start now, in queue order, started or queued together ----
+
+/** A card of Bagas's that waits for the person's Start. */
+const manualSpec = (title: string, priority = 'P2', more = '') => slotSpec(title, priority, `**Start:** manual\n${more}`)
+const pick = (key: string, agent: string | null = null) => ({ key, agent })
+const readyOf = async (worker: Awaited<ReturnType<typeof mountWorker>>) => (await worker.request('board.ready')) as ReadyList
+const startNextOf = async (worker: Awaited<ReturnType<typeof mountWorker>>, cards: Array<{ key: string; agent: string | null }>) => (await worker.request('board.startNext', { cards })) as StartNextResult
+const startStep = (item: BoardItem) => nextStep({ item, board: { picker: 'me', reviews: 'auto', reviewRounds: 1 }, agents: [], decision: undefined })
+
+/** The spec files changed last a minute apart, oldest first, so Start next lists cards of one priority in that order; a refresh reads them. */
+async function agedSpecs(worker: Awaited<ReturnType<typeof mountWorker>>, dir: string, names: string[]): Promise<void> {
+  names.forEach((name, index) => {
+    const at = new Date(Date.now() - (names.length - index) * 60_000)
+    utimesSync(join(dir, 'tasks', name), at, at)
+  })
+  await worker.request('board.load', { force: true })
+}
+
+test('Start next lists the cards that can start in queue order, the manual ones marked and the waiting card greyed with what it waits for; with one of 3 working, two are ticked; start --next starts the first two', () =>
+  withBoard(
+    {
+      'bagas-busy-1.md': slotSpec('Busy 1'),
+      'bagas-manual-a.md': manualSpec('Manual A'),
+      'bagas-manual-b.md': manualSpec('Manual B'),
+      'bagas-plain.md': slotSpec('Plain'),
+      'bagas-later.md': slotSpec('Later', 'P2', '**Depends on:** Plain\n')
+    },
+    async ({ dir, fake, worker }) => {
+      await agedSpecs(worker, dir, ['bagas-manual-a.md', 'bagas-manual-b.md', 'bagas-plain.md'])
+      const list = await readyOf(worker)
+      assert.equal(slotLine(list), '1 of 3 workers busy: 2 free')
+      assert.deepEqual(
+        list.cards.map((card) => [card.place, card.title, card.manual, card.waiting, card.agent]),
+        [
+          [1, 'Plain', false, 1, 'bagas'],
+          [2, 'Manual A', true, 0, 'bagas'],
+          [3, 'Manual B', true, 0, 'bagas']
+        ],
+        'the card another waits for first, then the one ready longest; the busy card is not listed'
+      )
+      assert.deepEqual(list.waiting, [{ key: 'spec:bagas-later', title: 'Later', priority: 'P2', agent: 'bagas', waitsFor: ['Plain'] }], 'greyed, with what it waits for, never a card to tick')
+      assert.deepEqual(firstTicks(list.cards, list.free), ['spec:bagas-plain', 'spec:bagas-manual-a'])
+      writeRequest(dir, 'next.json', { action: 'next', count: null })
+      assert.deepEqual(await requestOutcome(worker, dir, 'next.json'), { ok: true, message: 'Started "Plain" by Bagas, "Manual A" by Bagas.' })
+      assert.deepEqual(fake.starts.map(specArg).sort(), ['bagas-manual-a.md', 'bagas-plain.md'])
+    },
+    { runs: busyRuns().slice(0, 1) }
+  ))
+
+test('Start next: a P3 card a P1 card waits for comes above an older P2 card, "as P1"; ready prints the same list; start --next 4 with two free slots starts two and queues two', () =>
+  withBoard(
+    {
+      'bagas-older.md': slotSpec('Older P2'),
+      'bagas-groundwork.md': slotSpec('Groundwork', 'P3'),
+      'bagas-ship.md': slotSpec('Ship the release', 'P1', '**Depends on:** Groundwork\n'),
+      'bagas-middle.md': manualSpec('Middle'),
+      'bagas-newest.md': manualSpec('Newest')
+    },
+    async ({ dir, fake, worker }) => {
+      await agedSpecs(worker, dir, ['bagas-older.md', 'bagas-groundwork.md', 'bagas-middle.md', 'bagas-newest.md'])
+      const list = await readyOf(worker)
+      assert.deepEqual(
+        list.cards.map((card) => [card.title, card.priority, card.as]),
+        [
+          ['Groundwork', 'P1', { priority: 'P1', title: 'Ship the release' }],
+          ['Older P2', 'P2', null],
+          ['Middle', 'P2', null],
+          ['Newest', 'P2', null]
+        ]
+      )
+      // What `orchestra-board ready` prints is the list the dialog reads.
+      const file = join(dir, 'state', 'ready.md')
+      const agents = (JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8')) as { agents: Agent[] }).agents
+      await refreshUntil(worker, () => (existsSync(file) && readFileSync(file, 'utf8') === readyText(list, agents) ? true : undefined))
+      assert.equal(
+        readFileSync(file, 'utf8'),
+        [
+          '0 of 2 workers busy: 2 free',
+          '',
+          '1. P1 (P3, as P1 for Ship the release) | Groundwork | Bagas | 1 card waits for it',
+          '2. P2 | Older P2 | Bagas',
+          '3. P2 | Middle | Bagas | manual',
+          '4. P2 | Newest | Bagas | manual',
+          '',
+          'Waiting:',
+          '- P1 | Ship the release | Bagas | waits for Groundwork',
+          ''
+        ].join('\n')
+      )
+      writeRequest(dir, 'next-4.json', { action: 'next', count: 4 })
+      assert.deepEqual(await requestOutcome(worker, dir, 'next-4.json'), { ok: true, message: 'Started "Groundwork" by Bagas, "Older P2" by Bagas. Queued "Middle" (1st in line), "Newest" (2nd in line).' })
+      assert.deepEqual(fake.starts.map(specArg).sort(), ['bagas-groundwork.md', 'bagas-older.md'])
+      assert.deepEqual(
+        (await queuedCards(worker)).map((item) => [item.title, item.slot?.place, item.slot?.byYou]),
+        [
+          ['Middle', 1, { agent: null }],
+          ['Newest', 2, { agent: null }]
+        ]
+      )
+    },
+    { board: { maxWorkers: 2 } }
+  ))
+
+test('Start 2 starts two manual cards together: both are in worker-start at once, both show In Progress by their worker, and the toast names both', () =>
+  withBoard(
+    { 'bagas-manual-a.md': manualSpec('Manual A'), 'bagas-manual-b.md': manualSpec('Manual B') },
+    async ({ dir, bin, fake, worker }) => {
+      await agedSpecs(worker, dir, ['bagas-manual-a.md', 'bagas-manual-b.md'])
+      const held = deferred()
+      fake.holds['orchestration worker-start'] = held.promise
+      const pressed = startNextOf(worker, [pick('spec:bagas-manual-a'), pick('spec:bagas-manual-b')])
+      // One start does not wait for the other: both reach Orca before either is answered.
+      await waitFor(() => (fake.starts.length === 2 ? true : undefined))
+      held.resolve()
+      const result = await pressed
+      assert.equal(result.message, 'Started "Manual A" by Bagas, "Manual B" by Bagas.')
+      boardSees(bin, fake.tasks)
+      const items = await boardItems(worker)
+      assert.deepEqual(
+        ['Manual A', 'Manual B'].map((title) => {
+          const item = items.find((entry) => entry.title === title)
+          return [title, item?.column, item?.persona]
+        }),
+        [
+          ['Manual A', 'In Progress', 'bagas'],
+          ['Manual B', 'In Progress', 'bagas']
+        ]
+      )
+    },
+    { board: { maxWorkers: 2 } }
+  ))
+
+test('ticking five with three free slots starts the first three and queues two; a reload keeps them queued and manual; Take out of the queue keeps one from ever starting; a report starts the other with no refresh', () =>
+  withBoard(
+    Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`bagas-m${n}.md`, manualSpec(`M${n}`)])),
+    async ({ dir, bin, fake, worker, host }) => {
+      await agedSpecs(worker, dir, [1, 2, 3, 4, 5].map((n) => `bagas-m${n}.md`))
+      assert.equal((await readyOf(worker)).free, 3)
+      const result = await startNextOf(worker, [5, 3, 1, 4, 2].map((n) => pick(`spec:bagas-m${n}`)))
+      assert.equal(result.message, 'Started "M1" by Bagas, "M2" by Bagas, "M3" by Bagas. Queued "M4" (1st in line), "M5" (2nd in line).', "in the list's order, whatever order they were ticked in")
+      assert.deepEqual(fake.starts.map(specArg).sort(), ['bagas-m1.md', 'bagas-m2.md', 'bagas-m3.md'])
+      boardSees(bin, fake.tasks)
+      const queued = await queuedCards(worker)
+      assert.deepEqual(
+        queued.map((item) => [item.title, item.label, item.slot?.place]),
+        [
+          ['M4', 'Queued for a worker slot', 1],
+          ['M5', 'Queued for a worker slot', 2]
+        ]
+      )
+      assert.deepEqual(startStep(queued[1])?.actions.map((action) => action.kind), ['start', 'unqueue', 'done'])
+
+      await worker.request('board.load', { force: true })
+      await worker.deactivate()
+      const reloaded = await mountWorker(workerModule, { host })
+      try {
+        assert.deepEqual((await queuedCards(reloaded)).map((item) => [item.title, item.slot?.place]), [['M4', 1], ['M5', 2]], 'still queued after a reload')
+        for (const n of [4, 5]) assert.match(readFileSync(join(dir, 'tasks', `bagas-m${n}.md`), 'utf8'), /\*\*Start:\*\* manual/, 'the spec is not edited')
+        const out = (await reloaded.request('task.unqueue', { key: 'spec:bagas-m5' })) as { message: string }
+        assert.equal(out.message, 'Took "M5" out of the queue: it waits for Start again.')
+        const m5 = (await boardItems(reloaded)).find((item) => item.title === 'M5') as BoardItem
+        assert.equal(m5.slot ?? null, null)
+        assert.equal(startStep(m5)?.case, 'start')
+
+        // M1's worker reports: the watch reads the mail and the next pass starts M4. Nobody refreshes.
+        const m1 = taskOf(fake, 'M1')
+        reported(fake, bin, 'M1')
+        sendMail(bin, { type: 'worker_done', subject: 'Done', payload: { taskId: m1.id, dispatchId: `ctx_${m1.id}` } })
+        await waitFor(() => freedUp(reloaded, 'M4'))
+        reported(fake, bin, 'M2', 'M3', 'M4')
+        await settle(reloaded)
+        assert.deepEqual(fake.starts.map(specArg).sort(), ['bagas-m1.md', 'bagas-m2.md', 'bagas-m3.md', 'bagas-m4.md'], 'M5, taken out, never starts from the queue')
+      } finally {
+        await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
+    }
+  ))
+
+test('with no free slot the cards are only queued, and start when slots free up; a single Start with every slot busy still starts at once', () =>
+  withBoard(
+    { 'bagas-busy.md': slotSpec('Busy'), 'bagas-first.md': manualSpec('First'), 'bagas-second.md': manualSpec('Second'), 'bagas-solo.md': slotSpec('Solo', 'P3') },
+    async ({ dir, bin, fake, worker }) => {
+      await worker.request('task.move', { key: 'spec:bagas-busy', to: 'In Progress' })
+      await agedSpecs(worker, dir, ['bagas-first.md', 'bagas-second.md'])
+      assert.equal(slotLine(await readyOf(worker)), '1 of 1 workers busy: 0 free')
+      const result = await startNextOf(worker, [pick('spec:bagas-first'), pick('spec:bagas-second')])
+      assert.equal(result.message, 'Queued "First" (1st in line), "Second" (2nd in line).')
+      await settle(worker)
+      assert.deepEqual(fake.starts.map(specArg), ['bagas-busy.md'], 'nothing starts while no slot is free')
+      const solo = (await worker.request('task.move', { key: 'spec:bagas-solo', to: 'In Progress' })) as { message: string }
+      assert.equal(solo.message, 'Started "Solo" by Bagas (2 of 1 workers). Orca task task_2.')
+      reported(fake, bin, 'Busy')
+      await settle(worker)
+      assert.equal(fake.starts.length, 2, 'Solo still works: no slot is free')
+      reported(fake, bin, 'Solo')
+      await refreshUntil(worker, () => freedUp(worker, 'First'))
+      assert.deepEqual(fake.starts.map(specArg), ['bagas-busy.md', 'bagas-solo.md', 'bagas-first.md'])
+    },
+    { board: { maxWorkers: 1 } }
+  ))
+
+test("Start next keeps an assigned card's own worker: its History pick stays Jev's, and an assign made while it is queued decides who starts it", () =>
+  withBoard(
+    { 'bagas-picked.md': manualSpec('Picked'), 'bagas-moved.md': manualSpec('Moved') },
+    async ({ dir, bin, fake, worker }) => {
+      const jev = { agent: 'bagas', how: { by: 'jev', probability: 0.9, anyFits: 0.95 }, at: '2026-11-09T09:00:00.000Z' }
+      mkdirSync(join(dir, 'state', 'history'), { recursive: true })
+      writeFileSync(join(dir, 'state', 'history', 'bagas-picked.json'), JSON.stringify({ version: 1, savedAt: jev.at, assigned: jev, rounds: [] }))
+      await agedSpecs(worker, dir, ['bagas-picked.md', 'bagas-moved.md'])
+      const result = await startNextOf(worker, [pick('spec:bagas-picked', 'bagas'), pick('spec:bagas-moved', 'bagas')])
+      assert.equal(result.message, 'Started "Picked" by Bagas. Queued "Moved" (1st in line).')
+      assert.deepEqual(historyOf(dir, 'bagas-picked')?.rounds[0]?.picked?.how, jev.how, "Jev's pick, not chosen by you: the card's own worker is no choice")
+      boardSees(bin, fake.tasks)
+      assert.deepEqual((await queuedCards(worker)).map((item) => [item.title, item.slot?.byYou]), [['Moved', { agent: null }]], 'no worker kept for a card with an assignee')
+
+      // Reassigned while it waits: the new assignee starts it when its turn comes, and its Next step names them.
+      await worker.request('task.assign', { key: 'spec:bagas-moved', agent: 'tris' })
+      const moved = (await queuedCards(worker)).find((item) => item.title === 'Moved') as BoardItem
+      assert.deepEqual([moved.key, moved.slot?.byYou], ['spec:tris-moved', { agent: null }])
+      assert.match(slotStep(moved)?.text ?? '', /tris starts on it by itself/i)
+      const picked = taskOf(fake, 'Picked')
+      reported(fake, bin, 'Picked')
+      sendMail(bin, { type: 'worker_done', subject: 'Done', payload: { taskId: picked.id, dispatchId: `ctx_${picked.id}` } })
+      await waitFor(() => notices(worker).find((message) => message === 'A worker slot freed up. Started "Moved" by Tris.'))
+      assert.deepEqual(fake.starts.map(specArg), ['bagas-picked.md', 'tris-moved.md'], 'not renamed back to Bagas')
+    },
+    { board: { maxWorkers: 1 }, agents: [TRIS] }
+  ))
+
+test('a card with no worker and no suggestion does not start until a worker is picked for it; one start that fails stops none of the others and is named with its reason', () =>
+  withBoard(
+    { 'unassigned-nobody.md': '---\n\n# Task: Nobody\n\n**Priority:** P2\n\nNobody.\n', 'bagas-good.md': slotSpec('Good'), 'bagas-broken.md': slotSpec('Broken') },
+    async ({ dir, fake, worker }) => {
+      await agedSpecs(worker, dir, ['unassigned-nobody.md', 'bagas-good.md', 'bagas-broken.md'])
+      const list = await readyOf(worker)
+      assert.deepEqual(
+        list.cards.map((card) => [card.title, card.agent, card.suggested]),
+        [
+          ['Nobody', null, true],
+          ['Good', 'bagas', false],
+          ['Broken', 'bagas', false]
+        ]
+      )
+      assert.deepEqual(firstTicks(list.cards, list.free), ['spec:bagas-good', 'spec:bagas-broken'], 'a card with no worker is never ticked for you')
+      const first = await startNextOf(worker, [pick('spec:unassigned-nobody'), pick('spec:bagas-good'), pick('spec:bagas-broken')])
+      assert.match(first.message, /^Started "Good" by Bagas\. Not started: "Nobody" \(pick a worker first\), "Broken" \(.*Orca refused to start this spec.*\)\.$/)
+      assert.deepEqual(fake.made.map(specArg), ['bagas-good.md'])
+      const picked = await startNextOf(worker, [pick('spec:unassigned-nobody', 'bagas')])
+      assert.equal(picked.message, 'Started "Nobody" by Bagas.')
+      assert.deepEqual(fake.made.map(specArg), ['bagas-good.md', 'bagas-nobody.md'], 'started with the worker picked in its row')
+    },
+    { failSpec: 'bagas-broken.md' }
+  ))
+
+test('a ticked card refused for uncommitted work waits for a clean checkout out of line, keeps its Start line and its place after an assign and a reload, and starts once the checkout is clean', () =>
+  withBoard(
+    {
+      'unassigned-alpha.md': '---\n\n# Task: Alpha\n\n**Priority:** P2\n**Start:** manual\n\nAlpha.\n',
+      'bagas-beta.md': slotSpec('Beta', 'P2', '**Branch:** current\n'),
+      'bagas-gamma.md': manualSpec('Gamma', 'P2', '**Branch:** current\n')
+    },
+    async ({ dir, bin, fake, worker, host }) => {
+      const repo = dirname(dir)
+      await agedSpecs(worker, dir, ['unassigned-alpha.md', 'bagas-beta.md', 'bagas-gamma.md'])
+      const result = await startNextOf(worker, [pick('spec:unassigned-alpha', 'bagas'), pick('spec:bagas-beta'), pick('spec:bagas-gamma')])
+      assert.equal(
+        result.message,
+        'Started "Beta" by Bagas. Queued "Gamma" (next in line). Waits for a clean checkout: "Alpha" (uncommitted: src/timing.ts). Commit them, or run it in the current checkout. Once that is done, the board starts it by itself.'
+      )
+      // Alpha holds no slot: Gamma takes the one its refused start left.
+      await waitFor(() => freedUp(worker, 'Gamma'))
+      const alpha = (await boardItems(worker)).find((item) => item.title === 'Alpha') as BoardItem
+      assert.deepEqual([alpha.key, alpha.label, alpha.slot?.checkout, alpha.slot?.byYou], ['spec:bagas-alpha', 'Queued: waits for a clean checkout', true, { agent: 'bagas' }])
+      assert.match(readFileSync(join(dir, 'tasks', 'bagas-alpha.md'), 'utf8'), /\*\*Start:\*\* manual/)
+      assert.equal((host.data().storage.checkoutWait as Record<string, unknown> | undefined)?.[dir], undefined, "not on the board's own checkout wait")
+
+      await worker.request('board.load', { force: true })
+      await worker.deactivate()
+      const reloaded = await mountWorker(workerModule, { host })
+      try {
+        assert.equal((await boardItems(reloaded)).find((item) => item.title === 'Alpha')?.slot?.checkout, true, 'still queued under its new name after a reload')
+        git(repo, 'add', '.')
+        git(repo, 'commit', '-q', '-m', 'the timing work')
+        // Clean now, but Beta and Gamma take both slots; Beta reports and Alpha starts.
+        reported(fake, bin, 'Beta')
+        await refreshUntil(reloaded, () => freedUp(reloaded, 'Alpha'))
+        assert.equal(specArg(fake.made.at(-1) as string[]), 'bagas-alpha.md')
+      } finally {
+        await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
+    },
+    { board: { branch: 'new', maxWorkers: 2 }, git: true, uncommitted: { 'src/timing.ts': 'export {}\n' } }
   ))

@@ -10,7 +10,7 @@ test('a request names an action, a task and, except for start, an agent', () => 
   assert.deepEqual(parseRequest('﻿{"action":"start","task":"tasks/bagas-build-the-api.md","agent":null}'), { action: 'start', task: 'tasks/bagas-build-the-api.md', agent: null })
   assert.deepEqual(parseRequest('{"action":"start","task":"x"}'), { action: 'start', task: 'x', agent: null })
   assert.deepEqual(parseRequest('{"action":"review","task":"x","agent":""}'), { error: 'review needs an agent: orchestra-board review <task> <agent>.' })
-  assert.deepEqual(parseRequest('{"action":"merge","task":"x"}'), { error: '"action" must be one of assign, start, review, steer, remove, session.' })
+  assert.deepEqual(parseRequest('{"action":"merge","task":"x"}'), { error: '"action" must be one of assign, start, review, steer, remove, session, next.' })
   assert.deepEqual(parseRequest(JSON.stringify({ action: 'steer', task: 'x', agent: null, update: '  Log the version.\nKeep the flag. ' })), { action: 'steer', task: 'x', agent: null, update: 'Log the version.\nKeep the flag.' })
   assert.deepEqual(parseRequest('{"action":"steer","task":"x","agent":"agent-c","update":"Log it."}'), { action: 'steer', task: 'x', agent: 'agent-c', update: 'Log it.' }, 'the agent signs a steer')
   assert.deepEqual(parseRequest('{"action":"steer","task":"x","update":" "}'), { error: 'steer needs the update: orchestra-board steer <task> "<update>".' })
@@ -27,6 +27,13 @@ test('a session request names an agent and, optionally, a topic, kept as it is',
   assert.deepEqual(parseRequest('{"action":"session","agent":"agent-a"}'), { action: 'session', agent: 'agent-a', topic: '' })
   assert.deepEqual(parseRequest('{"action":"session","agent":" "}'), { error: 'session needs an agent: orchestra-board session <agent> --new-tab.' })
   assert.deepEqual(parseRequest('{"action":"session","agent":"agent-a","topic":3}'), { error: '"topic" must be text.' })
+})
+
+test('start --next asks for the first n cards of Start next, or as many as there are free slots', () => {
+  assert.deepEqual(parseRequest('{"action":"next","count":4}'), { action: 'next', count: 4 })
+  assert.deepEqual(parseRequest('{"action":"next","count":null}'), { action: 'next', count: null })
+  assert.deepEqual(parseRequest('{"action":"next"}'), { action: 'next', count: null })
+  for (const count of ['0', '2.5', '"3"', '-1']) assert.deepEqual(parseRequest('{"action":"next","count":' + count + '}'), { error: '"count" must be a whole number above 0: orchestra-board start --next [n].' }, count)
 })
 
 const card = (fields: Partial<BoardItem>): BoardItem => ({ column: 'Backlog', reviews: null, consults: null, ...fields }) as BoardItem

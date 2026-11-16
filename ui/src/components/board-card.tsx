@@ -26,10 +26,10 @@ export function StateBadge({ item, className }: { item: BoardItem; className?: s
     <Badge
       variant="outline"
       className={cn('h-5 max-w-full truncate rounded-full px-2 text-[11px] font-normal', TONE_CLASS[markNeedsYou(item.attention) ? 'danger' : item.attention ? '' : item.slot ? 'queue' : stateTone(item.state)], className)}
-      title={item.slot ? `${item.label}: ${ordinal(item.slot.place)} in line, ${item.slot.busy} of ${item.slot.max} slots taken` : undefined}
+      title={item.slot?.place ? `${item.label}: ${ordinal(item.slot.place)} in line, ${item.slot.busy} of ${item.slot.max} slots taken` : undefined}
     >
       {item.label}
-      {item.slot && <span className="ml-1 tabular-nums">· {ordinal(item.slot.place)} in line</span>}
+      {item.slot?.place ? <span className="ml-1 tabular-nums">· {ordinal(item.slot.place)} in line</span> : null}
     </Badge>
   )
 }

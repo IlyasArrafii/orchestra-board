@@ -1,4 +1,4 @@
-// Board actions from any CLI. `orchestra-board assign|start|review|steer|remove` and `session --new-tab` (ORCHESTRA.md,
+// Board actions from any CLI. `orchestra-board assign|start|review|steer|remove`, `start --next` and `session --new-tab` (ORCHESTRA.md,
 // through the board's Node CLI, board-cli.ts) write one JSON file per request in <team folder>/requests; the worker claims it (requests/processing/), runs it through the
 // card queue like the board's own button, and writes the outcome to requests/done/<same name>. Node only.
 import { existsSync } from 'node:fs'
@@ -11,14 +11,16 @@ import { isTaskCard, linkOf } from './shared/model'
 export { REQUESTS_DIR }
 const PROCESSING_DIR = 'processing'
 const DONE_DIR = 'done'
-export const REQUEST_ACTIONS = ['assign', 'start', 'review', 'steer', 'remove', 'session'] as const
+export const REQUEST_ACTIONS = ['assign', 'start', 'review', 'steer', 'remove', 'session', 'next'] as const
 
 export type RequestAction = (typeof REQUEST_ACTIONS)[number]
 /** A request on a card. `update`: a steer's update to the task; its `agent`, when given, signs the Steer line. */
-export type CardRequest = { action: Exclude<RequestAction, 'session'>; task: string; agent: string | null; update?: string }
+export type CardRequest = { action: Exclude<RequestAction, 'session' | 'next'>; task: string; agent: string | null; update?: string }
 /** Start session for an agent, in a new Orca tab, with an optional topic. */
 export type SessionRequest = { action: 'session'; agent: string; topic: string }
-export type BoardRequest = CardRequest | SessionRequest
+/** `start --next [n]`: Start next… with the first `count` cards of its list ticked; null: as many as there are free slots. */
+export type NextRequest = { action: 'next'; count: number | null }
+export type BoardRequest = CardRequest | SessionRequest | NextRequest
 export type RequestOutcome = { ok: boolean; message: string }
 
 export const INTERRUPTED_MESSAGE =
@@ -27,7 +29,8 @@ export const INTERRUPTED_MESSAGE =
 /**
  * One request file: `{ "action": "assign" | "start" | "review" | "steer" | "remove", "task": "<title or spec file>", "agent": "<name or id>" }`,
  * and for steer `"update": "<the update>"` (its agent is optional: who signs the line); remove names no agent; or
- * `{ "action": "session", "agent": "<name or id>", "topic": "<topic>" }` (the topic is optional).
+ * `{ "action": "session", "agent": "<name or id>", "topic": "<topic>" }` (the topic is optional); or
+ * `{ "action": "next", "count": <n> | null }` (`start --next [n]`).
  */
 export function parseRequest(text: string): BoardRequest | { error: string } {
   let value: unknown
@@ -40,6 +43,11 @@ export function parseRequest(text: string): BoardRequest | { error: string } {
   const { action, task, agent, update } = value as Record<string, unknown>
   if (typeof action !== 'string' || !(REQUEST_ACTIONS as readonly string[]).includes(action)) {
     return { error: `"action" must be one of ${REQUEST_ACTIONS.join(', ')}.` }
+  }
+  if (action === 'next') {
+    const { count } = value as Record<string, unknown>
+    if (count !== undefined && count !== null && !(typeof count === 'number' && Number.isInteger(count) && count > 0)) return { error: '"count" must be a whole number above 0: orchestra-board start --next [n].' }
+    return { action, count: typeof count === 'number' ? count : null }
   }
   if (action === 'session') {
     if (typeof agent !== 'string' || !agent.trim()) return { error: 'session needs an agent: orchestra-board session <agent> --new-tab.' }

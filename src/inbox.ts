@@ -138,7 +138,7 @@ Under the **Priority:** line, add the lines that apply:
     **Follow-up of:** <exact title of the task this one follows up>
 
 - **Depends on:** the card waits in Backlog and the board starts it once every task named there is Done. The board reads only these lines, not a Dependencies section.
-- **Start:** manual: the card waits in Backlog until a person presses Start. The import, the picker and a **Depends on:** line never start it, even when the picker is sure; an **Assignee:** line is assigned and preselected, not started.
+- **Start:** manual: the card waits in Backlog until a person presses Start (on its card, or by ticking it in the board's Start next… or with \`orchestra-board start --next\`; \`orchestra-board ready\` lists the cards that can start now). The import, the picker and a **Depends on:** line never start it, even when the picker is sure; an **Assignee:** line is assigned and preselected, not started. Once a person ticks it beyond the free worker slots, it is queued and the board starts it by itself when a slot frees up; its line stays as it is.
 - **Follow-up of:** the task this one follows up, by its exact title (a lead's triage writes it). The card is marked as that task's follow-up and links back to it; a follow-up always waits for Start, as if it said **Start:** manual.
 - **Branch:** ${team.board.branch === 'new' ? 'leave it out and the task gets a new branch and worktree of its own; current runs it in the current checkout.' : 'leave it out and the task runs in the current checkout; name a branch to run it there.'}
 ${roster}
@@ -213,9 +213,11 @@ Show this list, as it is:
     orchestra-board agent <name> [topic] --new   start that agent in a new Orca tab, on its own CLI, model and effort
     orchestra-board board                        show the board's columns
     orchestra-board tasks                        list the open cards: column, assignee and title
+    orchestra-board ready                        list the cards that can start now, in the order the worker queue starts them
     orchestra-board task <title>                 write a task for the board, as CREATING-TASKS.md says
     orchestra-board assign <task> <agent>        put an agent on a card that has not started
     orchestra-board start <task> [agent]         start a card, as Start on the board does
+    orchestra-board start --next [n]             start the first n cards of ready, as Start next… on the board does
     orchestra-board review <task> <agent>        start a review of an Under Review card by that agent
     orchestra-board steer <task> "<update>"      send a running card's worker an update to its task
     orchestra-board remove <task>                remove a card: stop its work and delete it from the board
@@ -281,6 +283,14 @@ Run this and show its output as it is:
 
 It prints one line per open card: column | assignee (- for none) | label | title | spec file, then "reviewer <id>" on a card that has a reviewer. Done cards, consults, triages and review tasks are left out: a review shows on the card it reviews. With no open card it prints "No open cards." Its first line says when the board wrote the list. \`--agent <name or id>\` keeps the cards that agent works on or reviews.
 
+## ready
+
+Run this and show its output as it is:
+
+    ${cli} ready
+
+It prints Start next…'s list as the board wrote it after its last read: first how many worker slots are busy and free, then one line per card that can start now, in the order the worker queue starts them (place, priority as queued, title, worker, "manual" for a card that waits for a person's Start, how many cards wait for it, and its place when it is queued already), then under "Waiting:" the cards that wait for unfinished tasks, with what each waits for.
+
 ## assign <task> <agent>
 
 Run exactly this one command, with the task and the agent as the person typed them (leave out any " \` $ % in them, or name the card by its spec file):
@@ -292,6 +302,14 @@ Run exactly this one command, with the task and the agent as the person typed th
 Run exactly this one command (leave out "<agent>" when the person named none: the card's assignee starts, or the team's picker chooses):
 
     ${cli} start "<task>" "<agent>"
+
+## start --next [n]
+
+Run exactly this one command (leave out "<n>" when the person named no number: as many cards start as there are free worker slots):
+
+    ${cli} start --next <n>
+
+It does what Start next… on the board does with the first n cards of \`ready\` ticked: as many start at once as there are free worker slots, together, and the rest are queued, so the board starts them by itself as slots free up, also a card that says **Start:** manual (asking for them is the person's Start). A card with no worker and no suggestion is skipped and named ("pick a worker first"). It prints what started, what was queued and what did not start; a card refused for uncommitted work in the team's checkout stays queued and starts once the checkout is clean. \`start <task> [agent]\` still starts one card at once, even with every slot busy.
 
 ## review <task> <agent>
 
@@ -319,7 +337,7 @@ It removes the card as Remove card in its details does, and cannot be undone: th
 
 ### How assign, start, review, steer and remove run
 
-The command writes one request file to ${join(teamFolder, REQUESTS_DIR)}, \`{ "action": "assign" | "start" | "review" | "steer" | "remove", "task": "<title or spec file>", "agent": "<name or id>" }\` (a steer adds \`"update"\`, and its agent is the one who signs it; a remove names no agent; \`session --new-tab\` writes \`{ "action": "session", "agent": "<id>", "topic": "<topic>" }\`), and waits up to ${REQUEST_WAIT_SECONDS} seconds for the board's outcome in requests/done/. The board runs it exactly as its own button (Assign or Start in a card's details, Review on an Under Review card, Steer on a running card, Remove card, or Start session) and refuses what the button refuses. Show the line the command prints, as it is. Exit code 0: done. 1: the board refused, and the line says why. 2: no outcome within ${REQUEST_WAIT_SECONDS} seconds, and the line says which case it is: the board is not running in Orca, so the command withdrew the request and nothing changed (send it again once the board runs); or the board is still working on it (check with \`tasks\`, and do not send it again).
+The command writes one request file to ${join(teamFolder, REQUESTS_DIR)}, \`{ "action": "assign" | "start" | "review" | "steer" | "remove", "task": "<title or spec file>", "agent": "<name or id>" }\` (a steer adds \`"update"\`, and its agent is the one who signs it; a remove names no agent; \`start --next [n]\` writes \`{ "action": "next", "count": <n> | null }\`; \`session --new-tab\` writes \`{ "action": "session", "agent": "<id>", "topic": "<topic>" }\`), and waits up to ${REQUEST_WAIT_SECONDS} seconds for the board's outcome in requests/done/. The board runs it exactly as its own button (Assign or Start in a card's details, Start next… in the board's header, Review on an Under Review card, Steer on a running card, Remove card, or Start session) and refuses what the button refuses. Show the line the command prints, as it is. Exit code 0: done. 1: the board refused, and the line says why. 2: no outcome within ${REQUEST_WAIT_SECONDS} seconds, and the line says which case it is: the board is not running in Orca, so the command withdrew the request and nothing changed (send it again once the board runs); or the board is still working on it (check with \`tasks\`, and do not send it again).
 
 The file way is always safe, whatever the text holds, because no shell reads it: write that JSON yourself with your file tool to requests/<any name>.tmp, rename it to the same name ending in .json, wait for requests/done/<that name> (\`{ "ok": true | false, "message": "<what the board did>" }\`), show its message and remove it.
 
@@ -337,7 +355,7 @@ export function skillText(teamFolder: string): string {
   const folder = basename(teamFolder)
   return `---
 name: orchestra-board
-description: Orchestra Board commands for this repository's agent team. Use when the user types "orchestra-board" with a command (setup, help, agents, agent <name>, board, tasks, task, assign, start, review, remove), or /orchestra-board, or asks to set up the board or call a board agent by name.
+description: Orchestra Board commands for this repository's agent team. Use when the user types "orchestra-board" with a command (setup, help, agents, agent <name>, board, tasks, ready, task, assign, start, review, remove), or /orchestra-board, or asks to set up the board or call a board agent by name.
 ---
 <!-- ${SKILL_MARKER}: written by the Orchestra Board plugin; it rewrites this file. Turn it off in Settings → Board. -->
 

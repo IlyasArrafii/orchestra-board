@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, Column, DiffFile, Decision, FitScore, ItemState, JevPick, PickHow, RoundPick, TaskRound, Verdict, WorkerSlot } from '../protocol'
+import type { Agent, BoardItem, BoardPolicy, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, Column, DiffFile, Decision, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, Verdict, WorkerSlot } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -477,6 +477,39 @@ export function slotReason(slot: WorkerSlot): string | null {
   if (slot.as) return `Queued as ${slot.as.priority}: ${slot.as.title} waits for it.`
   if (slot.ahead) return `Ahead in line: ${slot.waiting} ${slot.waiting === 1 ? 'card waits' : 'cards wait'} for it.`
   return null
+}
+
+/** Start next…'s slot line: "1 of 3 workers busy: 2 free". */
+export function slotLine(slots: { busy: number; max: number; free: number }): string {
+  return `${slots.busy} of ${slots.max} workers busy: ${slots.free} free`
+}
+
+/**
+ * What Start next…'s button does with `ticked` cards and `free` slots: the first `start` start at once, the other
+ * `queue` join the worker queue. Its label: "Start 2", "Start 3, queue 2", "Queue 2"; "Start" with nothing ticked.
+ */
+export function startNextPlan(ticked: number, free: number): { start: number; queue: number; label: string } {
+  const start = Math.min(ticked, Math.max(0, free))
+  const queue = ticked - start
+  const label = start && queue ? `Start ${start}, queue ${queue}` : queue ? `Queue ${queue}` : start ? `Start ${start}` : 'Start'
+  return { start, queue, label }
+}
+
+/** The rows Start next… ticks when it opens: the first cards that have a worker, as many as there are free slots. */
+export function firstTicks(cards: Pick<ReadyCard, 'key' | 'agent'>[], free: number): string[] {
+  return cards.filter((card) => card.agent).slice(0, Math.max(0, free)).map((card) => card.key)
+}
+
+/** Where a queued card stands, as Start next… and `orchestra-board ready` say it: "queued by you, 2nd in line". */
+export function queuedPlace(slot: WorkerSlot): string {
+  if (slot.checkout) return 'queued by you: waits for a clean checkout'
+  return `${slot.byYou ? 'queued by you' : 'queued'}, ${ordinal(slot.place)} in line`
+}
+
+/** A Start next… row's priority as queued: "P1", or "P3 · as P1 for Ship the release" when it took a higher one. */
+export function readyPriority(card: Pick<ReadyCard, 'ownPriority' | 'as'>): string {
+  const own = card.ownPriority === '-' ? 'No priority' : card.ownPriority
+  return card.as ? `${own} · as ${card.as.priority} for ${card.as.title}` : own
 }
 
 /** What a Review rounds number runs, as Settings says it: "2: review → rework → review → rework → waits for you." */
@@ -1469,10 +1502,12 @@ export type Waiter = 'board' | 'agent' | 'you' | 'nobody'
  * An action Next step offers, the expected one first: Start (the move dialog, which picks the assignee when there is
  * none), Retry (`stop`: Stop and retry a silent worker), Review (the reviewer picker), Send back with the review, Done
  * (`options`: the verdicts planMove allows), Go to merge (the Merge section at the end of the Report tab), Open review,
- * Clean up, and Go to Cleanup (the Merge section's Cleanup step, which holds a merged card's one Clean up).
+ * Clean up, Go to Cleanup (the Merge section's Cleanup step, which holds a merged card's one Clean up), and Take out
+ * of the queue (`unqueue`: a card the person queued waits for Start again).
  */
 export type NextAction =
   | { kind: 'start' }
+  | { kind: 'unqueue' }
   | { kind: 'retry'; stop: boolean }
   | { kind: 'review' }
   | { kind: 'send-back' }
@@ -1588,18 +1623,31 @@ export function nextStep(input: NextStepInput): NextStep | null {
   }
 
   if (item.column === 'Backlog') {
-    if (item.state === 'waiting' && item.waitingFor.length) {
+    // A card that waits only for removed cards, which the person queued, is theirs to start: its slot says how.
+    if (item.state === 'waiting' && item.waitingFor.length && !item.slot?.byYou) {
       return { case: 'waits-for-tasks', waiter: 'board', text: `Waits for ${listed(item.waitingFor)} to be Done, then starts by itself once a worker slot is free.`, actions: [], waitsFor: item.waitingFor }
     }
     // The board starts it by itself as soon as a worker slot frees up; Start runs it now, beyond the limit.
     const slot = item.slot
+    // A card the person queued (Start next…): ticking it was their Start, so it starts by itself, a manual card too.
+    const unqueue: NextAction[] = slot?.byYou ? [{ kind: 'unqueue' }] : []
+    // Who starts it: its assignee; for a card with none, the worker the person chose when they queued it.
+    const by = item.persona === '-' && slot?.byYou?.agent ? name(slot.byYou.agent) : worker
+    if (slot?.checkout) {
+      return {
+        case: 'slot',
+        waiter: 'board',
+        text: `Queued by you, and waits for a clean checkout: the team's checkout has uncommitted work, and a new branch for this task would start without it. Commit it, or run the task in the current checkout; ${by} then starts on it by itself after a refresh, once a worker slot is free.`,
+        actions: [...unqueue, ...done()]
+      }
+    }
     if (slot) {
       const reason = slotReason(slot)
       return {
         case: 'slot',
         waiter: 'board',
-        text: `Waits for a free worker slot: ${slot.busy} of ${slot.max} ${slot.max === 1 ? 'slot is' : 'slots are'} taken, and it is ${ordinal(slot.place)} in line. ${worker} starts on it by itself once a slot frees up; Start runs it now.${reason ? ` ${reason}` : ''}`,
-        actions: [{ kind: 'start' }, ...done()]
+        text: `${slot.byYou ? 'Queued by you: it w' : 'W'}aits for a free worker slot: ${slot.busy} of ${slot.max} ${slot.max === 1 ? 'slot is' : 'slots are'} taken, and it is ${ordinal(slot.place)} in line. ${by} starts on it by itself once a slot frees up; Start runs it now.${reason ? ` ${reason}` : ''}`,
+        actions: [{ kind: 'start' }, ...unqueue, ...done()]
       }
     }
     if (item.state === 'queued-deps' || item.state === 'queued-ready') {

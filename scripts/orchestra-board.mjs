@@ -1,7 +1,7 @@
 // The orchestra-board command for any terminal, on the Node runtime that ships with Orca (ELECTRON_RUN_AS_NODE=1).
 // The board writes this file into the team folder with its settings on the BOARD line, next to the launchers that
 // run it (orchestra-board.cmd on Windows, orchestra-board.sh elsewhere), and rewrites them when they change.
-// It reads only the team folder: the board files the worker keeps current (state/board.md, state/tasks.md,
+// It reads only the team folder: the board files the worker keeps current (state/board.md, state/tasks.md, state/ready.md,
 // team.json, sessions/<id>.md) and the requests/ the worker serves. Plain JavaScript, no dependencies.
 import { spawn } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -18,8 +18,11 @@ const USAGE = `Usage: orchestra-board <command>
 
   board                                   the board's columns
   tasks [--agent <name or id>]            the open cards, or one agent's cards and reviews
+  ready                                   the cards that can start now, in the order the worker queue starts them
   assign <task> <agent>                   put an agent on a card that has not started
   start <task> [agent]                    start a card, as Start on the board does
+  start --next [n]                        start the first n cards of ready (default: one per free worker slot), as
+                                          Start next... on the board does; beyond the free slots they are queued
   review <task> <agent>                   start a review of an Under Review card by that agent
   steer <task> "<update>" [agent]         send a running card's worker an update to its task
   remove <task>                           remove a card: stop its work and delete it from the board, for good
@@ -32,7 +35,7 @@ ${BOARD.noEffort.map((cli) => `${cli} takes no effort flag, so it starts on the 
 steer and session also take --text-file <path> (or --text-file - for stdin): the update or the topic is read from
 that file, as it is. Use it for any text with > < | & ^ % ! or quotes in it, or with line breaks: a shell acts on
 those characters when they are on a command line.
-assign, start, review, steer, remove and session --new-tab wait up to --timeout <seconds> (default ${BOARD.waitSeconds}) for the
+assign, start, start --next, review, steer, remove and session --new-tab wait up to --timeout <seconds> (default ${BOARD.waitSeconds}) for the
 board's outcome. Exit code 0: done. 1: the board refused, or the command was wrong. 2: no outcome in time.`
 
 class UsageError extends Error {}
@@ -163,6 +166,14 @@ function tasks(args) {
   printState(file, section ? section.slice(section.indexOf('\n') + 1) : 'No open cards.')
 }
 
+/** ready.md: Start next...'s list, the cards that can start now in the worker queue's order, then the cards that wait. */
+function ready(args) {
+  const { values } = parseOptions(args, [], [])
+  if (values.length) throw new UsageError('ready takes nothing after it: orchestra-board ready.')
+  const file = stateFile('ready.md')
+  printState(file, readFileSync(file, 'utf8'))
+}
+
 /** The agent of team.json named by ID or name (or by an old ID it was renamed from); null when there is none. */
 function agentOf(ref, required = true) {
   const teamFile = join(TEAM_FOLDER, 'team.json')
@@ -185,8 +196,9 @@ const timeoutOf = (options) => {
 
 /** assign | start | review | steer | remove: one request to the board, as its buttons do. */
 async function cardRequest(action, args) {
-  const { values, options } = parseOptions(args, ['text-file', 'timeout'], [])
+  const { values, options } = parseOptions(args, ['text-file', 'timeout'], action === 'start' ? ['next'] : [])
   const timeout = timeoutOf(options)
+  if (options.next) return startNext(values, timeout)
   const usage = { assign: 'assign <task> <agent>', start: 'start <task> [agent]', review: 'review <task> <agent>', remove: 'remove <task>', steer: 'steer <task> "<update>" [agent]' }[action]
   if (options['text-file'] !== undefined && action !== 'steer') throw new UsageError(`${action} takes no --text-file: orchestra-board ${usage}.`)
   const [task = '', ...rest] = values
@@ -206,6 +218,14 @@ async function cardRequest(action, args) {
   if (action !== 'start' && !rest[0]?.trim()) throw new UsageError(`${action} needs an agent: orchestra-board ${action} <task> <agent>.`)
   if (rest.length > 1) throw new UsageError(`${action} takes a task and an agent, nothing after them: orchestra-board ${action} <task> <agent>.`)
   return sendRequest({ action, task: task.trim(), agent: rest[0]?.trim() || null }, timeout)
+}
+
+/** start --next [n]: Start next... with the first n cards of the list ticked; without n, as many as there are free slots. */
+function startNext(values, timeout) {
+  if (values.length > 1) throw new UsageError('start --next takes one number at most: orchestra-board start --next [n].')
+  const count = values.length ? Number(values[0]) : null
+  if (count !== null && !(Number.isInteger(count) && count > 0)) throw new UsageError('start --next takes a whole number above 0: orchestra-board start --next [n].')
+  return sendRequest({ action: 'next', count }, timeout)
 }
 
 /**
@@ -358,6 +378,9 @@ async function main() {
       return 0
     case 'tasks':
       tasks(args)
+      return 0
+    case 'ready':
+      ready(args)
       return 0
     case 'assign':
     case 'start':

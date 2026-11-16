@@ -1,6 +1,7 @@
 // The orchestra-board command in a terminal, on Orca's own Node: the CLI and its launcher the board writes into the
-// team folder (scripts/orchestra-board.mjs with the board's settings filled in), and the two files it prints,
-// state/board.md and state/tasks.md, which the worker writes after each read. No command reads the board itself.
+// team folder (scripts/orchestra-board.mjs with the board's settings filled in), and the files it prints,
+// state/board.md, state/tasks.md and state/ready.md, which the worker writes after each read. No command reads the board
+// itself.
 // Node only: never imported by the editor.
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
@@ -8,7 +9,8 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CLIS_WITHOUT_EFFORT, launchFlags, SCRIPT_CLIS } from './launch'
 import { ensureLauncher, launcherCommand, launcherName, launcherPlatform, type LauncherPlatform } from './node-launcher'
-import type { Agent, BoardItem } from './protocol'
+import type { Agent, BoardItem, ReadyList } from './protocol'
+import { queuedPlace, slotLine } from './shared/model'
 
 export const CLI_SCRIPT = 'orchestra-board.mjs'
 export const STATE_DIR = 'state'
@@ -145,4 +147,44 @@ export async function writeBoardState(teamFolder: string, items: BoardItem[], ag
 export async function writeIfChanged(file: string, text: string): Promise<void> {
   if (existsSync(file) && (await readFile(file, 'utf8')) === text) return
   await writeFile(file, text, 'utf8')
+}
+
+// ---- state/ready.md ----
+
+export const READY_STATE_FILE = 'ready.md'
+
+/**
+ * `orchestra-board ready`: Start next…'s list. The slot line, then one line per card that may start now, in the worker
+ * queue's order (place, priority as queued, title, worker, "manual", how many cards wait for it, its place in the
+ * queue), then under "Waiting:" the cards that wait for unfinished cards, with what each waits for.
+ */
+export function readyText(list: ReadyList, agents: Pick<Agent, 'id' | 'name'>[]): string {
+  const name = (id: string) => agents.find((agent) => agent.id === id)?.name ?? id
+  const worker = (card: { agent: string | null; suggested?: boolean }) => (card.agent ? `${name(card.agent)}${card.suggested ? ' (suggested)' : ''}` : 'no worker: pick one first')
+  const lines = [slotLine(list), '']
+  if (!list.cards.length) lines.push('No card can start now.')
+  for (const card of list.cards) {
+    const priority = card.as ? `${card.priority} (${card.ownPriority}, as ${card.as.priority} for ${card.as.title})` : card.priority
+    const fields = [
+      `${card.place}. ${priority}`,
+      card.title,
+      worker(card),
+      card.manual ? 'manual' : '',
+      card.waiting ? `${card.waiting} ${card.waiting === 1 ? 'card waits' : 'cards wait'} for it` : '',
+      card.slot ? queuedPlace(card.slot) : ''
+    ]
+    lines.push(fields.filter(Boolean).join(' | '))
+  }
+  if (list.waiting.length) {
+    lines.push('', 'Waiting:')
+    for (const card of list.waiting) lines.push(`- ${card.priority} | ${card.title} | ${worker(card)} | waits for ${card.waitsFor.join('; ')}`)
+  }
+  return `${lines.join('\n')}\n`
+}
+
+/** After a read: state/ready.md, written only when its text changed. */
+export async function writeReadyState(teamFolder: string, list: ReadyList, agents: Pick<Agent, 'id' | 'name'>[]): Promise<void> {
+  const dir = join(teamFolder, STATE_DIR)
+  await mkdir(dir, { recursive: true })
+  await writeIfChanged(join(dir, READY_STATE_FILE), readyText(list, agents))
 }

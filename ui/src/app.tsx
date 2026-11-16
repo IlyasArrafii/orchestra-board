@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { MessagesSquare, Plus, RefreshCw, Search, Settings, SquareKanban } from 'lucide-react'
+import { ListOrdered, MessagesSquare, Plus, RefreshCw, Search, Settings, SquareKanban } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, Column, JevStatus, Verdict } from '@protocol'
 import { boardCards, isEmptyTeam, ownerOf, personaName, personasOf, planMove, relativeTime, taskItems, type Point } from '@shared/model'
@@ -16,6 +16,7 @@ import { AgentAvatar, PriorityIcon } from '@/components/icons'
 import { MoveDialog, type PendingMove } from '@/components/move-dialog'
 import { NewTaskDialog } from '@/components/new-task-dialog'
 import { SessionDialog } from '@/components/session-dialog'
+import { StartNextDialog } from '@/components/start-next-dialog'
 import { SettingsView, type SettingsTab } from '@/components/settings/settings-view'
 import { messageOf, readStorage, request, writeStorage } from '@/lib/orca'
 import { cardSignature, useBoard, useCardDetail, useNow } from '@/lib/use-board'
@@ -60,6 +61,7 @@ export function App() {
   const [pending, setPending] = useState<PendingMove | null>(null)
   const [creating, setCreating] = useState(false)
   const [sessionOpen, setSessionOpen] = useState(false)
+  const [startingNext, setStartingNext] = useState(false)
   const [positions, setPositions] = useState<Record<string, Point>>({})
   const [jev, setJev] = useState<JevStatus | null>(null)
   const snapshot = board.snapshot
@@ -200,6 +202,15 @@ export function App() {
           </TooltipTrigger>
           <TooltipContent>Brainstorm with an agent; the tasks you agree on come to the board</TooltipContent>
         </Tooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button size="sm" variant="outline" onClick={() => setStartingNext(true)} disabled={!snapshot || emptyTeam} aria-label="Start next">
+              <ListOrdered aria-hidden="true" />
+              <span className="hidden lg:inline">Start next…</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>The cards that can start now, in queue order: tick several and start them together</TooltipContent>
+        </Tooltip>
         <Button size="sm" onClick={() => setCreating(true)} disabled={!snapshot}>
           <Plus /> New task
         </Button>
@@ -269,6 +280,19 @@ export function App() {
         />
       )}
       <MoveDialog pending={pending} agents={snapshot?.agents ?? []} renamed={snapshot?.renamed ?? {}} decision={pending ? snapshot?.decisions[pending.item.key] : undefined} board={snapshot?.board} onCancel={() => setPending(null)} onConfirm={confirmMove} />
+      <StartNextDialog
+        open={startingNext}
+        snapshot={snapshot}
+        onClose={() => setStartingNext(false)}
+        onOpen={(key) => {
+          setStartingNext(false)
+          openCard(key)
+        }}
+        onChanged={() => {
+          setDetailVersion((value) => value + 1)
+          void board.load(false)
+        }}
+      />
       <SessionDialog open={sessionOpen} agents={snapshot?.agents ?? []} teamFolder={folder} board={snapshot?.board} jevReady={Boolean(jev?.configured)} onClose={() => setSessionOpen(false)} onAddAgent={() => openSettings('agents')} />
       <NewTaskDialog
         open={creating}
