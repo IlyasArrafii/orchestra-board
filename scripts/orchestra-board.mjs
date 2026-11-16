@@ -26,6 +26,8 @@ const USAGE = `Usage: orchestra-board <command>
   review <task> <agent>                   start a review of an Under Review card by that agent
   steer <task> "<update>" [agent]         send a running card's worker an update to its task
   remove <task>                           remove a card: stop its work and delete it from the board, for good
+      --replaced-by <task>                the card that replaces it: the cards that wait for the removed one wait
+                                          for it instead, and it keeps the removed card's waits
   session <agent> [topic]                 start the agent's CLI in this terminal, on its CLI, model and effort
       --cli <cli> --model <id> --effort <level>   another CLI, model or effort
       --print-only                        print the command instead of running it
@@ -196,10 +198,10 @@ const timeoutOf = (options) => {
 
 /** assign | start | review | steer | remove: one request to the board, as its buttons do. */
 async function cardRequest(action, args) {
-  const { values, options } = parseOptions(args, ['text-file', 'timeout'], action === 'start' ? ['next'] : [])
+  const { values, options } = parseOptions(args, ['text-file', 'timeout', ...(action === 'remove' ? ['replaced-by'] : [])], action === 'start' ? ['next'] : [])
   const timeout = timeoutOf(options)
   if (options.next) return startNext(values, timeout)
-  const usage = { assign: 'assign <task> <agent>', start: 'start <task> [agent]', review: 'review <task> <agent>', remove: 'remove <task>', steer: 'steer <task> "<update>" [agent]' }[action]
+  const usage = { assign: 'assign <task> <agent>', start: 'start <task> [agent]', review: 'review <task> <agent>', remove: 'remove <task> [--replaced-by <task>]', steer: 'steer <task> "<update>" [agent]' }[action]
   if (options['text-file'] !== undefined && action !== 'steer') throw new UsageError(`${action} takes no --text-file: orchestra-board ${usage}.`)
   const [task = '', ...rest] = values
   if (!task.trim()) throw new UsageError(`${action} needs a task: orchestra-board ${usage}.`)
@@ -212,8 +214,11 @@ async function cardRequest(action, args) {
   }
   if (action === 'remove') {
     // Remove names no agent: the card goes whoever works on it.
-    if (rest.length) throw new UsageError('remove takes a task, nothing after it: orchestra-board remove <task>.')
-    return sendRequest({ action, task: task.trim(), agent: null }, timeout)
+    if (rest.length) throw new UsageError('remove takes a task, nothing after it: orchestra-board remove <task> [--replaced-by <task>].')
+    const replacedBy = options['replaced-by']
+    if (replacedBy === undefined) return sendRequest({ action, task: task.trim(), agent: null }, timeout)
+    if (!replacedBy.trim()) throw new UsageError('--replaced-by needs a task: orchestra-board remove <task> --replaced-by <task>.')
+    return sendRequest({ action, task: task.trim(), agent: null, replacedBy: replacedBy.trim() }, timeout)
   }
   if (action !== 'start' && !rest[0]?.trim()) throw new UsageError(`${action} needs an agent: orchestra-board ${action} <task> <agent>.`)
   if (rest.length > 1) throw new UsageError(`${action} takes a task and an agent, nothing after them: orchestra-board ${action} <task> <agent>.`)

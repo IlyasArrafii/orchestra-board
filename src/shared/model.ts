@@ -571,7 +571,7 @@ const noteText = (note: string) =>
  */
 export function sendBackPending(lines: string[], note: string, by: string): 'board' | 'person' | null {
   // A steer sent meanwhile is no part of the hand-back.
-  const entries = reviewEntries(lines).filter((entry) => entry.head !== STEER_HEAD)
+  const entries = reviewEntries(lines).filter((entry) => entry.head !== STEER_HEAD && entry.head !== REPLACES_HEAD && entry.head !== NOW_WAITS_HEAD)
   const [asked, rework] = entries.slice(-2)
   if (entries.length < 2 || asked.head !== 'Changes requested' || rework.head !== 'Rework' || noteText(asked.note) !== noteText(note)) return null
   return asked.by === by ? 'board' : asked.by === PERSON_AUTHOR ? 'person' : null
@@ -961,6 +961,86 @@ export function removalBlocked(item: Pick<BoardItem, 'title' | 'state' | 'review
   const link = linkOf(item)
   return link ? `"${item.title}" belongs to the card of ${link}: remove that card, and it goes with it.` : null
 }
+
+/**
+ * Why `replacement` cannot replace `removed` in a removal (Remove card's "Replaced by", `--replaced-by`); null when it
+ * can. Only a task card that is not Done, other than the removed one, replaces it.
+ */
+export function replacementRefused(removed: Pick<BoardItem, 'key' | 'title'>, replacement: Pick<BoardItem, 'key' | 'title' | 'column' | 'specFile' | 'reviews' | 'consults' | 'triages'>): string | null {
+  if (replacement.key === removed.key) return `"${removed.title}" cannot replace itself: name the card that takes its place.`
+  if (replacement.column === 'Done') return `"${replacement.title}" is Done, so it cannot replace "${removed.title}": name a card that is not Done.`
+  if (!isTaskCard(replacement)) return `"${replacement.title}" is not a task card, so it cannot replace "${removed.title}": name a task with a spec file.`
+  return null
+}
+
+/**
+ * What a removal with a replacement does to the `**Depends on:**` lines. `moved`: each dependent that has not started,
+ * with its new entries (the removed card's entries rewritten to `ref`, the replacement's title or spec file).
+ * `kept`: the dependents that started or are Done, whose line stays. `entries`: the replacement's new entries when it
+ * has not started and they change (it gains the removed card's waits, and drops the removed card when it waited for
+ * it), else null. `gains`: the waits it gains; `lost`: those not Done yet that it cannot keep, because it started.
+ */
+export type ReplacementMoves = {
+  ref: string
+  moved: Array<{ item: BoardItem; entries: string[] }>
+  kept: BoardItem[]
+  entries: string[] | null
+  gains: string[]
+  lost: string[]
+}
+
+/**
+ * How the links follow `replacement` when `removed` goes. A card's entries keep their order and their words; an entry
+ * that names the removed card becomes `ref`, and an entry that names a card already listed goes, so no card is named
+ * twice. The replacement never waits for itself.
+ */
+export function replacementMoves(removed: BoardItem, replacement: BoardItem, items: BoardItem[], renamed: RenameMap = {}): ReplacementMoves {
+  // The title names the replacement only when no other card has it (the reader takes the first card with a title)
+  // and it holds no `;` (which splits entries): else the spec file names it.
+  const sameTitle = items.some((other) => other.key !== replacement.key && other.key !== removed.key && other.title.toLowerCase() === replacement.title.trim().toLowerCase())
+  const ref = (sameTitle || replacement.title.includes(';')) && replacement.specFile ? replacement.specFile : replacement.title
+  const target = (entry: string, owner: BoardItem) => dependencyCard(entry, owner, items, renamed)
+  /** The entries with no card named twice: by the card an entry names, else by its words. */
+  const unique = (entries: string[], owner: BoardItem) => {
+    const seen = new Set<string>()
+    return entries.filter((entry) => {
+      const id = target(entry, owner)?.key ?? `text:${entry.trim().toLowerCase()}`
+      if (seen.has(id)) return false
+      seen.add(id)
+      return true
+    })
+  }
+  const namesRemoved = (entry: string, owner: BoardItem) => target(entry, owner)?.key === removed.key
+  const moved: ReplacementMoves['moved'] = []
+  const kept: BoardItem[] = []
+  for (const item of items) {
+    if (item.key === removed.key || item.key === replacement.key || !item.dependsOn.some((entry) => namesRemoved(entry, item))) continue
+    if (!editableBeforeStart(item).ok) {
+      kept.push(item)
+      continue
+    }
+    moved.push({ item, entries: unique(item.dependsOn.map((entry) => (namesRemoved(entry, item) ? ref : entry)), item) })
+  }
+  const own = replacement.dependsOn.filter((entry) => !namesRemoved(entry, replacement))
+  const listed = new Set(own.map((entry) => target(entry, replacement)?.key ?? `text:${entry.trim().toLowerCase()}`))
+  const gains = unique(removed.dependsOn, removed).filter((entry) => {
+    const card = target(entry, removed)
+    if (card?.key === replacement.key) return false
+    return !listed.has(card?.key ?? `text:${entry.trim().toLowerCase()}`)
+  })
+  const open = editableBeforeStart(replacement).ok
+  const next = [...own, ...gains]
+  const changed = next.length !== replacement.dependsOn.length || next.some((entry, index) => entry !== replacement.dependsOn[index])
+  // A started replacement loses only the waits still open: one already Done holds nothing back.
+  const lost = open ? [] : gains.filter((entry) => target(entry, removed)?.column !== 'Done')
+  return { ref, moved, kept, entries: open && changed ? next : null, gains: open ? gains : [], lost }
+}
+
+/** History's line on the replacement (`Replaces — <stamp> (<by>). <removed title>`) and on each moved dependent. */
+export const REPLACES_HEAD = 'Replaces'
+export const NOW_WAITS_HEAD = 'Now waits for'
+/** The note of a moved dependent's line: History reads "Now waits for <replacement> (replaced <removed>)". */
+export const nowWaitsNote = (replacement: string, removed: string) => `${replacement} (replaced ${removed})`
 
 /** What each running Orca task of a card is, as Remove card names it: "<agent>'s <label>". */
 export const REMOVAL_WORK_LABEL: Record<'work' | 'review' | 'consult' | 'triage' | 'resolve', string> = {
@@ -2172,6 +2252,12 @@ function steerStep(entry: ReviewEntry, agents: Agent[]): Partial<Step> {
   return { title: `Steered · ${who}${shown ? `: ${shown}` : ''}`, by: who, detail, tone: 'progress' }
 }
 
+/** "Replaces <removed>" and "Now waits for <replacement> (replaced <removed>)" from a removal's lines; nothing for any other line. */
+function replacementStep(entry: ReviewEntry): Partial<Step> {
+  if (entry.head !== REPLACES_HEAD && entry.head !== NOW_WAITS_HEAD) return {}
+  return { title: `${entry.head} ${entry.note}`, detail: '' }
+}
+
 /** "Merged outside the board · <merge commit>", by the board, for that line; nothing for any other line. */
 function outsideMergeStep(entry: ReviewEntry): Partial<Step> {
   const found = entry.head === 'Merged' ? BOARD_MERGE.exec(entry.by ?? '') : null
@@ -2336,7 +2422,7 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     key = Math.max(key, previous)
     previous = key
     const step: Keyed = { key, title: entry.head, aside: '', when: entry.when, date: entry.when === null ? entry.date : null, by: entry.by, detail: entry.note, tone: lineTone(entry.head) }
-    lines.push({ ...step, ...outsideMergeStep(entry), ...steerStep(entry, agents) })
+    lines.push({ ...step, ...outsideMergeStep(entry), ...steerStep(entry, agents), ...replacementStep(entry) })
   }
   // The sort is stable: a line keeps its place after a step of the same moment, and the lines their written order.
   return [...timed, ...lines].sort((a, b) => a.key - b.key).map(({ key: _key, ...step }) => step)

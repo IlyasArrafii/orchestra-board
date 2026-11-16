@@ -16,7 +16,7 @@ import { setClock, setPauseTiming } from './notify'
 import type { Agent, BoardItem, BoardResult, CleanupResult, MergeView, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { readyText } from './board-cli'
-import { cardsNeedingYou, firstTicks, historySteps, nextStep, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold } from './shared/model'
+import { cardsNeedingYou, firstTicks, historySteps, linkedCards, nextStep, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
 
@@ -5673,6 +5673,150 @@ test("a removed card's Orca tasks are left out of the board Run's task list the 
     },
     { agents: [AGENT_A, AGENT_B] }
   ))
+
+// Replacing a card: a removal that names the card taking its place moves the links to it.
+const OLD_API = `${HEAD_A}# Task: Old API\n\n**Priority:** P1\n**Depends on:** Design the schema\n**Start:** manual\n\nOld API.\n`
+const NEW_API = `${HEAD_A}# Task: New API\n\n**Priority:** P1\n**Depends on:** Old API\n\nNew API.\n`
+const API_DOCS = `${HEAD_A}# Task: API docs\n\n**Priority:** P2\n**Depends on:** tasks/agent-a-old-api.md; Design the schema\n\nDocs.\n`
+const API_NOTES = `${HEAD_A}# Task: API notes\n\n**Priority:** P2\n**Depends on:** Old API\n\nNotes.\n`
+const API_DEMO = `${HEAD_A}# Task: API demo\n\n**Priority:** P3\n**Depends on:** Old API\n\nDemo.\n\n## Review\nApproved — 2026-11-08 (user via Orchestra Board).\n`
+const OLD_API_KEY = 'spec:agent-a-old-api'
+const NEW_API_KEY = 'spec:agent-a-new-api'
+const apiSpecs = (): Record<string, string> => ({ 'design-schema.md': DONE_SCHEMA, 'agent-a-old-api.md': OLD_API, 'agent-a-new-api.md': NEW_API, 'agent-a-api-docs.md': API_DOCS, 'agent-a-api-notes.md': API_NOTES, 'agent-a-api-demo.md': API_DEMO })
+/** API notes started: Orca has its task, completed, so the card is Under Review. */
+const apiNotesTask = (): OrcaTaskRow => ({ id: 'task_notes', spec: API_NOTES, status: 'completed', task_title: 'Agent A: API notes', created_at: '2026-11-09 08:00:00' })
+const specText = (dir: string, name: string) => readFileSync(join(dir, 'tasks', name), 'utf8')
+const dependsLine = (text: string) => /^\*\*Depends on:\*\*.*$/m.exec(text)?.[0] ?? null
+const briefOf = (text: string) => text.split(/^## Review\s*$/m)[0].trimEnd()
+const REMOVE_AGENTS = { agents: [AGENT_A, AGENT_B] }
+const replaceError = (worker: Awaited<ReturnType<typeof mountWorker>>, replacedBy: string) =>
+  worker.request('task.remove', { key: OLD_API_KEY, replacedBy }).then(
+    () => null,
+    (error: Error) => error.message
+  )
+
+test('Remove card with a replacement: unstarted dependents wait for it, started and Done ones keep their line, it gains the removed waits, and History says so', () =>
+  withBoard(apiSpecs(), async ({ dir, bin, fake, worker }) => {
+    fake.tasks.push(apiNotesTask())
+    boardSees(bin, fake.tasks)
+    const before = await loadBoard(worker)
+    assert.deepEqual(
+      ['Old API', 'New API', 'API docs'].map((title) => before.items.find((item) => item.title === title)?.state),
+      ['not-started', 'waiting', 'waiting']
+    )
+
+    const { plan } = (await worker.request('task.removePlan', { key: OLD_API_KEY, replacedBy: NEW_API_KEY })) as { plan: RemovalPlan }
+    assert.equal(plan.refused, null)
+    assert.deepEqual(plan.replacement, { key: NEW_API_KEY, title: 'New API', started: false, moved: ['API docs'], kept: ['API demo', 'API notes'], gains: ['Design the schema'], lost: [] })
+    assert.equal(((await worker.request('task.removePlan', { key: OLD_API_KEY })) as { plan: RemovalPlan }).plan.replacement, null, 'no replacement named, no moves')
+    assert.equal(dependsLine(specText(dir, 'agent-a-api-docs.md')), '**Depends on:** tasks/agent-a-old-api.md; Design the schema', 'reading the plan changes nothing')
+
+    const removed = (await worker.request('task.remove', { key: OLD_API_KEY, replacedBy: NEW_API_KEY })) as { message: string }
+    assert.equal(removed.message, 'Removed "Old API". "API docs" waits for "New API" now. "New API" waits for Design the schema too. Deleted tasks/agent-a-old-api.md.')
+    assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-old-api.md')))
+    // The unstarted dependent: the removed card's entry (here its spec file) becomes the replacement's title, the rest stays.
+    assert.equal(dependsLine(specText(dir, 'agent-a-api-docs.md')), '**Depends on:** New API; Design the schema')
+    // The replacement drops the removed card it waited for and keeps the removed card's wait.
+    // The board may start it at once (below), adding its start sections after the brief.
+    assert.ok(specText(dir, 'agent-a-new-api.md').startsWith(NEW_API.replace('**Depends on:** Old API', '**Depends on:** Design the schema').trimEnd()), 'only the Depends on line of the brief changes')
+    assert.equal(specText(dir, 'agent-a-api-notes.md'), API_NOTES, "a started card's spec is never edited")
+    assert.equal(specText(dir, 'agent-a-api-demo.md'), API_DEMO, "a Done card's spec is never edited")
+
+    // The replacement's waits are all Done: it starts as any ready card does, by its assignee.
+    await refreshUntil(worker, () => notices(worker).find((message) => message === 'Dependencies done. Started "New API" by Agent A.'))
+    assert.deepEqual(fake.starts.map(specArg), ['agent-a-new-api.md'])
+    const after = await loadBoard(worker)
+    const docs = after.items.find((item) => item.title === 'API docs') as BoardItem
+    const replacement = after.items.find((item) => item.title === 'New API') as BoardItem
+    assert.deepEqual([docs.state, docs.waitingForRemoved ?? []], ['waiting', []], 'it waits for the replacement, not for a removed task')
+    assert.deepEqual(
+      linkedCards(docs, after.items).blockedBy.map((link) => [link.item.title, link.waited]),
+      [
+        ['New API', true],
+        ['Design the schema', false]
+      ],
+      'Is blocked by shows the replacement'
+    )
+    assert.ok(linkedCards(replacement, after.items).blocks.some((link) => link.item.title === 'API docs'), 'the replacement Blocks it')
+    const notes = after.items.find((item) => item.title === 'API notes') as BoardItem
+    assert.deepEqual(notes.dependsOn, ['Old API'], 'the started dependent keeps its line')
+
+    assert.ok(historySteps(replacement).some((step) => step.title === 'Replaces Old API'), "the replacement's History")
+    assert.ok(historySteps(docs).some((step) => step.title === 'Now waits for New API (replaced Old API)'), "the moved dependent's History")
+    assert.ok(!historySteps(notes).some((step) => step.title.startsWith('Now waits for')), 'a dependent that did not move has no such line')
+  }, REMOVE_AGENTS))
+
+test('a started replacement keeps its spec above its Review lines; the confirmation names the open waits it does not keep, not a Done one or one it lists already', () => {
+  const oldSpec = OLD_API.replace('**Depends on:** Design the schema', '**Depends on:** Design the schema; Gate; Prep')
+  const started = NEW_API.replace('**Depends on:** Old API', '**Depends on:** gate')
+  const gate = `${HEAD_A}# Task: Gate\n\n**Priority:** P1\n**Start:** manual\n\nGate.\n`
+  const prep = `${HEAD_A}# Task: Prep\n\n**Priority:** P1\n**Start:** manual\n\nPrep.\n`
+  const newTask: OrcaTaskRow = { id: 'task_new', spec: started, status: 'completed', task_title: 'Agent A: New API', created_at: '2026-11-09 08:00:00' }
+  return withBoard({ 'design-schema.md': DONE_SCHEMA, 'agent-a-old-api.md': oldSpec, 'agent-a-new-api.md': started, 'agent-a-gate.md': gate, 'agent-a-prep.md': prep, 'agent-a-api-docs.md': API_DOCS }, async ({ dir, bin, fake, worker }) => {
+    fake.tasks.push(newTask)
+    boardSees(bin, fake.tasks)
+    await loadBoard(worker)
+    const { plan } = (await worker.request('task.removePlan', { key: OLD_API_KEY, replacedBy: NEW_API_KEY })) as { plan: RemovalPlan }
+    assert.deepEqual(plan.replacement, { key: NEW_API_KEY, title: 'New API', started: true, moved: ['API docs'], kept: [], gains: [], lost: ['Prep'] })
+    const removed = (await worker.request('task.remove', { key: OLD_API_KEY, replacedBy: NEW_API_KEY })) as { message: string }
+    assert.equal(removed.message, 'Removed "Old API". "API docs" waits for "New API" now. "New API" has started, so it does not wait for Prep. Deleted tasks/agent-a-old-api.md.')
+    const text = specText(dir, 'agent-a-new-api.md')
+    assert.equal(briefOf(text), briefOf(started), "the started replacement's spec is unchanged above its Review lines")
+    assert.match(text, /\n## Review\nReplaces — \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \(user via Orchestra Board\)\. Old API\n$/, 'only its History line is added')
+    assert.equal(dependsLine(specText(dir, 'agent-a-api-docs.md')), '**Depends on:** New API; Design the schema')
+  }, REMOVE_AGENTS)
+})
+
+test('a replacement that is the removed card, a Done card or an unknown card is refused with the reason, and nothing changes', () =>
+  withBoard(apiSpecs(), async ({ dir, worker }) => {
+    await loadBoard(worker)
+    assert.equal(await replaceError(worker, OLD_API_KEY), '"Old API" cannot replace itself: name the card that takes its place.')
+    assert.equal(await replaceError(worker, 'spec:design-schema'), '"Design the schema" is Done, so it cannot replace "Old API": name a card that is not Done.')
+    assert.equal(await replaceError(worker, 'spec:agent-a-nothing'), 'The card named to replace it is no longer on the board: pick another.')
+    const { plan } = (await worker.request('task.removePlan', { key: OLD_API_KEY, replacedBy: 'spec:design-schema' })) as { plan: RemovalPlan }
+    assert.equal(plan.refused, '"Design the schema" is Done, so it cannot replace "Old API": name a card that is not Done.', 'the confirmation says it too')
+
+    writeRequest(dir, 'replace-self.json', { action: 'remove', task: 'Old API', replacedBy: 'tasks/agent-a-old-api.md' })
+    assert.deepEqual(await requestOutcome(worker, dir, 'replace-self.json'), { ok: false, message: '"Old API" cannot replace itself: name the card that takes its place.' })
+    writeRequest(dir, 'replace-done.json', { action: 'remove', task: 'Old API', replacedBy: 'Design the schema' })
+    assert.deepEqual(await requestOutcome(worker, dir, 'replace-done.json'), { ok: false, message: '"Design the schema" is Done, so it cannot replace "Old API": name a card that is not Done.' })
+    writeRequest(dir, 'replace-unknown.json', { action: 'remove', task: 'Old API', replacedBy: 'Newest API' })
+    assert.deepEqual(await requestOutcome(worker, dir, 'replace-unknown.json'), { ok: false, message: '--replaced-by: No card on the board is titled "Newest API" or has that spec file. `orchestra-board tasks` lists the cards.' })
+
+    for (const [name, text] of Object.entries(apiSpecs())) assert.equal(specText(dir, name), text, `${name} is unchanged`)
+    assert.ok(!existsSync(join(dir, 'state', 'removed-tasks.json')), 'nothing is removed')
+  }, REMOVE_AGENTS))
+
+test('when a link cannot move, nothing is removed, the specs already written get their text back, and the board says which spec failed', () =>
+  withBoard(apiSpecs(), async ({ dir, worker }) => {
+    await loadBoard(worker)
+    // The replacement's spec is written last: the dependent's change is written first, then given back.
+    const locked = join(dir, 'tasks', 'agent-a-new-api.md')
+    chmodSync(locked, 0o444)
+    const message = await replaceError(worker, NEW_API_KEY).finally(() => chmodSync(locked, 0o644))
+    assert.match(
+      message ?? '',
+      /^"Old API" was not removed: moving its links to "New API" failed: the spec of "New API" could not be written \(.+\), so no link moved\. Nothing was changed\. Not done: stop its running work; close its sessions; remove its worktree and branch; record its Orca tasks as removed; delete its files\. The card stays on the board; Remove card tries again\.$/
+    )
+    for (const [name, text] of Object.entries(apiSpecs())) assert.equal(specText(dir, name), text, `${name} is unchanged`)
+    assert.ok(!existsSync(join(dir, 'state', 'removed-tasks.json')))
+    assert.ok((await loadBoard(worker)).items.some((item) => item.key === OLD_API_KEY), 'the card stays')
+  }, REMOVE_AGENTS))
+
+test('orchestra-board remove --replaced-by does what Remove card with Replaced by does and prints what moved; a removal tried again adds no second Replaces line', () =>
+  withBoard(apiSpecs(), async ({ dir, worker }) => {
+    // An earlier try that moved the links before a later step failed left this line.
+    const earlier = 'Replaces — 2026-11-16 10:00 UTC (user via Orchestra Board). Old API'
+    writeFileSync(join(dir, 'tasks', 'agent-a-new-api.md'), `${NEW_API}\n## Review\n${earlier}\n`)
+    await loadBoard(worker)
+    writeRequest(dir, 'replace.json', { action: 'remove', task: 'tasks/agent-a-old-api.md', replacedBy: 'New API' })
+    // API notes has not started here, so it moves too.
+    const message = 'Removed "Old API". "API docs" waits for "New API" now. "API notes" waits for "New API" now. "New API" waits for Design the schema too. Deleted tasks/agent-a-old-api.md.'
+    assert.deepEqual(await requestOutcome(worker, dir, 'replace.json'), { ok: true, message })
+    assert.equal(dependsLine(specText(dir, 'agent-a-api-docs.md')), '**Depends on:** New API; Design the schema')
+    assert.ok(notices(worker).includes(`orchestra-board remove "tasks/agent-a-old-api.md" --replaced-by "New API": ${message}`))
+    assert.equal(specText(dir, 'agent-a-new-api.md').split('\nReplaces — ').length, 2, 'one Replaces line')
+  }, REMOVE_AGENTS))
 
 // ---- Worker slots: Settings → Decisions → Max concurrent workers ----
 

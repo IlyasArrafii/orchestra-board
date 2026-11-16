@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel } from '../protocol'
-import { cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT } from './model'
+import { cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -1641,4 +1641,32 @@ test("a card the person queued says so and offers Take out of the queue; one tha
   // A card the board queued by itself offers no Take out.
   const board_ = nextStep({ item: { ...manual, persona: 'tris', startManual: false, slot: { ...slot, byYou: undefined } }, board, agents, decision: undefined })
   assert.deepEqual(board_?.actions.map((action) => action.kind), ['start', 'done'])
+})
+
+/** A spec card that has not started, waiting for `dependsOn`. */
+const waitingCard = (key: string, title: string, dependsOn: string[] = []) =>
+  item({ key: `spec:${key}`, title, specFile: `tasks/${key}.md`, column: 'Backlog', state: dependsOn.length ? 'waiting' : 'not-started', label: '', dependsOn })
+
+test('a replacement is named by its spec file when another card has its title, and no card is named twice', () => {
+  const removed = waitingCard('a-old', 'Old', ['Schema', 'Gate'])
+  const replacement = waitingCard('a-new', 'New', ['old', 'schema'])
+  const namesake = item({ key: 'spec:a-new-done', title: 'New', specFile: 'tasks/a-new-done.md' })
+  const schema = item({ key: 'spec:schema', title: 'Schema', specFile: 'tasks/schema.md' })
+  const gate = waitingCard('gate', 'Gate')
+  const both = waitingCard('both', 'Both', ['tasks/a-new.md', 'tasks/a-old.md', 'Extra'])
+  const plain = waitingCard('plain', 'Plain', ['tasks/a-old.md'])
+  const items = [removed, replacement, namesake, schema, gate, both, plain]
+  const moves = replacementMoves(removed, replacement, items)
+  assert.equal(moves.ref, 'tasks/a-new.md', 'a Done card titled New would be the one the reader finds')
+  assert.deepEqual(
+    moves.moved.map((move) => [move.item.title, move.entries]),
+    [
+      ['Both', ['tasks/a-new.md', 'Extra']],
+      ['Plain', ['tasks/a-new.md']]
+    ],
+    'a dependent that listed the replacement already names it once'
+  )
+  assert.deepEqual(moves.gains, ['Gate'], 'Schema is listed already, in another case')
+  assert.deepEqual(moves.entries, ['schema', 'Gate'], 'the replacement drops the removed card and keeps its own words')
+  assert.equal(replacementMoves(removed, replacement, items.filter((entry) => entry !== namesake)).ref, 'New', 'a unique title names it')
 })

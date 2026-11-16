@@ -1,11 +1,12 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Loader2, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
-import type { BoardItem, RemovalPlan } from '@protocol'
-import { REMOVAL_WORK_LABEL } from '@shared/model'
+import type { BoardItem, RemovalPlan, ReplacementPlan } from '@protocol'
+import { isTaskCard, REMOVAL_WORK_LABEL } from '@shared/model'
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { messageOf, request } from '@/lib/orca'
+import { Combobox } from './combobox'
 
 const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
 
@@ -47,39 +48,91 @@ function WorktreeLoss({ worktree }: { worktree: NonNullable<RemovalPlan['worktre
   )
 }
 
+const NO_REPLACEMENT = ''
+
+/** A list of titles, or a muted line when there is none. */
+function Titles({ titles, none }: { titles: string[]; none: string }) {
+  return titles.length ? (
+    <ul className="list-disc space-y-0.5 pl-4">
+      {titles.map((title) => (
+        <li key={title}>{title}</li>
+      ))}
+    </ul>
+  ) : (
+    <span className="text-muted-foreground">{none}</span>
+  )
+}
+
+/** How the links follow the replacement: the dependents that move and those that stay, and the waits it gains or cannot keep. */
+function ReplacementMoves({ replacement, removed }: { replacement: ReplacementPlan; removed: string }) {
+  return (
+    <div className="space-y-2">
+      <div>
+        <p className="text-xs text-muted-foreground">Cards that will wait for "{replacement.title}" instead</p>
+        <Titles titles={replacement.moved} none="None: no card that has not started waits for it." />
+      </div>
+      {replacement.kept.length > 0 && (
+        <div>
+          <p className="text-xs text-muted-foreground">Started or Done, so their Depends on line stays</p>
+          <Titles titles={replacement.kept} none="" />
+        </div>
+      )}
+      {replacement.started ? (
+        <div>
+          <p className="text-xs text-muted-foreground">"{replacement.title}" has started, so it does not keep these waits of "{removed}"</p>
+          <Titles titles={replacement.lost} none="None: it lists every task the removed card waited for." />
+        </div>
+      ) : (
+        <div>
+          <p className="text-xs text-muted-foreground">Waits "{replacement.title}" gains</p>
+          <Titles titles={replacement.gains} none="None: it lists every task the removed card waited for." />
+        </div>
+      )}
+    </div>
+  )
+}
+
 /**
  * Remove card's confirmation: what the removal stops, closes and deletes, read from the board, Orca and git when it
  * opens. The removal cannot be undone, so Remove stays off until that list is read, and while the board refuses.
+ * Replaced by names the card that takes its place: the list is read again with how the links follow it.
  */
-export function RemoveDialog({ item, open, onOpenChange, onRemoved }: { item: BoardItem; open: boolean; onOpenChange: (open: boolean) => void; onRemoved: () => void }) {
+export function RemoveDialog({ item, items, open, onOpenChange, onRemoved }: { item: BoardItem; items: BoardItem[]; open: boolean; onOpenChange: (open: boolean) => void; onRemoved: () => void }) {
   const [plan, setPlan] = useState<RemovalPlan | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [replacedBy, setReplacedBy] = useState(NO_REPLACEMENT)
+  const replacements = items.filter((other) => other.key !== item.key && other.column !== 'Done' && isTaskCard(other))
+  const options = [{ value: NO_REPLACEMENT, label: 'No replacement' }, ...replacements.map((other) => ({ value: other.key, label: other.title, hint: other.column }))]
+
+  useEffect(() => {
+    if (!open) setReplacedBy(NO_REPLACEMENT)
+  }, [open])
 
   useEffect(() => {
     if (!open) return
     let live = true
     setPlan(null)
     setError(null)
-    request('task.removePlan', { key: item.key }).then(
+    request('task.removePlan', { key: item.key, replacedBy: replacedBy || null }).then(
       (result) => live && setPlan(result.plan),
       (failure) => live && setError(messageOf(failure))
     )
     return () => {
       live = false
     }
-  }, [open, item.key])
+  }, [open, item.key, replacedBy])
 
   const remove = async () => {
     setBusy(true)
     try {
-      const result = await request('task.remove', { key: item.key })
+      const result = await request('task.remove', { key: item.key, replacedBy: replacedBy || null })
       toast.success(result.message)
       onRemoved()
     } catch (failure) {
       // A step that failed says what was done: the card stays, and the list is read again.
       toast.error(messageOf(failure), { duration: 20_000 })
-      request('task.removePlan', { key: item.key }).then(
+      request('task.removePlan', { key: item.key, replacedBy: replacedBy || null }).then(
         (result) => setPlan(result.plan),
         (again) => setError(messageOf(again))
       )
@@ -95,6 +148,9 @@ export function RemoveDialog({ item, open, onOpenChange, onRemoved }: { item: Bo
           <AlertDialogTitle className="[overflow-wrap:anywhere]">Remove "{item.title}"?</AlertDialogTitle>
           <AlertDialogDescription>The card leaves the board for good, in every column. This cannot be undone.</AlertDialogDescription>
         </AlertDialogHeader>
+        <Section title="Replaced by (optional)">
+          <Combobox value={replacedBy} options={options} onChange={setReplacedBy} placeholder="No replacement" searchPlaceholder="Type a card's title…" emptyText="No card that is not Done." disabled={busy} />
+        </Section>
         {error ? (
           <p className="text-sm text-destructive">{error}</p>
         ) : !plan ? (
@@ -138,20 +194,26 @@ export function RemoveDialog({ item, open, onOpenChange, onRemoved }: { item: Bo
                 <span className="text-muted-foreground">No file: an Orca task with no spec file.</span>
               )}
             </Section>
-            <Section title="Cards that depend on it">
-              {plan.dependents.length ? (
-                <>
-                  <ul className="list-disc space-y-0.5 pl-4">
-                    {plan.dependents.map((title) => (
-                      <li key={title}>{title}</li>
-                    ))}
-                  </ul>
-                  <p className="mt-1 text-xs text-muted-foreground">They wait for a removed task until you start them or edit their Depends on line.</p>
-                </>
-              ) : (
-                <span className="text-muted-foreground">None.</span>
-              )}
-            </Section>
+            {plan.replacement ? (
+              <Section title={`Links that move to "${plan.replacement.title}"`}>
+                <ReplacementMoves replacement={plan.replacement} removed={plan.title} />
+              </Section>
+            ) : (
+              <Section title="Cards that depend on it">
+                {plan.dependents.length ? (
+                  <>
+                    <ul className="list-disc space-y-0.5 pl-4">
+                      {plan.dependents.map((title) => (
+                        <li key={title}>{title}</li>
+                      ))}
+                    </ul>
+                    <p className="mt-1 text-xs text-muted-foreground">They wait for a removed task until you start them or edit their Depends on line.</p>
+                  </>
+                ) : (
+                  <span className="text-muted-foreground">None.</span>
+                )}
+              </Section>
+            )}
             {plan.unread.length > 0 && <p className="text-xs text-muted-foreground">Not read, so the list may miss something: {plan.unread.join('; ')}.</p>}
           </div>
         )}

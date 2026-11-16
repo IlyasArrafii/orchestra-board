@@ -75,7 +75,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { assigneeChoice, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved } from './shared/model'
+import { assigneeChoice, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -116,6 +116,9 @@ import {
   removalWorktree,
   removeCardSteps,
   removedTaskIds,
+  withDependsOn,
+  withReviewLine,
+  type SpecEdit,
   sessionsInWorktree,
   promptHead,
   recordBoardMerge,
@@ -4401,8 +4404,9 @@ ${section}` }
    */
   async function removalPlan(
     folder: string,
-    item: BoardItem
-  ): Promise<{ plan: RemovalPlan; running: Array<{ dispatchId: string; what: string }>; taskIds: string[]; keys: string[]; files: string[]; fileTasks: Record<string, string[]>; branch: string | null }> {
+    item: BoardItem,
+    replacedBy: string | null = null
+  ): Promise<{ plan: RemovalPlan; moves: ReplacementMoves | null; running: Array<{ dispatchId: string; what: string }>; taskIds: string[]; keys: string[]; files: string[]; fileTasks: Record<string, string[]>; branch: string | null }> {
     const repoRoot = dirname(folder)
     const deps = cleanupDeps()
     const items = [...fullItems.values()]
@@ -4444,10 +4448,13 @@ ${section}` }
       unread.push(`its worktree (${errorMessage(error)})`)
     }
     if (merging.has(`${folder}|${item.key}`)) refusals.push('Approve & merge is running on it: wait until it ends')
-    const refused = removalBlocked(item) ?? (refusals.length ? `"${item.title}" cannot be removed now: ${refusals.join('; ')}.` : null)
+    const replacement = replacedBy === null ? null : fullItems.get(replacedBy)
+    const replacementRefusal = replacement === undefined ? 'The card named to replace it is no longer on the board: pick another.' : replacement ? replacementRefused(item, replacement) : null
+    const refused = removalBlocked(item) ?? replacementRefusal ?? (refusals.length ? `"${item.title}" cannot be removed now: ${refusals.join('; ')}.` : null)
     const dependents = items
       .filter((other) => other.key !== item.key && other.dependsOn.some((ref) => dependencyCard(ref, other, items, config?.renamed)?.key === item.key))
       .map((other) => other.title)
+    const moves = replacement && !replacementRefusal ? replacementMoves(item, replacement, items, config?.renamed) : null
     const plan: RemovalPlan = {
       key: item.key,
       title: item.title,
@@ -4457,52 +4464,157 @@ ${section}` }
       worktree,
       files: parts.files.filter((file) => existsSync(join(folder, file))),
       dependents,
-      unread
+      unread,
+      replacement:
+        replacement && moves
+          ? {
+              key: replacement.key,
+              title: replacement.title,
+              started: !editableBeforeStart(replacement).ok,
+              moved: moves.moved.map((move) => move.item.title),
+              kept: moves.kept.map((other) => other.title),
+              gains: moves.gains,
+              lost: moves.lost
+            }
+          : null
     }
-    return { plan, running, taskIds, keys: parts.keys, files: parts.files, fileTasks: parts.fileTasks, branch }
+    return { plan, moves, running, taskIds, keys: parts.keys, files: parts.files, fileTasks: parts.fileTasks, branch }
   }
+
+  /** The key of a removal's replacement from the request, or null for none. */
+  const replacementKey = (value: unknown): string | null => (typeof value === 'string' && value.trim() ? value.trim() : null)
 
   orca.panels.handle('task.removePlan', async (input) => {
     try {
       if (!fullItems.size) await load(false)
       const item = fullItems.get(String(input?.key ?? ''))
       if (!item) throw codedError('invalid_params', 'That card is no longer on the board.')
-      return { plan: (await removalPlan(await requireFolder(), item)).plan }
+      return { plan: (await removalPlan(await requireFolder(), item, replacementKey(input?.replacedBy))).plan }
     } catch (error) {
       throw asHostError(error)
     }
   })
 
   /**
+   * The spec edits that move a removed card's links to its replacement (replacementMoves): each moved dependent's
+   * `**Depends on:**` line and its History line, and the replacement's line when it has not started, with its History
+   * line in any case. A started card's spec gets only the History line, below its `## Review` heading.
+   */
+  function relinkEdits(removed: BoardItem, replacement: BoardItem, moves: ReplacementMoves): SpecEdit[] {
+    const now = new Date()
+    const edits: SpecEdit[] = moves.moved.map(({ item, entries }) => ({
+      key: item.key,
+      title: item.title,
+      change: (text) => withReviewLine(withDependsOn(text, entries), NOW_WAITS_HEAD, nowWaitsNote(replacement.title, removed.title), now).text,
+      done: `"${item.title}" waits for "${replacement.title}" now.`
+    }))
+    const { entries, gains, lost } = moves
+    const told = gains.length ? `"${replacement.title}" waits for ${gains.join('; ')} too.` : lost.length ? `"${replacement.title}" has started, so it does not wait for ${lost.join('; ')}.` : `"${replacement.title}" replaces it.`
+    edits.push({
+      key: replacement.key,
+      title: replacement.title,
+      change: (text) => {
+        const linked = entries ? withDependsOn(text, entries) : text
+        // A removal tried again after a later step failed: the replacement says once that it replaces the card.
+        return replacesLine(linked, removed.title) ? linked : withReviewLine(linked, REPLACES_HEAD, removed.title, now).text
+      },
+      done: told
+    })
+    return edits
+  }
+
+  /** Whether the spec's `## Review` lines say already that it replaces the card titled `title`. */
+  function replacesLine(spec: string, title: string): boolean {
+    const text = spec.replace(/\r\n/g, '\n')
+    const review = /^## Review\s*$/m.exec(text)
+    if (!review) return false
+    const lines = text.slice(review.index).split('\n').slice(1)
+    return reviewEntries(lines).some((entry) => entry.head === REPLACES_HEAD && entry.note === title.replace(/\s+/g, ' ').trim())
+  }
+
+  /**
    * Remove card in a card's details, and `orchestra-board remove`: under the card's lock, the steps removeCardSteps
    * runs (stop, close, remove the worktree and branch, record, delete). A step that fails throws its message, which
    * says what was done; the card stays until every step passed.
    */
-  async function removeAction(input: { key: string }): Promise<{ message: string }> {
+  async function removeAction(input: { key: string; replacedBy?: string | null }): Promise<{ message: string }> {
     const seen = await currentItem(String(input.key))
     const refused = removalBlocked(seen)
     if (refused) throw codedError('invalid_params', refused)
-    return cardCall(seen, 'remove', async (item, lock, folder) => {
-      const { plan, running, taskIds, keys, files, fileTasks, branch } = await removalPlan(folder, item)
-      if (plan.refused) throw codedError('invalid_params', plan.refused)
-      for (const key of keys) removing.keys.add(key)
-      for (const taskId of taskIds) removing.taskIds.add(taskId)
-      try {
-        const outcome = await removeCardSteps(
-          { ...cleanupDeps(), stop: stopDispatch },
-          { repoRoot: dirname(folder), teamFolder: folder, card: { key: lock.key, title: item.title, specFile: item.specFile }, taskIds, running, branch, files, fileTasks, keys }
-        )
-        if (!outcome.ok) throw codedError('action_failed', outcome.message)
-        await forgetRemoved(folder, keys, taskIds)
-        return { message: outcome.message }
-      } finally {
-        // A refresh started while the steps ran (the stop's agent event starts one) read the board before the record:
-        // the guard stays until a board read made after the steps, so no notice of the card and no stale card come in between.
-        await freshLoad().catch(() => undefined)
-        for (const key of keys) removing.keys.delete(key)
-        for (const taskId of taskIds) removing.taskIds.delete(taskId)
-      }
-    })
+    const replacedBy = replacementKey(input.replacedBy)
+    if (!replacedBy) return cardCall(seen, 'remove', (item, lock, folder) => removeLocked(folder, item, lock, null))
+    const replacement = fullItems.get(replacedBy)
+    if (!replacement) throw codedError('invalid_params', 'The card named to replace it is no longer on the board: pick another.')
+    const refusal = replacementRefused(seen, replacement)
+    if (refusal) throw codedError('invalid_params', refusal)
+    // The cards whose specs the links move in: under their locks too, so no start or edit of theirs runs meanwhile.
+    const linked = (removed: BoardItem, by: BoardItem) => {
+      const moves = replacementMoves(removed, by, [...fullItems.values()], teamState?.config.renamed)
+      return [by.key, ...moves.moved.map((move) => move.item.key)]
+    }
+    const others = linked(seen, replacement)
+    const planned = new Set(others.slice(1))
+    try {
+      const value = await onCards(seen.key, others, async (locks) => {
+        const lock = locks.get(seen.key) as CardLock
+        const item = await currentItem(lock.key)
+        const fresh = fullItems.get(locks.get(replacedBy)?.key ?? replacedBy)
+        // A card that came to depend on it, started, or was renamed while the locks were taken: what moves is not what
+        // was read, so nothing is done.
+        const movesNow = fresh ? linked(item, fresh).slice(1) : []
+        const movesBefore = new Set([...planned].map((key) => locks.get(key)?.key ?? key))
+        if (!fresh || movesNow.length !== movesBefore.size || movesNow.some((key) => !movesBefore.has(key))) {
+          throw changedError(codedError('invalid_params', `The cards linked to "${item.title}" changed while the removal waited: open Remove card again to see what moves.`))
+        }
+        return removeLocked(await requireFolder(), item, lock, fresh.key)
+      })
+      await load(true)
+      return value
+    } catch (error) {
+      throw asHostError(error)
+    }
+  }
+
+  /**
+   * Runs `job` holding the locks of `key` (labelled remove) and of each of `others` (relink). The locks are taken in
+   * the order of their keys, so two jobs that each hold several never wait for each other.
+   */
+  function onCards<T>(key: string, others: string[], job: (locks: Map<string, CardLock>) => Promise<T>): Promise<T> {
+    const keys = [...new Set([key, ...others])].sort()
+    const locks = new Map<string, CardLock>()
+    const take = (index: number): Promise<T> =>
+      index === keys.length
+        ? (renaming ?? Promise.resolve()).then(() => job(locks))
+        : cards.run(keys[index], keys[index] === key ? 'remove' : 'relink', (lock) => {
+            locks.set(keys[index], lock)
+            return take(index + 1)
+          })
+    return take(0)
+  }
+
+  /** The removal under the card's lock (and its replacement's links', when `replacedBy` names one). */
+  async function removeLocked(folder: string, item: BoardItem, lock: CardLock, replacedBy: string | null): Promise<{ message: string }> {
+    const { plan, moves, running, taskIds, keys, files, fileTasks, branch } = await removalPlan(folder, item, replacedBy)
+    if (plan.refused) throw codedError('invalid_params', plan.refused)
+    const replacement = replacedBy ? fullItems.get(replacedBy) : undefined
+    const relink = replacement && moves ? { to: replacement.title, edits: relinkEdits(item, replacement, moves) } : undefined
+    for (const key of keys) removing.keys.add(key)
+    for (const taskId of taskIds) removing.taskIds.add(taskId)
+    try {
+      const outcome = await removeCardSteps(
+        { ...cleanupDeps(), stop: stopDispatch },
+        { repoRoot: dirname(folder), teamFolder: folder, card: { key: lock.key, title: item.title, specFile: item.specFile }, taskIds, running, branch, files, fileTasks, keys, relink }
+      )
+      if (!outcome.ok) throw codedError('action_failed', outcome.message)
+      await forgetRemoved(folder, keys, taskIds)
+      return { message: outcome.message }
+    } finally {
+      // A refresh started while the steps ran (the stop's agent event starts one) read the board before the record:
+      // the guard stays until a board read made after the steps, so no notice of the card and no stale card come in between.
+      await freshLoad().catch(() => undefined)
+      for (const key of keys) removing.keys.delete(key)
+      for (const taskId of taskIds) removing.taskIds.delete(taskId)
+    }
   }
   orca.panels.handle('task.remove', (input) => removeAction(input))
 
@@ -4833,7 +4945,7 @@ ${section}` }
           ? `session ${request.agent}`
           : request.action === 'next'
             ? `start --next${request.count === null ? '' : ` ${request.count}`}`
-            : `${request.action} "${request.task}"${request.agent ? ` ${request.agent}` : ''}`
+            : `${request.action} "${request.task}"${request.agent ? ` ${request.agent}` : ''}${request.replacedBy ? ` --replaced-by "${request.replacedBy}"` : ''}`
     notice(`orchestra-board ${what}: ${outcome.message}`, outcome.ok ? 'success' : 'warning')
   }
 
@@ -4846,7 +4958,15 @@ ${section}` }
       const card = findRequestCard(request.task, [...fullItems.values()], request.action === 'remove')
       if ('error' in card) return { ok: false, message: card.error }
       // Remove card, as the button runs it: the same refusals, and the message says what went.
-      if (request.action === 'remove') return { ok: true, message: (await removeAction({ key: card.key })).message }
+      if (request.action === 'remove') {
+        let replacedBy: string | null = null
+        if (request.replacedBy) {
+          const replacement = findRequestCard(request.replacedBy, [...fullItems.values()])
+          if ('error' in replacement) return { ok: false, message: `--replaced-by: ${replacement.error}` }
+          replacedBy = replacement.key
+        }
+        return { ok: true, message: (await removeAction({ key: card.key, replacedBy })).message }
+      }
       const config = await readConfig(folder)
       if (request.action === 'steer') {
         // The agent who asks signs the line: any agent of the team, a lead too, whether or not it has a CLI.
