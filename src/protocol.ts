@@ -421,7 +421,8 @@ export type RemovalWork = { kind: 'work' | 'review' | 'consult' | 'triage' | 're
  * the commits not in `base` and the uncommitted files the removal loses (null when git could not count them), and the
  * terminals there with no agent that printed output lately (`activeShells`), which the removal stops with it.
  * `files`: the files it deletes, from the team folder. `dependents`: the titles of the cards whose `**Depends on:**`
- * names it. `unread`: what could not be read, so the list may miss something.
+ * names it. `unread`: what could not be read, so the list may miss something. `replacement`: the card named to replace it
+ * and how the links follow it (null when none is named).
  */
 export type RemovalPlan = {
   key: string
@@ -433,7 +434,16 @@ export type RemovalPlan = {
   files: string[]
   dependents: string[]
   unread: string[]
+  replacement: ReplacementPlan | null
 }
+
+/**
+ * How the links follow the card that replaces a removed one. `moved`: the dependents that have not started, which
+ * wait for the replacement instead; `kept`: those that started or are Done, whose `**Depends on:**` line stays.
+ * `gains`: the waits of the removed card the replacement gains (it has not started); `lost`: those not Done yet that
+ * it cannot keep (it started, so its spec is not edited).
+ */
+export type ReplacementPlan = { key: string; title: string; started: boolean; moved: string[]; kept: string[]; gains: string[]; lost: string[] }
 
 export type Agent = {
   id: string
@@ -791,13 +801,17 @@ declare module 'orca' {
      */
     'task.cleanup': { input: { key: string }; output: { message: string } }
     /** What Remove card would stop, close and delete, for its confirmation; it changes nothing. */
-    'task.removePlan': { input: { key: string }; output: { plan: RemovalPlan } }
+    /** `replacedBy`: the key of the card that replaces it, whose links the plan shows (Replaced by). */
+    'task.removePlan': { input: { key: string; replacedBy?: string | null }; output: { plan: RemovalPlan } }
     /**
      * Remove card: stops the card's running Orca tasks, closes their sessions, removes its worktree and branch, records
      * its Orca tasks as removed (the board leaves them out from then on) and deletes its spec, its review, consult and
      * triage specs and its history file. It stops at the first step that fails, and the card stays until all passed.
+     * `replacedBy`: the key of the card that replaces it. Its links move first: the dependents that have not started
+     * wait for it instead, and it gains the removed card's waits when it has not started; when they cannot move,
+     * nothing is removed.
      */
-    'task.remove': { input: { key: string }; output: { message: string } }
+    'task.remove': { input: { key: string; replacedBy?: string | null }; output: { message: string } }
     /**
      * Starts the same agent again on the same Orca task and worktree, after the board stopped a worker that left no
      * report; for a worker that is not answering, it stops the dispatch first.

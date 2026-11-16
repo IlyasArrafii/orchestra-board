@@ -8,6 +8,7 @@ import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import { cleanupLines } from './shared/merge-steps'
 import { BOARD_TERMINAL_TITLE } from './board-terminal'
 import {
+  withDependsOn,
   appendReview,
   applyErrorPaths,
   assignSpec,
@@ -1736,4 +1737,16 @@ test('only an Under Review card with a branch the board made is checked for a me
   assert.ok(!checksOutsideMerge({ ...card, specFile: null }), 'not a spec')
   const rows: WorktreeRow[] = [{ id: 'r::C:/repo', repoId: 'r', path: 'C:/repo', branch: 'refs/heads/fix/0.5.0' }]
   assert.equal(taskBase(rows, 'C:/repo', 'orchestra/bagas-ship'), 'fix/0.5.0', "no worktree: the team checkout's branch")
+})
+
+test('withDependsOn rewrites the first Depends on line where it is, drops the others, adds one under Priority, and leaves the prompts and the Review lines alone', () => {
+  const spec = '# Agent\n**Depends on:** prompt line\n\n---\n\n# Task: X\n\n**Priority:** P1\n**Depends on:** A\n**Branch:** new\n**Depends on:** B\n\nBody.\n\n## Review\n**Depends on:** review line\n'
+  assert.equal(
+    withDependsOn(spec, ['New A', 'B']),
+    '# Agent\n**Depends on:** prompt line\n\n---\n\n# Task: X\n\n**Priority:** P1\n**Depends on:** New A; B\n**Branch:** new\n\nBody.\n\n## Review\n**Depends on:** review line\n'
+  )
+  assert.equal(withDependsOn('---\n\n# Task: X\n\n**Priority:** P1\n\nBody.\n', ['A']), '---\n\n# Task: X\n\n**Priority:** P1\n**Depends on:** A\n\nBody.\n')
+  assert.equal(withDependsOn('---\r\n\r\n# Task: X\r\n\r\n**Priority:** P1\r\n**Depends on:** A\r\n\r\nBody.\r\n', []), '---\n\n# Task: X\n\n**Priority:** P1\n\nBody.\n', 'no entry: the line goes')
+  assert.equal(withDependsOn('---\n\n# Task: X\n\nBody.\n', ['A']), '---\n\n# Task: X\n\n**Depends on:** A\n\nBody.\n', 'no Priority line: under the title')
+  assert.equal(withDependsOn('---\n\nBody.\n', ['A']), '---\n\n**Depends on:** A\n\nBody.\n', 'no title either: at the top of the brief')
 })

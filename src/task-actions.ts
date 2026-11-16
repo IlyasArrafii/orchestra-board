@@ -127,7 +127,14 @@ export async function setPriority(teamFolder: string, key: string, priority: Exc
  */
 export async function appendReview(teamFolder: string, key: string, verdict: string, note: string, now = new Date(), by = PERSON_AUTHOR): Promise<string> {
   const { file } = specPathOf(teamFolder, key)
-  const text = (await readFile(file, 'utf8')).replace(/\r\n/g, '\n').trimEnd()
+  const { text, line } = withReviewLine(await readFile(file, 'utf8'), verdict, note, now, by)
+  await writeFile(file, text, 'utf8')
+  return line
+}
+
+/** The spec's text with a line appended under `## Review`, as appendReview writes it, and that line. */
+export function withReviewLine(spec: string, verdict: string, note: string, now = new Date(), by = PERSON_AUTHOR): { text: string; line: string } {
+  const text = spec.replace(/\r\n/g, '\n').trimEnd()
   const [first = '', ...more] = note
     .replace(/\r\n?/g, '\n')
     .split('\n')
@@ -135,9 +142,68 @@ export async function appendReview(teamFolder: string, key: string, verdict: str
     .filter((part) => part.trim())
   const stamp = `${now.toISOString().slice(0, 16).replace('T', ' ')} UTC`
   const line = `${verdict} — ${stamp} (${by}).${first ? ` ${first.trim().replace(/\s+/g, ' ')}` : ''}${more.map((part) => `\n  ${part}`).join('')}`
-  const next = /^## Review\s*$/m.test(text) ? `${text}\n${line}\n` : `${text}\n\n## Review\n${line}\n`
-  await writeFile(file, next, 'utf8')
-  return line
+  return { text: /^## Review\s*$/m.test(text) ? `${text}\n${line}\n` : `${text}\n\n## Review\n${line}\n`, line }
+}
+
+/**
+ * The spec's text with its `**Depends on:**` entries set to `entries`: the first line is rewritten where it is and
+ * any other goes (the reader adds several lines up); with no line, one goes under the Priority line; with no entry,
+ * every line goes. Only the brief changes: the prompts above its `---` and the `## Review` lines stay as they are.
+ */
+export function withDependsOn(spec: string, entries: string[]): string {
+  const text = spec.replace(/\r\n/g, '\n')
+  const separator = SEPARATOR.exec(text)
+  const from = separator ? separator.index + separator[0].length : 0
+  const review = /^## Review\s*$/m.exec(text.slice(from))
+  const to = review ? from + review.index : text.length
+  const line = `**Depends on:** ${entries.join('; ')}`
+  let written = false
+  let brief = text.slice(from, to).replace(/^\*\*Depends on:\*\*.*(?:\n|$)/gim, (found) => {
+    if (written || !entries.length) return ''
+    written = true
+    return found.endsWith('\n') ? `${line}\n` : line
+  })
+  if (!written && entries.length) {
+    // Under the Priority line, else under the title, else at the top of the brief: the line is never left out.
+    if (PRIORITY_LINE.test(brief)) brief = brief.replace(PRIORITY_LINE, (found) => `${found}\n${line}`)
+    else if (/^# Task:.*$/m.test(brief)) brief = brief.replace(/^(# Task:.*)$/m, (found) => `${found}\n\n${line}`)
+    else brief = brief.replace(/^\n*/, (found) => `${found}${line}\n\n`)
+  }
+  return `${text.slice(0, from)}${brief}${text.slice(to)}`
+}
+
+/** One spec a removal with a replacement changes: `change` gives its new text from the current one; `done` says what it did. */
+export type SpecEdit = { key: string; title: string; change: (text: string) => string; done: string }
+
+/**
+ * Writes every edit, or none: each spec is read and changed first, then written; when a write fails, the specs
+ * already written get their text back, and the error says which spec failed (and any spec it could not give back).
+ */
+export async function rewriteSpecs(teamFolder: string, edits: SpecEdit[]): Promise<string[]> {
+  const planned: Array<{ edit: SpecEdit; file: string; before: string; after: string }> = []
+  for (const edit of edits) {
+    const { file } = specPathOf(teamFolder, edit.key)
+    let before: string
+    try {
+      before = await readFile(file, 'utf8')
+    } catch (error) {
+      throw new Error(`the spec of "${edit.title}" could not be read (${errorText(error)})`)
+    }
+    planned.push({ edit, file, before, after: edit.change(before) })
+  }
+  const written: typeof planned = []
+  for (const entry of planned) {
+    try {
+      await writeFile(entry.file, entry.after, 'utf8')
+      written.push(entry)
+    } catch (error) {
+      const stuck: string[] = []
+      for (const back of written) await writeFile(back.file, back.before, 'utf8').catch(() => stuck.push(back.edit.title))
+      const left = stuck.length ? ` The spec of ${stuck.map((title) => `"${title}"`).join(', ')} keeps the change: it could not be written back.` : ''
+      throw new Error(`the spec of "${entry.edit.title}" could not be written (${errorText(error)}), so no link moved.${left}`)
+    }
+  }
+  return planned.map((entry) => entry.edit.done)
 }
 
 /**
@@ -2318,6 +2384,8 @@ export type RemovalInput = {
   files: string[]
   fileTasks: Record<string, string[]>
   keys: string[]
+  /** A replacement's links to move first (Remove card's "Replaced by"): every spec edit is written, or none. */
+  relink?: { to: string; edits: SpecEdit[] }
 }
 
 /**
@@ -2336,6 +2404,18 @@ export async function removeCardSteps(deps: RemovalDeps, input: RemovalInput): P
   let recordedAt = -1
   const deleted: string[] = []
   const steps: Array<{ name: string; todo: string; run: () => Promise<void> }> = [
+    // The links move before anything of the card goes: when they cannot, nothing is removed.
+    ...(input.relink
+      ? [
+          {
+            name: `moving its links to "${input.relink.to}"`,
+            todo: `move its links to "${input.relink.to}"`,
+            run: async () => {
+              done.push(...(await rewriteSpecs(input.teamFolder, (input.relink as NonNullable<RemovalInput['relink']>).edits)))
+            }
+          }
+        ]
+      : []),
     {
       name: 'stopping its running work',
       todo: 'stop its running work',

@@ -702,6 +702,7 @@ export function DetailDialog({
         </header>
         <RemoveDialog
           item={item}
+          items={snapshot.items}
           open={removing}
           onOpenChange={setRemoving}
           onRemoved={() => {
