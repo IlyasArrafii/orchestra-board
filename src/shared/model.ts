@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, Column, DiffFile, Decision, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, Verdict, WorkerSlot } from '../protocol'
+import type { Agent, BoardItem, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, Verdict, WorkerSlot } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -1093,7 +1093,13 @@ export type LinkedCard = { item: BoardItem; waited: boolean }
  * its queued start waits for); `blocks`: the cards that depend on it; `missing`: its `**Depends on:**` entries that name
  * no card on the board; `waiting`: the card waits to start, so its waited-for cards and missing entries keep it waiting.
  */
-export type LinkedCards = { blockedBy: LinkedCard[]; blocks: LinkedCard[]; missing: string[]; waiting: boolean }
+export type LinkedCards = { blockedBy: LinkedCard[]; blocks: LinkedCard[]; missing: string[]; waiting: boolean; followUpOf: FollowUpLink | null }
+
+/**
+ * The card a lead's triage wrote this follow-up from (`followUpOf`, matched by title as dependencyCard does), and the
+ * lead who wrote it (`followUpFrom`, else "the lead"). `item` is null when no card on the board has that title.
+ */
+export type FollowUpLink = { title: string; from: string; item: BoardItem | null }
 
 /** A card waits to start as the reader (board-read.ts) decides: not started and something it depends on is not Done or not on the board. */
 function waitsToStart(item: BoardItem): boolean {
@@ -1136,7 +1142,10 @@ export function linkedCards(item: BoardItem, items: BoardItem[], renamed: Rename
   // A stable sort: the cards still waited for first, each part in the order the spec and Orca name them. A card that
   // no longer waits marks none, so they keep that order. A start Orca queues marks only the Orca dependencies holding it.
   const blockedBy = linked(before, (card) => waiting || (queued && unfinishedDeps.has(card.key))).sort((a, b) => Number(b.waited) - Number(a.waited))
-  return { blockedBy, blocks: linked([...after, ...dependentsOf(item, items)], () => true), missing, waiting }
+  const followUpOf = item.followUpOf
+    ? { title: item.followUpOf, from: item.followUpFrom ? fromName(item.followUpFrom) : 'the lead', item: dependencyCard(item.followUpOf, item, items, renamed) }
+    : null
+  return { blockedBy, blocks: linked([...after, ...dependentsOf(item, items)], () => true), missing, waiting, followUpOf }
 }
 
 const DONE_VERDICTS: Verdict[] = ['Merged', 'Approved', 'Closed']
@@ -2430,6 +2439,14 @@ export function edgePath(from: Point, to: Point, dims: FlowDims = FLOW_DIMS): st
 
 export const snap = (value: number, grid = 8) => Math.round(value / grid) * grid
 
+const FIT_LEVELS: FitLevel[] = ['Strong fit', 'Good fit', 'Partial fit', 'Poor fit']
+
+/** Jev's fits grouped by level, Strong to Poor, each level's agents best score first; a level with no agent is left out. */
+export function fitsByLevel(decision: Decision | undefined): Array<{ level: FitLevel; fits: Array<{ agent: string } & FitScore> }> {
+  const ranked = rankedFits(decision)
+  return FIT_LEVELS.map((level) => ({ level, fits: ranked.filter((fit) => fit.level === level) })).filter((group) => group.fits.length > 0)
+}
+
 /** Workers ranked by Jev's fit score for a card, best first. */
 export function rankedFits(decision: Decision | undefined): Array<{ agent: string } & FitScore> {
   if (!decision?.fits) return []
@@ -2495,4 +2512,54 @@ export function filterDiffFiles<T extends Pick<DiffFile, 'path' | 'oldPath'>>(fi
   const needle = filter.trim().toLowerCase()
   if (!needle) return files
   return files.filter((file) => file.path.toLowerCase().includes(needle) || Boolean(file.oldPath?.toLowerCase().includes(needle)))
+}
+
+/**
+ * The details' one time row for a round: Finished "<relative> · took <duration>" once it finished, else Started
+ * "<relative> · working", or "· stopped" when its task stopped without finishing (countsAsFailed). Null before a start.
+ * `started` and `finished` are for the row's tooltip.
+ */
+export function roundTime(
+  item: Pick<BoardItem, 'createdAt' | 'completedAt' | 'status' | 'workerEnded'>,
+  now: number
+): { label: 'Started' | 'Finished'; text: string; started: number; finished: number | null } | null {
+  const started = parseUtc(item.createdAt)
+  if (started === null) return null
+  const finished = parseUtc(item.completedAt)
+  if (finished !== null) return { label: 'Finished', text: `${relativeTime(finished, now)} · took ${formatDuration(finished - started)}`, started, finished }
+  return { label: 'Started', text: `${relativeTime(started, now)} · ${countsAsFailed(item) ? 'stopped' : 'working'}`, started, finished: null }
+}
+
+/**
+ * A card's state label as a short pill: a card waiting for other tasks counts them ("Waiting for 2 tasks"), since
+ * the label the board writes lists every title; any other card keeps its label.
+ */
+export function shortLabel(item: Pick<BoardItem, 'state' | 'label' | 'waitingFor'>): string {
+  if (item.state !== 'waiting' || item.waitingFor.length === 0) return item.label
+  const count = item.waitingFor.length
+  return `Waiting for ${count} task${count === 1 ? '' : 's'}`
+}
+
+/** The most lines a failure note quotes from a check's output. */
+export const FAILURE_EXCERPT_LIMIT = 60
+/** The lines a failure note quotes from the end of an output that marks no failure. */
+export const FAILURE_TAIL = 20
+
+/** A line that starts a list of failures in a common test runner's output: node's, jest's, rspec's, pytest's, TAP. */
+const FAILURE_START = [/^\s*✖ failing tests:?\s*$/i, /^\s*FAIL\b/, /^\s*Failures:\s*$/, /^\s*=+.*\bFAILURES\b.*=+\s*$/, /^\s*not ok\b/]
+
+/**
+ * The lines of a failed check's output a Send back's note quotes: from the last line that starts a list of failures
+ * to the end (`found`), else the last FAILURE_TAIL lines; at most FAILURE_EXCERPT_LIMIT, then a line saying how many
+ * were left out. Color codes are dropped. Null for an empty output.
+ */
+export function failureExcerpt(output: string): { text: string; found: boolean } | null {
+  const lines = output.replace(/\x1b\[[0-9;]*m/g, '').replace(/\s+$/, '').split(/\r?\n/)
+  if (lines.length === 1 && !lines[0].trim()) return null
+  let start = -1
+  for (let index = lines.length - 1; index >= 0 && start < 0; index--) if (FAILURE_START.some((pattern) => pattern.test(lines[index]))) start = index
+  const part = start >= 0 ? lines.slice(start) : lines.slice(-FAILURE_TAIL)
+  const kept = part.slice(0, FAILURE_EXCERPT_LIMIT)
+  const left = part.length - kept.length
+  return { text: [...kept, ...(left ? [`… ${left} more line${left === 1 ? '' : 's'} left out`] : [])].join('\n'), found: start >= 0 }
 }

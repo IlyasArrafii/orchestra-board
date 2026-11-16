@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { ChevronRight } from 'lucide-react'
 import type { Agent } from '@protocol'
 import { linkStatus, type LinkedCard, type LinkedCards } from '@shared/model'
@@ -30,7 +30,7 @@ function writeCollapsed(collapsed: boolean): void {
   }
 }
 
-function GroupLabel({ children }: { children: string }) {
+function GroupLabel({ children }: { children: ReactNode }) {
   return <div className="px-0.5 pt-1 text-[10px] font-medium tracking-wide text-muted-foreground uppercase">{children}</div>
 }
 
@@ -64,10 +64,14 @@ function LinkRow({ link, agents, onOpen, marked = false }: { link: LinkedCard; a
   )
 }
 
-/** A card's dependencies both ways, as an issue tracker's "Linked work tasks" under a separator; nothing when it has none. */
+/**
+ * A card's dependencies both ways, and for a follow-up the card its triage came from, as an issue tracker's "Linked
+ * work tasks" under a separator; nothing when it has none.
+ */
 export function LinkedWorkTasks({ links, agents, onOpen }: { links: LinkedCards; agents: Agent[]; onOpen: (key: string) => void }) {
   const [open, setOpen] = useState(() => !readCollapsed())
-  const count = links.blockedBy.length + links.blocks.length + links.missing.length
+  const followUp = links.followUpOf
+  const count = links.blockedBy.length + links.blocks.length + links.missing.length + (followUp ? 1 : 0)
   if (!count) return null
   const waited = links.blockedBy.filter((link) => link.waited)
   const done = links.blockedBy.filter((link) => !link.waited)
@@ -93,6 +97,21 @@ export function LinkedWorkTasks({ links, agents, onOpen }: { links: LinkedCards;
       </button>
       {open && (
         <div className="mt-1 space-y-1">
+          {/* The card a lead's triage wrote this one from: a link between cards like the groups under it. */}
+          {followUp && (
+            <>
+              <GroupLabel>
+                Follow-up of <span className="normal-case">· from {followUp.from}'s triage</span>
+              </GroupLabel>
+              {followUp.item ? (
+                <LinkRow link={{ item: followUp.item, waited: false }} agents={agents} onOpen={onOpen} />
+              ) : (
+                <div className="truncate rounded-md border border-dashed px-2 py-1.5 text-xs text-muted-foreground" title={`${followUp.title} · not on the board`}>
+                  {followUp.title} · not on the board
+                </div>
+              )}
+            </>
+          )}
           {(links.blockedBy.length > 0 || links.missing.length > 0) && (
             <>
               <GroupLabel>Is blocked by</GroupLabel>

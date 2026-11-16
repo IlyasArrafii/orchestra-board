@@ -17,6 +17,7 @@ import {
   parseUtc,
   personaName,
   relativeTime,
+  shortLabel,
   reviewVerdict,
   roundLaunchLabel,
   roundStatus,
@@ -36,7 +37,7 @@ import { MergeSection, type MergeProps } from './merge-section'
 import { AgentAvatar } from './icons'
 import { Markdown } from './markdown'
 
-const fullTime = new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' })
+export const fullTime = new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' })
 /** A date-only review line names a UTC day, so it shows as that day. */
 const dayOnly = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' })
 
@@ -603,7 +604,7 @@ function TriageTasks({ card, triageKey, agents, actions }: { card: BoardItem; tr
             <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:underline" onClick={() => actions.onOpen((row.item as BoardItem).key)} title={row.item.title}>
               <AgentAvatar persona={row.item.persona === '-' ? (row.item.proposedAssignee ?? '-') : row.item.persona} agents={agents} className="size-4 shrink-0 text-[9px]" />
               <span className="truncate">{row.item.title}</span>
-              <span className="shrink-0 text-muted-foreground">· {waitsForStart(row.item) ? 'waits for Start' : row.item.label}</span>
+              <span className="shrink-0 text-muted-foreground" title={row.item.label}>· {waitsForStart(row.item) ? 'waits for Start' : shortLabel(row.item)}</span>
             </button>
             {waitsForStart(row.item) && (
               <Button variant="outline" size="xs" disabled={busy} onClick={() => actions.onStart(row.item as BoardItem)}>

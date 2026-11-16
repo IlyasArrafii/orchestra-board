@@ -79,56 +79,61 @@ export function MoveDialog({
 
   return (
     <Dialog open onOpenChange={(open) => !open && !busy && onCancel()}>
-      <DialogContent className="sm:max-w-md [&>*]:min-w-0">
-        <DialogHeader>
+      {/* Never taller than the window: the header and the footer stay in view, the body between them scrolls. A move with a note is wider, since the note is what the person reads there. */}
+      <DialogContent className={cn('flex max-h-[calc(100dvh-2rem)] flex-col [&>*]:min-w-0', needsNote ? 'sm:max-w-[640px]' : 'sm:max-w-md')}>
+        <DialogHeader className="shrink-0">
           <DialogTitle>{copy.title}</DialogTitle>
           <DialogDescription>{copy.body}</DialogDescription>
         </DialogHeader>
-        <div className="flex items-center gap-2 rounded-md border bg-muted/40 px-3 py-2 text-xs">
-          <span className="min-w-0 flex-1 truncate font-medium">{item.title}</span>
-          <ColumnDot column={item.column} />
-          <ArrowRight className="size-3 text-muted-foreground" />
-          <ColumnDot column={to} />
-          <span className="text-muted-foreground">{to}</span>
+        {/* The padding keeps the fields' focus rings inside the scrolling box. */}
+        <div className="-m-1 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-1">
+          <div className="flex items-center gap-2 rounded-md border bg-muted/40 px-3 py-2 text-xs">
+            <span className="min-w-0 flex-1 truncate font-medium">{item.title}</span>
+            <ColumnDot column={item.column} />
+            <ArrowRight className="size-3 text-muted-foreground" />
+            <ColumnDot column={to} />
+            <span className="text-muted-foreground">{to}</span>
+          </div>
+          {choosing && (
+            <div className="grid gap-1.5">
+              <Label id="move-agent-label">Assignee</Label>
+              <AgentSelect
+                agents={agents}
+                value={agent}
+                onChange={setAgent}
+                suggested={suggestedAssignee(item, agents, decision, renamed)}
+                source={suggestionSource(item.proposedAssignee, agents, suggestedAssignee(item, agents, decision, renamed), decision, 'assignee', board, renamed)}
+                empty={noSuggestion(decision, 'assignee')}
+                labelledBy="move-agent-label"
+              />
+            </div>
+          )}
+          {plan.action === 'verdict' && (
+            <div className="grid gap-2" role="radiogroup" aria-label="Verdict">
+              {plan.options.map((option) => (
+                <button
+                  key={option}
+                  type="button"
+                  role="radio"
+                  aria-checked={verdict === option}
+                  onClick={() => setVerdict(option)}
+                  className={cn('rounded-md border px-3 py-2 text-left transition-colors hover:bg-accent/60', verdict === option && 'border-status-progress bg-accent/60')}
+                >
+                  <div className="text-[13px] font-medium">{VERDICT_TEXT[option].title}</div>
+                  <div className="text-xs text-muted-foreground">{VERDICT_TEXT[option].detail}</div>
+                </button>
+              ))}
+            </div>
+          )}
+          {copy.notePlaceholder && (
+            <div className="grid gap-1.5">
+              <Label htmlFor="move-note">{needsNote ? 'Changes' : 'Note'}</Label>
+              {/* It grows with its text up to 40% of the window, then scrolls inside. */}
+              <Textarea id="move-note" value={note} onChange={(event) => setNote(event.target.value)} placeholder={copy.notePlaceholder} className="max-h-[40dvh] min-h-20 overflow-y-auto" />
+            </div>
+          )}
         </div>
-        {choosing && (
-          <div className="grid gap-1.5">
-            <Label id="move-agent-label">Assignee</Label>
-            <AgentSelect
-              agents={agents}
-              value={agent}
-              onChange={setAgent}
-              suggested={suggestedAssignee(item, agents, decision, renamed)}
-              source={suggestionSource(item.proposedAssignee, agents, suggestedAssignee(item, agents, decision, renamed), decision, 'assignee', board, renamed)}
-              empty={noSuggestion(decision, 'assignee')}
-              labelledBy="move-agent-label"
-            />
-          </div>
-        )}
-        {plan.action === 'verdict' && (
-          <div className="grid gap-2" role="radiogroup" aria-label="Verdict">
-            {plan.options.map((option) => (
-              <button
-                key={option}
-                type="button"
-                role="radio"
-                aria-checked={verdict === option}
-                onClick={() => setVerdict(option)}
-                className={cn('rounded-md border px-3 py-2 text-left transition-colors hover:bg-accent/60', verdict === option && 'border-status-progress bg-accent/60')}
-              >
-                <div className="text-[13px] font-medium">{VERDICT_TEXT[option].title}</div>
-                <div className="text-xs text-muted-foreground">{VERDICT_TEXT[option].detail}</div>
-              </button>
-            ))}
-          </div>
-        )}
-        {copy.notePlaceholder && (
-          <div className="grid gap-1.5">
-            <Label htmlFor="move-note">{needsNote ? 'Changes' : 'Note'}</Label>
-            <Textarea id="move-note" value={note} onChange={(event) => setNote(event.target.value)} placeholder={copy.notePlaceholder} className="min-h-20" />
-          </div>
-        )}
-        <DialogFooter>
+        <DialogFooter className="shrink-0">
           <Button variant="outline" onClick={onCancel} disabled={busy}>
             Cancel
           </Button>

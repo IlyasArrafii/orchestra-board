@@ -1,6 +1,6 @@
 import { CircleDot } from 'lucide-react'
 import type { Agent, BoardItem, Decision } from '@protocol'
-import { activityTime, followUpLabel, markNeedsYou, ordinal, relativeTime, stateTone, waitsForStart } from '@shared/model'
+import { activityTime, followUpLabel, markNeedsYou, ordinal, relativeTime, shortLabel, stateTone, waitsForStart } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
 import { AgentAvatar, PriorityIcon, StatusIcon } from './icons'
@@ -19,17 +19,23 @@ const TONE_CLASS: Record<string, string> = {
 
 /**
  * A card whose worker needs you (stopped with no report, or escalated) reads as a problem whatever its state. A
- * paused worker (an idle turn, a usage limit) needs nobody yet: its label says so, in a neutral tone.
+ * paused worker (an idle turn, a usage limit) needs nobody yet: its label says so, in a neutral tone. The label is the
+ * short one (a waiting card counts its tasks), cut with an ellipsis at its end when it is wider than its space; the
+ * tooltip has the full label the board wrote.
  */
 export function StateBadge({ item, className }: { item: BoardItem; className?: string }) {
+  const place = item.slot?.place ? ` · ${ordinal(item.slot.place)} in line` : ''
   return (
     <Badge
       variant="outline"
-      className={cn('h-5 max-w-full truncate rounded-full px-2 text-[11px] font-normal', TONE_CLASS[markNeedsYou(item.attention) ? 'danger' : item.attention ? '' : item.slot ? 'queue' : stateTone(item.state)], className)}
-      title={item.slot?.place ? `${item.label}: ${ordinal(item.slot.place)} in line, ${item.slot.busy} of ${item.slot.max} slots taken` : undefined}
+      className={cn('h-5 max-w-full justify-start rounded-full px-2 text-[11px] font-normal', TONE_CLASS[markNeedsYou(item.attention) ? 'danger' : item.attention ? '' : item.slot ? 'queue' : stateTone(item.state)], className)}
+      title={item.slot?.place ? `${item.label}: ${ordinal(item.slot.place)} in line, ${item.slot.busy} of ${item.slot.max} slots taken` : item.label}
     >
-      {item.label}
-      {item.slot?.place ? <span className="ml-1 tabular-nums">· {ordinal(item.slot.place)} in line</span> : null}
+      {/* The badge is a flex box, whose own text takes no ellipsis: the text sits in a block that truncates. */}
+      <span className="min-w-0 truncate">
+        {shortLabel(item)}
+        {place && <span className="tabular-nums">{place}</span>}
+      </span>
     </Badge>
   )
 }
@@ -51,9 +57,10 @@ const FIT_CLASS: Record<string, string> = {
   'Poor fit': 'border-destructive/40 text-destructive'
 }
 
-export function FitPill({ level, confidence, short = false }: { level: string; confidence: number; short?: boolean }) {
+/** A fit level's pill; `confidence` goes in its tooltip when the pill stands for one agent's fit. */
+export function FitPill({ level, confidence, short = false }: { level: string; confidence?: number; short?: boolean }) {
   return (
-    <Badge variant="outline" className={cn('h-5 shrink-0 rounded-full px-2 text-[11px] font-normal', FIT_CLASS[level])} title={`Jev · ${level} · confidence ${confidence.toFixed(2)}`}>
+    <Badge variant="outline" className={cn('h-5 shrink-0 rounded-full px-2 text-[11px] font-normal', FIT_CLASS[level])} title={`Jev · ${level}${confidence === undefined ? '' : ` · confidence ${confidence.toFixed(2)}`}`}>
       {!short && <CircleDot />}
       {short ? level.replace(/ fit$/, '') : level}
     </Badge>
