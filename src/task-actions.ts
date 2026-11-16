@@ -413,8 +413,11 @@ export async function repoBranches(env: NodeJS.ProcessEnv, repoRoot: string): Pr
   return { current: bare(home.branch) || null, branches }
 }
 
-/** A row of `orca worktree list`; `baseRef` is the branch a worktree was made from (`--base-branch`). */
-export type WorktreeRow = { id?: string; repoId?: string; path?: string; branch?: string | null; baseRef?: string | null }
+/**
+ * A row of `orca worktree list`; `baseRef` is the branch a worktree was made from (`--base-branch`). `removalError`:
+ * why Orca's last removal of it failed (its folder is open in another program), while Orca still lists it.
+ */
+export type WorktreeRow = { id?: string; repoId?: string; path?: string; branch?: string | null; baseRef?: string | null; removalError?: string | null }
 const samePath = (a: string, b: string) => {
   const norm = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
   return norm(a) === norm(b)
@@ -2011,7 +2014,8 @@ async function removeLanded(deps: CleanupDeps, input: CleanupInput, sessions: { 
     const base = safeBranch(bareBranch(own.baseRef)) ?? (homeBranch || null)
     if (!base) return bothKept(`Kept the worktree and the branch ${branch}: the board cannot tell which branch it was made from.`, 'the board cannot tell which branch it was made from')
     const baseCheckout = rows.find((row) => row.path && row.repoId === home?.repoId && bareBranch(row.branch) === base)?.path ?? null
-    const changes = porcelainPaths(await deps.git(['status', '--porcelain', '-z', '--untracked-files=all'], path))
+    // A worktree whose files Orca already deleted holds nothing to lose, and git cannot run in its folder.
+    const changes = (await isGitWorktree(deps.git, input.repoRoot, path)) ? porcelainPaths(await deps.git(['status', '--porcelain', '-z', '--untracked-files=all'], path)) : []
     const landing = await branchLanding(deps.git, { repoRoot: input.repoRoot, branch, base, baseCheckout, scratchDir })
     // Each reason in full, for the sentence and the tooltip, and short, without the IDs of other sessions, for the line.
     const kept: { full: string; short: string }[] = []
@@ -2047,20 +2051,67 @@ async function removeLanded(deps: CleanupDeps, input: CleanupInput, sessions: { 
       const why = `the card's commits could not be saved to its history first (${errorText(error)})`
       return bothKept(`Kept the worktree and the branch ${branch}: ${why}.`, why)
     }
+    let failed: unknown = null
     try {
       await deps.orca(['worktree', 'rm', '--worktree', `id:${own.id}`, '--delete-branch'], WORKTREE_RM_TIMEOUT_MS)
     } catch (error) {
+      failed = error
+    }
+    // Orca deletes the files of a worktree whose folder another program holds open, and keeps it in its list with
+    // why; the removal finishes on a later Clean up, once that program is closed.
+    const held = await removalError(deps.orca, own, failed !== null)
+    if (held) return heldOpen(branch, held, tip)
+    if (failed !== null) {
       // Orca keeps removing after the CLI stops waiting, so a failed call does not prove the worktree is still there.
       const text =
-        `The worktree of ${branch} was not removed: ${errorText(error)}. Orca may still be removing it; ` +
+        `The worktree of ${branch} was not removed: ${errorText(failed)}. Orca may still be removing it; ` +
         `\`orca worktree show --worktree id:${own.id}\` says whether it did. The branch is at ${tip}.`
-      return { text, worktree: part('kept', `not removed (${errorText(error)}); Orca may still be removing it`, text), branch: part('kept', `the worktree was not removed; it is at ${tip}`, text) }
+      return { text, worktree: part('kept', `not removed (${errorText(failed)}); Orca may still be removing it`, text), branch: part('kept', `the worktree was not removed; it is at ${tip}`, text) }
     }
     return await deleteBranch(deps.git, input.repoRoot, branch, tip, how)
   } catch (error) {
     const text = `The worktree${branch ? ` of ${branch}` : ''} was not removed: ${errorText(error)}`
     return bothKept(text, `not removed (${errorText(error)})`)
   }
+}
+
+/**
+ * Whether `path` is still a git worktree of the repository, read from the repository (`git worktree list`), never
+ * from inside the folder. Not when git marks it prunable (its `.git` link is gone: Orca deleted its files but not the
+ * folder), nor when git no longer lists it and the folder has no `.git`.
+ */
+async function isGitWorktree(git: GitCall, repoRoot: string, path: string): Promise<boolean> {
+  const listing = await git(['worktree', 'list', '--porcelain'], repoRoot)
+  for (const entry of listing.split(/\r?\n\r?\n/)) {
+    const lines = entry.split(/\r?\n/)
+    const head = lines.find((line) => line.startsWith('worktree '))
+    if (head && samePath(head.slice('worktree '.length), path)) return !lines.some((line) => line === 'prunable' || line.startsWith('prunable '))
+  }
+  return existsSync(join(path, '.git'))
+}
+
+/**
+ * Orca's reason its removal of the worktree did not finish (`removalError`), read from its list again after the
+ * removal; null when Orca's list no longer holds the worktree or gives no reason. When the list cannot be read
+ * after a failed removal, the reason it gave before the removal counts.
+ */
+async function removalError(orca: OrcaCall, own: WorktreeRow, failed: boolean): Promise<string | null> {
+  const reason = (row: WorktreeRow | undefined) => (typeof row?.removalError === 'string' && row.removalError.trim() ? row.removalError.trim() : null)
+  try {
+    return reason((await worktreeRows(orca)).find((row) => row.id === own.id))
+  } catch {
+    return failed ? reason(own) : null
+  }
+}
+
+/** The worktree's folder is held open by another program: Orca's reason, and Clean up again once it is closed. */
+function heldOpen(branch: string, reason: string, tip: string): Removal {
+  const close = 'Clean up can be pressed again once that program is closed'
+  const said = /[.!?]$/.test(reason) ? reason : `${reason}.`
+  const text =
+    `The worktree of ${branch} was not removed: its folder is held open by another program. Orca says: ${said} ` +
+    `${close}; it finishes the removal then. The branch ${branch} waits for its worktree; it is at ${tip}.`
+  return { text, worktree: part('kept', `its folder is held open by another program (${reason}); ${close}`, text), branch: part('kept', `waits for its worktree; it is at ${tip}`, text) }
 }
 
 /** Why a branch that has not landed stays: the files that differ, or that the base has no checkout to compare with. */
