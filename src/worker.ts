@@ -75,7 +75,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { assigneeChoice, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
+import { assigneeChoice, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -3376,6 +3376,7 @@ ${section}` }
             date: entry.when !== null ? new Date(entry.when).toISOString().slice(0, 16).replace('T', ' ') : entry.date,
             note: entry.note
           })),
+          triageFix: roundTriageFix(full.review?.lines ?? [], round),
           diff: await reviewDiff(folder, item)
         },
         reviewerId
@@ -3414,8 +3415,8 @@ ${section}` }
   /**
    * The reviewer the board starts by itself for a card, and how: none for the rework of the last review round
    * (roundsUsedHold); after another round the board sent back by itself, the reviewer who asked for it, whatever the
-   * setting; else by the team's rules and Jev's current decision (see
-   * automaticReviewerPick).
+   * setting, as after the lead's triage's send-back (the reviewer of the triaged round), whose fix is always reviewed;
+   * else by the team's rules and Jev's current decision (see automaticReviewerPick).
    */
   function boardReviewer(item: BoardItem, config: TeamConfig, decided: Record<string, Decision>): ReviewerChoice | null {
     return boardReviewerPick(item, fullItems.values(), config.board, config.agents, decided[item.key], config.renamed)
@@ -3734,20 +3735,20 @@ ${section}` }
   const triageSendTried = new Set<string>()
 
   /**
-   * After each refresh, within the review rounds: a card whose triage of this round says an item blocks the
-   * merge goes back to its worker by itself with the lead's reasons (triageSendBack), unless the triage changed the
-   * task's worktree: then the card waits for the person. Without rounds left the card waits, and its Merge section
-   * offers Send back with the lead's reasons.
+   * After each refresh: a card whose triage of this round says an item blocks the merge goes back to its worker by
+   * itself with the lead's reasons (triageSendBack), once per card and however many review rounds are used: it uses
+   * none, and the fix's review starts by itself with the reviewer of the triaged round (boardReviewer). A triage that
+   * changed the task's worktree, or a later one after the board's one send-back, waits for the person, whose Merge
+   * section offers Send back with the lead's reasons.
    */
   async function sendBackTriages(folder: string): Promise<void> {
     const config = await readConfig(folder)
-    const rounds = config.board.reviewRounds
     const all = () => [...fullItems.values()]
     const plan = (item: BoardItem) => {
       const triage = currentTriage(item, triageTasksOf(item, all(), config.renamed))
       if (!triage) return null
       const lead = { id: triage.persona, name: config.agents.find((agent) => agent.id === triage.persona)?.name ?? triage.persona }
-      const sendBack = triageSendBack(item, triage, rounds, lead)
+      const sendBack = triageSendBack(item, triage, lead)
       return sendBack ? { ...sendBack, triage } : null
     }
     const sent: string[] = []
@@ -3777,7 +3778,7 @@ ${section}` }
       }
     }
     if (sent.length) {
-      notice(`Sent back for what the lead's triage says blocks the merge: ${sent.join('; ')}`, 'success')
+      notice(`Sent back for what the lead's triage says blocks the merge, once for the card and using no review round; the fix is reviewed: ${sent.join('; ')}`, 'success')
       void load(true)
     }
   }

@@ -363,17 +363,32 @@ function isAutomatic(entry: ReviewEntry): boolean {
   return entry.by.replace(BOARD_AUTHOR, '').trim().toLowerCase() !== PERSON
 }
 
-/** The round a hand-back note names ("B's review of round 1:", "C's triage of round 1: …"), or null for a note of the person's own. */
-const handbackRound = (entry: ReviewEntry) => {
-  const named = /'s (?:review|triage) of round (\d+):/.exec(entry.note.split('\n')[0])
-  return named ? Number(named[1]) : null
+/**
+ * What a hand-back note's first line names ("B's review of round 1:", "C's triage of round 1: these items block the
+ * merge."): who, a review or a lead's triage, and the round. Null for a note of the person's own.
+ */
+const handbackOf = (entry: ReviewEntry): { who: string; kind: 'review' | 'triage'; round: number } | null => {
+  const named = /^(.*)'s (review|triage) of round (\d+):/.exec(entry.note.split('\n')[0])
+  return named ? { who: named[1].trim(), kind: named[2] as 'review' | 'triage', round: Number(named[3]) } : null
 }
+
+/** The round a hand-back note names, or null for a note of the person's own. */
+const handbackRound = (entry: ReviewEntry) => handbackOf(entry)?.round ?? null
+
+/** Whether a hand-back's note is a lead's triage, not a review's. */
+const isTriageHandback = (entry: ReviewEntry) => handbackOf(entry)?.kind === 'triage'
+
+/**
+ * Whether a round start is a review round the board sent back by itself: a review's hand-back the board signed for an
+ * agent. A lead's blocking send-back is the lead's merge gate, not a review round: Review rounds never counts it.
+ */
+const isReviewRound = (entry: ReviewEntry) => isAutomatic(entry) && !isTriageHandback(entry)
 
 /**
  * The card's Changes requested entries that each started a round, oldest first. A hand-back whose start failed and
  * was written again (the person's Send back of the same review) names the same round as the one after it: only the
- * later one counts. The hold (roundsUsedHold) and the board's own send-backs (automaticRounds) both read this list,
- * so they never disagree on the rounds used.
+ * later one counts. The hold (roundsUsedHold), the board's own send-backs (automaticRounds) and
+ * the lead's (leadSendBacks) all read this list, so they never disagree on the rounds used.
  */
 function roundStarts(lines: string[]): ReviewEntry[] {
   const asked = reviewEntries(lines).filter((entry) => entry.head === 'Changes requested')
@@ -383,9 +398,57 @@ function roundStarts(lines: string[]): ReviewEntry[] {
   })
 }
 
-/** How many review rounds the board sent back to the worker by itself, from the card's `## Review` lines (roundStarts). */
+/**
+ * How many review rounds the board sent back to the worker by itself, from the card's `## Review` lines (roundStarts):
+ * a review's hand-backs only. A lead's triage hand-back is no review round (leadSendBacks counts it).
+ */
 export function automaticRounds(lines: string[]): number {
-  return roundStarts(lines).filter(isAutomatic).length
+  return roundStarts(lines).filter(isReviewRound).length
+}
+
+/**
+ * The send-backs the board made by itself for the card's lead's triage, oldest first: the lead's name as the board
+ * signed it and the triaged round. The board makes one per card; a card sent back under an older rule may hold more.
+ * The person's Send back with the lead's reasons is not one of them.
+ */
+export function leadSendBacks(lines: string[]): Array<{ lead: string; round: number }> {
+  return roundStarts(lines)
+    .filter((entry) => isAutomatic(entry) && isTriageHandback(entry))
+    .map((entry) => ({ lead: (entry.by ?? '').replace(BOARD_AUTHOR, '').trim(), round: handbackRound(entry) ?? 0 }))
+}
+
+/**
+ * What round `round` had to fix when a lead's triage sent the card back (the board's send-back, or the person's Send
+ * back with the lead's reasons): the lead, the triaged round and the blocking items of the note. Null for any other round.
+ */
+export function roundTriageFix(lines: string[], round: number): { lead: string; round: number; items: string[] } | null {
+  if (round < 2) return null
+  const started = roundStarts(lines)[round - 2]
+  const named = started ? handbackOf(started) : null
+  if (!started || named?.kind !== 'triage') return null
+  const items = started.note
+    .split('\n')
+    .slice(1)
+    .map((line) => line.trim().replace(/^\d+[.)]\s*/, ''))
+    .filter(Boolean)
+  return { lead: named.who, round: named.round, items }
+}
+
+/**
+ * What the card details say under the reviewer status of a task card that has had a review: the review rounds used
+ * (the review hand-backs the board made by itself) of the setting, then each send-back for the lead's triage, which
+ * used no review round. Empty for any other card. The reader names a reviewer only for a review of the current round,
+ * so a card in a later round, reworking or waiting for its next review, shows it by the hand-backs its lines hold: a
+ * review's, or a triage's (a triage follows an approving review).
+ */
+export function reviewRoundsText(item: BoardItem, reviewRounds: number): string[] {
+  if (!isTaskCard(item)) return []
+  const lines = item.review?.lines ?? []
+  if (!item.reviewer && !roundStarts(lines).some((entry) => handbackOf(entry))) return []
+  return [
+    `Review rounds: ${automaticRounds(lines)} of ${reviewRoundsOf(reviewRounds)} used`,
+    ...leadSendBacks(lines).map((sent) => `Went back once for ${sent.lead}'s triage of round ${sent.round}, not as a review round`)
+  ]
 }
 
 /** Whether the board sent the card's last Changes requested by itself (so the next review goes to the same reviewer). */
@@ -527,8 +590,8 @@ export type RoundsHold = { round: number; reviewed: number; reviewer: string; ro
  * rework of a review the board sent back by itself, and that send-back was the last of the `reviewRounds` rounds
  * (Settings → Decisions → Review rounds). The board starts no review of it; the card waits for the person, who may
  * start one more review, Approve & merge, or Send back. Null for any other card: a first report, a report after the
- * board's own send-back with rounds left, and a report after the person's Send back (never counted: it is reviewed
- * as Start reviews says).
+ * board's own send-back with rounds left, a report after the person's Send back (never counted: it is reviewed as
+ * Start reviews says), and a report after a send-back for the lead's triage (no review round: always reviewed).
  */
 export function roundsUsedHold(item: BoardItem, reviewRounds: number): RoundsHold | null {
   if (!item.taskId || !needsReviewer(item)) return null
@@ -539,9 +602,10 @@ export function roundsUsedHold(item: BoardItem, reviewRounds: number): RoundsHol
   // round the board shows.
   const index = Math.min(round - 2, starts.length - 1)
   const started = starts[index]
-  if (!started || !isAutomatic(started)) return null
+  // A round the lead's triage sent back is always reviewed: the triage reads, and the review is the only code review.
+  if (!started || !isReviewRound(started)) return null
   const rounds = reviewRoundsOf(reviewRounds)
-  if (starts.slice(0, index + 1).filter(isAutomatic).length < rounds) return null
+  if (starts.slice(0, index + 1).filter(isReviewRound).length < rounds) return null
   return { round, reviewed: round - 1, reviewer: (started.by ?? '').replace(BOARD_AUTHOR, '').trim(), rounds }
 }
 
@@ -831,16 +895,18 @@ function triageBlocks(triage: BoardItem): TriageItem[] {
 
 /**
  * Whether the board sends a card back to its worker by itself for what its lead's triage says blocks the merge, and
- * with which note and author: as automaticSendBack does for a review, within the same review rounds (the lines are
- * signed by the lead, so they count as one, and the rework of the last round is not reviewed again: roundsUsedHold). Only a task card in Under Review whose worker reported (roundReported), with no
- * verdict of the person's, whose triage of this very round completed with at least one blocking item in the board's
- * format. `pending`: the lines are written already and only the worker's start is left (sendBackPending); a pending
- * send back of the person's (Send back with the lead's reasons) is retried whatever the rounds used.
+ * with which note and author. The lead's send-back is a merge gate, not a review round: it goes back however many
+ * review rounds are used, uses none (automaticRounds leaves it out), and the board reviews its fix by itself
+ * (roundsUsedHold never holds it). Once per card: after the board's one send-back for a triage (leadSendBacks), a
+ * later blocking triage waits for the person, whose Send back with the lead's reasons stays. Only a task card in
+ * Under Review whose worker reported (roundReported), with no verdict of the person's, whose triage of this very
+ * round completed with at least one blocking item in the board's format. `pending`: the lines are written already and
+ * only the worker's start is left (sendBackPending); a pending send back of the person's (Send back with the lead's
+ * reasons) is retried whatever was sent before.
  */
 export function triageSendBack(
   item: BoardItem,
   triage: BoardItem | null | undefined,
-  reviewRounds: number,
   lead: { id: string; name: string }
 ): { note: string; by: string; pending: boolean } | null {
   if (!triage) return null
@@ -855,7 +921,7 @@ export function triageSendBack(
   const lines = item.review?.lines ?? []
   const pending = sendBackPending(lines, note, by)
   if (pending === 'person') return { note, by: PERSON_AUTHOR, pending: true }
-  if (automaticRounds(lines) - (pending ? 1 : 0) >= reviewRoundsOf(reviewRounds)) return null
+  if (leadSendBacks(lines).length - (pending ? 1 : 0) >= 1) return null
   return { note, by, pending: pending === 'board' }
 }
 
@@ -878,7 +944,16 @@ export type TriageVerdict = {
   note: string | null
   /** What the triage changed in the task's worktree, when the board saw a change on its completion. */
   changed: string | null
+  /**
+   * With blocking items: the board's one send-back for a triage, made for an earlier round (leadSendBacks), so these
+   * items wait for the person. Null otherwise.
+   */
+  sentBefore: { lead: string; round: number } | null
 }
+
+/** Why a blocking triage waits for the person, as the Merge section says it (TriageVerdict's sentBefore). */
+export const triageWaitText = (sent: { lead: string; round: number }) =>
+  `It waits for you: the board sends a card back for its lead's triage by itself once, and it did so for ${sent.lead}'s triage of round ${sent.round}. Send it back with the lead's reasons, or merge it as it is.`
 
 export function triageVerdict(item: BoardItem, triages: BoardItem[] | undefined, lead: string): TriageVerdict | null {
   const triage = currentTriage(item, triages)
@@ -886,11 +961,13 @@ export function triageVerdict(item: BoardItem, triages: BoardItem[] | undefined,
   const changed = triage.rounds?.at(-1)?.worktreeChanged ?? null
   if (triage.status !== 'completed') {
     const running = Boolean(triage.status) && !countsAsFailed(triage)
-    return { running, stopped: !running, blocks: [], note: null, changed }
+    return { running, stopped: !running, blocks: [], note: null, changed, sentBefore: null }
   }
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
   const blocks = triageBlocks(triage)
-  return { running: false, stopped: false, blocks, note: blocks.length ? triageHandbackNote({ lead, round, blocks }) : null, changed }
+  // The send-back of this very round, written and not started yet, is still the board's to finish.
+  const sentBefore = blocks.length ? (leadSendBacks(item.review?.lines ?? []).find((sent) => sent.round !== round) ?? null) : null
+  return { running: false, stopped: false, blocks, note: blocks.length ? triageHandbackNote({ lead, round, blocks }) : null, changed, sentBefore }
 }
 
 /** The cards a card's triages wrote: their `**Follow-up of:**` line names its title. */
@@ -1415,7 +1492,8 @@ export function automaticReviewerPick(
 /**
  * The reviewer the board starts by itself for a reported card, and how: none for the rework of the last review round
  * (roundsUsedHold), which waits for the person; after another round the board sent back by itself, the reviewer who
- * asked for it (the agent of that round's review card in `items`), whatever the setting; else by the team's rules and
+ * asked for it (the agent of that round's review card in `items`), whatever the setting, as after the lead's triage's
+ * send-back (the reviewer of the triaged round), whose fix is always reviewed; else by the team's rules and
  * Jev's decision (automaticReviewerPick). The worker starts reviews with it; the details show it.
  */
 export function boardReviewerPick(
@@ -1430,7 +1508,9 @@ export function boardReviewerPick(
   // The reviewer of the round before, by its review card's agent id: the line's name is only for reading.
   const asked = item.taskId && lastRoundAutomatic(item.review?.lines ?? []) ? roundReviewerId(item, items, item.olderTaskIds.length) : null
   const again = asked ? findAgent(asked, agents, renamed) : null
-  if (again && again.id !== item.persona) return { agent: again.id, how: { by: 'fallback', why: 'reviewed the round it sent back' } }
+  // After the lead's send-back, that round's reviewer reviews the fix: the triage reads and never reviews the code.
+  const triaged = again ? roundTriageFix(item.review?.lines ?? [], item.olderTaskIds.length + 1) : null
+  if (again && again.id !== item.persona) return { agent: again.id, how: { by: 'fallback', why: triaged ? "reviewed the round the lead's triage sent back" : 'reviewed the round it sent back' } }
   return automaticReviewerPick(item, board, agents, decision, renamed)
 }
 
@@ -1627,6 +1707,8 @@ export type NextCase =
   | 'reviewing'
   | 'review-stopped'
   | 'sends-back'
+  | 'triage-sends-back'
+  | 'triage-blocks'
   | 'changes'
   | 'merge'
   | 'decide-done'
@@ -1673,6 +1755,8 @@ export type NextStepInput = {
   jevConfigured?: boolean
   /** What a Done card still holds (the details' `cleanup`). */
   cleanup?: CleanupLeft | null
+  /** The lead's triage of the current round (triageVerdict), with the lead's name: blocking items go back or wait for you. */
+  triage?: (TriageVerdict & { lead: string }) | null
 }
 
 const listed = (parts: string[]) => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`)
@@ -1790,7 +1874,12 @@ export function nextStep(input: NextStepInput): NextStep | null {
       }
     }
     const auto = input.reviewFailed ? null : boardReviewerPick(item, input.items ?? [], board, agents, decision, renamed)
-    if (auto) return { case: 'review-starts', waiter: 'board', text: `The board starts ${name(auto.agent)}'s review.`, actions: [], suggested: from(auto), round }
+    if (auto) {
+      // The fix for a lead's triage is always reviewed, and its review checks the blocking items.
+      const fix = item.taskId ? roundTriageFix(item.review?.lines ?? [], round) : null
+      const of = fix ? ` of the fix for ${fix.lead}'s triage of round ${fix.round}` : ''
+      return { case: 'review-starts', waiter: 'board', text: `The board starts ${name(auto.agent)}'s review${of}.`, actions: [], suggested: from(auto), round }
+    }
     // With Jev as the picker and no decision yet, the board asks Jev and then starts the review or asks you; with no
     // TypeSafe key it cannot ask, and the card waits for you.
     const waitsOnJev = !input.reviewFailed && board.reviews === 'auto' && board.picker === 'jev' && !decision && !resolveAgentRef(item.proposedReviewer, agents, renamed)
@@ -1820,6 +1909,33 @@ export function nextStep(input: NextStepInput): NextStep | null {
     if (automaticSendBack(item, review, board.reviewRounds, { id: current.persona, name: reviewer })) {
       return { case: 'sends-back', waiter: 'board', text: `${reviewer}: ${VERDICT_LABEL[verdict]}. The board sends the review back to ${worker} by itself.`, actions: [], verdict, round }
     }
+  }
+  const triage = input.triage
+  if ((verdict === 'approve' || verdict === 'approve-with-changes') && triage && !triage.running && triage.blocks.length) {
+    const said = `${triage.lead}'s triage of round ${round}: ${triage.blocks.length === 1 ? 'an item blocks' : `${triage.blocks.length} items block`} the merge.`
+    if (!triage.changed && !triage.sentBefore) {
+      return {
+        case: 'triage-sends-back',
+        waiter: 'board',
+        text: `${said} The board sends it back to ${worker} by itself, once for this card and using no review round, and starts the review of the fix.`,
+        actions: [],
+        verdict,
+        round
+      }
+    }
+    const why = triage.changed
+      ? `the triage changed the task's worktree (${triage.changed}), so nothing goes back by itself`
+      : `the board sent the card back once already, for ${triage.sentBefore?.lead}'s triage of round ${triage.sentBefore?.round}`
+    return {
+      case: 'triage-blocks',
+      waiter: 'you',
+      text: `${said} It waits for you: ${why}. Send it back to ${worker} with the lead's reasons in the Merge section, or decide it is Done.`,
+      actions: [{ kind: 'merge' }, ...done()],
+      verdict,
+      round
+    }
+  }
+  if (verdict === 'request-changes' || verdict === 'approve-with-changes') {
     return {
       case: 'changes',
       waiter: 'you',
@@ -2421,7 +2537,9 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     } else key = previous === -Infinity ? lastKey + 1 : previous
     key = Math.max(key, previous)
     previous = key
-    const step: Keyed = { key, title: entry.head, aside: '', when: entry.when, date: entry.when === null ? entry.date : null, by: entry.by, detail: entry.note, tone: lineTone(entry.head) }
+    // A send-back for the lead's triage, the board's or the person's, is the lead's merge gate: no review round.
+    const aside = entry.head === 'Changes requested' && isTriageHandback(entry) ? 'uses no review round' : ''
+    const step: Keyed = { key, title: entry.head, aside, when: entry.when, date: entry.when === null ? entry.date : null, by: entry.by, detail: entry.note, tone: lineTone(entry.head) }
     lines.push({ ...step, ...outsideMergeStep(entry), ...steerStep(entry, agents), ...replacementStep(entry) })
   }
   // The sort is stable: a line keeps its place after a step of the same moment, and the lines their written order.

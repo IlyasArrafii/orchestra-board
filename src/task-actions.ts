@@ -1065,6 +1065,11 @@ export type ReviewTarget = {
   /** The updates sent to the round's worker while it ran (its `Steer` lines), oldest first: the review checks them too. */
   steers?: Array<{ who: string; date: string | null; note: string }>
   /**
+   * What this round had to fix when the lead's triage sent the card back (roundTriageFix): the lead, the triaged round
+   * and its blocking items. The review checks each one against the change, besides the usual review.
+   */
+  triageFix?: { lead: string; round: number; items: string[] } | null
+  /**
    * The task's branch and the branch it left, so the review names `git diff <base>...<branch>`; null or left out
    * when the board cannot tell (a task in the team's checkout, or Orca names no worktree of the branch).
    */
@@ -1123,6 +1128,7 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
   const report = target.report
   const consults = target.consults ?? []
   const steers = target.steers ?? []
+  const fix = target.triageFix?.items.length ? target.triageFix : null
   const body = report?.body ? report.body.slice(0, REPORT_EXCERPT) + (report.body.length > REPORT_EXCERPT ? '\n…' : '') : ''
   // The reviewer starts in the task's worktree, which has no team folder (it is gitignored): the path is absolute.
   const taskSpec = join(teamFolder, target.specFile)
@@ -1154,6 +1160,15 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
           ...steers.flatMap(steerItem)
         ]
       : []),
+    ...(fix
+      ? [
+          '',
+          TRIAGE_FIX_HEADING,
+          `${fix.lead}'s triage of round ${fix.round} found these items block the merge, and sent the task back to have them fixed: this round had to fix them. Check each one against the change, besides the usual review, and say for each whether it is fixed.`,
+          '',
+          ...fix.items.map((entry, index) => `${index + 1}. ${entry}`)
+        ]
+      : []),
     '',
     '## How to review',
     ...REVIEW_AXES,
@@ -1169,6 +1184,7 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
     '- [ ] Every acceptance criterion in the task spec is checked against the actual change, not against the report, and each `[spec]` finding quotes its criterion.',
     "- [ ] The repository's documented standards are looked for and applied; a baseline smell is a judgement call and never outranks a documented rule.",
     '- [ ] Each finding has its tag, a severity, a file and a line.',
+    ...(fix ? [`- [ ] Each item under "${TRIAGE_FIX_HEADING.replace(/^## /, '')}" is checked against the change and said fixed or not.`] : []),
     '',
     '## Evidence & reporting',
     `- ${FOREGROUND_RULE}`,
@@ -1179,6 +1195,9 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
   await writeFile(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')), 'utf8')
   return { key: `spec:${name}`, specPath: join(teamFolder, 'tasks', `${name}.md`), title }
 }
+
+/** The review spec's section that names what a round sent back by the lead's triage had to fix. */
+export const TRIAGE_FIX_HEADING = '## What this round had to fix'
 
 /** The heading of the brief section the board writes at a task's first start: how to consult and how to commit. */
 export const WORK_RULES_HEADING = '## Consults and commits'
@@ -1640,7 +1659,7 @@ export function triageProcedure(input: { inbox: string; guide: string; outOfScop
     '2. **Already done or already planned?** Search the code by concept, not by the item\'s wording, and the open cards above. Say where you found it (a path, or a card title).',
     `3. **Rejected before?** Read the out-of-scope record above (\`${input.outOfScope}\`). An item it covers is a wontfix rejected before.`,
     '4. **One outcome:**',
-    '   - **blocks:** it must be fixed before this task merges. Give the reason. The board sends it back to the worker (within the review rounds), or the person does.',
+    "   - **blocks:** it must be fixed before this task merges. Give the reason. The board sends it back to the worker by itself once per task, using no review round, and the fix is reviewed; a later blocking item waits for the person, who may send it back.",
     `   - **ready-for-agent:** a worker can do it alone. Write one task file to \`${input.inbox}\` as \`${input.guide}\` says, with these three lines under its title, indented here only so the board does not read them from this spec:`,
     '',
     `         **From:** ${input.lead}`,
