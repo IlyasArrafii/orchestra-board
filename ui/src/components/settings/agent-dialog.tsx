@@ -12,10 +12,24 @@ import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, Sele
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { messageOf, request } from '@/lib/orca'
+import { useNow } from '@/lib/use-board'
+import { Time } from '../card-history'
 import { Combobox } from '../combobox'
 
 const LEAD = '__lead'
 const DEFAULT = '__default'
+
+/** A CLI's default model: the one Orca marks default, else its first, else none. */
+function defaultModel(detected: DetectedAgent[], cli: string): string {
+  const models = detected.find((entry) => entry.id === cli)?.models ?? []
+  return models.find((entry) => entry.isDefault)?.id ?? models[0]?.id ?? ''
+}
+
+/** A new agent's CLI and model: Orca's default agent when it is installed and enabled, and that CLI's default model. */
+function startChoice(detected: DetectedAgent[]): { cli: string; model: string } {
+  const cli = detected.find((entry) => entry.installed && entry.enabled && entry.isDefault)?.id ?? 'claude'
+  return { cli, model: defaultModel(detected, cli) }
+}
 
 /** Add or edit an agent. The ID comes from the name (it names the agent's files); the colour is random. */
 export function AgentDialog({
@@ -25,6 +39,8 @@ export function AgentDialog({
   detected,
   detectError,
   catalogError,
+  detectedAt,
+  detecting,
   onRedetect,
   onClose,
   onSaved
@@ -36,6 +52,10 @@ export function AgentDialog({
   detectError: string | null
   /** Why Orca's model list could not be read: Model is then typed and Effort offers the CLI's known levels. */
   catalogError: string | null
+  /** When the agents were read (null before the first result, or when it failed). */
+  detectedAt: number | null
+  /** A detection is running: Detect again waits for it. */
+  detecting: boolean
   onRedetect: () => void
   onClose: () => void
   onSaved: (state: TeamState) => void
@@ -49,17 +69,22 @@ export function AgentDialog({
   const [active, setActive] = useState(true)
   const [prompt, setPrompt] = useState('')
   const [busy, setBusy] = useState(false)
+  // A new agent opened before a successful detection: it takes the default CLI and model when one arrives,
+  // unless the person picks a CLI or model first.
+  const [awaitingStart, setAwaitingStart] = useState(false)
+  const now = useNow()
+  const read = detectedAt !== null
 
   useEffect(() => {
     if (!open) return
     setName(agent?.name ?? '')
     setRole(agent?.role ?? '')
     setTeam(agent?.team ?? state.config.teams[0]?.id ?? '')
-    const startCli = agent ? agent.agent ?? LEAD : detected.find((entry) => entry.installed && entry.enabled && entry.isDefault)?.id ?? 'claude'
-    const startModels = detected.find((entry) => entry.id === startCli)?.models ?? []
-    setCli(startCli)
     // A new agent starts on the CLI's default model, so Effort has levels to offer.
-    setModel(agent ? agent.model ?? '' : startModels.find((entry) => entry.isDefault)?.id ?? startModels[0]?.id ?? '')
+    const start = agent ? { cli: agent.agent ?? LEAD, model: agent.model ?? '' } : startChoice(detected)
+    setCli(start.cli)
+    setModel(start.model)
+    setAwaitingStart(!agent && !read)
     setEffort(agent?.effort ?? DEFAULT)
     setActive(agent?.active ?? true)
     setPrompt(agent ? state.prompts.agents[agent.id] ?? '' : '')
@@ -67,6 +92,15 @@ export function AgentDialog({
     // Reset only when the dialog opens for another agent.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, agent?.id])
+
+  useEffect(() => {
+    // The dialog stays mounted: a flag left from an earlier Add agent must not touch an agent being edited.
+    if (!open || agent || !awaitingStart || !read) return
+    const start = startChoice(detected)
+    setCli(start.cli)
+    setModel(start.model)
+    setAwaitingStart(false)
+  }, [open, agent, awaitingStart, read, detected])
 
   const available = detected.filter((entry) => entry.installed && entry.enabled)
   const chosen = detected.find((entry) => entry.id === cli)
@@ -77,12 +111,14 @@ export function AgentDialog({
 
   // A new CLI brings its own models: keep the model only if the new CLI lists it, else use its default.
   const changeCli = (next: string) => {
+    setAwaitingStart(false)
     setCli(next)
     const nextModels = detected.find((entry) => entry.id === next)?.models ?? []
-    if (!nextModels.some((entry) => entry.id === model)) setModel(nextModels.find((entry) => entry.isDefault)?.id ?? nextModels[0]?.id ?? '')
+    if (!nextModels.some((entry) => entry.id === model)) setModel(defaultModel(detected, next))
     setEffort(DEFAULT)
   }
   const changeModel = (next: string) => {
+    setAwaitingStart(false)
     setModel(next)
     if (effort !== DEFAULT && !keepsEffort(models, next, effort)) setEffort(DEFAULT)
   }
@@ -199,8 +235,8 @@ export function AgentDialog({
           <div className="grid gap-1.5">
             <div className="flex items-center justify-between">
               <Label>Agent CLI</Label>
-              <Button variant="ghost" size="xs" className="text-muted-foreground" onClick={onRedetect}>
-                <RefreshCw /> Detect again
+              <Button variant="ghost" size="xs" className="text-muted-foreground" onClick={onRedetect} disabled={detecting}>
+                {detecting ? <Loader2 className="animate-spin" /> : <RefreshCw />} {detecting ? 'Detecting…' : 'Detect again'}
               </Button>
             </div>
             <Select value={cli} onValueChange={changeCli}>
@@ -225,8 +261,16 @@ export function AgentDialog({
                 <SelectItem value={LEAD}>Lead · never started as a worker</SelectItem>
               </SelectContent>
             </Select>
-            <p className="text-[11px] text-muted-foreground">
-              {detectError ? `Could not read Orca's agents: ${detectError}` : `${available.length} agents detected in Orca (installed and enabled).`}
+            <p className="text-[11px] text-muted-foreground" aria-live="polite">
+              {detectError ? (
+                `Could not read Orca's agents: ${detectError}`
+              ) : detectedAt === null ? (
+                "Detecting Orca's agents…"
+              ) : (
+                <>
+                  {available.length} agent{available.length === 1 ? '' : 's'} detected in Orca (installed and enabled) · <Time ms={detectedAt} now={Math.max(now, detectedAt)} />
+                </>
+              )}
             </p>
           </div>
           {cli !== LEAD && (

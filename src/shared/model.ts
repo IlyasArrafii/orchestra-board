@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, Verdict, WorkerSlot } from '../protocol'
+import type { Agent, BoardItem, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, DetectedAgent, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, Verdict, WorkerSlot } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -2573,6 +2573,28 @@ export function effortChoices(models: CatalogModel[], cli: string, model: string
 export function keepsEffort(models: CatalogModel[], nextModel: string, effort: string): boolean {
   if (!models.length) return true
   return Boolean(models.find((entry) => entry.id === nextModel)?.efforts.some((entry) => entry.value === effort))
+}
+
+/**
+ * Detect again's message: what changed between two `agents.detect` results among the agents Orca has installed and
+ * enabled (found, gone, a different model count), or that nothing did. `before` is null when no earlier result was
+ * read: there is nothing to compare. With `catalogError` the agents carry no models, so their counts are not compared.
+ */
+export function detectChange(before: DetectedAgent[] | null, after: DetectedAgent[], catalogError: string | null = null): string {
+  const usable = (list: DetectedAgent[]) => new Map(list.filter((entry) => entry.installed && entry.enabled).map((entry) => [entry.id, entry]))
+  const now = usable(after)
+  const agents = `${now.size} agent${now.size === 1 ? '' : 's'}`
+  const catalog = catalogError ? `; Orca's model list could not be read: ${catalogError}` : ''
+  if (!before) return `Detected again: ${agents}${catalog}`
+  const was = usable(before)
+  const changes: string[] = []
+  for (const [id, entry] of now) if (!was.has(id)) changes.push(`found ${entry.label}`)
+  for (const [id, entry] of was) if (!now.has(id)) changes.push(`${entry.label} is no longer installed or enabled`)
+  for (const [id, entry] of now) {
+    const old = was.get(id)
+    if (old && !catalogError && old.models.length !== entry.models.length) changes.push(`${entry.label} has ${entry.models.length} model${entry.models.length === 1 ? '' : 's'} (was ${old.models.length})`)
+  }
+  return `${changes.length ? `Detected again: ${changes.join('; ')}` : `Detected again: no change (${agents})`}${catalog}`
 }
 
 /**
