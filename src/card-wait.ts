@@ -1,11 +1,13 @@
 // Cards the board acts on by itself later, by team folder and card key: a start that waits for the team's checkout
 // to be clean (CheckoutWait), an inbox card that waits for the team's picker to choose its worker (PickWait), and a
-// review whose reviewer has not started yet (ReviewWait).
+// review whose reviewer has not started yet (ReviewWait); when each waiting card became ready (ReadySince), and the cards
+// the person queued for a worker slot (StartQueue).
 // They live in the plugin's storage, not the team folder (a write there reloads a dev plugin loaded from it), so a
 // reload or an Orca restart in between does not lose them.
 
 import { existsSync } from 'node:fs'
 import type { BoardItem, PickHow } from './protocol'
+import { waitsOnlyForRemoved } from './shared/model'
 import { specPathOf } from './task-actions'
 
 type Storage = { get(key: string): Promise<unknown>; set(key: string, value: never): Promise<void> }
@@ -367,6 +369,111 @@ function parseReady(stored: unknown): Record<string, Record<string, ReadyEntry>>
     for (const [key, value] of Object.entries(entries as Record<string, unknown>)) {
       const entry = value as Partial<ReadyEntry> | null
       if (entry && typeof entry.at === 'number' && Number.isFinite(entry.at)) valid[key] = { at: entry.at, ...(entry.held === true ? { held: true } : {}) }
+    }
+    if (Object.keys(valid).length) result[folder] = valid
+  }
+  return result
+}
+
+/** A card Start would start now: not started, and waiting for no unfinished task (removed ones, which never finish, aside). */
+export const startable = (item: BoardItem) => Boolean(item.specFile) && !item.taskId && item.column === 'Backlog' && (item.state === 'not-started' || waitsOnlyForRemoved(item))
+
+/**
+ * A card the person queued for a worker slot (Start next…, `orchestra-board start --next`): the worker they chose for a
+ * card with no assignee; null for a card with one, so an assign made while it waits decides who starts it.
+ */
+export type QueuedStart = { agent: string | null }
+
+/**
+ * The cards the person queued, by team folder and card key, kept across reloads: ticking a card beyond the free worker
+ * slots is the person's Start, given ahead, so the board starts it by itself when its turn comes, a `**Start:** manual`
+ * card too, whose spec is never edited for it. When it became ready (its place in line) is ReadySince's. A card leaves
+ * the queue when it starts, closes, is removed, waits for an unfinished task again (settle), or is taken out.
+ */
+export class StartQueue {
+  private byFolder: Record<string, Record<string, QueuedStart>> = {}
+  private readonly loaded: Promise<void>
+  private saving: Promise<void> = Promise.resolve()
+
+  constructor(
+    private readonly storage: Storage,
+    private readonly log: (message: string) => void
+  ) {
+    this.loaded = storage.get('startQueue').then(
+      (stored) => {
+        this.byFolder = parseQueued(stored)
+      },
+      (error: unknown) => log(`The cards you queued for a worker slot could not be read: ${message(error)}`)
+    )
+  }
+
+  async entries(folder: string): Promise<Record<string, QueuedStart>> {
+    await this.loaded
+    return { ...(this.byFolder[folder] ?? {}) }
+  }
+
+  async add(folder: string, key: string, entry: QueuedStart): Promise<void> {
+    await this.loaded
+    await this.write(folder, { ...(this.byFolder[folder] ?? {}), [key]: entry })
+  }
+
+  async delete(folder: string, ...keys: string[]): Promise<boolean> {
+    await this.loaded
+    const entries = { ...(this.byFolder[folder] ?? {}) }
+    const found = keys.filter((key) => entries[key])
+    if (!found.length) return false
+    for (const key of found) delete entries[key]
+    await this.write(folder, entries)
+    return true
+  }
+
+  /** The card's spec was renamed (an assign): it keeps its place under its new key. */
+  async rename(folder: string, from: string, to: string): Promise<void> {
+    await this.loaded
+    const entries = this.byFolder[folder] ?? {}
+    if (from === to || !entries[from]) return
+    const { [from]: entry, ...rest } = entries
+    await this.write(folder, { ...rest, [to]: entry })
+  }
+
+  /**
+   * After a board read (`listed`): a card leaves once the read shows Start would not start it now (it started, closed
+   * or waits for an unfinished task), or its spec is gone. One the read does not list may be newer than it (an assign
+   * renamed it since), so it stays while its spec is there.
+   */
+  async settle(folder: string, listed: ReadonlyMap<string, BoardItem>): Promise<void> {
+    await this.loaded
+    const entries = this.byFolder[folder] ?? {}
+    const kept = Object.fromEntries(
+      Object.entries(entries).filter(([key]) => {
+        const item = listed.get(key)
+        return item ? startable(item) : existsSync(specPathOf(folder, key).file)
+      })
+    )
+    if (Object.keys(kept).length !== Object.keys(entries).length) await this.write(folder, kept)
+  }
+
+  private write(folder: string, entries: Record<string, QueuedStart>): Promise<void> {
+    const snapshot = { ...this.byFolder, [folder]: entries }
+    if (!Object.keys(entries).length) delete snapshot[folder]
+    this.byFolder = snapshot
+    this.saving = this.saving
+      .then(() => this.storage.set('startQueue', snapshot as never))
+      .catch((error: unknown) => this.log(`The cards you queued for a worker slot could not be saved: ${message(error)}`))
+    return this.saving
+  }
+}
+
+function parseQueued(stored: unknown): Record<string, Record<string, QueuedStart>> {
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {}
+  const result: Record<string, Record<string, QueuedStart>> = {}
+  for (const [folder, entries] of Object.entries(stored)) {
+    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) continue
+    const valid: Record<string, QueuedStart> = {}
+    for (const [key, value] of Object.entries(entries as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object') continue
+      const agent = (value as Partial<QueuedStart>).agent
+      if (agent === null || (typeof agent === 'string' && agent)) valid[key] = { agent }
     }
     if (Object.keys(valid).length) result[folder] = valid
   }

@@ -1,16 +1,19 @@
 // Worker slots (Settings → Decisions → Max concurrent workers): how many cards the board's agents work on now, and the
 // order in which the cards that wait for a slot start. Pure: the worker's gate and the snapshot's "Queued for a worker
-// slot" both read slotPlan, so a card never shows queued while the gate would start it, or the other way round.
-import type { BoardItem, Priority, WorkerSlot } from './protocol'
+// slot" both read slotPlan, so a card never shows queued while the gate would start it, or the other way round; Start
+// next…'s list (readyList) is in the same order.
+import type { Agent, BoardItem, Decision, Priority, ReadyCard, ReadyList, ReadyWaiting, WorkerSlot } from './protocol'
 import type { AttentionEntry } from './run-watch'
 import { hiddenMark } from './run-watch'
-import { isTaskCard, linkOf, ownerOf, type RenameMap } from './shared/model'
+import { isTaskCard, linkOf, ownerOf, suggestedAssignee, waitsForStart, type RenameMap } from './shared/model'
 import { orcaTime, RECENT_START_MS } from './start-guard'
 import type { RecordedRun } from './task-actions'
 import type { ReadyEntry } from './card-wait'
 
 /** The label of a card that waits in Backlog for a free worker slot. */
 export const SLOT_LABEL = 'Queued for a worker slot'
+/** The label of a card the person queued that waits for a clean checkout before it takes a place in line. */
+export const CHECKOUT_LABEL = 'Queued: waits for a clean checkout'
 
 /**
  * Whether a task's mark frees its card's slot: its agent does not work now. An escalation, a stopped or silent worker
@@ -164,12 +167,69 @@ export function startsNow(plan: SlotPlan, key: string): boolean {
   return Boolean(card && card.rank < plan.free)
 }
 
-/** What each card that waits beyond the free slots shows, by key (WorkerSlot). */
-export function slotMarks(plan: SlotPlan): Map<string, WorkerSlot> {
+/** What each card that waits beyond the free slots shows, by key (WorkerSlot); a card the person queued says so, with its worker. */
+export function slotMarks(plan: SlotPlan, queued: Record<string, { agent: string | null }> = {}): Map<string, WorkerSlot> {
   const marks = new Map<string, WorkerSlot>()
   for (const card of plan.queue) {
     if (card.rank < plan.free) continue
-    marks.set(card.key, { place: card.rank - plan.free + 1, busy: plan.busy, max: plan.max, as: card.as, waiting: card.waiting, ahead: card.ahead })
+    const byYou = queued[card.key]
+    marks.set(card.key, { place: card.rank - plan.free + 1, busy: plan.busy, max: plan.max, as: card.as, waiting: card.waiting, ahead: card.ahead, ...(byYou ? { byYou: { agent: byYou.agent } } : {}) })
   }
   return marks
+}
+
+export type ListInput = {
+  items: BoardItem[]
+  renamed?: RenameMap
+  /** The cards Start would start now (card-wait's startable), apart from those that hold a slot or are being removed. */
+  startable: Iterable<string>
+  /** The cards that wait for unfinished cards: listed greyed, below the others. */
+  waiting: Iterable<string>
+  readySince: Record<string, ReadyEntry>
+  /** What each card that waits in the queue shows (slotMarks, and the person's cards that wait for a clean checkout). */
+  slots: ReadonlyMap<string, WorkerSlot>
+  /** The cards the person queued, with the worker they chose for a card with no assignee. */
+  queued: Record<string, { agent: string | null }>
+  busy: number
+  max: number
+  agents: Agent[]
+  decisions: Record<string, Decision>
+}
+
+/**
+ * Start next… and `orchestra-board ready`: the cards that may start now in the worker queue's order (slotPlan: the
+ * priority taken from the cards that wait for a card, then how many wait for it, then the longest ready), then the
+ * cards that wait for unfinished cards, in the same order. A card the board stamped ready (ReadySince: one in its
+ * queue, or one the person queued) is ready from that moment; any other card, which only a person's Start starts, from
+ * its spec's last change. So the cards of the board's queue keep their order among the others.
+ */
+export function readyList(input: ListInput): ReadyList {
+  const byKey = new Map(input.items.map((item) => [item.key, item]))
+  const readySince: Record<string, ReadyEntry> = {}
+  for (const item of input.items) {
+    const stamped = input.readySince[item.key]
+    // The read gives UTC times without a zone ("2026-11-09T09:30:00").
+    const changed = Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/i.test(item.time) ? item.time : `${item.time}Z`)
+    if (stamped) readySince[item.key] = stamped
+    else if (Number.isFinite(changed)) readySince[item.key] = { at: changed }
+  }
+  const order = (keys: Iterable<string>) => slotPlan({ items: input.items, candidates: keys, readySince, busy: input.busy, max: input.max })
+  /** The card's worker; for a card with none yet, the one the person chose when they queued it, else the suggested one. */
+  const workerOf = (item: BoardItem): { agent: string | null; suggested: boolean } => {
+    if (item.persona !== '-') return { agent: item.persona, suggested: false }
+    const chosen = input.queued[item.key]?.agent
+    if (chosen) return { agent: chosen, suggested: false }
+    return { agent: suggestedAssignee(item, input.agents, input.decisions[item.key], input.renamed), suggested: true }
+  }
+  const plan = order(input.startable)
+  const cards: ReadyCard[] = plan.queue.flatMap((card) => {
+    const item = byKey.get(card.key)
+    if (!item) return []
+    return [{ key: card.key, title: item.title, place: card.rank + 1, priority: card.priority, ownPriority: item.priority, as: card.as, waiting: card.waiting, ...workerOf(item), manual: waitsForStart(item), slot: input.slots.get(card.key) ?? null }]
+  })
+  const waiting: ReadyWaiting[] = order(input.waiting).queue.flatMap((card) => {
+    const item = byKey.get(card.key)
+    return item ? [{ key: card.key, title: item.title, priority: item.priority, agent: workerOf(item).agent, waitsFor: item.waitingFor }] : []
+  })
+  return { busy: plan.busy, max: plan.max, free: plan.free, cards, waiting }
 }

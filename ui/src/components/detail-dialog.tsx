@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react'
-import { Check, CheckCircle2, ChevronDown, ChevronRight, CircleDot, Copy, Ellipsis, ExternalLink, Eye, GitMerge, Loader2, MessageSquarePlus, Play, RotateCcw, Send, Sparkles, StepForward, Trash2, Undo2 } from 'lucide-react'
+import { Check, CheckCircle2, ChevronDown, ChevronRight, CircleDot, Copy, Ellipsis, ExternalLink, Eye, GitMerge, ListX, Loader2, MessageSquarePlus, Play, RotateCcw, Send, Sparkles, StepForward, Trash2, Undo2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, BoardSnapshot, Column, Priority, Verdict } from '@protocol'
 import {
@@ -554,6 +554,17 @@ export function DetailDialog({
         return (
           <TipButton key="start" {...common} tip={item.persona === '-' ? 'Pick who does it, then start them in Orca on this spec' : `Start ${worker} in Orca on this spec`} onClick={() => onMove(item, 'In Progress')}>
             <Play /> Start
+          </TipButton>
+        )
+      case 'unqueue':
+        return (
+          <TipButton
+            key="unqueue"
+            {...common}
+            disabled={busy !== null}
+            tip="You queued it in Start next…: take it out, and it waits for your Start again"
+            onClick={() => run('unqueue', () => request('task.unqueue', { key: item.key }), (result) => result.message ?? 'Taken out of the queue.')}>
+            {busy === 'unqueue' ? <Loader2 className="animate-spin" /> : <ListX />} Take out of the queue
           </TipButton>
         )
       case 'retry':

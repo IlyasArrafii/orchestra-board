@@ -3,7 +3,7 @@ import { assert, test } from 'orca/testing'
 import type { BoardItem } from './protocol'
 import type { AttentionEntry } from './run-watch'
 import type { RecordedRun } from './task-actions'
-import { busyCards, slotMarks, slotPlan, startsNow } from './worker-slots'
+import { busyCards, readyList, slotMarks, slotPlan, startsNow, type ListInput } from './worker-slots'
 import { maxWorkersOf, nextStep, ordinal } from './shared/model'
 
 function card(key: string, patch: Partial<BoardItem> = {}): BoardItem {
@@ -163,4 +163,76 @@ test('a card that waits for its dependencies says it starts once they are Done a
   const item = card('later', { state: 'waiting', waitingFor: ['First'] })
   const step = nextStep({ item, board: { picker: 'me', reviews: 'auto', reviewRounds: 1 }, agents: [], decision: undefined })
   assert.equal(step?.text, 'Waits for First to be Done, then starts by itself once a worker slot is free.')
+})
+
+// ---- Start next…: the cards that may start now, in the worker queue's order ----
+
+const AGENTS = [
+  { id: 'bagas', name: 'Bagas', role: 'Engineer', agent: 'claude', active: true },
+  { id: 'tris', name: 'Tris', role: 'Reviewer', agent: 'claude', active: true }
+] as ListInput['agents']
+const listOf = (items: BoardItem[], patch: Partial<ListInput> = {}) =>
+  readyList({ items, startable: [], waiting: [], readySince: {}, slots: new Map(), queued: {}, busy: 1, max: 3, agents: AGENTS, decisions: {}, ...patch })
+
+test('Start next lists the cards that may start in the queue order, the manual ones marked, then the waiting cards with what they wait for', () => {
+  const items = [
+    card('manual-old', { title: 'Manual old', startManual: true, time: '2026-11-10T08:00:00' }),
+    card('plain', { title: 'Plain', time: '2026-11-12T08:00:00' }),
+    card('manual-new', { title: 'Manual new', startManual: true, time: '2026-11-14T08:00:00' }),
+    card('later', { title: 'Later', state: 'waiting', waitingFor: ['Base'], waitsOn: ['base'] }),
+    card('base', { title: 'Base', column: 'In Progress', state: 'working', taskId: 'task_1', status: 'dispatched' })
+  ]
+  const list = listOf(items, { startable: ['manual-new', 'plain', 'manual-old'], waiting: ['later'] })
+  assert.deepEqual([list.busy, list.max, list.free], [1, 3, 2])
+  assert.deepEqual(
+    list.cards.map((entry) => [entry.place, entry.title, entry.manual, entry.agent, entry.suggested]),
+    [
+      [1, 'Manual old', true, 'bagas', false],
+      [2, 'Plain', false, 'bagas', false],
+      [3, 'Manual new', true, 'bagas', false]
+    ],
+    'oldest first among equals: a card no stamp says otherwise of is ready from its last change'
+  )
+  assert.deepEqual(list.waiting, [{ key: 'later', title: 'Later', priority: 'P2', agent: 'bagas', waitsFor: ['Base'] }])
+})
+
+test('Start next: a P3 card a P1 card waits for comes above an older P2 card, as P1 for it; a card the board stamped keeps its place among the others', () => {
+  const items = [
+    card('p2-old', { title: 'Older P2', time: '2026-11-01T08:00:00' }),
+    card('groundwork', { title: 'Groundwork', priority: 'P3', time: '2026-11-14T08:00:00' }),
+    card('release', { title: 'Ship the release', priority: 'P1', state: 'waiting', waitingFor: ['Groundwork'], waitsOn: ['groundwork'] }),
+    card('queued', { title: 'Queued P2', time: '2026-11-15T09:00:00' })
+  ]
+  // The board stamped "Queued P2" ready before "Older P2" changed last: the stamp decides.
+  const list = listOf(items, { startable: ['p2-old', 'groundwork', 'queued'], waiting: ['release'], readySince: { queued: { at: Date.parse('2026-10-01T00:00:00Z') } } })
+  assert.deepEqual(list.cards.map((entry) => [entry.title, entry.priority, entry.ownPriority, entry.as, entry.waiting]), [
+    ['Groundwork', 'P1', 'P3', { priority: 'P1', title: 'Ship the release' }, 1],
+    ['Queued P2', 'P2', 'P2', null, 0],
+    ['Older P2', 'P2', 'P2', null, 0]
+  ])
+})
+
+test("Start next: a card with no worker shows its Assignee line's agent, else Jev's pick, as a suggestion; with neither its worker is null; a queued card shows the chosen worker and its slot", () => {
+  const items = [
+    card('named', { persona: '-', proposedAssignee: 'Tris' }),
+    card('jev', { persona: '-' }),
+    card('nobody', { persona: '-' }),
+    card('chosen', { persona: '-' })
+  ]
+  const decision = { suggested: { agent: 'tris', probability: 0.9, anyFits: 0.95, probabilities: {} }, fits: {} } as unknown as ListInput['decisions'][string]
+  const slot = { place: 1, busy: 3, max: 3, as: null, waiting: 0, ahead: false, byYou: { agent: 'bagas' } }
+  const list = listOf(items, { startable: ['named', 'jev', 'nobody', 'chosen'], decisions: { jev: decision }, queued: { chosen: { agent: 'bagas' } }, slots: new Map([['chosen', slot]]) })
+  const byKey = Object.fromEntries(list.cards.map((entry) => [entry.key, entry]))
+  assert.deepEqual([byKey.named.agent, byKey.named.suggested], ['tris', true])
+  assert.deepEqual([byKey.jev.agent, byKey.jev.suggested], ['tris', true])
+  assert.deepEqual([byKey.nobody.agent, byKey.nobody.suggested], [null, true])
+  assert.deepEqual([byKey.chosen.agent, byKey.chosen.suggested, byKey.chosen.slot], ['bagas', false, slot])
+})
+
+test('slotMarks marks the cards the person queued with their worker', () => {
+  const items = [card('a'), card('b')]
+  const plan = slotPlan({ items, candidates: ['a', 'b'], readySince: { a: { at: 1 }, b: { at: 2 } }, busy: 3, max: 3 })
+  const marks = slotMarks(plan, { b: { agent: 'tris' } })
+  assert.equal(marks.get('a')?.byYou, undefined)
+  assert.deepEqual(marks.get('b')?.byYou, { agent: 'tris' })
 })

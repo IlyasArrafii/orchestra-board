@@ -260,7 +260,67 @@ export type BoardItem = {
  * (directly or through a chain), with that card's title; null when it queues at its own. `waiting`: how many unfinished
  * cards wait for it; `ahead`: that number put it ahead of a card of its priority that was ready earlier.
  */
-export type WorkerSlot = { place: number; busy: number; max: number; as: { priority: Priority; title: string } | null; waiting: number; ahead: boolean }
+export type WorkerSlot = {
+  place: number
+  busy: number
+  max: number
+  as: { priority: Priority; title: string } | null
+  waiting: number
+  ahead: boolean
+  /**
+   * The person queued it (Start next…, `orchestra-board start --next`): ticking it was their Start, given ahead, so the
+   * board starts it by itself although nothing else would. `agent`: the worker they chose for a card with no assignee;
+   * null for a card with one, which starts with whoever is its assignee then. Left out when the board queued it.
+   */
+  byYou?: { agent: string | null }
+  /**
+   * Queued by the person, and waiting for a clean checkout: the team's checkout has uncommitted work and the card runs
+   * in a new branch, so it is not in line (`place` 0) and holds no slot until the checkout is clean.
+   */
+  checkout?: boolean
+}
+
+/**
+ * One card of Start next…, the cards that may start now in the worker queue's order (src/worker-slots.ts, readyList).
+ * `place`: 1 is the first. `priority`: as the queue ranks it, `as` the card it takes it from (null: its own). `waiting`:
+ * how many unfinished cards wait for it. `agent`: its worker, or with `suggested` the worker suggested for a card that
+ * has none yet (its Assignee line, else Jev's pick); null when nothing is suggested. `manual`: it waits for the
+ * person's Start (`**Start:** manual`, a triage's follow-up). `slot`: what it shows while it waits in the queue.
+ */
+export type ReadyCard = {
+  key: string
+  title: string
+  place: number
+  priority: Priority
+  ownPriority: Priority
+  as: { priority: Priority; title: string } | null
+  waiting: number
+  agent: string | null
+  suggested: boolean
+  manual: boolean
+  slot: WorkerSlot | null
+}
+
+/** A card of Start next… that waits for unfinished cards: greyed below the list, with what it waits for. */
+export type ReadyWaiting = { key: string; title: string; priority: Priority; agent: string | null; waitsFor: string[] }
+
+/** Start next…: the slots (`busy` of `max` taken, `free` open), the cards that may start now in order, and those that wait. */
+export type ReadyList = { busy: number; max: number; free: number; cards: ReadyCard[]; waiting: ReadyWaiting[] }
+
+/** A ticked card of Start next…: its key and the worker chosen in its row (null: the row's own worker). */
+export type NextPick = { key: string; agent: string | null }
+
+/**
+ * What Start next… did: the cards it started (with their worker), queued (with their place in line), that wait for a
+ * clean checkout, and did not start, with why. `message` says it all as one toast.
+ */
+export type StartNextResult = {
+  message: string
+  started: Array<{ title: string; agent: string }>
+  queued: Array<{ title: string; place: number }>
+  checkout: string[]
+  notStarted: Array<{ title: string; why: string }>
+}
 
 /**
  * A worker that needs the person: `escalation` (it said so), `stopped` (it died without a report; the board stopped
@@ -620,6 +680,15 @@ declare module 'orca' {
   interface PluginRequests {
     /** The latest board; `force` reads the board now instead of answering from the 5 s cache. */
     'board.load': { input: { force?: boolean }; output: BoardResult }
+    /** Start next…: the cards that may start now, in the worker queue's order, and the cards that wait (readyList). */
+    'board.ready': { output: ReadyList }
+    /**
+     * Start next…'s button: of the ticked cards, in the list's order, the first start at once up to the free worker
+     * slots, together, as Start on each does; the rest join the worker queue as cards the person queued.
+     */
+    'board.startNext': { input: { cards: NextPick[] }; output: StartNextResult }
+    /** Take out of the queue: a card the person queued waits for Start again. */
+    'task.unqueue': { input: { key: string }; output: { message: string } }
     /** One card with its brief and the full worker report. */
     'board.item': { input: { key: string }; output: { item: BoardItem | null } }
     /** Opens `tasks/<name>.md` of the team folder in an Orca editor tab. */

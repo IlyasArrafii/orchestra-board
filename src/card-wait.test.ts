@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { CheckoutWait, PickWait } from './card-wait'
+import { CheckoutWait, PickWait, startable, StartQueue } from './card-wait'
 import type { BoardItem } from './protocol'
 
 /** The plugin's storage as Orca keeps it: what one worker writes, the next one (after a reload) reads. */
@@ -100,4 +100,30 @@ test("an inbox card stops waiting for its worker once it has one or is closed, o
     assert.deepEqual(await new PickWait(storage, () => undefined).keys(folder), ['spec:unassigned-new', 'spec:unassigned-waits', 'spec:bagas-not-started'])
     // A list of its own in the storage, next to the cards waiting for a clean checkout.
     assert.deepEqual(Object.keys(storage.data), ['pickWait'])
+  }))
+
+test('a card the person queued keeps its worker (none for a card with an assignee) after a reload and an assign; it leaves once started, closed, waiting for a task or gone', () =>
+  withFolder(async (folder) => {
+    const storage = memoryStorage()
+    const queue = new StartQueue(storage, () => undefined)
+    const names = ['unassigned-manual', 'bagas-started', 'bagas-closed', 'bagas-waits', 'bagas-after-removed', 'bagas-gone']
+    for (const name of names) await queue.add(folder, `spec:${name}`, { agent: name.startsWith('unassigned-') ? 'bagas' : null })
+    await queue.rename(folder, 'spec:unassigned-manual', 'spec:bagas-manual')
+    for (const name of ['bagas-manual', ...names.slice(1, 5)]) spec(folder, name)
+    const backlog = { column: 'Backlog' } as Partial<BoardItem>
+    const read = new Map(
+      [
+        // Not on this read yet (an assign renamed it since): it stays while its spec is there.
+        card('spec:bagas-started', { column: 'In Progress', taskId: 'task_1', state: 'working' }),
+        card('spec:bagas-closed', { column: 'Done', state: 'closed' }),
+        card('spec:bagas-waits', { ...backlog, state: 'waiting', waitingFor: ['Base'], waitingForRemoved: [] }),
+        card('spec:bagas-after-removed', { ...backlog, state: 'waiting', waitingFor: ['Gone'], waitingForRemoved: ['Gone'] })
+      ].map((item) => [item.key, item])
+    )
+    await queue.settle(folder, read)
+    const reloaded = new StartQueue(storage, () => undefined)
+    assert.deepEqual(await reloaded.entries(folder), { 'spec:bagas-manual': { agent: 'bagas' }, 'spec:bagas-after-removed': { agent: null } })
+    assert.equal(await reloaded.delete(folder, 'spec:bagas-manual'), true, 'taken out of the queue')
+    assert.equal(await reloaded.delete(folder, 'spec:bagas-manual'), false)
+    assert.equal(startable(card('spec:x', { ...backlog, startManual: true } as Partial<BoardItem>)), true, 'a manual card is one Start starts')
   }))

@@ -781,22 +781,37 @@ export async function readRuns(teamFolder: string): Promise<RecordedRun[]> {
   }
 }
 
+/**
+ * The changes of state/orchestra-runs.json, one after another: each reads the file, changes it and writes it whole, so
+ * two at once (starts that run together, as Start next… makes them) would each drop the other's run.
+ */
+let runChanges: Promise<unknown> = Promise.resolve()
+function changeRuns<T>(job: () => Promise<T>): Promise<T> {
+  const next = runChanges.then(job, job)
+  runChanges = next.catch(() => undefined)
+  return next
+}
+
 /** Records a task the board started, for review automation and for coordinator tooling that should leave it alone. */
-export async function recordRun(teamFolder: string, entry: Omit<RecordedRun, 'startedAt'>, now = new Date()): Promise<void> {
-  const file = runsFile(teamFolder)
-  const runs = await readRuns(teamFolder)
-  runs.push({ ...entry, startedAt: now.toISOString() })
-  await mkdir(dirname(file), { recursive: true })
-  await writeFile(file, `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, 'utf8')
+export function recordRun(teamFolder: string, entry: Omit<RecordedRun, 'startedAt'>, now = new Date()): Promise<void> {
+  return changeRuns(async () => {
+    const file = runsFile(teamFolder)
+    const runs = await readRuns(teamFolder)
+    runs.push({ ...entry, startedAt: now.toISOString() })
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(file, `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, 'utf8')
+  })
 }
 
 /** Records the verdict of an answered consult on its run record, for the board to count disagreements by. */
-export async function setRunVerdict(teamFolder: string, taskId: string, verdict: ReviewVerdict | null): Promise<void> {
-  const runs = await readRuns(teamFolder)
-  const run = runs.filter((entry) => entry.taskId === taskId && entry.kind === 'consult').pop()
-  if (!run) return
-  run.verdict = verdict
-  await writeFile(runsFile(teamFolder), `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, 'utf8')
+export function setRunVerdict(teamFolder: string, taskId: string, verdict: ReviewVerdict | null): Promise<void> {
+  return changeRuns(async () => {
+    const runs = await readRuns(teamFolder)
+    const run = runs.filter((entry) => entry.taskId === taskId && entry.kind === 'consult').pop()
+    if (!run) return
+    run.verdict = verdict
+    await writeFile(runsFile(teamFolder), `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, 'utf8')
+  })
 }
 
 /**
@@ -818,12 +833,14 @@ export function consultLinks(runs: RecordedRun[], specs: ConsultSpec[]): Consult
 }
 
 /** Leaves out the run records of removed cards: those under their keys, and those of their Orca tasks. */
-export async function dropRunRecords(teamFolder: string, keys: ReadonlySet<string>, taskIds: ReadonlySet<string>): Promise<number> {
-  const runs = await readRuns(teamFolder)
-  const kept = runs.filter((run) => !keys.has(run.key) && !taskIds.has(run.taskId))
-  if (kept.length === runs.length) return 0
-  await writeWhole(runsFile(teamFolder), `${JSON.stringify({ runs: kept }, null, 2)}\n`)
-  return runs.length - kept.length
+export function dropRunRecords(teamFolder: string, keys: ReadonlySet<string>, taskIds: ReadonlySet<string>): Promise<number> {
+  return changeRuns(async () => {
+    const runs = await readRuns(teamFolder)
+    const kept = runs.filter((run) => !keys.has(run.key) && !taskIds.has(run.taskId))
+    if (kept.length === runs.length) return 0
+    await writeWhole(runsFile(teamFolder), `${JSON.stringify({ runs: kept }, null, 2)}\n`)
+    return runs.length - kept.length
+  })
 }
 
 /** Writes a file whole, then renames it into place: a cut-off write never leaves half a file. */
@@ -901,22 +918,24 @@ export function forgetRemovedCard(teamFolder: string, card: Pick<RemovedCard, 'k
 }
 
 /** After an agent's new ID renamed its specs: the run records follow (spec names old → new, and the agent). */
-export async function renameRunRecords(teamFolder: string, renamed: Map<string, string>, oldId: string, newId: string): Promise<void> {
-  const runs = await readRuns(teamFolder)
-  if (!runs.length) return
-  let changed = false
-  for (const run of runs) {
-    const name = run.key.replace(/^spec:/, '')
-    if (renamed.has(name)) {
-      run.key = `spec:${renamed.get(name)}`
-      changed = true
+export function renameRunRecords(teamFolder: string, renamed: Map<string, string>, oldId: string, newId: string): Promise<void> {
+  return changeRuns(async () => {
+    const runs = await readRuns(teamFolder)
+    if (!runs.length) return
+    let changed = false
+    for (const run of runs) {
+      const name = run.key.replace(/^spec:/, '')
+      if (renamed.has(name)) {
+        run.key = `spec:${renamed.get(name)}`
+        changed = true
+      }
+      if (run.agent === oldId) {
+        run.agent = newId
+        changed = true
+      }
     }
-    if (run.agent === oldId) {
-      run.agent = newId
-      changed = true
-    }
-  }
-  if (changed) await writeFile(runsFile(teamFolder), `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, 'utf8')
+    if (changed) await writeFile(runsFile(teamFolder), `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, 'utf8')
+  })
 }
 
 /** A review spec's `**Reviews:**` line: the card's spec file, and the round (none: round 1). */

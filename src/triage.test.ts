@@ -130,7 +130,7 @@ test('an inbox follow-up waits for Start: its Start line is kept, or added above
   const guide = guideText('/team', { board: { ...config.board }, agents, template: null })
   assert.match(guide, /^ {4}\*\*Start:\*\* manual$/m)
   assert.match(guide, /^ {4}\*\*Follow-up of:\*\* <exact title of the task this one follows up>$/m)
-  assert.match(guide, /- \*\*Start:\*\* manual: the card waits in Backlog until a person presses Start\. The import, the picker and a \*\*Depends on:\*\* line never start it/)
+  assert.match(guide, /- \*\*Start:\*\* manual: the card waits in Backlog until a person presses Start \(on its card, or by ticking it in the board's Start next… or with `orchestra-board start --next`; [^)]*\)\. The import, the picker and a \*\*Depends on:\*\* line never start it/)
   assert.match(guide, /- \*\*Follow-up of:\*\* the task this one follows up, by its exact title/)
 })
 

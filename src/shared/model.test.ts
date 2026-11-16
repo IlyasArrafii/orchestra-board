@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel } from '../protocol'
-import { cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal } from './model'
+import { cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -1500,4 +1500,33 @@ test('Steer applies to a task card whose worker runs, working or paused; elsewhe
   )
   assert.equal(steerRefusal({ ...running, state: 'cancelled', label: 'Cancelled' }), '"Ship it"\'s worker is not running (Cancelled), so there is nothing to steer.')
   assert.match(steerRefusal({ ...running, reviews: 'tasks/agent-a-x.md' }) ?? '', /only a task's own worker is steered, never a review, a consult or a triage/)
+})
+
+test("Start next's button starts up to the free slots and queues the rest; the top cards with a worker are ticked, one per free slot", () => {
+  assert.deepEqual(startNextPlan(2, 2), { start: 2, queue: 0, label: 'Start 2' })
+  assert.deepEqual(startNextPlan(5, 3), { start: 3, queue: 2, label: 'Start 3, queue 2' })
+  assert.deepEqual(startNextPlan(2, 0), { start: 0, queue: 2, label: 'Queue 2' })
+  assert.deepEqual(startNextPlan(0, 2), { start: 0, queue: 0, label: 'Start' })
+  assert.equal(slotLine({ busy: 1, max: 3, free: 2 }), '1 of 3 workers busy: 2 free')
+  const cards = [{ key: 'a', agent: null }, { key: 'b', agent: 'bagas' }, { key: 'c', agent: 'tris' }, { key: 'd', agent: 'bagas' }]
+  assert.deepEqual(firstTicks(cards, 2), ['b', 'c'], 'a card with no worker is not ticked')
+  assert.deepEqual(firstTicks(cards, 0), [])
+  assert.equal(readyPriority({ ownPriority: 'P3', as: { priority: 'P1', title: 'Ship the release' } }), 'P3 · as P1 for Ship the release')
+  assert.equal(readyPriority({ ownPriority: '-', as: null }), 'No priority')
+})
+
+test("a card the person queued says so and offers Take out of the queue; one that waits for a clean checkout says that, with no place", () => {
+  const board = { picker: 'me' as const, reviews: 'auto' as const, reviewRounds: 1 }
+  const agents = [{ id: 'tris', name: 'Tris', role: 'Reviewer', agent: 'claude', active: true }] as Agent[]
+  const manual = item({ key: 'spec:unassigned-docs', column: 'Backlog', state: 'not-started', persona: '-', specFile: 'tasks/unassigned-docs.md', startManual: true })
+  const slot = { place: 2, busy: 3, max: 3, as: null, waiting: 0, ahead: false, byYou: { agent: 'tris' } }
+  const queued = nextStep({ item: { ...manual, slot }, board, agents, decision: undefined })
+  assert.equal(queued?.text, 'Queued by you: it waits for a free worker slot: 3 of 3 slots are taken, and it is 2nd in line. Tris starts on it by itself once a slot frees up; Start runs it now.')
+  assert.deepEqual(queued?.actions.map((action) => action.kind), ['start', 'unqueue', 'done'])
+  const checkout = nextStep({ item: { ...manual, slot: { ...slot, place: 0, checkout: true } }, board, agents, decision: undefined })
+  assert.match(checkout?.text ?? '', /^Queued by you, and waits for a clean checkout: .* Tris then starts on it by itself after a refresh, once a worker slot is free\.$/)
+  assert.deepEqual(checkout?.actions.map((action) => action.kind), ['unqueue', 'done'])
+  // A card the board queued by itself offers no Take out.
+  const board_ = nextStep({ item: { ...manual, persona: 'tris', startManual: false, slot: { ...slot, byYou: undefined } }, board, agents, decision: undefined })
+  assert.deepEqual(board_?.actions.map((action) => action.kind), ['start', 'done'])
 })
