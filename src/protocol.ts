@@ -727,6 +727,8 @@ export type JevStatus = {
   model: string
   pending: number
   lastError: string | null
+  /** Why Jev's decisions could not be saved (Orca's storage refused them); apart from Jev's own errors. */
+  saveError: string | null
   lastAssessedAt: number | null
 }
 
