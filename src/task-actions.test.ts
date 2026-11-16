@@ -843,6 +843,9 @@ type GitAnswer = string | { code: number; stderr?: string } | undefined
  * Orca and git as cleanUpTask sees them, answered in memory. `git` answers a call with its output, or with an exit
  * code (and stderr) to fail with (`--is-ancestor` exits 1 for "no"); unanswered calls print nothing and succeed.
  * `release` answers worker-release for a Dispatch (default: released); `failRelease` makes it fail.
+ * `git worktree list` lists the Orca worktrees, those in `emptied` (Orca deleted their files) as prunable. `worktree rm`
+ * takes the worktree out of Orca's list; with `heldOpen` it fails instead, and Orca's list keeps the worktree with
+ * that text as its `removalError`.
  */
 function fakeCleanup(options: {
   workers?: WorkerRow[]
@@ -851,7 +854,12 @@ function fakeCleanup(options: {
   git?: (args: string[], cwd: string) => GitAnswer
   release?: Record<string, { state: string; reason?: string }>
   failRelease?: string
+  emptied?: string[]
+  heldOpen?: string
 }) {
+  let worktrees = options.worktrees ?? []
+  const listed = () =>
+    worktrees.map((row) => [`worktree ${row.path}`, 'HEAD 0000000', `branch ${row.branch}`, ...(options.emptied?.includes(row.path ?? '') ? ['prunable gitdir file points to non-existent location'] : []), ''].join('\n')).join('\n')
   const orcaCalls: string[][] = []
   const timeouts: Array<number | undefined> = []
   const gitCalls: Array<{ args: string[]; cwd: string }> = []
@@ -865,14 +873,22 @@ function fakeCleanup(options: {
         if (args[3] === options.failRelease) throw new Error('the worker has not settled')
         return { dispatchId: args[3], ...(options.release?.[args[3]] ?? { state: 'released' }) }
       }
-      if (command === 'worktree list') return { worktrees: options.worktrees ?? [] }
+      if (command === 'worktree list') return { worktrees }
       if (command === 'terminal list') return { terminals: options.terminals ?? [] }
-      if (command === 'worktree rm') return { removed: true }
+      if (command === 'worktree rm') {
+        const id = args[3].slice('id:'.length)
+        if (options.heldOpen) {
+          worktrees = worktrees.map((row) => (row.id === id ? { ...row, removalError: options.heldOpen } : row))
+          throw new Error(options.heldOpen)
+        }
+        worktrees = worktrees.filter((row) => row.id !== id)
+        return { removed: true }
+      }
       throw new Error(`No answer for orca ${args.join(' ')}`)
     },
     git: async (args, cwd) => {
       gitCalls.push({ args, cwd })
-      const answer = options.git?.(args, cwd) ?? ''
+      const answer = options.git?.(args, cwd) ?? (args[0] === 'worktree' && args[1] === 'list' ? listed() : '')
       if (typeof answer !== 'string') throw Object.assign(new Error(answer.stderr ?? `git exited with ${answer.code}`), { code: answer.code })
       return answer
     }
@@ -1104,6 +1120,115 @@ test('a worktree with uncommitted changes is never removed, even when its branch
   const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: ['task_2'], branch: 'orchestra/bagas-ship', merged: true })
   assert.deepEqual(removes(orcaCalls), [])
   assert.equal(message, 'No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: its worktree has uncommitted changes (src/a.ts, notes.txt).')
+})
+
+/** Orca deleted the files of the task's worktree, but another program holds its folder open: Orca keeps it, with why. */
+const HELD = 'C:/wt/ship is open in another program. Close that program and delete again.'
+const HELD_WORKTREES: WorktreeRow[] = [TASK_WORKTREES[0], { ...TASK_WORKTREES[1], removalError: HELD }]
+/** git cannot run in a folder whose `.git` link Orca deleted. */
+const notARepo =
+  (answer: (args: string[]) => GitAnswer) =>
+  (args: string[], cwd: string): GitAnswer =>
+    cwd === 'C:/wt/ship' ? { code: 128, stderr: 'fatal: not a git repository (or any of the parent directories): .git' } : answer(args)
+/** A branch merged into its base that Orca kept: it is at abc1234 and still there. */
+const keptBranch = (args: string[]): GitAnswer => (args[0] === 'rev-parse' && args.includes('--short') ? 'abc1234\n' : undefined)
+/** A branch that is not in its base, whose change does not reverse-apply to the base's checkout (src/b.ts differs). */
+const unlanded = (args: string[]): GitAnswer => {
+  if (args[1] === '--is-ancestor') return { code: 1 }
+  if (args[0] === 'merge-base') return 'fork\n'
+  if (args[0] === 'diff') return 'diff --git a/src/b.ts b/src/b.ts\n'
+  if (args[0] === 'apply') return { code: 1, stderr: 'error: src/b.ts: patch does not apply' }
+  return keptBranch(args)
+}
+const SHIP_INPUT = { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: ['task_2'], branch: 'orchestra/bagas-ship', merged: true }
+const inFolder = (calls: Array<{ args: string[]; cwd: string }>) => calls.filter((call) => call.cwd === 'C:/wt/ship')
+
+test("a worktree whose folder another program holds open: Clean up runs no git in it, retries Orca's removal and gives Orca's reason", async () => {
+  const { deps, orcaCalls, gitCalls } = fakeCleanup({ worktrees: HELD_WORKTREES, emptied: ['C:/wt/ship'], heldOpen: HELD, git: notARepo(keptBranch) })
+  const { message, result } = await cleanUpTaskResult(deps, SHIP_INPUT)
+  assert.deepEqual(inFolder(gitCalls), [], 'no git command in the emptied folder')
+  assert.ok(gitCalls.some((call) => call.args.join(' ') === 'merge-base --is-ancestor orchestra/bagas-ship fix/0.5.0' && call.cwd === CHECKOUT), 'the landing check still runs')
+  assert.deepEqual(removes(orcaCalls), [['worktree', 'rm', '--worktree', 'id:r::C:/wt/ship', '--delete-branch']])
+  assert.ok(!gitCalls.some((call) => call.args[0] === 'branch'), 'the branch waits for its worktree')
+  assert.equal(
+    message,
+    `No session of the task was open. The worktree of orchestra/bagas-ship was not removed: its folder is held open by another program. Orca says: ${HELD} ` +
+      'Clean up can be pressed again once that program is closed; it finishes the removal then. The branch orchestra/bagas-ship waits for its worktree; it is at abc1234.'
+  )
+  assert.deepEqual(
+    cleanupLines(result)
+      .slice(1)
+      .map((line) => [line.label, line.state, line.text]),
+    [
+      ['Worktree', 'kept', `kept: its folder is held open by another program (${HELD}); Clean up can be pressed again once that program is closed`],
+      ['Branch', 'kept', 'kept: waits for its worktree; it is at abc1234']
+    ]
+  )
+  assert.ok(!/not a git repository/.test(message + JSON.stringify(result)))
+
+  // git no longer lists the worktree and its folder has no .git: the same.
+  const listingWithout = (args: string[]) => (args[0] === 'worktree' ? 'worktree C:/repo\nHEAD 0000000\nbranch refs/heads/fix/0.5.0\n' : keptBranch(args))
+  const forgotten = fakeCleanup({ worktrees: HELD_WORKTREES, heldOpen: HELD, git: notARepo(listingWithout) })
+  assert.match(await cleanUpTask(forgotten.deps, SHIP_INPUT), /its folder is held open by another program/)
+  assert.deepEqual(inFolder(forgotten.gitCalls), [])
+  assert.equal(removes(forgotten.orcaCalls).length, 1)
+
+  // Orca's removal returns, but its list still holds the worktree with its reason: the same.
+  const listed = fakeCleanup({ worktrees: HELD_WORKTREES, emptied: ['C:/wt/ship'], git: notARepo(keptBranch) })
+  const orca = listed.deps.orca
+  listed.deps.orca = async (args, timeoutMs) => (args[1] === 'rm' ? { removed: false } : orca(args, timeoutMs))
+  const stays = await cleanUpTaskResult(listed.deps, SHIP_INPUT)
+  assert.deepEqual([stays.result.worktree.state, stays.result.branch.reason], ['kept', 'waits for its worktree; it is at abc1234'])
+  assert.ok(!listed.gitCalls.some((call) => call.args[0] === 'branch'))
+})
+
+test('Clean up once the held folder is free removes the worktree and deletes the landed branch', async () => {
+  const { deps, orcaCalls, gitCalls } = fakeCleanup({ worktrees: HELD_WORKTREES, emptied: ['C:/wt/ship'], git: notARepo(keptBranch) })
+  const { message, result } = await cleanUpTaskResult(deps, SHIP_INPUT)
+  assert.deepEqual(inFolder(gitCalls), [])
+  assert.deepEqual(removes(orcaCalls), [['worktree', 'rm', '--worktree', 'id:r::C:/wt/ship', '--delete-branch']])
+  assert.ok(gitCalls.some((call) => call.args.join(' ') === 'branch -D orchestra/bagas-ship' && call.cwd === CHECKOUT), 'Orca kept the branch; the board deletes it')
+  assert.equal(message, 'No session of the task was open. Removed the worktree and deleted the branch orchestra/bagas-ship, was abc1234 (merged into fix/0.5.0).')
+  assert.deepEqual(
+    cleanupLines(result)
+      .slice(1)
+      .map((line) => [line.state, line.text]),
+    [
+      ['done', 'removed'],
+      ['done', 'deleted, was abc1234, merged into fix/0.5.0']
+    ]
+  )
+})
+
+test("a worktree that is still a git worktree is checked as before, also when Orca's last removal of it failed", async () => {
+  const changed = fakeCleanup({ worktrees: HELD_WORKTREES, git: (args) => (args[0] === 'status' ? ' M src/a.ts\u0000' : keptBranch(args)) })
+  assert.equal(await cleanUpTask(changed.deps, SHIP_INPUT), 'No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: its worktree has uncommitted changes (src/a.ts).')
+  assert.ok(changed.gitCalls.some((call) => call.args[0] === 'status' && call.cwd === 'C:/wt/ship'))
+  assert.deepEqual(removes(changed.orcaCalls), [])
+
+  const open = fakeCleanup({ workers: [workerRow('task_2', 'retained')], worktrees: HELD_WORKTREES, git: keptBranch, release: { ctx_task_2: { state: 'retained', reason: 'user_kept' } } })
+  assert.equal(
+    await cleanUpTask(open.deps, SHIP_INPUT),
+    'Orca kept open: ctx_task_2 (retained, user_kept). Kept the worktree and the branch orchestra/bagas-ship: a session of the task may still be open in it.'
+  )
+  assert.deepEqual(removes(open.orcaCalls), [])
+
+  const notMerged = fakeCleanup({ worktrees: HELD_WORKTREES, git: unlanded })
+  const message = await cleanUpTask(notMerged.deps, SHIP_INPUT)
+  rmSync(TEAM, { recursive: true, force: true })
+  assert.equal(message, "No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
+  assert.deepEqual(removes(notMerged.orcaCalls), [])
+})
+
+test('a branch that did not land is never deleted, also when Orca already emptied its worktree', async () => {
+  const { deps, orcaCalls, gitCalls } = fakeCleanup({ worktrees: HELD_WORKTREES, emptied: ['C:/wt/ship'], git: notARepo(unlanded) })
+  const { message, result } = await cleanUpTaskResult(deps, SHIP_INPUT)
+  rmSync(TEAM, { recursive: true, force: true })
+  assert.deepEqual(inFolder(gitCalls), [])
+  assert.deepEqual(removes(orcaCalls), [], 'the worktree stays')
+  assert.ok(!gitCalls.some((call) => call.args[0] === 'branch'), 'the branch stays')
+  assert.equal(message, "No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
+  assert.deepEqual([result.worktree.state, result.branch.state], ['kept', 'kept'])
 })
 
 test("another repository's worktree of a branch with the same name is never touched", async () => {
