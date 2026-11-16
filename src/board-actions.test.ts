@@ -377,13 +377,15 @@ async function withBoard(
   const dir = join(repo, '.orca-team')
   const bin = mkdtempSync(join(tmpdir(), 'orchestra-bin-'))
   const savedPath = process.env.PATH
-  // The stand-in fails while bin/fail.flag exists, as Orca's CLI does when it errors for a moment. With
+  // The stand-in fails while bin/fail.flag exists, as Orca's CLI does when it errors for a moment, and answers after
+  // a few seconds while bin/slow.flag exists, as a busy machine does. With
   // bin/runs.json and bin/tasks.json (boardSees) it answers run-list and task-list from them, and with
   // bin/workers.json (boardSeesWorkers) worker-list.
   if (process.platform === 'win32') {
     const lines = [
       '@echo off',
       'if exist "%~dp0fail.flag" exit /b 1',
+      'if exist "%~dp0slow.flag" ping -n 5 127.0.0.1 >nul',
       'if "%2"=="run-list" if exist "%~dp0runs.json" goto runs',
       'if "%2"=="task-list" if exist "%~dp0tasks.json" goto tasks',
       'if "%2"=="worker-list" if exist "%~dp0workers.json" goto workers',
@@ -405,6 +407,7 @@ async function withBoard(
       '#!/bin/sh',
       'd="$(dirname "$0")"',
       '[ -f "$d/fail.flag" ] && exit 1',
+      '[ -f "$d/slow.flag" ] && sleep 4',
       '[ "$2" = run-list ] && [ -f "$d/runs.json" ] && exec cat "$d/runs.json"',
       '[ "$2" = task-list ] && [ -f "$d/tasks.json" ] && exec cat "$d/tasks.json"',
       '[ "$2" = worker-list ] && [ -f "$d/workers.json" ] && exec cat "$d/workers.json"',
@@ -492,6 +495,7 @@ async function withBoard(
     await run({ dir, bin, fake, worker, host })
   } finally {
     rmSync(join(bin, 'fail.flag'), { force: true })
+    rmSync(join(bin, 'slow.flag'), { force: true })
     // A refresh still running may have a file open in the repository, which Windows will not delete under it.
     await worker.request('board.load', { force: true }).catch(() => undefined)
     // A test may have stopped the worker itself (a reload).
@@ -3270,7 +3274,16 @@ test("after a rename, a review spec the board wrote but never started is started
 
       const team = (await worker.request('team.load')) as TeamState
       const bagas = team.config.agents.find((agent) => agent.id === 'bagas') as Agent
-      await worker.request('team.saveAgent', { agent: { ...bagas, name: 'Bagus' }, prompt: '# Bagas\nYou build.\n', create: false })
+      // A pass may be trying the review again just then: the rename is refused while it runs, and goes through after.
+      await waitFor(() =>
+        worker.request('team.saveAgent', { agent: { ...bagas, name: 'Bagus' }, prompt: '# Bagas\nYou build.\n', create: false }).then(
+          () => true,
+          (error: unknown) => {
+            if (/is starting or changing a task/.test(error instanceof Error ? error.message : String(error))) return undefined
+            throw error
+          }
+        )
+      )
       const moved = readFileSync(join(dir, 'tasks', 'tris-review-ship-it.md'), 'utf8')
       assert.match(moved, /^\*\*Reviews:\*\* tasks\/bagus-ship-it\.md \(round 1\)$/m, 'a rename rewrites the line of a spec not started')
       assert.ok(moved.includes(oldPath), 'but not the absolute path')
@@ -5901,6 +5914,156 @@ test('with every slot taken, a worker\'s consult starts at once', () =>
       assert.ok(existsSync(join(dir, 'tasks', 'tris-consult-ship-it-r1-1.md')))
     },
     { board: { picker: 'lead', lead: 'bagas', maxWorkers: 1 }, agents: [TRIS], git: true, runs: busyRuns() }
+  ))
+
+// ---- A card's own next step takes the slot its agent freed before a queued card ----
+
+/** An inbox task the lead assigns to Bagas, reviewed by Tris. */
+const reviewedTask = (title: string) => slotTask(title, 'P2', '**Reviewer:** tris\n')
+const AUTO_REVIEWS = { picker: 'lead', lead: 'bagas', reviews: 'auto', reviewRounds: 3 }
+/** The Orca task of the board's review of the card whose spec key includes `slug`, once its run is recorded. */
+async function reviewTaskOf(dir: string, fake: FakeOrca, slug: string): Promise<OrcaTaskRow> {
+  const run = await recordedRun(dir, (entry) => entry.kind === 'review' && entry.key.includes(slug))
+  return fake.tasks.find((task) => task.id === run.taskId) as OrcaTaskRow
+}
+const startedSpecs = (fake: FakeOrca) => fake.starts.map(specArg)
+
+test("limit 3, automatic reviews: a report starts the card's review and the queued card stays queued at 3 of 3; once the review approves with nothing left over, the queued card starts with no refresh", () =>
+  withBoard(
+    {},
+    async ({ dir, bin, fake, worker }) => {
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Task 1" by Bagas, "Task 2" by Bagas, "Task 3" by Bagas. Assigned and queued (3 of 3 workers busy): "Task 4" for Bagas.'))
+      // Task 1's worker reports: the pass that reads it starts the review first, and the review holds Task 1's slot for
+      // the rest of that pass, before the board's read lists the review's spec.
+      reported(fake, bin, 'Task 1')
+      sendMail(bin, { type: 'worker_done', subject: 'Done', payload: { taskId: taskOf(fake, 'Task 1').id, dispatchId: `ctx_${taskOf(fake, 'Task 1').id}` } })
+      await waitFor(() => notices(worker).find((message) => message === 'Review started: Tris reviews "Task 1".'))
+      const review = await reviewTaskOf(dir, fake, 'task-1')
+      await settle(worker)
+      assert.ok(!startedSpecs(fake).includes('bagas-task-4.md'), 'the review took the freed slot')
+      const queued = await queuedCards(worker)
+      assert.deepEqual(queued.map((item) => [item.title, item.slot?.busy, item.slot?.max]), [['Task 4', 3, 3]])
+      assert.equal(slotStep(queued[0])?.text, 'Waits for a free worker slot: 3 of 3 slots are taken, and it is 1st in line. Bagas starts on it by itself once a slot frees up; Start runs it now.')
+      // The review approves with nothing left over: Task 1 waits for you, and Task 4 starts. Nobody refreshes.
+      finish(review, 'Approve: clean', NO_FOLLOW_UPS)
+      boardSees(bin, fake.tasks)
+      sendMail(bin, { type: 'worker_done', subject: 'Approve: clean', payload: { taskId: review.id, dispatchId: `ctx_${review.id}` } })
+      await waitFor(() => freedUp(worker, 'Task 4'))
+      assert.deepEqual(startedSpecs(fake).filter((spec) => spec.startsWith('bagas-')), ['bagas-task-1.md', 'bagas-task-2.md', 'bagas-task-3.md', 'bagas-task-4.md'])
+    },
+    { agents: [TRIS], board: AUTO_REVIEWS, inbox: Object.fromEntries([1, 2, 3, 4].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
+  ))
+
+test("limit 3, automatic reviews: a review started in a pass holds its card's slot for the pass's later starts, before the board's read lists the review's spec", () =>
+  withBoard(
+    { 'bagas-base.md': slotSpec('Base'), 'bagas-later.md': slotSpec('Later', 'P2', '**Depends on:** Base\n') },
+    async ({ bin, fake, worker }) => {
+      await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/. Started "Task 1" by Bagas, "Task 2" by Bagas, "Task 3" by Bagas.')))
+      await worker.request('task.move', { key: 'spec:bagas-base', to: 'Done', verdict: 'Closed' })
+      await refreshUntil(worker, () => notices(worker).find((message) => message === 'Ready, and queued for a worker slot (3 of 3 workers busy): "Later" for Bagas.'))
+      reported(fake, bin, 'Task 1')
+      await worker.request('board.load', { force: true })
+      // The pass runs on this read; the read its review start asks for takes seconds, so the pass's dependency start
+      // comes first, with the board's read not listing the review's spec yet.
+      writeFileSync(join(bin, 'slow.flag'), '')
+      await waitFor(() => notices(worker).find((message) => message === 'Review started: Tris reviews "Task 1".'))
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      assert.ok(!startedSpecs(fake).includes('bagas-later.md'), 'the review holds the slot within its pass')
+      rmSync(join(bin, 'slow.flag'))
+      await settle(worker)
+      assert.ok(!startedSpecs(fake).includes('bagas-later.md'), 'and once the read lists it')
+      assert.deepEqual((await queuedCards(worker)).map((item) => [item.title, item.slot?.busy]), [['Later', 3]])
+    },
+    { agents: [TRIS], board: AUTO_REVIEWS, inbox: Object.fromEntries([1, 2, 3].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
+  ))
+
+test('limit 3, automatic reviews: two workers that report in the same pass both get their review, and neither of two queued cards starts', () =>
+  withBoard(
+    {},
+    async ({ dir, bin, fake, worker }) => {
+      await waitFor(() => notices(worker).find((message) => message.endsWith('Assigned and queued (3 of 3 workers busy): "Task 4" for Bagas, "Task 5" for Bagas.')))
+      reported(fake, bin, 'Task 1', 'Task 2')
+      await worker.request('board.load', { force: true })
+      await reviewTaskOf(dir, fake, 'task-1')
+      await reviewTaskOf(dir, fake, 'task-2')
+      await settle(worker)
+      assert.deepEqual(startedSpecs(fake).filter((spec) => spec.startsWith('bagas-')), ['bagas-task-1.md', 'bagas-task-2.md', 'bagas-task-3.md'])
+      assert.deepEqual((await queuedCards(worker)).map((item) => [item.title, item.slot?.busy]), [['Task 4', 3], ['Task 5', 3]])
+    },
+    { agents: [TRIS], board: AUTO_REVIEWS, inbox: Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
+  ))
+
+test("limit 3, a card in flight next to two working cards: its review, its automatic rework, the next review, the lead's triage and the triage's send-back each take its slot, and the queued card stays queued", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A, 'bagas-busy-1.md': slotSpec('Busy 1'), 'bagas-busy-2.md': slotSpec('Busy 2') },
+    async ({ dir, bin, fake, worker }) => {
+      // Agent A works on Ship it, and two more cards work: a new inbox card is queued at 3 of 3.
+      fake.tasks.push({ ...taskA('task_1'), status: 'dispatched' })
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      dropInbox(dir, { 'd.md': slotTask('Queued') })
+      await refreshUntil(worker, () => notices(worker).find((message) => message === 'New tasks from inbox/. Assigned and queued (3 of 3 workers busy): "Queued" for Bagas.'))
+      const stillQueued = async (step: string) => {
+        await settle(worker, 2)
+        assert.ok(!startedSpecs(fake).includes('bagas-queued.md'), `${step}: the queued card did not start`)
+        assert.deepEqual((await queuedCards(worker)).map((item) => [item.title, item.slot?.busy]), [['Queued', 3]], step)
+      }
+      const next = async (count: number) => {
+        boardSees(bin, fake.tasks)
+        await refreshUntil(worker, () => fake.tasks.length === count || undefined)
+        await startRecorded(dir, fake.tasks[count - 1].id)
+        return specArg(fake.starts[count - 2])
+      }
+      finish(fake.tasks[0])
+      assert.equal(await next(2), 'agent-b-review-ship-it.md')
+      await stillQueued('the review')
+      finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.')
+      assert.equal(await next(3), 'agent-a-ship-it.md')
+      await stillQueued('the automatic rework')
+      finish(fake.tasks[2], 'feat: ship it', TWO_FOLLOW_UPS)
+      assert.match(await next(4), /^agent-b-review-ship-it/)
+      await stillQueued('the next review')
+      finish(fake.tasks[3], 'Approve: clean', NO_FOLLOW_UPS)
+      assert.match(await next(5), /-triage-/)
+      await stillQueued("the lead's triage")
+      finish(fake.tasks[4], 'Triaged: 1 blocker', '- [blocks] Retry on timeout — bug: the upload hangs')
+      assert.equal(await next(6), 'agent-a-ship-it.md')
+      await stillQueued("the triage's send-back")
+    },
+    {
+      agents: [AGENT_A, AGENT_B, AGENT_C],
+      board: { picker: 'lead', lead: 'agent-c', reviews: 'auto', reviewRounds: 3, maxWorkers: 3 },
+      runs: [ROUND_1_RUN, ...busyRuns().slice(0, 2)]
+    }
+  ))
+
+test('limit 3, an automatic review that Orca refuses to start: the card waits for you, and the queued card starts in the next pass', () =>
+  withBoard(
+    {},
+    async ({ bin, fake, worker }) => {
+      await waitFor(() => notices(worker).find((message) => message.endsWith('Assigned and queued (3 of 3 workers busy): "Task 4" for Bagas.')))
+      reported(fake, bin, 'Task 1')
+      await refreshUntil(worker, () => freedUp(worker, 'Task 4'))
+      assert.ok(notices(worker).some((message) => message.startsWith('The review of "Task 1" did not start: ')))
+      const result = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.ok(result.ok && result.snapshot.reviewFailed.includes('spec:bagas-task-1'), 'the card waits for you')
+    },
+    { agents: [TRIS], board: AUTO_REVIEWS, failSpec: 'tris-review-task-1.md', inbox: Object.fromEntries([1, 2, 3, 4].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
+  ))
+
+test("limit 3, three other cards working, one started by a person beyond the limit: a reported card's automatic review starts at once", () =>
+  withBoard(
+    { 'bagas-by-hand.md': slotSpec('By hand') },
+    async ({ dir, bin, fake, worker }) => {
+      await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
+      const started = (await worker.request('task.move', { key: 'spec:bagas-by-hand', to: 'In Progress' })) as { message: string }
+      assert.equal(started.message, 'Started "By hand" by Bagas (4 of 3 workers). Orca task task_4.')
+      reported(fake, bin, 'Task 1')
+      await worker.request('board.load', { force: true })
+      await reviewTaskOf(dir, fake, 'task-1')
+      assert.equal(startedSpecs(fake).filter((spec) => spec.includes('review-')).length, 1)
+    },
+    { agents: [TRIS], board: AUTO_REVIEWS, inbox: Object.fromEntries([1, 2, 3].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
   ))
 
 test('with three cards working, Start on another card starts it at once and says "4 of 3 workers"; no queued card starts until fewer than 3 work', () =>
