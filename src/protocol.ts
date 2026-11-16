@@ -872,6 +872,13 @@ declare module 'orca' {
      * the card's or the review's or consult's own key. `text` is null when the file was gone when the agent reported.
      */
     'task.fullReport': { input: { key: string; taskId: string }; output: { text: string | null; info: SavedReportInfo } }
+    /**
+     * The card's one Full report, built by the board from what it keeps (the card's history, its spec lines, its
+     * rounds and its review, consult and triage cards), so it still builds after the task's worktree and branch are
+     * gone. `markdown` is the report, `builtAt` when it was built. Refused until the card's work and its review are
+     * both finished (or it is Done · Merged or Closed), with a sentence saying why.
+     */
+    'task.cardReport': { input: { key: string }; output: { markdown: string; builtAt: string } }
     /** Start a review of the card's current round now; `reviewer` overrides Jev's pick. */
     'task.review': { input: { key: string; reviewer?: string }; output: { message: string } }
     /** Opens a working session with an agent: its CLI in a new terminal, told to write tasks to inbox/. */

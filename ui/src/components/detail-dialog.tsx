@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react'
-import { Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Ellipsis, ExternalLink, Eye, GitMerge, ListX, Loader2, MessageSquarePlus, Play, RotateCcw, Send, Sparkles, StepForward, Trash2, Undo2 } from 'lucide-react'
+import { Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Ellipsis, ExternalLink, Eye, FileText, GitMerge, ListX, Loader2, MessageSquarePlus, Play, RotateCcw, Send, Sparkles, StepForward, Trash2, Undo2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, BoardSnapshot, Column, Priority, Verdict } from '@protocol'
 import {
@@ -8,6 +8,7 @@ import {
   boardReviewerPick,
   briefBody,
   briefSection,
+  cardReportAvailable,
   cleanupText,
   currentTriage,
   triageVerdict,
@@ -160,6 +161,57 @@ function CopyButton({ text, label }: { text: string; label: string }) {
     >
       {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
     </Button>
+  )
+}
+
+/**
+ * The card's one Full report, built by the board from the card's history (task.cardReport) each time it opens, so it
+ * holds every round, review, triage and the merge, and it still builds after the cleanup.
+ */
+function CardReportDialog({ cardKey, title, now, onClose }: { cardKey: string; title: string; now: number; onClose: () => void }) {
+  const [loaded, setLoaded] = useState<{ markdown: string; builtAt: string } | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    let live = true
+    request('task.cardReport', { key: cardKey })
+      .then((result) => live && setLoaded(result))
+      .catch((failure) => live && setError(messageOf(failure)))
+    return () => {
+      live = false
+    }
+  }, [cardKey])
+  const built = loaded ? Date.parse(loaded.builtAt) : Number.NaN
+  return (
+    <Dialog open onOpenChange={(value) => !value && onClose()}>
+      <DialogContent className="flex max-h-[90vh] w-[min(900px,96vw)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none">
+        <header className="border-b px-4 py-3 pr-12">
+          <DialogTitle className="text-[15px] leading-snug">Full report · {title}</DialogTitle>
+          <DialogDescription asChild>
+            <div className="mt-1 text-xs text-muted-foreground">
+              <p>
+                The board built it from the card's history
+                {Number.isFinite(built) && (
+                  <>
+                    {' '}
+                    <Time ms={built} now={now} />
+                  </>
+                )}
+                .
+              </p>
+            </div>
+          </DialogDescription>
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3 text-[13px]">
+          {error ? (
+            <p className="text-sm text-destructive">{error}</p>
+          ) : loaded ? (
+            <Markdown source={loaded.markdown} />
+          ) : (
+            <p className="text-sm text-muted-foreground">Building the report…</p>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -341,6 +393,8 @@ export function DetailDialog({
   const [tab, setTab] = useState(reviewKey ? 'reviewer' : 'report')
   /** Once the card has a report, the brief folds to its Goal so the tabs stay in sight; this shows all of it. */
   const [fullBrief, setFullBrief] = useState(false)
+  /** The card's one Full report, built from the history: open until it is closed. */
+  const [reportOpen, setReportOpen] = useState(false)
   const leftRef = useRef<HTMLDivElement>(null)
   /** Go to merge was asked: scroll once the Report tab shows the Merge section (the details may still be loading). */
   const [mergeScroll, setMergeScroll] = useState(false)
@@ -381,6 +435,8 @@ export function DetailDialog({
   const reviewedSpec = item.reviews ? linkedSpecFile(item.reviews, (file) => snapshot.items.some((entry) => entry.specFile === file), snapshot.renamed) : null
   const reviewed = reviewedSpec ? snapshot.items.find((entry) => entry.specFile === reviewedSpec) : undefined
   const reviewCard = item.reviewer ? snapshot.items.find((entry) => entry.key === item.reviewer?.key) : undefined
+  // The card's one Full report shows once its work and its review are both finished, and stays on a Done card.
+  const reportAvailable = cardReportAvailable(item, reviewCard)
   const reviewers = workers.filter((entry) => entry.id !== item.persona)
   const jevReviewer = decision?.reviewer && decision.reviewer.agent !== item.persona && !jevNobodyFits(decision.reviewer) ? decision.reviewer.agent : null
   // The suggestion (the lead's **Reviewer:** line, else Jev, else the best fit) only prefills; the review starts with whoever you pick.
@@ -782,6 +838,11 @@ export function DetailDialog({
                 ) : step.actions.length > 0 ? (
                   <ButtonGroup>{step.actions.map((action, index) => actionButton(action, index === 0))}</ButtonGroup>
                 ) : null}
+                {reportAvailable && (
+                  <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setReportOpen(true)}>
+                    <FileText /> Full report
+                  </Button>
+                )}
               </section>
             )}
             <div className="space-y-1">
@@ -1102,6 +1163,7 @@ export function DetailDialog({
           </aside>
         </div>
       </DialogContent>
+      {reportOpen && <CardReportDialog cardKey={item.key} title={item.title} now={now} onClose={() => setReportOpen(false)} />}
     </Dialog>
   )
 }

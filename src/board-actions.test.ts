@@ -4990,6 +4990,38 @@ test("a report file is kept whole in the card's history, so Full report reads it
     { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
   ))
 
+test('Full report for the card is built once its work and review are finished, and the request refuses a card still working', () =>
+  withBoard(
+    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': reviewSpec(1) },
+    async ({ bin, fake, worker }) => {
+      const round1: OrcaTaskRow = Object.assign(shippedTask('task_1', '2026-11-09 08:00:00'), {
+        completed_at: '2026-11-09 09:00:00',
+        result: JSON.stringify({ outcome: 'succeeded', subject: 'Shipped it', body: 'Short.', filesModified: [] })
+      })
+      const review: OrcaTaskRow = Object.assign(
+        { id: 'task_2', spec: reviewSpec(1), status: 'completed', task_title: 'Tris: Review — Ship it', created_at: '2026-11-09 09:10:00' },
+        { completed_at: '2026-11-09 09:30:00', result: JSON.stringify({ outcome: 'succeeded', subject: 'Approve: ship it', body: 'Fine.', filesModified: [] }) }
+      )
+      fake.tasks.push(round1, review)
+      boardSees(bin, fake.tasks)
+      const card = await shipItCard(worker)
+      assert.equal(card?.reviewer?.status, 'completed')
+
+      const answer = (await worker.request('task.cardReport', { key: 'spec:bagas-ship-it' })) as { markdown: string; builtAt: string }
+      assert.match(answer.markdown, /^# Ship it\n\n\*\*Outcome:\*\* Approved: waits for Approve & merge/)
+      assert.match(answer.markdown, /### Round 1 · Bagas · succeeded\n\n\*\*Report:\*\* Shipped it/)
+      assert.match(answer.markdown, /#### Review of round 1 · Tris · Approve\n\n\*\*Review:\*\* Approve: ship it/)
+      assert.ok(Number.isFinite(Date.parse(answer.builtAt)), 'it says when the board built it')
+
+      // A round that still works has no Full report, and the request says why.
+      Object.assign(round1, { status: 'dispatched', completed_at: null, result: null })
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      await assert.rejects(() => worker.request('task.cardReport', { key: 'spec:bagas-ship-it' }), /still working on round 1/)
+    },
+    { board: { picker: 'lead', lead: 'bagas', reviews: 'ask' }, agents: [TRIS] }
+  ))
+
 test("a report the mail did not save is saved by the next pass, a later round is the card's assignee, and a relative report path is read in the task's worktree", () => {
   const started = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
   return withBoard(
