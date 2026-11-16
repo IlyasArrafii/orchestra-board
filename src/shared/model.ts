@@ -1520,15 +1520,16 @@ export function unassignedCards(items: BoardItem[]): BoardItem[] {
 }
 
 /**
- * Reported cards whose review waits for you: with reviews `auto`, the board starts the others itself (a clear
- * reviewer, see automaticReviewer), so they are not asked about, unless that start failed (reviewFailed).
+ * Reported cards whose review waits for you: not held (roundsUsedHold), and either the board's start of the review
+ * failed (reviewFailed) or the board starts none by itself (boardReviewerPick, given the snapshot's items for the
+ * round before's reviewer). So a rework the board reviews by itself, whatever the reviews setting, is not asked about.
  */
 export function cardsNeedingReviewer(snapshot: Pick<BoardSnapshot, 'items' | 'board' | 'agents' | 'decisions' | 'renamed' | 'reviewFailed'>): BoardItem[] {
   return snapshot.items.filter(
     (item) =>
       needsReviewer(item) &&
       !roundsUsedHold(item, snapshot.board.reviewRounds) &&
-      (snapshot.reviewFailed.includes(item.key) || !automaticReviewer(item, snapshot.board, snapshot.agents, snapshot.decisions[item.key], snapshot.renamed))
+      (snapshot.reviewFailed.includes(item.key) || !boardReviewerPick(item, snapshot.items, snapshot.board, snapshot.agents, snapshot.decisions[item.key], snapshot.renamed))
   )
 }
 

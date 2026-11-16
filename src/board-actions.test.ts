@@ -1142,6 +1142,40 @@ test('with Review rounds 2, the card gets two reviews and two reworks by itself,
     { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviewRounds: 2 }, runs: [ROUND_1_RUN] }
   ))
 
+test('with Start reviews ask and Review rounds 2, the rework of a review the board sent back by itself is told as starting its review, not as waiting for a reviewer', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker, host }) => {
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      await seeded(host, dir)
+      // Round 1 waits for the person's pick (Start reviews: ask): the person starts Agent B's review.
+      await worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
+      await startRecorded(dir, fake.tasks[1].id)
+
+      // The review asks for changes: round 1's rework goes back to Agent A by itself.
+      finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.')
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => fake.tasks.length === 3 || undefined)
+      await startRecorded(dir, fake.tasks[2].id)
+      assert.equal(specArg(fake.starts[1]), 'agent-a-ship-it.md')
+
+      // Agent A reports round 2: the board reviews it by itself, so the report says the review starts.
+      finish(fake.tasks[2])
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => fake.tasks.length === 4 || undefined)
+      assert.equal(specArg(fake.starts[2]), 'agent-b-review-ship-it-r2.md', "Agent B reviews round 2")
+      const said = 'Ship it: Agent A finished round 2; the review starts'
+      await waitFor(() => shownBodies(host).find((body) => body === said))
+      await settle(worker)
+      assert.ok(!shownBodies(host).some((body) => body.includes('waits for a reviewer')), 'no report says it waits for a reviewer')
+      assert.ok(!shownBodies(host).some((body) => body.includes('pick a reviewer')), 'no notice asks for a reviewer')
+      assert.ok(!notices(worker).some((message) => message.includes('waits for a reviewer') || message.includes('pick a reviewer')), 'nor does a toast')
+    },
+    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask', reviewRounds: 2 }, runs: [ROUND_1_RUN] }
+  ))
+
 test("a review the board sent back is not sent back again by a read older than the rework's start, even once Orca shows the rework finished", () =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
