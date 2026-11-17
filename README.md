@@ -258,11 +258,14 @@ In another CLI, start with `@.orca-team/ORCHESTRA.md` (or ask it to read that fi
 ```sh
 .orca-team/orchestra-board.cmd session agent-a "plan the billing page"            # the agent's CLI, model and effort, in this terminal
 .orca-team/orchestra-board.cmd session agent-a --text-file <file>                 # the topic from a file
+echo plan the billing page | .orca-team/orchestra-board.cmd session agent-a --text-file -   # the topic from stdin
 .orca-team/orchestra-board.cmd session agent-a "plan the billing page" --new-tab  # in a new Orca tab, through the board's Start session
 .orca-team/orchestra-board.cmd session agent-a --cli codex                         # another CLI, on its default model and effort
 .orca-team/orchestra-board.cmd session agent-a --model m --effort high            # another model (and effort) on the agent's CLI
 .orca-team/orchestra-board.cmd session agent-a --print-only                        # print the command instead of running it
 ```
+
+Without `--new-tab`, the agent's CLI takes the terminal's keyboard on every platform, also when the topic comes from stdin (`--text-file -`): when the command's own input is not the terminal, the agent's CLI gets the terminal's input (the console on Windows, `/dev/tty` on macOS and Linux), and with no terminal at all, the command's own input. So agents start sessions only with `--new-tab`, as `ORCHESTRA.md` tells them: in the terminal, the agent's CLI would take the keyboard of the terminal the agent itself runs in.
 
 `session` starts claude, codex and gemini with a first message; for other CLIs it prints the brief to paste. It reads the agent from `team.json` when it runs and passes the effort the way each CLI takes it (`--effort` for claude, `-c model_reasoning_effort=` for codex); gemini has no effort flag, so it starts on the agent's model without the effort. `--new-tab` runs on the CLI, model and effort set in Settings, as Start session does, so it takes no `--cli`, `--model` or `--effort`.
 

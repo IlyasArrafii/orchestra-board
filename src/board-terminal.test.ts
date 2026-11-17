@@ -143,7 +143,7 @@ nodeTest('on Windows the board terminal runs through board-terminal.cmd on Orca 
 
 /** The console input path a script passes to openSync, as JavaScript reads its string literal. */
 function openedPath(source: string): string {
-  const literal = /openSync\('([^']*CONIN\$)'/.exec(source)?.[1]
+  const literal = /'([^']*CONIN\$)'/.exec(source)?.[1]
   assert.ok(literal !== undefined, 'the script opens the console input')
   // A backslash keeps the character after it, as in JavaScript for every character the path can hold.
   return literal.replace(/\\(.)/g, '$1')

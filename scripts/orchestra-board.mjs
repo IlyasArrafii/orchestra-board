@@ -348,16 +348,17 @@ function windowsCommand(command) {
 }
 
 /**
- * The console's input for the agent's CLI, or null to pass on this process's own stdin. On Windows, Orca's executable
- * running as Node gets the console for its output but not for its input: its stdin is NUL, and the agent's CLI would
- * start with no keyboard. So when stdin is no terminal there, the CLI gets the console's input (CONIN$) itself.
+ * The terminal's input for the agent's CLI, or null to pass on this process's own stdin. "In this terminal" means the
+ * agent's CLI takes the keyboard, also when this process's stdin is not the terminal: a topic piped in with
+ * --text-file - leaves stdin a pipe at its end, and on Windows Orca's executable running as Node gets NUL as its stdin.
+ * So when stdin is no terminal, the CLI opens the terminal's input itself: the console's (CONIN$) on Windows, /dev/tty
+ * on macOS and Linux. Without a terminal (a detached process), the agent's CLI gets whatever stdin there is.
  */
-function consoleInput() {
-  if (process.platform !== 'win32' || process.stdin.isTTY) return null
+function terminalInput(platform = process.platform, stdinIsTerminal = Boolean(process.stdin.isTTY), open = openSync) {
+  if (stdinIsTerminal) return null
   try {
-    return openSync('\\\\.\\CONIN$', 'r+')
+    return open(platform === 'win32' ? '\\\\.\\CONIN$' : '/dev/tty', 'r+')
   } catch {
-    // No console (a detached process): the CLI keeps what stdin there is.
     return null
   }
 }
@@ -378,7 +379,7 @@ function run(command, args) {
       verbatim = true
     } else if (found) file = found
   }
-  const input = consoleInput()
+  const input = terminalInput()
   return new Promise((resolve) => {
     const child = spawn(file, fileArgs, { stdio: [input ?? 'inherit', 'inherit', 'inherit'], env, windowsVerbatimArguments: verbatim })
     if (input !== null) child.on('spawn', () => closeSync(input))
