@@ -6149,6 +6149,36 @@ test('with the limit at 3, five inbox tasks the picker is sure of start three; t
     { board: LEAD_PICKS, inbox: Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`t${n}.md`, slotTask(`Task ${n}`)])) }
   ))
 
+test("state/board.md and state/tasks.md show a queued card with the board's label and place, a manual card as not started, and the queued card as started once a slot frees up", () =>
+  withBoard(
+    { 'bagas-by-hand.md': slotSpec('By hand', 'P2', '**Start:** manual\n') },
+    async ({ dir, bin, fake, worker }) => {
+      const boardFile = join(dir, 'state', 'board.md')
+      const tasksFile = join(dir, 'state', 'tasks.md')
+      const read = (file: string) => (existsSync(file) ? readFileSync(file, 'utf8') : '')
+      const lineOf = (text: string, title: string) => text.split('\n').find((line) => line.includes(title)) ?? ''
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Bagas. Assigned and queued (1 of 1 workers busy): "Next" for Bagas.'))
+      const queued = await refreshUntil(worker, () => (/\| Queued for a worker slot · 1st in line \| Next \|/.test(read(tasksFile)) ? read(tasksFile) : undefined))
+      assert.equal(lineOf(queued, 'Next'), 'Backlog | bagas | Queued for a worker slot · 1st in line | Next | tasks/bagas-next.md')
+      assert.equal(lineOf(queued, 'By hand'), 'Backlog | bagas | Not started | By hand | tasks/bagas-by-hand.md')
+      const board = read(boardFile)
+      assert.match(lineOf(board, 'Queued for a worker slot'), /^  P2  Bagas  \S*next +Queued for a worker slot · 1st in line$/)
+      assert.match(lineOf(board, 'by-hand'), /^  P2  Bagas  \S*by-hand +Not started$/)
+
+      reported(fake, bin, 'Busy')
+      await refreshUntil(worker, () => freedUp(worker, 'Next'))
+      // The board's read shows Next's Orca task: Next is a started card, on the board and in tasks.md alike.
+      boardSees(bin, fake.tasks)
+      const started = await refreshUntil(worker, () => (/^In Progress \| bagas \| [^|]+ \| Next \|/m.test(read(tasksFile)) ? read(tasksFile) : undefined))
+      const next = (await boardItems(worker)).find((item) => item.title === 'Next') as BoardItem
+      assert.ok(!next.slot)
+      assert.equal(lineOf(started, '| Next |'), `In Progress | bagas | ${next.label} | Next | tasks/bagas-next.md`)
+      assert.doesNotMatch(started, /Queued for a worker slot/)
+      assert.equal(lineOf(started, 'By hand'), 'Backlog | bagas | Not started | By hand | tasks/bagas-by-hand.md')
+    },
+    { board: { ...LEAD_PICKS, maxWorkers: 1 }, inbox: { 'a.md': slotTask('Busy'), 'b.md': slotTask('Next') } }
+  ))
+
 test('a queued P1 card starts before a P2 card that waited longer; of two P2 cards the one ready first starts first, also after a reload in between', () =>
   withBoard(
     {},

@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { CLIS_WITHOUT_EFFORT, launchFlags, SCRIPT_CLIS } from './launch'
 import { ensureLauncher, launcherCommand, launcherName, launcherPlatform, type LauncherPlatform } from './node-launcher'
 import type { Agent, BoardItem, ReadyList } from './protocol'
-import { queuedPlace, slotLine } from './shared/model'
+import { queuedPlace, slotLine, slotPlace } from './shared/model'
 
 export const CLI_SCRIPT = 'orchestra-board.mjs'
 export const STATE_DIR = 'state'
@@ -99,7 +99,7 @@ export function boardText(items: BoardItem[]): string {
     if (!rows.length) lines.push('  (empty)')
     for (const row of rows) {
       const persona = row.persona === '-' ? '-' : titleCase(row.persona)
-      lines.push(`  ${row.priority.padEnd(3)} ${persona.padEnd(7)}${cell(row.name, NAME_WIDTH)} ${row.label}${row.taskId ? `  ${row.taskId}` : ''}`)
+      lines.push(`  ${row.priority.padEnd(3)} ${persona.padEnd(7)}${cell(row.name, NAME_WIDTH)} ${row.label}${slotPlace(row)}${row.taskId ? `  ${row.taskId}` : ''}`)
     }
     lines.push('')
   }
@@ -118,7 +118,7 @@ function openCards(items: BoardItem[]): BoardItem[] {
 function cardLines(cards: BoardItem[]): string {
   if (!cards.length) return 'No open cards.'
   return cards
-    .map((card) => `${card.column} | ${card.persona || '-'} | ${card.label} | ${card.title} | ${card.specFile ?? '-'}${card.reviewer ? ` | reviewer ${card.reviewer.persona}` : ''}`)
+    .map((card) => `${card.column} | ${card.persona || '-'} | ${card.label}${slotPlace(card)} | ${card.title} | ${card.specFile ?? '-'}${card.reviewer ? ` | reviewer ${card.reviewer.persona}` : ''}`)
     .join('\n')
 }
 
@@ -136,7 +136,10 @@ export function tasksText(items: BoardItem[], agents: Pick<Agent, 'id'>[]): stri
   return [`${cardLines(open)}\n`, ...sections].join('\n')
 }
 
-/** After a read: state/board.md and state/tasks.md, each written only when its text changed. */
+/**
+ * After a read: state/board.md and state/tasks.md, each written only when its text changed. A card that waits for a
+ * worker slot comes with the board's label and its place (the worker's withSlots), so it reads as the board shows it.
+ */
 export async function writeBoardState(teamFolder: string, items: BoardItem[], agents: Pick<Agent, 'id'>[]): Promise<void> {
   const dir = join(teamFolder, STATE_DIR)
   await mkdir(dir, { recursive: true })

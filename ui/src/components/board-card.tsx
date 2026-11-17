@@ -1,6 +1,6 @@
 import { CircleDot } from 'lucide-react'
 import type { Agent, BoardItem, Decision } from '@protocol'
-import { activityTime, followUpLabel, markNeedsYou, ordinal, relativeTime, shortLabel, stateTone, waitsForStart } from '@shared/model'
+import { activityTime, followUpLabel, markNeedsYou, ordinal, relativeTime, shortLabel, slotPlace, stateTone, waitsForStart } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
 import { AgentAvatar, PriorityIcon, StatusIcon } from './icons'
@@ -24,7 +24,7 @@ const TONE_CLASS: Record<string, string> = {
  * tooltip has the full label the board wrote.
  */
 export function StateBadge({ item, className }: { item: BoardItem; className?: string }) {
-  const place = item.slot?.place ? ` · ${ordinal(item.slot.place)} in line` : ''
+  const place = slotPlace(item)
   return (
     <Badge
       variant="outline"

@@ -595,6 +595,11 @@ export function firstTicks(cards: Pick<ReadyCard, 'key' | 'agent'>[], free: numb
   return cards.filter((card) => card.agent).slice(0, Math.max(0, free)).map((card) => card.key)
 }
 
+/** A queued card's place after its label, as its card and `orchestra-board board` show it: " · 2nd in line"; '' for any other card. */
+export function slotPlace(item: Pick<BoardItem, 'slot'>): string {
+  return item.slot?.place ? ` · ${ordinal(item.slot.place)} in line` : ''
+}
+
 /** Where a queued card stands, as Start next… and `orchestra-board ready` say it: "queued by you, 2nd in line". */
 export function queuedPlace(slot: WorkerSlot): string {
   if (slot.checkout) return 'queued by you: waits for a clean checkout'
