@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { alsoLine, cardNamed, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange, watchStatusLine } from './model'
+import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange, watchStatusLine } from './model'
 import { parseMarkdown } from './markdown'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
@@ -2054,6 +2054,26 @@ test('the links match rule: a title or spec file first, else a card with no spec
   const docs = item({ key: 'spec:docs', column: 'Backlog', state: 'waiting', waitingFor: ['Agent A: Ship it'], title: 'Docs', dependsOn: ['Ship it', 'Ghost'] })
   const links = linkedCards(docs, [...items, docs])
   assert.deepEqual([links.blockedBy.map((link) => [link.item.key, link.waited]), links.missing], [[['task:t2', true]], ['Ghost']], '"not on the board" only for the line no card matches')
+})
+
+test("a triage's History entry lists each task once, in any case, in the order of its first line", () => {
+  const retry = item({ key: 'spec:agent-a-retry-it', title: 'Retry it', specFile: 'tasks/agent-a-retry-it.md', persona: 'agent-a', startManual: true, state: 'waiting' })
+  const docs = item({ key: 'spec:agent-b-write-docs', title: 'Write docs', specFile: 'tasks/agent-b-write-docs.md', persona: '-', proposedAssignee: 'agent-b', startManual: true, state: 'waiting' })
+  const body = [
+    '- [ready-for-agent] Retry on timeout — enhancement — task: Retry it',
+    '- [wontfix] Rename — no',
+    '- [ready-for-agent] Missing docs — gap — task: Write docs',
+    '- [ready-for-agent] Retry on slow links — same fix — task: RETRY IT',
+    '- [ready-for-agent] Gone — never written — task: Ghost'
+  ].join('\n')
+  const { rows, ready } = triageTaskRows(body, [retry, docs])
+  assert.deepEqual(rows.map((row) => [row.title, row.item?.key ?? null]), [['Retry it', 'spec:agent-a-retry-it'], ['Write docs', 'spec:agent-b-write-docs'], ['Ghost', null]], 'one row per task, by its first line')
+  assert.equal(rows.filter((row) => row.item && waitsForStart(row.item)).length, 2, 'one Start per task')
+  assert.deepEqual(ready.map((card) => card.key), ['spec:agent-a-retry-it', 'spec:agent-b-write-docs'], 'Start all counts each task once')
+  assert.deepEqual(triageTaskRows('- [ready-for-agent] x — task: Retry it', [{ ...retry, persona: '-' }]).ready, [], 'no agent: Start all leaves it out')
+  const bySpec = triageTaskRows('- [ready-for-agent] a — task: Retry it\n- [ready-for-agent] b — task: tasks/agent-a-retry-it.md', [retry])
+  assert.deepEqual([bySpec.rows.map((row) => row.title), bySpec.ready.length], [['Retry it'], 1], 'its title and its spec file name one card: one row')
+  assert.deepEqual(triageTaskRows(null, [retry]), { rows: [], ready: [] })
 })
 
 const lead = 'Lead (lead), through inbox/'

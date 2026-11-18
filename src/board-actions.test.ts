@@ -6173,7 +6173,7 @@ test("state/board.md and state/tasks.md show a queued card with the board's labe
       const next = (await boardItems(worker)).find((item) => item.title === 'Next') as BoardItem
       assert.ok(!next.slot)
       assert.equal(lineOf(started, '| Next |'), `In Progress | bagas | ${next.label} | Next | tasks/bagas-next.md`)
-      assert.ok(!/Queued for a worker slot/.test(started))
+      assert.ok(!/Queued for a worker slot/.test(started), `a person's Start never reads queued: ${started}`)
       assert.equal(lineOf(started, 'By hand'), 'Backlog | bagas | Not started | By hand | tasks/bagas-by-hand.md')
     },
     { board: { ...LEAD_PICKS, maxWorkers: 1 }, inbox: { 'a.md': slotTask('Busy'), 'b.md': slotTask('Next') } }

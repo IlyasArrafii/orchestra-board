@@ -1637,6 +1637,30 @@ export function triageRowText(title: string, removed: Array<{ title: string; out
   return `${title} · removed by you${record.outOfScope ? ` · recorded in ${record.outOfScope}` : ''}`
 }
 
+/**
+ * The tasks a triage's report wrote, for its History entry: one row per task, matched by title in any case or by the
+ * card the title names (cardNamed), in the order of each task's first `ready-for-agent` line (a report can name the
+ * same task twice). `ready` holds the cards Start all starts without asking, each once: they wait for Start and have
+ * an agent, assigned or suggested.
+ */
+export function triageTaskRows(body: string | null | undefined, cards: BoardItem[]): { rows: Array<{ title: string; item: BoardItem | null }>; ready: BoardItem[] } {
+  const titles = new Set<string>()
+  const keys = new Set<string>()
+  const rows: Array<{ title: string; item: BoardItem | null }> = []
+  for (const entry of parseTriage(body).items) {
+    if (entry.outcome !== 'ready-for-agent' || !entry.task) continue
+    const wanted = entry.task.trim().toLowerCase()
+    const item = cardNamed(entry.task, cards)
+    // Two lines can also name one card two ways (its title and its spec file): that card is one task too.
+    if (titles.has(wanted) || (item && keys.has(item.key))) continue
+    titles.add(wanted)
+    if (item) keys.add(item.key)
+    rows.push({ title: entry.task, item })
+  }
+  const ready = rows.flatMap(({ item }) => (item && waitsForStart(item) && (item.persona !== '-' || Boolean(item.proposedAssignee)) ? [item] : []))
+  return { rows, ready }
+}
+
 /** "Retry the upload — it fails on slow links", or the item alone when the lead gave no reason. */
 export const whyText = (why: FollowUpWhy) => (why.reason ? `${why.item} — ${why.reason}` : why.item)
 
