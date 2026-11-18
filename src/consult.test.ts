@@ -481,7 +481,7 @@ test("a consult reads the card's earlier reports, its reviews and its earlier co
   const review = item({ key: 'spec:tris-review-ship-it', persona: 'tris', reviews: 'tasks/bagas-ship-it.md', reviewRound: 1, taskId: 'task_r', report: { outcome: 'succeeded', subject: 'Request changes: hard-coded port', body: 'src/api.ts:1', filesModified: [] } })
   const all = [full, review, consultCard]
   const history = cardHistoryFor(full, all, { runs: [], agents }, 'task_5')
-  assert.deepEqual(history.reports, [{ round: 1, who: 'Bagas', subject: 'API on 3000', body: 'Done.', filesModified: ['src/api.ts'] }], 'the asking round is left out')
+  assert.deepEqual(history.reports, [{ round: 1, who: 'Bagas', subject: 'API on 3000', body: 'Done.', filesModified: ['src/api.ts'], taskId: 'task_1' }], 'the asking round is left out')
   assert.deepEqual(history.reviews, [{ round: 1, who: 'Tris', subject: 'Request changes: hard-coded port', body: 'src/api.ts:1' }])
   assert.deepEqual(cardConsults(full, all, agents), [{ round: 1, who: 'Tris', picked: 'Jev 0.82', question: 'Port 8080?', subject: 'Approve: use 8080', body: 'The gateway proxies it.' }])
   assert.deepEqual(cardConsults(full, all, agents, {}, consultCard.key), [])

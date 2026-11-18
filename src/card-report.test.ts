@@ -3,6 +3,7 @@ import type { Agent, BoardItem, BoardReport, MergeStep, MergeView, TaskRound } f
 import { buildCardReport, type CardReportInput } from './card-report'
 import type { CardHistory } from './card-detail'
 import { cardReportAvailable, cardReportBlocker } from './shared/model'
+import { parseMarkdown } from './shared/markdown'
 
 const agents: Agent[] = [
   { id: 'ana', name: 'Ana', role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000', note: '' },
@@ -314,6 +315,59 @@ test('the triage section lists each item with its outcome and the task it wrote,
   assert.match(text, /- Triage of round 1 · Kris · 4 items: 1 blocker, 1 task, 1 wontfix, 1 question/)
   assert.match(text, /- Merge · not merged yet/)
   assert.match(text, /## Merge\n\nNot merged yet: Approve & merge has not run\./)
+})
+
+test('the triage section shows who raised each group, asks a question once, and names the items with no outcome', () => {
+  const card = approvedItem()
+  const brief = [
+    '## Items',
+    '',
+    '1. (Ana, round 1, follow-up) Add the docs',
+    '2. (Dewi, round 1, follow-up) Which port?',
+    '3. (Dewi, round 1, follow-up) Document the API',
+    '4. (Ana, round 1, follow-up; Dewi, round 1, follow-up) Pick a port',
+    '',
+    '## Context'
+  ].join('\n')
+  const grouped = '- [ready-for-agent] Write the docs (items 1, 3) — task: Write the docs\n- [ready-for-human] Pick the port (items 2, 4) — two work'
+  const triageOf = (body: string, patch: Partial<BoardItem> = {}) =>
+    item({
+      key: 'spec:kris-triage-x',
+      persona: 'kris',
+      title: 'Triage — Ship it',
+      specFile: 'tasks/kris-triage-x.md',
+      triages: SPEC,
+      triageRound: 1,
+      taskId: 'g1',
+      brief,
+      report: { outcome: 'succeeded', subject: 'Triaged', body, filesModified: [] },
+      ...patch
+    })
+  const text = report({ item: card, all: [card, triageOf(grouped)], history: null })
+  assert.match(text, /_2 items: 1 task, 1 question_/)
+  assert.match(text, /\n- \*\*Ready for an agent\*\* — Write the docs — task: Write the docs · raised by Ana and Dewi · items 1, 3\n/)
+  assert.match(text, /\n- \*\*Ready for a person\*\* — Pick the port — two work · raised by Dewi and Ana · items 2, 4\n\n/)
+  assert.match(text, /\*\*Questions for you:\*\*\n\n- Pick the port — two work · raised by Dewi and Ana · items 2, 4\n\n/)
+  assert.equal(text.match(/^- Pick the port/gm)?.length, 1, 'a question two agents raised is asked once')
+  // The dialog shows the report with the board's Markdown, which has no nested lists: one list item per group, and one per question.
+  const triagePart = text.slice(text.indexOf('## Triage'), text.indexOf('## Merge'))
+  assert.deepEqual(parseMarkdown(triagePart).flatMap((block) => (block.kind === 'list' ? [block.items.length] : [])), [2, 1])
+  assert.ok(!/got no outcome/.test(text), 'every item has one')
+
+  // Items 1–3 out of four: the fourth is named.
+  const three = report({ item: card, all: [card, triageOf('- [ready-for-agent] Write the docs (items 1, 3) — task: Write the docs\n- [needs-info] Which port? (item 2) — which one')], history: null })
+  assert.match(three, /- \*\*Needs info\*\* — Which port\? — which one · raised by Dewi · item 2\n/)
+  assert.match(three, /\nItem 4 got no outcome\.\n/)
+
+  // Its spec no longer holds the list: the one the card's history kept still names who raised them.
+  const kept = history({ linked: [{ kind: 'triage', key: 'spec:kris-triage-x', round: 1, taskId: 'g1', items: [{ n: 1, names: ['Ana'] }, { n: 2, names: ['Dewi'] }], report: { path: '/tmp/r.md', savedAt: '2026-11-10T10:00:00Z', missing: false, cut: false, text: null } }] })
+  const gone = report({ item: card, all: [card, triageOf('- [wontfix] Docs (items 1, 2) — not now', { brief: '' })], history: kept })
+  assert.match(gone, /- \*\*Wontfix\*\* — Docs — not now · raised by Ana and Dewi · items 1, 2\n/)
+
+  // A report from before groups: one line per item, no raised-by line and nothing about items with no outcome.
+  const old = report({ item: card, all: [card, triageOf('- [ready-for-agent] Add the docs — task: Write the docs\n- [ready-for-human] Pick the port — two work')], history: null })
+  assert.ok(!/raised by|got no outcome|- item/.test(old))
+  assert.match(old, /- \*\*Ready for an agent\*\* — Add the docs — task: Write the docs\n- \*\*Ready for a person\*\* — Pick the port — two work\n\n/)
 })
 
 test('a triage that is still running says so instead of reading not kept', () => {

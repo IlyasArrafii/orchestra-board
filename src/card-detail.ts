@@ -3,8 +3,8 @@
 // full reports). Node only.
 import { access, open, readFile, rename, rm } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
-import type { Agent, BoardItem, FollowUpWhy, MergeView, RoundCommit, RoundPick, SavedReportInfo, TaskRound } from './protocol'
-import { briefField, briefSection, cardNamed, followUpCards, followUps, followUpWhy, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, parseTriage, personaName, triageCounts, type RenameMap, type TriageItem } from './shared/model'
+import type { Agent, BoardItem, FollowUpWhy, MergeView, RoundCommit, RoundPick, SavedReportInfo, TaskRound, TriageListed } from './protocol'
+import { briefField, briefSection, cardNamed, followUpCards, followUps, followUpWhy, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, parseTriage, personaName, triageCounts, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
 import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
 import { consultAnswerFile, writeWhole, type CardConsult, type CardReport, type RecordedRun, type RemovedCard } from './task-actions'
 
@@ -108,7 +108,8 @@ export function cardHistoryFor(item: BoardItem, all: BoardItem[], context: { run
       who: personaName(roundPersona(round, context.runs, context.agents, item.persona), context.agents),
       subject: round.report?.subject ?? null,
       body: round.report?.body ?? '',
-      filesModified: round.report?.filesModified ?? []
+      filesModified: round.report?.filesModified ?? [],
+      taskId: round.taskId
     }))
   const reviews = reviewTasksOf(item, all, context.renamed)
     .filter((task) => latestReport(task))
@@ -117,6 +118,33 @@ export function cardHistoryFor(item: BoardItem, all: BoardItem[], context: { run
       return { round: task.reviewRound ?? 1, who: personaName(task.persona, context.agents), subject: report?.subject ?? null, body: report?.body ?? '' }
     })
   return { reports, reviews }
+}
+
+/**
+ * What the lead's triage collects from a card's rounds besides the triaged one, read as a consult's context is
+ * (cardHistoryFor): the triaged round's worker by name, and each earlier round not decided yet with its worker's report
+ * (the full report its history saved when the body lists no Follow-ups) and the review that stood for it, the last one
+ * the board linked for that round. A round up to an earlier finished triage of the card was decided there: its
+ * follow-ups reached the lead once, so they are not collected again.
+ */
+export function triageRounds(
+  item: BoardItem,
+  all: BoardItem[],
+  context: { runs: RecordedRun[]; agents: Agent[]; renamed?: RenameMap },
+  history: CardHistory | null
+): { worker: string | undefined; earlier: EarlierRound[] } {
+  const current = item.taskId ? item.olderTaskIds.length + 1 : 1
+  // A triage that stopped without a report decided nothing, so its rounds are still collected.
+  const decided = Math.max(0, ...triageTasksOf(item, all, context.renamed).filter((triage) => triage.status === 'completed' && (triage.triageRound ?? 1) < current).map((triage) => triage.triageRound ?? 1))
+  const { reports, reviews } = cardHistoryFor(item, all, context, null)
+  const earlier = reports
+    .filter((report) => report.round > decided && report.round < current)
+    .map((report): EarlierRound => {
+      const saved = report.taskId && !followUps(report.body).length ? savedReport(history, report.taskId)?.text : null
+      const review = reviews.filter((entry) => entry.round === report.round).at(-1)
+      return { round: report.round, worker: report.who, report: saved ?? report.body, review: review ? { who: review.who, body: review.body } : null }
+    })
+  return { worker: reports.find((report) => report.round === current)?.who, earlier }
 }
 
 /**
@@ -214,7 +242,17 @@ export type HistoryRound = { round: number; taskId: string; commits: RoundCommit
  * spec. A triage's `worktree`: what the board found once it completed, against HEAD and `git status` when it started
  * (null: unchanged; left out: not compared yet).
  */
-export type HistoryLinked = { kind: 'review' | 'consult' | 'triage'; key: string; round: number; taskId: string; picked?: RoundPick; report?: SavedReport; worktree?: { changed: string | null; at: string } }
+export type HistoryLinked = {
+  kind: 'review' | 'consult' | 'triage'
+  key: string
+  round: number
+  taskId: string
+  picked?: RoundPick
+  report?: SavedReport
+  worktree?: { changed: string | null; at: string }
+  /** A triage's item list, as its spec numbered it (recordTriageItems). */
+  items?: TriageListed[]
+}
 
 /**
  * What state/history/<spec>.json keeps of a card, so its whole story reads from the board after the agents' folders
@@ -307,6 +345,11 @@ function withTask(history: CardHistory, task: HistoryTask, patch: Pick<HistoryRo
       : [...history.rounds, { round: task.round, taskId: task.taskId, commits: [], ...patch }].sort((a, b) => a.round - b.round)
     return { ...history, rounds }
   }
+  return withLinked(history, task, patch)
+}
+
+/** Puts `patch` on a review's, consult's or triage's entry in the history, making the entry when there is none. */
+function withLinked(history: CardHistory, task: Extract<HistoryTask, { kind: 'review' | 'consult' | 'triage' }>, patch: Partial<Omit<HistoryLinked, 'kind' | 'key' | 'round' | 'taskId'>>): CardHistory {
   const linked = history.linked ?? []
   const next = linked.some((entry) => entry.taskId === task.taskId)
     ? linked.map((entry) => (entry.taskId === task.taskId ? { ...entry, ...patch } : entry))
@@ -479,14 +522,20 @@ function withSaved(round: TaskRound, history: CardHistory | null): TaskRound {
 
 /** Keeps what a finished triage changed in the task's worktree (null: nothing) with its entry in the card's history. */
 export function recordTriageWorktree(teamFolder: string, cardKey: string, task: { key: string; round: number; taskId: string }, changed: string | null, now = new Date()): Promise<string> {
-  return updateCardHistory(teamFolder, cardKey, (history) => {
-    const at = now.toISOString()
-    const linked = history.linked ?? []
-    const next = linked.some((entry) => entry.taskId === task.taskId)
-      ? linked.map((entry) => (entry.taskId === task.taskId ? { ...entry, worktree: { changed, at } } : entry))
-      : [...linked, { kind: 'triage' as const, key: task.key, round: task.round, taskId: task.taskId, worktree: { changed, at } }]
-    return { ...history, linked: next }
-  })
+  return updateCardHistory(teamFolder, cardKey, (history) => withLinked(history, { kind: 'triage', ...task }, { worktree: { changed, at: now.toISOString() } }))
+}
+
+/**
+ * Keeps a triage's item list (each item's number and who raised it) with its entry in the card's history, so its
+ * History entry and the Full report still say who raised each group once its spec is gone.
+ */
+export function recordTriageItems(teamFolder: string, cardKey: string, task: { key: string; round: number; taskId: string }, items: TriageListed[]): Promise<string> {
+  return updateCardHistory(teamFolder, cardKey, (history) => withLinked(history, { kind: 'triage', ...task }, { items }))
+}
+
+/** A triage's item list as the card's history kept it (recordTriageItems); undefined when it kept none. */
+export function keptTriageItems(history: CardHistory | null, taskId: string | null | undefined): TriageListed[] | undefined {
+  return taskId ? history?.linked?.find((entry) => entry.taskId === taskId)?.items : undefined
 }
 
 /**
@@ -558,7 +607,11 @@ export async function cardDetail(item: BoardItem, all: BoardItem[], context: Det
   const linked = (task: BoardItem) => withoutDuplicateReport({ ...task, rounds: withPersonas(task, context).map((round) => withSaved(round, history)) })
   const reviewTasks = reviewTasksOf(item, all, context.renamed).map(linked)
   const consultTasks = consultTasksOf(item, all, context.renamed).map(linked)
-  const triageTasks = triageTasksOf(item, all, context.renamed).map(linked)
+  // A triage's item list the history kept, for when its spec no longer holds it (triageListOf).
+  const triageTasks = triageTasksOf(item, all, context.renamed).map((task) => {
+    const items = keptTriageItems(history, task.taskId)
+    return { ...linked(task), ...(items?.length ? { triageItems: items } : {}) }
+  })
   const triaged = taskCard ? cardTriageItems(item, all, history, context.renamed) : []
   const written = taskCard ? triageWritten(item, all, triaged, context) : { cards: [], removed: [] }
   // The cards a triage wrote, as the board shows them (no brief or report body), for the triage's Start buttons.

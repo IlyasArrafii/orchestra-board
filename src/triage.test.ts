@@ -5,12 +5,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { cardDetail, cardTaskIds, recordTriageWorktree } from './card-detail'
+import { cardDetail, cardTaskIds, readCardHistory, recordTriageItems, recordTriageWorktree, triageRounds, updateCardHistory } from './card-detail'
 import { boardEvents } from './notify'
 import { guideText, inboxBrief, parseInboxTask, startsManually } from './inbox'
 import type { Agent, BoardItem, TeamConfig } from './protocol'
-import { leftOvers, parseTriage } from './shared/model'
-import { createReviewSpec, createTriageSpec, FOLLOW_UPS_RULE, readOutOfScope, triageSpecsOf, workRulesSection, type RecordedRun } from './task-actions'
+import { collectLeftOvers, leftOvers, parseTriage, triagePlan } from './shared/model'
+import { createReviewSpec, createTriageSpec, FOLLOW_UPS_RULE, readOutOfScope, REVIEW_FOLLOW_UPS_RULE, triageItemSource, triageSpecsOf, workRulesSection, type RecordedRun } from './task-actions'
 import { DEFAULT_BOARD, normalizeBoard } from './team-store'
 
 const agent = (id: string, name: string, patch: Partial<Agent> = {}): Agent => ({ id, name, role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000', note: '', ...patch })
@@ -41,7 +41,8 @@ test('the triage spec holds the items, the reports and reviews, the open cards, 
     writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), '# Agent A\n\n---\n\n# Task: Ship it\n\nShip it.\n')
     mkdirSync(join(dir, 'out-of-scope'))
     writeFileSync(join(dir, 'out-of-scope', 'retry-on-timeout.md'), '# Retry on timeout\n\nDecision: not now.\nReason: the gateway retries.\nRaised by: Upload files\n')
-    const items = leftOvers({ report: '## Follow-ups\n- Retry the upload on a timeout\n- Cache the agent list', review: { subject: 'Approve', body: '- [standards] low · src/x.ts:3 · a long name' }, ranOut: false })
+    const round = leftOvers({ report: '## Follow-ups\n- Retry the upload on a timeout\n- Cache the agent list', review: { subject: 'Approve', body: '- [standards] low · src/x.ts:3 · a long name' }, ranOut: false })
+    const items = collectLeftOvers([{ round: 1, worker: 'Agent A', reviewer: 'Agent B', items: round }])
     const spec = await createTriageSpec(dir, config, target, 'agent-c', {
       items,
       report: { round: 1, who: 'Agent A', subject: 'feat: ship it', body: 'Shipped.' },
@@ -55,24 +56,24 @@ test('the triage spec holds the items, the reports and reviews, the open cards, 
     const text = readFileSync(spec.specPath, 'utf8')
     assert.match(text, /^# Agent C\n\n---\n\n# Task: Triage — Ship it \(round 1\)\n/)
     assert.match(text, /^\*\*Triages:\*\* tasks\/agent-a-ship-it\.md \(round 1\)$/m)
-    assert.match(text, /^1\. \(from Agent A's report, follow-up\) Retry the upload on a timeout$/m)
-    assert.match(text, /^3\. \(from the review, advisory finding\) \[standards\] low · src\/x\.ts:3 · a long name$/m)
+    assert.match(text, /^1\. \(Agent A, round 1, follow-up\) Retry the upload on a timeout$/m)
+    assert.match(text, /^3\. \(Agent B, round 1, advisory finding\) \[standards\] low · src\/x\.ts:3 · a long name$/m)
     assert.match(text, /agent-a-ship-it\.md` \(read-only/)
     assert.match(text, /- Agent A's latest report \(round 1\): \*\*feat: ship it\*\*/)
     assert.match(text, /- Round 1, Agent B: \*\*Approve: clean\*\*/)
     assert.match(text, /^- Backlog · Not started · Cache everything$/m)
     assert.match(text, /- `out-of-scope\/retry-on-timeout\.md`:\n\n {2}> # Retry on timeout\n/)
-    assert.match(text, /1\. \*\*Category:\*\* bug .* or enhancement/)
-    assert.match(text, /2\. \*\*Already done or already planned\?\*\* Search the code by concept, not by the item's wording, and the open cards above\. Say where/)
-    assert.match(text, /3\. \*\*Rejected before\?\*\*/)
+    assert.match(text, /- \*\*Category:\*\* bug .* or enhancement/)
+    assert.match(text, /- \*\*Already done or already planned\?\*\* Search the code by concept, not by the items' wording, and the open cards above\. Say where/)
+    assert.match(text, /- \*\*Rejected before\?\*\*/)
     for (const outcome of ['blocks', 'ready-for-agent', 'ready-for-human', 'needs-info', 'wontfix']) assert.match(text, new RegExp(`\\*\\*${outcome}:\\*\\*`), outcome)
     assert.match(text, /current behaviour, the desired behaviour, the acceptance criteria and what is out of scope/)
     assert.match(text, /never names line numbers/)
-    assert.match(text, /Create or extend `.*out-of-scope[\\/]<concept>\.md`, one file per concept/)
+    assert.match(text, /create or extend `.*out-of-scope[\\/]<concept>\.md`, one file per concept/)
     assert.match(text, /Read the diff only to place an item .*never to review the change again/)
     assert.match(text, /change no code.*commit nothing/)
     assert.match(text, /`git diff main\.\.\.orchestra\/agent-a-ship-it` is the change\. Read it only to place an item\./)
-    assert.match(text, /- \[<outcome>\] <the item, in a few words> — <the reason, the question or the detail>/)
+    assert.match(text, /- \[<outcome>\] <the thing, in a few words> \(items <n>, <n>\) — <the reason, the question or the detail>/)
     assert.match(text, /`— task: <the exact title of the task you wrote>`/)
     assert.match(text, /`— rejected before: out-of-scope\/<concept>\.md`/)
     assert.ok(!/Review the change on two axes|## How to review/.test(text), 'no code review')
@@ -84,9 +85,41 @@ test('the triage spec holds the items, the reports and reviews, the open cards, 
     assert.deepEqual(await triageSpecsOf(dir, config, 'tasks/agent-a-ship-it.md', 2), [])
   }))
 
+test('the triage spec names each item with every writer, groups the items before any outcome, and asks for one line per group with its items', () =>
+  withTeam(async (dir) => {
+    writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), '# Agent A\n\n---\n\n# Task: Ship it\n\nShip it.\n')
+    const items = [
+      { text: 'Retry the upload', sources: [{ who: 'Agent A', round: 1, kind: 'follow-up' as const }, { who: 'Agent A', round: 2, kind: 'follow-up' as const }] },
+      { text: '[spec] low · a.ts:1 · nit — asked by the review', sources: [{ who: 'Agent B', round: 2, kind: 'changes' as const }] }
+    ]
+    const spec = await createTriageSpec(dir, config, { ...target, round: 2 }, 'agent-c', { items, report: null, reviews: [], openCards: [], outOfScope: [], code: { worktree: null, branch: null, base: null } })
+    const text = readFileSync(spec.specPath, 'utf8')
+    assert.match(text, /^1\. \(Agent A, round 1, follow-up; Agent A, round 2, follow-up\) Retry the upload$/m)
+    assert.match(text, /^2\. \(Agent B, round 2, asked by the review\) \[spec\] low/m)
+    assert.match(text, /group the items below, and give each group exactly one outcome/)
+    // The order: read and group, check each group, one outcome per group, then the tasks and records.
+    const order = [
+      /1\. \*\*Read every item first, and group them\.\*\* Items about the same thing are one group, and so are items that would end in one task\./,
+      /2\. \*\*For each group:\*\*\n {3}- \*\*Category:\*\*/,
+      /- \*\*Already done or already planned\?\*\*/,
+      /- \*\*Rejected before\?\*\*/,
+      /3\. \*\*One outcome per group:\*\*/,
+      /4\. \*\*Only when every group is decided,\*\* write the task files and the out-of-scope records: one task at most per group\./
+    ].map((pattern) => pattern.exec(text)?.index ?? -1)
+    assert.ok(order.every((at) => at >= 0), `every step is there: ${order.join(', ')}`)
+    assert.deepEqual([...order].sort((a, b) => a - b), order, 'in that order')
+    // Already done: a wontfix with where, and no out-of-scope record.
+    assert.match(text, /A group that a later round already did is a wontfix with `— already done: <where>`, and gets no out-of-scope record: the record is for rejections\./)
+    assert.match(text, /one a later round already did, with `— already done: <where>`/)
+    // Every line names its items.
+    assert.match(text, /one line per group, never per item/)
+    assert.match(text, /Every line names its items: `\(items 1, 3\)`, or `\(item 2\)` for a group of one\. Every item is on exactly one line\./)
+    assert.ok(!/For each item, in order/.test(text))
+  }))
+
 test('a wontfix record written by one triage is in the spec of the next, which reports the concept as rejected before', () =>
   withTeam(async (dir) => {
-    const empty = await createTriageSpec(dir, config, target, 'agent-c', { items: [{ from: 'report', kind: 'follow-up', text: 'Retry on timeout' }], report: null, reviews: [], openCards: [], outOfScope: await readOutOfScope(dir), code: { worktree: null, branch: null, base: null } })
+    const empty = await createTriageSpec(dir, config, target, 'agent-c', { items: [{ text: 'Retry on timeout', sources: [{ who: 'Agent A', round: 1, kind: 'follow-up' }] }], report: null, reviews: [], openCards: [], outOfScope: await readOutOfScope(dir), code: { worktree: null, branch: null, base: null } })
     assert.match(readFileSync(empty.specPath, 'utf8'), /- Empty: nothing was rejected before\./)
     // The first triage's lead records the decision, as its spec says.
     mkdirSync(join(dir, 'out-of-scope'))
@@ -94,7 +127,7 @@ test('a wontfix record written by one triage is in the spec of the next, which r
     const record = await readOutOfScope(dir)
     assert.deepEqual(record.map((entry) => entry.file), ['out-of-scope/retry-on-timeout.md'])
     const next = await createTriageSpec(dir, config, { ...target, name: 'agent-a-upload', specFile: 'tasks/agent-a-upload.md', title: 'Upload', round: 1 }, 'agent-c', {
-      items: [{ from: 'review', kind: 'finding', text: 'Retry the upload when it times out' }],
+      items: [{ text: 'Retry the upload when it times out', sources: [{ who: 'Agent B', round: 1, kind: 'finding' }] }],
       report: null,
       reviews: [],
       openCards: [],
@@ -107,14 +140,28 @@ test('a wontfix record written by one triage is in the spec of the next, which r
     assert.equal(items[0].rejectedBefore, 'out-of-scope/retry-on-timeout.md')
   }))
 
-test('every work spec and every review spec asks for a Follow-ups section in the report', () =>
+test('every work spec asks for a Follow-ups section with only new ones: earlier rounds are kept for the lead, and a finding not done goes there once', () => {
+  const section = workRulesSection('Consult.')
+  assert.ok(section.includes(FOLLOW_UPS_RULE))
+  assert.match(FOLLOW_UPS_RULE, /^End the `--body` of your worker_done with a \*\*Follow-ups\*\* section, after your summary: out-of-scope work you noticed, risks and ideas, one per line/)
+  assert.match(FOLLOW_UPS_RULE, /repeat it in your full report file/)
+  assert.match(section, /Follow-ups written in an earlier round, by you or by a review, are kept for the lead, so write only new ones\./)
+  assert.match(section, /A review finding you chose not to do goes there once, with the reason\./)
+})
+
+test("every review spec has the reviewer's Follow-ups rule: only what is new, a disagreement, or None new; a finding still held is carried over once", () =>
   withTeam(async (dir) => {
-    assert.ok(workRulesSection('Consult.').includes(FOLLOW_UPS_RULE))
-    assert.match(FOLLOW_UPS_RULE, /^End the `--body` of your worker_done with a \*\*Follow-ups\*\* section, after your summary: out-of-scope work you noticed, risks and ideas, one per line/)
-    assert.match(FOLLOW_UPS_RULE, /repeat it in your full report file/)
     writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), '# Agent A\n\n---\n\n# Task: Ship it\n\nShip it.\n')
     const review = await createReviewSpec(dir, config, { name: 'agent-a-ship-it', specFile: 'tasks/agent-a-ship-it.md', title: 'Ship it', priority: 'P1', persona: 'agent-a', taskId: 'task_1', round: 1, report: null }, 'agent-b')
-    assert.ok(readFileSync(review.specPath, 'utf8').includes(FOLLOW_UPS_RULE))
+    const text = readFileSync(review.specPath, 'utf8')
+    assert.ok(!text.includes(FOLLOW_UPS_RULE), "the work spec's rule is not the reviewer's")
+    assert.ok(text.includes(REVIEW_FOLLOW_UPS_RULE))
+    assert.match(text, /\*\*Follow-ups\*\* section/)
+    assert.match(text, /The worker's Follow-ups and those of earlier rounds already go to the lead: do not repeat them\./)
+    assert.match(text, /a follow-up no one has named; `Disagree with the worker's follow-up "<its first words>": <why>` when one is wrong \(a bug in this change is a finding, not a follow-up\); or "None new\." when you have neither\./)
+    assert.match(text, /A finding from an earlier round that you still hold is listed once among the findings, marked "carried over"\./)
+    // "None new." is no item, so a review that adds nothing leaves nothing over.
+    assert.deepEqual(leftOvers({ report: '', review: { subject: 'Approve', body: 'Fine.\n\nFollow-ups: None new.' }, ranOut: false }), [])
   }))
 
 test("the review of a round the lead's triage sent back names the blocking items to check, and the triage procedure says the once-per-card rule", () =>
@@ -183,6 +230,99 @@ function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
     ...patch
   }
 }
+
+test("the triage reads every round of the card: an earlier round's saved full report gives its Follow-ups when the body lists none, and the review that stood gives its own", () =>
+  withTeam(async (dir) => {
+    const report = (body: string) => ({ outcome: 'succeeded', subject: 'feat: ship it', body, filesModified: [] })
+    const roundOf = (n: number, taskId: string, body: string) => ({ round: n, taskId, title: `Agent A: round ${n}`, status: 'completed', createdAt: null, completedAt: null, report: report(body) })
+    const card = item({
+      key: 'spec:agent-a-ship-it',
+      column: 'Under Review',
+      state: 'reviewed',
+      title: 'Ship it',
+      specFile: 'tasks/agent-a-ship-it.md',
+      taskId: 'task_2',
+      olderTaskIds: ['task_1'],
+      status: 'completed',
+      report: report('Done. Follow-ups: None.'),
+      rounds: [roundOf(1, 'task_1', 'Shipped it; the follow-ups are in the full report.'), roundOf(2, 'task_2', 'Done. Follow-ups: None.')],
+      reviewer: { key: 'spec:agent-b-review-ship-it-r2', persona: 'agent-b', round: 2, status: 'completed' }
+    })
+    const reviewOf = (key: string, round: number, body: string) =>
+      item({ key, persona: 'agent-b', specFile: `tasks/${key.slice(5)}.md`, reviews: 'tasks/agent-a-ship-it.md', reviewRound: round, taskId: `${key}-task`, status: 'completed', report: { outcome: 'succeeded', subject: 'Request changes', body, filesModified: [] } })
+    // Round 1 was reviewed twice: the review that stood is the last one the board linked.
+    const first = reviewOf('spec:agent-b-review-ship-it', 1, 'Request changes\n\nFollow-ups:\n- From the review that was retried')
+    const retried = reviewOf('spec:agent-b-review-ship-it-2', 1, 'Request changes\n\nFollow-ups:\n- Cache the agent list')
+    const current = { ...reviewOf('spec:agent-b-review-ship-it-r2', 2, 'Fine.\n\nFollow-ups: None new.'), report: { outcome: 'succeeded', subject: 'Approve', body: 'Fine.\n\nFollow-ups: None new.', filesModified: [] } }
+    const all = [card, first, retried, current]
+    const context = { runs: [], agents, renamed: {} }
+    const fullText = '# Report\n\n## Follow-ups\n- Retry the upload on a timeout\n'
+    const saved = { path: '/reports/round-1.md', savedAt: '2026-11-10T10:00:00Z', missing: false, cut: false, text: fullText }
+    await updateCardHistory(dir, card.key, (kept) => ({ ...kept, rounds: [{ round: 1, taskId: 'task_1', commits: [], report: saved }] }))
+    const history = await readCardHistory(dir, card.key)
+    const { worker, earlier } = triageRounds(card, all, context, history)
+    assert.equal(worker, 'Agent A')
+    assert.deepEqual(earlier.map((entry) => [entry.round, entry.worker, entry.report, entry.review?.who, entry.review?.body]), [
+      [1, 'Agent A', fullText, 'Agent B', 'Request changes\n\nFollow-ups:\n- Cache the agent list']
+    ])
+    const lead = { lead: 'agent-c', leadTriage: true, reviewRounds: 1 }
+    const plan = triagePlan(card, current, lead, agents, { id: 'agent-b', name: 'Agent B' }, { worker, earlier })
+    assert.deepEqual(plan?.items.map((entry) => `${entry.text} (${triageItemSource(entry.sources)})`), [
+      'Retry the upload on a timeout (Agent A, round 1, follow-up)',
+      'Cache the agent list (Agent B, round 1, follow-up)'
+    ])
+    // Without the history, the earlier round's body alone has none.
+    assert.deepEqual(triagePlan(card, current, lead, agents, { id: 'agent-b', name: 'Agent B' }, triageRounds(card, all, context, null))?.items.map((entry) => entry.text), ['Cache the agent list'])
+  }))
+
+test('a later triage collects only the rounds after the card\'s latest finished triage: when the fix leaves nothing new, no triage starts', () => {
+  const report = (body: string) => ({ outcome: 'succeeded', subject: 'feat: ship it', body, filesModified: [] })
+  const roundOf = (n: number, body: string) => ({ round: n, taskId: `task_${n}`, title: `Agent A: round ${n}`, status: 'completed', createdAt: null, completedAt: null, report: report(body) })
+  const cardAt = (n: number, bodies: string[]) =>
+    item({
+      key: 'spec:agent-a-ship-it',
+      column: 'Under Review',
+      state: 'reviewed',
+      title: 'Ship it',
+      specFile: 'tasks/agent-a-ship-it.md',
+      taskId: `task_${n}`,
+      olderTaskIds: bodies.slice(0, -1).map((_, index) => `task_${index + 1}`),
+      status: 'completed',
+      report: report(bodies.at(-1) as string),
+      rounds: bodies.map((body, index) => roundOf(index + 1, body)),
+      reviewer: { key: `spec:agent-b-review-ship-it-r${n}`, persona: 'agent-b', round: n, status: 'completed' }
+    })
+  const reviewOf = (n: number, body: string) =>
+    item({ key: `spec:agent-b-review-ship-it-r${n}`, persona: 'agent-b', specFile: `tasks/agent-b-review-ship-it-r${n}.md`, reviews: 'tasks/agent-a-ship-it.md', reviewRound: n, taskId: `review_${n}`, status: 'completed', report: { outcome: 'succeeded', subject: 'Approve', body, filesModified: [] } })
+  const triageOf = (n: number, status: string) =>
+    item({ key: `spec:agent-c-triage-ship-it-r${n}`, persona: 'agent-c', specFile: `tasks/agent-c-triage-ship-it-r${n}.md`, triages: 'tasks/agent-a-ship-it.md', triageRound: n, taskId: `triage_${n}`, status })
+  const context = { runs: [], agents, renamed: {} }
+  const lead = { lead: 'agent-c', leadTriage: true, reviewRounds: 1 }
+  const B = { id: 'agent-b', name: 'Agent B' }
+  const round1 = '## Follow-ups\n- Retry the upload\n- Cache the agent list'
+  const review1 = reviewOf(1, 'Fine.\n\n## Follow-ups\n- Log the size')
+  // Triage of round 1 decided Retry, Cache and Log and sent the card back; round 2 fixed the blocker and adds nothing.
+  const card = cardAt(2, [round1, 'Fixed it. Follow-ups: None.'])
+  const review2 = reviewOf(2, 'Fine.\n\nFollow-ups: None new.')
+  const plan = (all: BoardItem[], current = card, review = review2) => triagePlan(current, review, lead, agents, B, triageRounds(current, all, context, null))
+  assert.equal(plan([card, review1, review2, triageOf(1, 'completed')]), null, 'nothing new: the card goes to the person, with no second triage')
+  // A triage of round 1 that stopped without a report decided nothing: round 1's follow-ups are still collected.
+  assert.deepEqual(plan([card, review1, review2, triageOf(1, 'failed')])?.items.map((entry) => entry.text), ['Retry the upload', 'Cache the agent list', 'Log the size'])
+  // Round 3 after that triage of round 1: only round 2's follow-ups and round 3's own.
+  const third = cardAt(3, [round1, '## Follow-ups\n- Split the module', 'Done. Follow-ups: None.'])
+  const review3 = reviewOf(3, 'Fine.')
+  assert.deepEqual(plan([third, review1, reviewOf(2, 'Fine.'), review3, triageOf(1, 'completed')], third, review3)?.items.map((entry) => entry.text), ['Split the module'])
+})
+
+test("a triage's item list is kept in the card's history, and the details carry it to the triage", () =>
+  withTeam(async (dir) => {
+    const card = item({ key: 'spec:agent-a-ship-it', column: 'Under Review', state: 'reviewed', title: 'Ship it', specFile: 'tasks/agent-a-ship-it.md', taskId: 'task_1' })
+    const triage = item({ key: 'spec:agent-c-triage-ship-it-r1', persona: 'agent-c', specFile: 'tasks/agent-c-triage-ship-it-r1.md', triages: 'tasks/agent-a-ship-it.md', triageRound: 1, taskId: 'task_3' })
+    const listed = [{ n: 1, names: ['Agent A'] }, { n: 2, names: ['Agent B', 'Agent A'] }]
+    await recordTriageItems(dir, card.key, { key: triage.key, round: 1, taskId: 'task_3' }, listed)
+    const detail = await cardDetail(card, [card, triage], { repoRoot: null, teamFolder: dir, runs: [], agents })
+    assert.deepEqual(detail.triageTasks?.[0].triageItems, listed)
+  }))
 
 test("a triage belongs to its card: in the details with the cards it wrote, and among the card's tasks the cleanup closes", async () => {
   const card = item({ key: 'spec:agent-a-ship-it', column: 'Under Review', state: 'reviewed', title: 'Ship it', specFile: 'tasks/agent-a-ship-it.md', taskId: 'task_1' })

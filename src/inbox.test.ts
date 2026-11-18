@@ -628,14 +628,14 @@ test('the guides say that a start by the board waits for a free worker slot, and
   assert.match(byLead, /- \*\*Depends on:\*\* [^\n]*once every task named there is Done and a worker slot is free/)
   const byPerson = guideText('team', { board: { ...jevTeam.board, picker: 'me' }, agents: [ana], template: null })
   assert.match(byPerson, /a person picks who does it, on the board\. An \*\*Assignee:\*\* line is shown to them as a suggestion\./)
-  assert.doesNotMatch(byPerson, slotRule, "a person's pick is unchanged")
+  assert.ok(!slotRule.test(byPerson), "a person's pick is unchanged")
 
   const agentSection = commandsText('team').split('## agent <name> [topic]\n')[1]
   assert.match(agentSection, /A card labeled "Queued for a worker slot" \(with its place in line\) does not need the agent now either: the board starts it by itself, in a worker session of its own, once a worker slot frees up; list it, do not work on it here\./)
 
   const picks = sessionBrief({ agent: ana, teamFolder: 'team', hasTeamPrompt: false, picksAgents: true })
   assert.match(picks, /the board starts the worker once a worker slot is free \(Settings → Decisions → Max concurrent workers\), and a queued card starts by itself as slots free up\./)
-  assert.doesNotMatch(picks, /starts the worker at once/)
+  assert.ok(!/starts the worker at once/.test(picks))
 })
 
 test("board and tasks show a card queued for a worker slot with the board's label and its place; every other line is unchanged", () => {

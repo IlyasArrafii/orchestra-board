@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, FollowUpWhy, TriageCounts, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, DetectedAgent, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, Verdict, WorkerSlot, WatchStatus } from '../protocol'
+import type { Agent, BoardItem, FollowUpWhy, TriageCounts, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, DetectedAgent, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, TriageListed, Verdict, WorkerSlot, WatchStatus } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -726,8 +726,8 @@ export function automaticSendBack(
 const FOLLOW_UPS_HEADING = /^\s*(?:#{1,6}\s*)?(\d+[.)]\s*)?(?:\*\*)?\s*follow[\s-]?ups?\s*(?:\*\*)?\s*:?\s*(?:\*\*)?\s*:?\s*(.*)$/i
 /** A numbered line that reads as the next section of a numbered report ("6. **Questions**", "6. Questions/blockers"). */
 const NUMBERED_SECTION = /^\s{0,3}\d+[.)]\s+(?:\*\*[^*\n]+\*\*:?|[A-Z][\w /&,-]{0,40}:?)\s*$/
-/** What says a section holds nothing: "None", "None.", "N/A", "-", "Nothing", "No follow-ups". */
-const NOTHING = /^(?:none|n\/a|na|nothing|no follow[\s-]?ups?|-|—|–)\s*[.!]?\s*$/i
+/** What says a section holds nothing: "None", "None.", "None new.", "N/A", "-", "Nothing", "No follow-ups", "No new follow-ups". */
+const NOTHING = /^(?:none(?:\s+new)?|n\/a|na|nothing(?:\s+new)?|no\s+(?:new\s+)?follow[\s-]?ups?|-|—|–)\s*[.!]?\s*$/i
 
 /**
  * The items under a report's **Follow-ups** heading (out-of-scope work, risks and ideas), one per list item or per
@@ -784,6 +784,7 @@ export type LeftOver = { from: 'report' | 'review'; kind: 'follow-up' | 'finding
  * Everything an approved round leaves over, in the order the triage lists it. An approve-with-changes review's
  * findings are the changes it asks for (or, with none tagged, the verdict itself is one item); `ranOut` says they did
  * not go back because the review rounds are used up (Settings → Decisions → Review rounds). A plain approve's findings are advisory.
+ * A review's follow-up that repeats an item stays here: collectLeftOvers lists it once, with both writers.
  */
 export function leftOvers(input: { report: string | null | undefined; review: { subject: string | null | undefined; body: string | null | undefined }; ranOut: boolean }): LeftOver[] {
   const verdict = reviewVerdict(input.review.subject)
@@ -794,13 +795,60 @@ export function leftOvers(input: { report: string | null | undefined; review: { 
     if (findings.length) items.push(...findings.map((text) => ({ from: 'review' as const, kind: 'changes' as const, text: `${text} — asked by the review${why}` })))
     else items.push({ from: 'review', kind: 'changes', text: `The review approves with changes: ${(input.review.subject ?? '').trim()}${why}` })
   } else items.push(...findings.map((text) => ({ from: 'review' as const, kind: 'finding' as const, text })))
-  const seen = new Set(items.map((item) => item.text.toLowerCase()))
-  for (const text of followUps(input.review.body)) {
-    if (seen.has(text.toLowerCase()) || FINDING.test(text)) continue
-    seen.add(text.toLowerCase())
-    items.push({ from: 'review', kind: 'follow-up', text })
+  return [...items, ...reviewFollowUps(input.review.body)]
+}
+
+/** A review's Follow-ups, without a tagged finding written among them (it is a finding, listed as one). */
+function reviewFollowUps(body: string | null | undefined): LeftOver[] {
+  return followUps(body)
+    .filter((text) => !FINDING.test(text))
+    .map((text) => ({ from: 'review', kind: 'follow-up', text }))
+}
+
+/** Who wrote an item the triage lists: the agent's name, the round, and what the item was there. */
+export type LeftOverSource = { who: string; round: number; kind: LeftOver['kind'] }
+
+/** One item of a triage: its text as first written, and every agent that wrote it word for word. */
+export type TriageEntry = { text: string; sources: LeftOverSource[] }
+
+/**
+ * An earlier round of a card, as the triage collects its follow-ups: its worker and the worker's report (the saved full
+ * report when the body lists no Follow-ups), and the review that stood for the round.
+ */
+export type EarlierRound = { round: number; worker: string; report: string | null; review: { who: string; body: string | null } | null }
+
+/** One round's left-overs with who wrote them: the round's worker for the report's, its reviewer for the review's. */
+export type RoundLeftOvers = { round: number; worker: string; reviewer: string; items: LeftOver[] }
+
+/** Text compared word for word: whitespace and case aside. */
+const sameWords = (text: string) => text.replace(/\s+/g, ' ').trim().toLowerCase()
+
+/**
+ * The triage's items from the left-overs of every round, oldest round first: an item written again word for word, by
+ * anyone in any round, is listed once and keeps every agent that wrote it. Items alike in other words stay apart: the
+ * lead groups them.
+ */
+export function collectLeftOvers(rounds: RoundLeftOvers[]): TriageEntry[] {
+  const entries: TriageEntry[] = []
+  const byWords = new Map<string, TriageEntry>()
+  for (const round of rounds) {
+    for (const item of round.items) {
+      const source: LeftOverSource = { who: item.from === 'report' ? round.worker : round.reviewer, round: round.round, kind: item.kind }
+      const found = byWords.get(sameWords(item.text))
+      if (!found) {
+        const entry = { text: item.text, sources: [source] }
+        byWords.set(sameWords(item.text), entry)
+        entries.push(entry)
+      } else if (!found.sources.some((had) => had.who === source.who && had.round === source.round && had.kind === source.kind)) found.sources.push(source)
+    }
   }
-  return items
+  return entries
+}
+
+/** What an earlier round leaves for the triage: its follow-ups only (its review's findings went back, or were that review's). */
+function earlierLeftOvers(round: EarlierRound): RoundLeftOvers {
+  const items: LeftOver[] = [...followUps(round.report).map((text) => ({ from: 'report' as const, kind: 'follow-up' as const, text })), ...reviewFollowUps(round.review?.body)]
+  return { round: round.round, worker: round.worker, reviewer: round.review?.who ?? '', items }
 }
 
 /** Whether a team's lead triages: the setting is on and the lead is an active agent with a CLI the board can start. */
@@ -827,10 +875,21 @@ export function latestReportOf(task: Pick<BoardItem, 'rounds' | 'report'>): Boar
   return task.report?.body ? task.report : (last ?? task.report ?? undefined)
 }
 
+/** What the board reads for a triage besides the card and its current review. */
+export type TriageSources = {
+  /** The worker's saved full report of the triaged round, read for its Follow-ups when the report's body has none. */
+  fullReport?: string | null
+  /** The triaged round's worker, by name; the card's agent's name when left out. */
+  worker?: string
+  /** Each earlier round of the card that no finished triage decided yet, for its follow-ups (triageRounds). */
+  earlier?: EarlierRound[]
+}
+
 /**
  * Whether the board starts the lead's triage of a card now, and with which items: a task card in Under Review whose
  * worker reported (roundReported), with no verdict of the person's, whose review of this round completed with approve or approve with
- * changes, with no automatic round pending (automaticSendBack null), and with something left over (leftOvers). Null
+ * changes, with no automatic round pending (automaticSendBack null), and with something left over: the follow-ups of
+ * every round and what the triaged round's review leaves (leftOvers), each listed once (collectLeftOvers). Null
  * otherwise: the card goes to the person as it is. `review` is the card's current review in full.
  */
 export function triagePlan(
@@ -839,9 +898,8 @@ export function triagePlan(
   board: Pick<BoardPolicy, 'lead' | 'leadTriage' | 'reviewRounds'>,
   agents: Agent[],
   reviewer: { id: string; name: string },
-  /** The worker's saved full report, read for its Follow-ups when the report's body has none. */
-  fullReport?: string | null
-): { lead: Agent; round: number; items: LeftOver[] } | null {
+  sources: TriageSources = {}
+): { lead: Agent; round: number; items: TriageEntry[] } | null {
   const lead = triageLead(board, agents)
   if (!lead) return null
   if (item.column !== 'Under Review' || !isTaskCard(item) || item.persona === '-') return null
@@ -853,11 +911,16 @@ export function triagePlan(
   if (verdict !== 'approve' && verdict !== 'approve-with-changes') return null
   if (automaticSendBack(item, review, board.reviewRounds, reviewer)) return null
   const body = latestReportOf(item)?.body
-  const items = leftOvers({
-    report: followUps(body).length || !fullReport ? body : fullReport,
+  const current = leftOvers({
+    report: followUps(body).length || !sources.fullReport ? body : sources.fullReport,
     review: { subject, body: latestReportOf(review)?.body },
     ranOut: verdict === 'approve-with-changes'
   })
+  const earlier = (sources.earlier ?? []).filter((entry) => entry.round < round).sort((a, b) => a.round - b.round)
+  const items = collectLeftOvers([
+    ...earlier.map(earlierLeftOvers),
+    { round, worker: sources.worker ?? personaName(item.persona, agents), reviewer: reviewer.name, items: current }
+  ])
   return items.length ? { lead, round, items } : null
 }
 
@@ -866,18 +929,43 @@ export type TriageOutcome = 'blocks' | 'ready-for-agent' | 'ready-for-human' | '
 export const TRIAGE_OUTCOMES: TriageOutcome[] = ['blocks', 'ready-for-agent', 'ready-for-human', 'needs-info', 'wontfix']
 
 /**
- * One item of a triage's report: `- [<outcome>] <item> — <reason or detail>`. A ready-for-agent item names the inbox
- * task it wrote (`— task: <exact title>`); a wontfix the record already held names it (`— rejected before:
- * out-of-scope/<concept>.md`).
+ * One line of a triage's report, one group of items: `- [<outcome>] <the thing> (items 1, 3) — <reason or detail>`. A
+ * ready-for-agent line names the inbox task it wrote (`— task: <exact title>`); a wontfix the record already held names
+ * it (`— rejected before: out-of-scope/<concept>.md`). `items`: the item numbers its `(items …)` marker names, which
+ * `text` leaves out; empty for a line without one, which is one item, as before groups.
  */
-export type TriageItem = { outcome: TriageOutcome; text: string; detail: string; task: string | null; rejectedBefore: string | null }
+export type TriageItem = { outcome: TriageOutcome; text: string; detail: string; task: string | null; rejectedBefore: string | null; items: number[] }
 
 const TRIAGE_LINE = /^\s*(?:[-*+]|\d+[.)])?\s*`?\[([a-z-]+)\]`?\s*(.+?)\s*$/i
 const DETAIL_SEPARATOR = /\s+[—–-]\s+/
+/** A line's `(items 1, 3)` or `(item 2)`; a range (`items 1–3`) and "and" read too. */
+const ITEM_MARKER = /\s*\(\s*items?\s+(\d+(?:\s*(?:,|and|&|[–-])\s*\d+)*)\s*\)/i
+/** The most items a range in a marker names: a typo such as `items 1-9999` reads as no range. */
+const MARKER_RANGE_LIMIT = 200
+
+function markerNumbers(list: string): number[] {
+  const numbers: number[] = []
+  for (const part of list.split(/\s*(?:,|\band\b|&)\s*/i)) {
+    const range = /^(\d+)\s*[–-]\s*(\d+)$/.exec(part.trim())
+    if (range) {
+      const [from, to] = [Number(range[1]), Number(range[2])]
+      if (to >= from && to - from < MARKER_RANGE_LIMIT) for (let n = from; n <= to; n += 1) numbers.push(n)
+    } else if (/^\d+$/.test(part.trim())) numbers.push(Number(part.trim()))
+  }
+  return [...new Set(numbers)]
+}
+
+/** A line's item marker before its detail, and the line without it; null when the line has none there. */
+function itemMarker(rest: string): { items: number[]; rest: string } | null {
+  const match = ITEM_MARKER.exec(rest)
+  if (!match || DETAIL_SEPARATOR.test(rest.slice(0, match.index))) return null
+  const items = markerNumbers(match[1])
+  return items.length ? { items, rest: `${rest.slice(0, match.index)}${rest.slice(match.index + match[0].length)}` } : null
+}
 
 /**
- * The items of a lead's triage report. `items` are the lines in the board's format; `raw` the bracketed lines whose
- * outcome is none of the five, shown as they are. A body with neither gave nothing the board can act on.
+ * The lines of a lead's triage report. `items` are the lines in the board's format, one per group; `raw` the bracketed
+ * lines whose outcome is none of the five, shown as they are. A body with neither gave nothing the board can act on.
  */
 export function parseTriage(body: string | null | undefined): { items: TriageItem[]; raw: string[] } {
   const items: TriageItem[] = []
@@ -890,7 +978,8 @@ export function parseTriage(body: string | null | undefined): { items: TriageIte
       raw.push(line.trim())
       continue
     }
-    const rest = match[2]
+    const marker = itemMarker(match[2])
+    const rest = marker?.rest ?? match[2]
     const task = /(?:^|\s[—–-]\s)task:\s*(.+?)\s*$/i.exec(rest)?.[1]?.replace(/^["'`“]+|["'`”.]+$/g, '').trim() || null
     const rejectedBefore = /rejected before:\s*`?([^\s`]+?)`?\s*(?:$|[—–-]\s)/i.exec(rest)?.[1] ?? null
     let parts = rest.split(DETAIL_SEPARATOR)
@@ -899,12 +988,61 @@ export function parseTriage(body: string | null | undefined): { items: TriageIte
       const colon = /^(.+?):\s+(.+)$/.exec(rest)
       if (colon && !/^(task|rejected before)$/i.test(colon[1].trim())) parts = [colon[1], colon[2]]
     }
-    items.push({ outcome, text: parts[0].trim(), detail: parts.slice(1).join(' — ').trim(), task, rejectedBefore })
+    items.push({ outcome, text: parts[0].trim(), detail: parts.slice(1).join(' — ').trim(), task, rejectedBefore, items: marker?.items ?? [] })
   }
   return { items, raw }
 }
 
-/** "3 items: 1 task, 1 wontfix, 1 question" (blocking items first), or "no items in the board's format". */
+/**
+ * A triage spec's item list, from its `## Items` section: each item's number and the agents its source names
+ * (`<n>. (<agent>, round <r>, <kind>; …) <text>`). An item of a list written before items named their agents has no
+ * names. Null without the section or any item in it.
+ */
+export function triageItemList(brief: string | null | undefined): TriageListed[] | null {
+  const listed: TriageListed[] = []
+  for (const line of briefSection(brief ?? '', 'Items').split('\n')) {
+    const match = /^(\d+)\.\s+\(([^)]*)\)/.exec(line.trim())
+    if (!match) continue
+    const names = match[2].split(';').flatMap((source) => {
+      const who = /^(.+?),\s*round\s+\d+,\s*[^,]+$/i.exec(source.trim())?.[1]?.trim()
+      return who ? [who] : []
+    })
+    listed.push({ n: Number(match[1]), names: [...new Set(names)] })
+  }
+  return listed.length ? listed : null
+}
+
+/** "A", "A and B", "A, B and C". */
+function namesText(names: string[]): string {
+  return names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : (names[0] ?? '')
+}
+
+const itemsText = (numbers: number[]) => `${numbers.length === 1 ? 'item' : 'items'} ${numbers.join(', ')}`
+
+/**
+ * What the board says under a group of a triage report: "raised by A and B · items 1, 3", the names from the
+ * triage's item list; the item numbers only when the list does not name its agents; null for a line without an item
+ * marker (one item, as in a report from before groups).
+ */
+export function triageRaisedBy(item: TriageItem, list: TriageListed[] | null | undefined): string | null {
+  if (!item.items.length) return null
+  const names = [...new Set(item.items.flatMap((n) => list?.find((entry) => entry.n === n)?.names ?? []))]
+  return names.length ? `raised by ${namesText(names)} · ${itemsText(item.items)}` : itemsText(item.items)
+}
+
+/**
+ * "Items 4, 7 got no outcome." for the listed items no line of the report names; null when every one is named, when
+ * no line names its items (a report from before groups), or when the item list cannot be read.
+ */
+export function triageUnplaced(items: TriageItem[], list: TriageListed[] | null | undefined): string | null {
+  if (!list?.length || !items.some((item) => item.items.length)) return null
+  const named = new Set(items.flatMap((item) => item.items))
+  const missing = list.map((entry) => entry.n).filter((n) => !named.has(n))
+  if (!missing.length) return null
+  return `${missing.length === 1 ? 'Item' : 'Items'} ${missing.join(', ')} got no outcome.`
+}
+
+/** "3 items: 1 task, 1 wontfix, 1 question" (blocking items first), one per line, that is one per group; or "no items in the board's format". */
 export function triageSummary(items: TriageItem[]): string {
   if (!items.length) return "no items in the board's format"
   const count = (outcomes: TriageOutcome[]) => items.filter((item) => outcomes.includes(item.outcome)).length
@@ -2506,9 +2644,19 @@ const OUTCOME_LABEL: Record<TriageOutcome, string> = {
   wontfix: 'Wontfix'
 }
 
-/** One triaged item as a History line: its outcome, the item, then its detail (the reason, the task it wrote, or the record that rejected it before). */
-function triageLine(item: TriageItem): string {
-  return `- **${OUTCOME_LABEL[item.outcome]}:** ${item.text}${item.detail ? ` — ${item.detail}` : ''}`
+/**
+ * One triaged group as a History line: its outcome, the thing, then its detail (the reason, the task it wrote, or the
+ * record that rejected it before), and last who raised its items (triageRaisedBy). On the group's own line: History's
+ * Markdown has no nested lists, so a sub-bullet would read as one more group.
+ */
+function triageLine(item: TriageItem, list: TriageListed[] | null): string {
+  const raised = triageRaisedBy(item, list)
+  return `- **${OUTCOME_LABEL[item.outcome]}:** ${item.text}${item.detail ? ` — ${item.detail}` : ''}${raised ? ` · ${raised}` : ''}`
+}
+
+/** A triage's item list: its spec's, else the one the card's history kept (triageItems). */
+export function triageListOf(triage: Pick<BoardItem, 'brief' | 'triageItems'>): TriageListed[] | null {
+  return triageItemList(triage.brief) ?? (triage.triageItems?.length ? triage.triageItems : null)
 }
 
 /** The text under a `## <name>` heading of a brief, up to the next heading of that level; '' without one. */
@@ -2692,8 +2840,9 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     // A triage is read-only: one that changed the task's worktree is said first, since the review never saw that change.
     const changed = triage.rounds?.at(-1)?.worktreeChanged
     const warning = changed ? `**The triage changed the task's worktree** (${changed}): the review did not see this change, and nothing goes back by itself.` : ''
+    const list = triageListOf(triage)
     const detail = parsed.items.length
-      ? [warning, [...parsed.items.map(triageLine), ...parsed.raw.map((line) => `- ${line}`)].join('\n')].filter(Boolean).join('\n\n')
+      ? [warning, [...parsed.items.map((entry) => triageLine(entry, list)), ...parsed.raw.map((line) => `- ${line}`)].join('\n'), triageUnplaced(parsed.items, list)].filter(Boolean).join('\n\n')
       : [warning, `The triage gave no items in the board's format, so nothing blocks and the card goes to you.${report?.subject ? ` Its report: **${report.subject}**` : ''}`, ...parsed.raw.map((line) => `- ${line}`)].filter(Boolean).join('\n\n')
     const aside = changed ? 'changed the worktree' : blocks ? 'blocks the merge' : 'ready to merge'
     timed.push({ key: finished, title: `${lead} triaged · ${triageSummary(parsed.items)}`, aside, when: finished, date: null, by: lead, detail, tone: blocks || changed ? 'danger' : 'done', triage: triage.key })
