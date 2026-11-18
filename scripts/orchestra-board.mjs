@@ -4,10 +4,12 @@
 // It reads only the team folder: the board files the worker keeps current (state/board.md, state/tasks.md, state/ready.md,
 // state/cards.json, the event log state/events.ndjson, state/alive, team.json, sessions/<id>.md) and the requests/ the
 // worker serves. Plain JavaScript, no dependencies. ORCHESTRA_WATCH_POLL_MS and ORCHESTRA_WATCH_QUIET_SECONDS set how
-// often `watch` reads the log and how long a board without a sign of life stays unremarked (tests shorten both).
-import { spawn } from 'node:child_process'
+// often `watch` reads the log and how long a board without a sign of life stays unremarked (tests shorten both);
+// ORCHESTRA_DEV_POLL_MS, ORCHESTRA_DEV_GIT_MS and ORCHESTRA_DEV_BACK_SECONDS do the same for `dev`, which also runs git and, for a board run
+// from a runtime folder (BOARD.runtime), the checkout's scripts/dev-runtime.mjs.
+import { spawn, spawnSync } from 'node:child_process'
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { delimiter, dirname, extname, join } from 'node:path'
+import { basename, delimiter, dirname, extname, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
@@ -31,6 +33,8 @@ const USAGE = `Usage: orchestra-board <command>
                                           agent has no open work
       --since <minutes>                   first print the events of those last minutes
       --json                              print the event log's lines (JSON) as they are
+  dev                                     for a board run from a runtime folder (README, "Developing the board"): move
+                                          the runtime to the checkout's branch after each merge, and say what is live
   assign <task> <agent>                   put an agent on a card that has not started
   start <task> [agent]                    start a card, as Start on the board does
   start --next [n]                        start the first n cards of ready (default: one per free worker slot), as
@@ -52,6 +56,9 @@ those characters when they are on a command line.
 watch first prints where each watched card stands, then each event as [HH:MM:SS] <card title> · <what happened>, and
 one line when the board has given no sign of life for 5 minutes (it may not be running), and one when it is back. It
 runs until stopped: run it in the background.
+dev prints [HH:MM:SS] Dev · <what happened> lines and also runs until stopped, in the background: it runs the
+checkout's scripts/dev-runtime.mjs update once a merge's cleanup is logged, and names the fix when the board is not
+back after it, the update fails or the runtime folder is gone. It never repairs on its own.
 assign, start, start --next, review, steer, remove and session --new-tab wait up to --timeout <seconds> (default ${BOARD.waitSeconds}) for the
 board's outcome. Exit code 0: done. 1: the board refused, or the command was wrong. 2: no outcome in time.`
 
@@ -528,6 +535,37 @@ function headOf(file) {
   return readRange(file, 0, 160)?.bytes.toString('utf8') ?? ''
 }
 
+/**
+ * The log from its end now: `earlier()` gives the lines written before (events.1.ndjson, then the log up to that end),
+ * `next()` the whole lines written since the last call, also across the board's move of the log to events.1.ndjson.
+ */
+function logTail() {
+  let offset = fileSize(EVENTS)
+  let head = headOf(EVENTS)
+  const start = offset
+  return {
+    earlier: () => [...readLines(OLD_EVENTS, 0).lines, ...readLines(EVENTS, 0, start).lines],
+    next: () => {
+      let earlier = []
+      if (fileSize(EVENTS) < offset || (offset > 0 && headOf(EVENTS) !== head)) {
+        // The board moved the log to events.1.ndjson: the rest of it is there, then the new file from its start.
+        earlier = readLines(OLD_EVENTS, offset).lines
+        offset = 0
+      }
+      const read = readLines(EVENTS, offset)
+      if (read.next >= 0) offset = read.next
+      head = headOf(EVENTS)
+      return [...earlier, ...read.lines]
+    }
+  }
+}
+
+/** How long a span of ms reads in a line: "3 minutes", "1 minute" or "45 seconds". */
+function spanText(ms) {
+  const seconds = Math.round(ms / 1000)
+  return seconds % 60 === 0 ? `${seconds / 60} minute${seconds === 60 ? '' : 's'}` : `${seconds} seconds`
+}
+
 /** The board's last sign of life (state/alive), in ms; 0 when it gave none. */
 function lastSign() {
   try {
@@ -564,8 +602,7 @@ async function watch(args) {
   const out = (line) => process.stdout.write(`${line}\n`)
 
   // The log's end before the cards: what the board appends after the cards were read comes as an event.
-  let offset = fileSize(EVENTS)
-  let head = headOf(EVENTS)
+  const tail = logTail()
   let state = readCards()
   if (!state) throw new UsageError('The board has not written state/cards.json yet: open it in Orca (the palette command "Orchestra Board: Open board"), and it writes the file after its next read.')
   let cardsStamp = stampOf(CARDS) ?? { at: 0, key: '' }
@@ -625,7 +662,7 @@ async function watch(args) {
   // --since: the log's events of those last minutes first, each card's Done-ness as the earlier lines say it.
   if (since !== null) {
     const replay = new Map()
-    for (const line of [...readLines(OLD_EVENTS, 0).lines, ...readLines(EVENTS, 0, offset).lines]) {
+    for (const line of tail.earlier()) {
       const wasDone = isDone(replay.get(line.event.card)?.column)
       record(line.event, replay)
       if (Date.parse(line.event.time) >= since && shows(line.event, wasDone)) print(line)
@@ -666,16 +703,7 @@ async function watch(args) {
   }
 
   const readNew = () => {
-    let earlier = []
-    if (fileSize(EVENTS) < offset || (offset > 0 && headOf(EVENTS) !== head)) {
-      // The board moved the log to events.1.ndjson: the rest of it is there, then the new file from its start.
-      earlier = readLines(OLD_EVENTS, offset).lines
-      offset = 0
-    }
-    const read = readLines(EVENTS, offset)
-    if (read.next >= 0) offset = read.next
-    head = headOf(EVENTS)
-    for (const line of [...earlier, ...read.lines]) {
+    for (const line of tail.next()) {
       const wasDone = isDone(columnOf(line.event.card, line.event.title))
       record(line.event, moved)
       if (shows(line.event, wasDone)) print(line)
@@ -697,8 +725,7 @@ async function watch(args) {
     const silent = Date.now() - lastSign() > WATCH.quietMs
     if (silent === quiet) return
     quiet = silent
-    const seconds = Math.round(WATCH.quietMs / 1000)
-    const span = seconds % 60 === 0 ? `${seconds / 60} minute${seconds === 60 ? '' : 's'}` : `${seconds} seconds`
+    const span = spanText(WATCH.quietMs)
     if (json) out(JSON.stringify({ type: quiet ? 'quiet' : 'alive', time: new Date().toISOString() }))
     else if (quiet) out(`[${clockTime()}] The board has given no sign of life for ${span}: it may not be running in Orca, and no event comes until it is back.`)
     else out(`[${clockTime()}] The board gives signs of life again.`)
@@ -716,6 +743,194 @@ async function watch(args) {
       return 0
     }
     await sleep(WATCH.pollMs)
+  }
+}
+
+// ---- dev: the runtime folder follows the checkout's branch, after each merge ----
+
+/**
+ * How often `dev` reads the log, how often it asks git about the branch and the runtime (also right after a merge's
+ * event), how long the board may stay without a sign of life after an update before `dev` names the fixes, and how
+ * long a merge may log nothing before `dev` stops waiting for its cleanup.
+ */
+const DEV = {
+  pollMs: Number(process.env.ORCHESTRA_DEV_POLL_MS) || 1500,
+  gitMs: Number(process.env.ORCHESTRA_DEV_GIT_MS) || 5000,
+  backMs: (Number(process.env.ORCHESTRA_DEV_BACK_SECONDS) || 180) * 1000,
+  staleMs: 60 * 60_000
+}
+const MERGE_EVENTS = new Set(['merge-started', 'merge-step', 'merge-conflict', 'merged', 'cleanup'])
+
+/** git on a folder, run from the checkout; its output, or null when it fails (a folder gone, a ref unknown, "no"). */
+function gitIn(folder, args) {
+  const result = spawnSync('git', ['-C', folder, ...args], { cwd: dirname(TEAM_FOLDER), encoding: 'utf8', windowsHide: true })
+  return result.status === 0 ? result.stdout.trim() : null
+}
+
+/**
+ * dev: for a board that runs from a runtime folder (BOARD.runtime, README "Developing the board"), moves the runtime to
+ * the checkout's branch after each merge: once the merge's cleanup is logged (an update reloads the board, and a reload
+ * during the cleanup cuts it short), or, for a branch moved outside the board, once no merge is running. The update is
+ * the checkout's scripts/dev-runtime.mjs `update`, run with the checkout as its working folder: a process whose working
+ * folder is inside the runtime would keep Windows from removing or recreating it. It reports and never repairs.
+ */
+async function dev(args) {
+  const { values } = parseOptions(args, [], [])
+  if (values.length) throw new UsageError('dev takes nothing after it: orchestra-board dev.')
+  if (!BOARD.runtime) {
+    throw new UsageError('orchestra-board dev is for developing the board from a runtime folder (README, "Developing the board"), and this board does not run from one.')
+  }
+  const runtime = BOARD.runtime
+  const repo = dirname(TEAM_FOLDER)
+  const script = join(repo, 'scripts', 'dev-runtime.mjs')
+  // dev-runtime.mjs takes <repo>/.orca-team as the team folder unless told another.
+  const teamFolder = basename(TEAM_FOLDER) === '.orca-team' ? [] : ['--team-folder', TEAM_FOLDER]
+  const say = (text) => process.stdout.write(`[${clockTime()}] Dev · ${text}\n`)
+  const short = (hash) => hash.slice(0, 7)
+  const scriptCommand = (action) => `node "${script}" ${action} --repo "${repo}" --runtime "${runtime}"${teamFolder.length ? ` --team-folder "${TEAM_FOLDER}"` : ''}`
+  process.stdout.on('error', () => process.exit(0))
+
+  /** The checkout's branch and its commit; null while the checkout is on no branch. */
+  const target = () => {
+    const ref = gitIn(repo, ['branch', '--show-current'])
+    const commit = ref ? gitIn(repo, ['rev-parse', '--verify', `${ref}^{commit}`]) : null
+    return ref && commit ? { ref, commit } : null
+  }
+  /** The runtime's commit; null when its folder is gone or is no worktree. */
+  const runtimeHead = () => (existsSync(runtime) ? gitIn(runtime, ['rev-parse', '--verify', 'HEAD']) : null)
+
+  // The merges the log shows running (by card: title and last event's time) and the merge commits it names. A failed
+  // step, a refusal (a merge-step that failed) or a conflict ends a merge without a cleanup.
+  const running = new Map()
+  const mergedTitles = new Map()
+  const take = (event) => {
+    const at = Date.parse(event.time) || Date.now()
+    const ended = event.type === 'cleanup' || event.type === 'merge-conflict' || (event.type === 'merge-step' && event.state === 'failed')
+    if (ended) running.delete(event.card)
+    else if (MERGE_EVENTS.has(event.type)) running.set(event.card, { title: event.title, at })
+    if (event.type === 'merged' && typeof event.commit === 'string') mergedTitles.set(event.commit, event.title)
+  }
+  const mergeRunning = () => {
+    for (const [card, merge] of running) if (Date.now() - merge.at > DEV.staleMs) running.delete(card)
+    return running.size > 0
+  }
+
+  // The log so far: merges still running when `dev` starts, and the merge commits' titles.
+  const tail = logTail()
+  for (const line of tail.earlier()) take(line.event)
+  /** The new lines of the log; true when one is about a merge, so git is asked again on the next poll. */
+  const readNew = () => {
+    let merges = false
+    for (const { event } of tail.next()) {
+      take(event)
+      merges ||= MERGE_EVENTS.has(event.type)
+      if (event.type === 'merged') say(`merge seen: ${event.title}${typeof event.commit === 'string' ? ` at ${short(event.commit)}` : ''}; the runtime follows once its cleanup is logged.`)
+    }
+    return merges
+  }
+
+  /** The cards a move from `from` to `to` brings live: each first-parent commit, by its merged card's title or its subject. */
+  const liveLines = (from, to) => {
+    const log = gitIn(repo, ['log', '--first-parent', '--reverse', '--format=%H%x09%s', `${from}..${to}`]) ?? ''
+    return log
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => {
+        const [hash, ...subject] = line.split('\t')
+        return `live: ${mergedTitles.get(hash) ?? subject.join('\t')} (${short(hash)})`
+      })
+  }
+
+  /** dev-runtime.mjs update, from the checkout, on this Node; the runtime's new commit, or null when it did not move. */
+  const update = (ref, from) => {
+    const result = spawnSync(process.execPath, [script, 'update', '--repo', repo, '--runtime', runtime, ...teamFolder, '--ref', ref], { cwd: repo, encoding: 'utf8', windowsHide: true })
+    if (result.status !== 0) {
+      const message = `${result.stderr ?? ''}${result.stdout ?? ''}`.replace(/\s+/g, ' ').trim() || result.error?.message || 'no message'
+      say(`the update to ${ref} failed: dev-runtime.mjs exited ${result.status ?? 'without a code'}: ${message} The next move of ${ref} tries again; to try now, run ${scriptCommand('update')}`)
+      return null
+    }
+    const to = runtimeHead()
+    if (!to) return null
+    say(`runtime updated from ${short(from)} to ${short(to)}; the board reloads.`)
+    for (const line of liveLines(from, to)) say(line)
+    return to
+  }
+
+  // Where the runtime stands at the start. One behind the branch follows it at once (once no merge runs); one ahead of
+  // it or apart from it (another line of history) is left as it is until the branch moves.
+  const first = target()
+  const startHead = runtimeHead()
+  let followed = null
+  let pending = false
+  let gone = false
+  if (!first) say(`${repo} is on no branch: the runtime follows once it is on one.`)
+  if (!startHead) {
+    gone = true
+    say(`the runtime folder ${runtime} is gone: recreate it with ${scriptCommand('setup')}`)
+  } else if (first) {
+    followed = first.commit
+    if (startHead === first.commit) say(`runtime ${runtime} at ${short(startHead)}, up to date with ${first.ref}.`)
+    else if (gitIn(repo, ['merge-base', '--is-ancestor', startHead, first.commit]) !== null) {
+      const behind = gitIn(repo, ['rev-list', '--count', `${startHead}..${first.commit}`]) ?? '?'
+      say(`runtime ${runtime} at ${short(startHead)}, behind ${first.ref} (${short(first.commit)}) by ${behind} commit(s).`)
+      pending = true
+    } else say(`runtime ${runtime} at ${short(startHead)}, ahead of or apart from ${first.ref} (${short(first.commit)}): left as it is until ${first.ref} moves.`)
+  }
+
+  // After an update: when the board shows its first sign of life, or how long it has not.
+  let waitBack = null
+  let quiet = false
+  let waits = false
+  let askedAt = 0
+  let askNow = false
+  for (;;) {
+    // The branch before the log: the board logs a merge's start before it lands, so a branch moved by a merge comes
+    // with that merge already read. git is asked every DEV.gitMs, and on the next poll after a merge's event.
+    const ask = askNow || Date.now() - askedAt >= DEV.gitMs
+    const now = ask ? target() : null
+    const at = ask ? runtimeHead() : null
+    if (ask) askedAt = Date.now()
+    askNow = readNew()
+    if (ask) {
+      if (!at && !gone) {
+        gone = true
+        say(`the runtime folder ${runtime} is gone: recreate it with ${scriptCommand('setup')}`)
+      } else if (at && gone) {
+        gone = false
+        say(`the runtime folder ${runtime} is back, at ${short(at)}.`)
+      }
+      if (now && now.commit !== followed) {
+        // The branch moved (a merge, or a commit made outside the board): follow it once no merge is running.
+        followed = now.commit
+        pending = true
+      }
+      if (pending && at && now) {
+        if (mergeRunning()) {
+          if (!waits) say(`waits for the merge of ${[...running.values()].map((merge) => merge.title).join(', ')} to finish.`)
+          waits = true
+        } else {
+          waits = false
+          pending = false
+          if (at !== now.commit) {
+            const to = update(now.ref, at)
+            if (to) waitBack = { since: Date.now(), from: at, to }
+            quiet = false
+          }
+        }
+      }
+    }
+    if (waitBack) {
+      if (lastSign() > waitBack.since) {
+        say(`the board is back, on ${short(waitBack.to)}.`)
+        waitBack = null
+      } else if (!quiet && Date.now() - waitBack.since > DEV.backMs) {
+        quiet = true
+        say(
+          `the board has given no sign of life for ${spanText(DEV.backMs)} since the update to ${short(waitBack.to)}. Check \`orca plugin list\` (when Orca asks for approval, run ${scriptCommand('setup')}), or go back with ${scriptCommand(`update --ref ${waitBack.from}`)}`
+        )
+      }
+    }
+    await sleep(DEV.pollMs)
   }
 }
 
@@ -741,6 +956,8 @@ async function main() {
       return session(args)
     case 'watch':
       return watch(args)
+    case 'dev':
+      return dev(args)
     case 'help':
     case '--help':
     case '-h':

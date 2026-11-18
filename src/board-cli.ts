@@ -5,11 +5,12 @@
 // Node only: never imported by the editor.
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CLIS_WITHOUT_EFFORT, launchFlags, SCRIPT_CLIS } from './launch'
 import { ensureLauncher, launcherCommand, launcherName, launcherPlatform, type LauncherPlatform } from './node-launcher'
 import type { Agent, BoardItem, ReadyList } from './protocol'
+import { comparable } from './setup'
 import { queuedPlace, slotLine, slotPlace } from './shared/model'
 
 export const CLI_SCRIPT = 'orchestra-board.mjs'
@@ -40,9 +41,13 @@ function flagTable(): Record<string, { model: string[]; effort: string[] }> {
   return table
 }
 
-/** orchestra-board.mjs as the board writes it: the plugin's script with the board's settings on its BOARD line. */
-export function cliScriptText(): string {
-  const settings = { flags: flagTable(), noEffort: CLIS_WITHOUT_EFFORT, waitSeconds: REQUEST_WAIT_SECONDS }
+/**
+ * orchestra-board.mjs as the board writes it: the plugin's script with the board's settings on its BOARD line.
+ * `runtime`: the runtime folder the board runs from (runtimeFolder), which `orchestra-board dev` follows; none when the
+ * board does not run from one.
+ */
+export function cliScriptText(runtime: string | null = null): string {
+  const settings = { flags: flagTable(), noEffort: CLIS_WITHOUT_EFFORT, waitSeconds: REQUEST_WAIT_SECONDS, ...(runtime ? { runtime } : {}) }
   const source = readFileSync(CLI_SOURCE, 'utf8').replace(/\r\n/g, '\n')
   if (!SETTINGS_LINE.test(source)) throw new Error(`${CLI_SOURCE} has no "const BOARD = " line for the board's settings.`)
   return source.replace(SETTINGS_LINE, () => `const BOARD = ${JSON.stringify(settings)}`)
@@ -57,11 +62,35 @@ export function cliCommand(teamFolder: string, platform: LauncherPlatform = laun
  * Writes orchestra-board.mjs and this platform's launcher when they are missing or out of date, and removes the
  * PowerShell scripts earlier boards wrote.
  */
-export async function ensureCli(teamFolder: string, executable: string = process.execPath): Promise<void> {
-  await writeIfChanged(join(teamFolder, CLI_SCRIPT), cliScriptText())
+export async function ensureCli(teamFolder: string, executable: string = process.execPath, runtime: string | null = null): Promise<void> {
+  await writeIfChanged(join(teamFolder, CLI_SCRIPT), cliScriptText(runtime))
   await ensureLauncher(teamFolder, CLI_SCRIPT, executable)
   // force: a team edit and a board pass may both keep these files, and the other one may have removed it already.
   for (const name of LEGACY_SCRIPTS) await rm(join(teamFolder, name), { force: true })
+}
+
+/** A folder as git and Windows may both write it, for comparing (setup.ts's comparable, on the full path). */
+const pathKey = (path: string) => comparable(resolve(path))
+
+/**
+ * The runtime folder the board runs from (README, "Developing the board"): `pluginRoot` when it is a detached worktree
+ * of the team's repository other than the checkout `repoRoot`, as dev-runtime.mjs setup makes it; else null, for an
+ * installed board (a copy in Orca's plugins folder), one dev-loaded from the checkout itself or from a worktree on a
+ * branch (a task's: moving it to the checkout's branch would take it off its own), or a repository git cannot read.
+ */
+export async function runtimeFolder(repoRoot: string, pluginRoot: string, git: (args: string[], cwd: string) => Promise<string>): Promise<string | null> {
+  if (pathKey(repoRoot) === pathKey(pluginRoot)) return null
+  try {
+    const listed = await git(['worktree', 'list', '--porcelain'], repoRoot)
+    // One block per worktree: "worktree <path>", "HEAD <commit>", then "branch <ref>" or "detached".
+    const runtime = listed
+      .split(/\r?\n\r?\n/)
+      .map((block) => block.split(/\r?\n/))
+      .some((lines) => lines.some((line) => line.startsWith('worktree ') && pathKey(line.slice('worktree '.length)) === pathKey(pluginRoot)) && lines.includes('detached'))
+    return runtime ? resolve(pluginRoot) : null
+  } catch {
+    return null
+  }
 }
 
 // ---- state/board.md and state/tasks.md ----

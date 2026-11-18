@@ -68,7 +68,7 @@ import { awaitingPick, awaitingWorker, CheckoutWait, PickWait, ReadySince, Revie
 import { busyCards, CHECKOUT_LABEL, readyList, SLOT_LABEL, slotMarks, slotPlan, startsNow, type SlotPlan } from './worker-slots'
 import { DecisionEngine } from './decisions'
 import { safeBranch } from './git-history'
-import { writeBoardState, writeReadyState } from './board-cli'
+import { runtimeFolder, writeBoardState, writeReadyState } from './board-cli'
 import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt, startsManually } from './inbox'
 import { claimRequest, finishRequest, findRequestCard, readyRequests, recoverRequests, REQUESTS_DIR, type BoardRequest, type RequestOutcome } from './requests'
 import { DEFAULT_MODEL } from './jev'
@@ -315,13 +315,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   const sent = new SentLog(orca.storage as never, (message) => orca.log(message))
   /** The board's event log (state/events.ndjson), which `orchestra-board watch` reads: each event once, also across reloads. */
   const events = new EventLog((message) => orca.log(message))
+  /** The runtime folder the board runs from, per team folder (runtimeFolder): the folder it runs from does not change while it runs. */
+  const runtimes = new Map<string, Promise<string | null>>()
 
   /**
    * The files the team folder keeps for agents: CREATING-TASKS.md, sessions/, ORCHESTRA.md (the orchestra-board
-   * command), the board's Node CLI with its launcher, and the Claude Code skill in the repository.
+   * command), the board's Node CLI with its launcher, and the Claude Code skill in the repository. A board that runs
+   * from a runtime folder (a worktree of the team's repository) names it there, for `orchestra-board dev`.
    */
-  function writeTeamFiles(folder: string, config: TeamConfig): Promise<void> {
-    return ensureGuide(folder, { board: config.board, agents: config.agents })
+  async function writeTeamFiles(folder: string, config: TeamConfig): Promise<void> {
+    let runtime = runtimes.get(folder)
+    if (!runtime) runtimes.set(folder, (runtime = runtimeFolder(dirname(folder), pluginRoot, gitCall)))
+    return ensureGuide(folder, { board: config.board, agents: config.agents }, await runtime)
   }
 
   // Work still in flight when the worker stops (a dev reload, Orca quitting) must not start timers or watchers
