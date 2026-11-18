@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
 import { SKILL_MARKER } from './inbox'
-import { setOrcaRunner } from './task-actions'
+import { OrcaError, setOrcaRunner } from './task-actions'
 import { pathOrca, setBoardOrca } from './board-read'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
@@ -241,17 +241,27 @@ test('agents.detect returns when it read the agents: a cached result keeps its t
     const saved = process.env.ORCA_USER_DATA_PATH
     process.env.ORCA_USER_DATA_PATH = userData
     try {
-      type Detect = { agents: unknown[]; error: string | null; catalogError: string | null; detectedAt: number | null }
+      type Detect = { agents: Array<{ id: string; installed: boolean }>; error: string | null; catalogError: string | null; fallbackReason: string | null; detectedAt: number | null }
+      let answer: () => Promise<unknown> = async () => ({ agents: [{ id: 'claude', name: 'Claude', default: true }] })
+      setOrcaRunner(() => answer())
       const before = Date.now()
       const first = (await worker.request('agents.detect', {})) as Detect
       assert.equal(first.error, null)
+      assert.equal(first.fallbackReason, null, "Orca's command answered")
+      assert.deepEqual(first.agents.filter((agent) => agent.installed).map((agent) => agent.id), ['claude'])
       assert.ok(first.detectedAt !== null && first.detectedAt >= before && first.detectedAt <= Date.now())
       await new Promise((resolve) => setTimeout(resolve, 20))
       const cached = (await worker.request('agents.detect', {})) as Detect
       assert.equal(cached.detectedAt, first.detectedAt, 'a cached result shows when it was read, not when it was asked for')
       const refreshed = (await worker.request('agents.detect', { refresh: true })) as Detect
       assert.ok(refreshed.detectedAt !== null && refreshed.detectedAt > (first.detectedAt as number), 'a refresh reads the agents again')
+      answer = async () => {
+        throw new OrcaError('Unknown command: agent installed', { code: 'invalid_argument' })
+      }
+      const older = (await worker.request('agents.detect', { refresh: true })) as Detect
+      assert.equal(older.fallbackReason, 'this Orca has no "orca agent installed"', "an older Orca: the agents come from Orca's files, and the output says why")
     } finally {
+      setOrcaRunner(null)
       if (saved === undefined) delete process.env.ORCA_USER_DATA_PATH
       else process.env.ORCA_USER_DATA_PATH = saved
       await removeDir(userData)

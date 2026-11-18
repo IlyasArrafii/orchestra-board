@@ -39,6 +39,7 @@ export function AgentDialog({
   detected,
   detectError,
   catalogError,
+  fallbackReason,
   detectedAt,
   detecting,
   onRedetect,
@@ -52,6 +53,8 @@ export function AgentDialog({
   detectError: string | null
   /** Why Orca's model list could not be read: Model is then typed and Effort offers the CLI's known levels. */
   catalogError: string | null
+  /** Why the agents were read from Orca's files instead of `orca agent installed` (null when it answered). */
+  fallbackReason: string | null
   /** When the agents were read (null before the first result, or when it failed). */
   detectedAt: number | null
   /** A detection is running: Detect again waits for it. */
@@ -269,6 +272,7 @@ export function AgentDialog({
               ) : (
                 <>
                   {available.length} agent{available.length === 1 ? '' : 's'} detected in Orca (installed and enabled) · <Time ms={detectedAt} now={Math.max(now, detectedAt)} />
+                  {fallbackReason && ` · read from Orca's files: ${fallbackReason}`}
                 </>
               )}
             </p>

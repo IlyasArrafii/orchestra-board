@@ -989,16 +989,17 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     return engine.status()
   })
 
-  let detected: { at: number; agents: DetectedAgent[]; catalogError: string | null } | null = null
+  let detected: { at: number; agents: DetectedAgent[]; catalogError: string | null; fallbackReason: string | null } | null = null
   orca.panels.handle('agents.detect', async (input) => {
     try {
       if (!detected || input?.refresh || Date.now() - detected.at > DETECT_CACHE_MS) {
         detected = { at: Date.now(), ...(await detectAgents(childEnv(process.env))) }
         if (detected.catalogError) orca.log(`Orca's model list not read: ${detected.catalogError}`)
+        if (detected.fallbackReason) orca.log(`Agents read from Orca's files: ${detected.fallbackReason}`)
       }
-      return { agents: detected.agents, error: null, catalogError: detected.catalogError, detectedAt: detected.at }
+      return { agents: detected.agents, error: null, catalogError: detected.catalogError, fallbackReason: detected.fallbackReason, detectedAt: detected.at }
     } catch (error) {
-      return { agents: [], error: errorMessage(error), catalogError: null, detectedAt: null }
+      return { agents: [], error: errorMessage(error), catalogError: null, fallbackReason: null, detectedAt: null }
     }
   })
 

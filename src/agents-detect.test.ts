@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { catalogFromRows, parseCatalog, readCatalog, userDataCandidates } from './agents-detect'
+import { catalogFromRows, detectAgents, ORCA_AGENTS_TIMEOUT_MS, parseCatalog, readCatalog, userDataCandidates } from './agents-detect'
+import { OrcaError, setOrcaRunner, type OrcaRunner } from './task-actions'
 
 test("Orca's catalog: newest entry per agent, resolved model ids, efforts, duplicates dropped", () => {
   const catalog = parseCatalog({
@@ -172,4 +173,122 @@ test('no readable catalog says why: no file, no user data, bad JSON, an unknown 
     assert.equal(garbage.catalog.size, 0)
     assert.match(garbage.error ?? '', /^agent-model-catalog\.db (did not open|could not be read): .*not a database/)
   })
+})
+
+/**
+ * Detection on a user-data folder whose catalog holds models for claude, codex and gemini, with no agent binary
+ * on the PATH, and `orca agent installed` answered by `answer`.
+ */
+async function detectWith(answer: OrcaRunner) {
+  const userData = mkdtempSync(join(tmpdir(), 'orchestra-userdata-'))
+  const emptyPath = mkdtempSync(join(tmpdir(), 'orchestra-path-'))
+  const models = (id: string) => ({ at: 1, models: [{ id, label: id }] })
+  writeFileSync(
+    join(userData, 'agent-model-catalog.json'),
+    JSON.stringify({ entries: [{ agent: 'claude', discovered: models('opus') }, { agent: 'codex', discovered: models('gpt') }, { agent: 'gemini', discovered: models('pro') }] })
+  )
+  const asked: Array<{ args: string[]; timeoutMs: number }> = []
+  setOrcaRunner((args, env, timeoutMs) => {
+    asked.push({ args, timeoutMs })
+    return answer(args, env, timeoutMs)
+  })
+  try {
+    const result = await detectAgents({ ORCA_USER_DATA_PATH: userData, PATH: emptyPath }, process.platform, userData)
+    return { ...result, asked }
+  } finally {
+    setOrcaRunner(null)
+    rmSync(userData, { recursive: true, force: true })
+    rmSync(emptyPath, { recursive: true, force: true })
+  }
+}
+
+const listed =
+  (agents: Array<{ id: string; name: string; default: boolean }>): OrcaRunner =>
+  async () => ({ agents })
+const usable = (agents: Array<{ id: string; installed: boolean; enabled: boolean }>) => agents.filter((agent) => agent.installed && agent.enabled).map((agent) => agent.id)
+
+test("Orca's list decides: the agents it lists are available, its default marked, each with its catalog models", async () => {
+  const result = await detectWith(
+    listed([
+      { id: 'codex', name: 'Codex CLI', default: false },
+      { id: 'claude', name: 'Claude Code', default: true }
+    ])
+  )
+  assert.deepEqual(result.asked, [{ args: ['agent', 'installed'], timeoutMs: ORCA_AGENTS_TIMEOUT_MS }], 'asked once, with no --worktree, waiting 10 s')
+  assert.equal(ORCA_AGENTS_TIMEOUT_MS, 10_000)
+  assert.equal(result.fallbackReason, null)
+  assert.deepEqual(usable(result.agents), ['codex', 'claude'])
+  assert.deepEqual(
+    result.agents.slice(0, 2).map((agent) => agent.id),
+    ['codex', 'claude'],
+    "the available agents come first, in Orca's order"
+  )
+  const claude = result.agents.find((agent) => agent.id === 'claude')
+  const codex = result.agents.find((agent) => agent.id === 'codex')
+  assert.equal(claude?.isDefault, true)
+  assert.equal(codex?.isDefault, false)
+  assert.equal(claude?.label, 'Claude Code', "Orca's name is the label")
+  assert.equal(claude?.takes, 'model+effort', 'takes still comes from the table')
+  assert.deepEqual(claude?.models.map((model) => model.id), ['opus'])
+  assert.deepEqual(codex?.models.map((model) => model.id), ['gpt'])
+})
+
+test('a known agent Orca does not list is not installed, even with catalog models, and stays in the result', async () => {
+  const result = await detectWith(listed([{ id: 'claude', name: 'Claude', default: true }]))
+  const codex = result.agents.find((agent) => agent.id === 'codex')
+  assert.ok(codex, 'kept, so a saved CLI can still be named')
+  assert.equal(codex?.installed, false)
+  assert.equal(codex?.label, 'Codex')
+  assert.deepEqual(usable(result.agents), ['claude'])
+})
+
+test('an agent Orca lists that the table does not hold is available under its name, takes none and has no models', async () => {
+  const result = await detectWith(
+    listed([
+      { id: 'my-custom-agent', name: 'My Custom Agent', default: false },
+      { id: 'claude', name: 'Claude', default: true }
+    ])
+  )
+  const custom = result.agents[0]
+  assert.deepEqual(
+    { id: custom.id, label: custom.label, installed: custom.installed, enabled: custom.enabled, isDefault: custom.isDefault, takes: custom.takes, models: custom.models },
+    { id: 'my-custom-agent', label: 'My Custom Agent', installed: true, enabled: true, isDefault: false, takes: 'none', models: [] }
+  )
+  assert.deepEqual(usable(result.agents), ['my-custom-agent', 'claude'])
+})
+
+test('an agent Orca lists that takes none has no models, even when the catalog holds some', async () => {
+  const result = await detectWith(listed([{ id: 'gemini', name: 'Gemini', default: false }]))
+  assert.deepEqual(result.agents[0].models, [])
+})
+
+test("an Orca without the command: today's detection, and the reason says so", async () => {
+  const result = await detectWith(async () => {
+    throw new OrcaError('Unknown command: agent installed', { code: 'invalid_argument' })
+  })
+  assert.equal(result.fallbackReason, 'this Orca has no "orca agent installed"')
+  const codex = result.agents.find((agent) => agent.id === 'codex')
+  assert.equal(codex?.installed, true, 'catalog models count as installed in the fallback')
+  assert.equal(codex?.label, 'Codex')
+  assert.deepEqual(usable(result.agents).sort(), ['claude', 'codex', 'gemini'])
+})
+
+test("another failure, a timeout or an answer in another shape: today's detection, and the reason names it", async () => {
+  const failed = await detectWith(async () => {
+    throw new OrcaError('the runtime is not reachable', { code: 'runtime_unavailable' })
+  })
+  assert.equal(failed.fallbackReason, '"orca agent installed" failed: the runtime is not reachable')
+  assert.equal(failed.agents.find((agent) => agent.id === 'claude')?.installed, true)
+
+  const timedOut = await detectWith(async () => {
+    throw new OrcaError('orca failed', { timedOut: true })
+  })
+  assert.equal(timedOut.fallbackReason, '"orca agent installed" did not answer within 10 s')
+  assert.equal(timedOut.agents.find((agent) => agent.id === 'claude')?.installed, true)
+
+  for (const answer of [null, { agents: 'claude' }, { agents: [{ id: 'claude' }] }, { agents: [{ id: '', name: 'X', default: false }] }]) {
+    const odd = await detectWith(async () => answer)
+    assert.equal(odd.fallbackReason, '"orca agent installed" gave an answer this board does not know', JSON.stringify(answer))
+    assert.equal(odd.agents.find((agent) => agent.id === 'claude')?.installed, true)
+  }
 })
