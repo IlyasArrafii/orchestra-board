@@ -16,7 +16,7 @@ import { setClock, setPauseTiming } from './notify'
 import type { Agent, BoardItem, BoardResult, CleanupResult, MergeView, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { readyText } from './board-cli'
-import { cardsNeedingYou, firstTicks, historySteps, linkedCards, nextStep, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold } from './shared/model'
+import { cardsNeedingYou, firstTicks, historySteps, linkedCards, linkGroups, nextStep, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
 
@@ -7113,3 +7113,153 @@ test("on a board with history and no event memory, a Done card's finished review
     },
     { agents: [AGENT_A, AGENT_B], board: { reviews: 'ask', reviewRounds: 1 } }
   ))
+
+// Linked work tasks: one match rule for every link, a card with no spec file included, and Remove for a follow-up.
+const HEAD_C = '# Agent C\nYou lead.\n\n---\n\n'
+const FOLLOW_RETRY = `${HEAD_A}# Task: Retry it\n\n**Priority:** P2\n**From:** Agent C (agent-c), through inbox/\n**Follow-up of:** Ship it\n\nRetry it.\n`
+const DOCS_AFTER_SHIP = `${HEAD_A}# Task: Document it\n\n**Priority:** P2\n**Start:** manual\n**Depends on:** Ship it\n\nDocument it.\n`
+
+test("a card whose spec is gone is matched by its title without its agent's name: a follow-up links to its later round, a dependent waits until it is Done, and a review never matches", () =>
+  withBoard(
+    { 'agent-a-retry-it.md': FOLLOW_RETRY, 'agent-a-document-it.md': DOCS_AFTER_SHIP },
+    async ({ bin, worker }) => {
+      // Ship it's spec is gone: each round is a card of its own, titled as its Orca task, and its review too (created last).
+      const tasks: OrcaTaskRow[] = [
+        { id: 'task_1', spec: SHIP_A, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_2', spec: SHIP_A_REWORKED, status: 'dispatched', task_title: 'Agent A: Ship it', created_at: '2026-11-09 09:00:00' },
+        { id: 'task_3', spec: REVIEW_A, status: 'completed', task_title: 'Agent B: Review — Ship it', created_at: '2026-11-09 10:00:00' }
+      ]
+      boardSees(bin, tasks)
+      const before = await loadBoard(worker)
+      const round2 = before.items.find((item) => item.key === 'task:task_2')
+      assert.deepEqual([round2?.persona, round2?.specFile, round2?.title], ['agent-a', null, 'Agent A: Ship it'], "the agent's name in the title names the card's agent")
+      const follow = before.items.find((item) => item.key === 'spec:agent-a-retry-it') as BoardItem
+      const docs = before.items.find((item) => item.key === 'spec:agent-a-document-it') as BoardItem
+      const links = linkedCards(follow, before.items, before.renamed)
+      assert.equal(links.followUpOf?.item?.key, 'task:task_2', 'the later round, not the first round or the review')
+      assert.deepEqual(linkGroups(links).map((group) => group.label), ["Is a follow-up of · from Agent C's triage"])
+      assert.deepEqual(linkedCards(round2 as BoardItem, before.items, before.renamed).followUps.map((link) => link.item.key), ['spec:agent-a-retry-it'], 'and back: the round lists its follow-up')
+      assert.deepEqual([docs.state, docs.label], ['waiting', 'Waiting for: Agent A: Ship it'])
+      assert.deepEqual(linkedCards(docs, before.items, before.renamed).missing, [], 'not "not on the board": a card matches')
+      assert.ok(!before.problems.some((problem) => problem.key === docs.key), 'no card issue says it is not on the board')
+
+      boardSees(bin, tasks.map((task) => (task.id === 'task_2' ? { ...task, status: 'completed' } : task)))
+      const after = await loadBoard(worker)
+      const waited = after.items.find((item) => item.key === 'spec:agent-a-document-it')
+      assert.deepEqual(
+        [after.items.find((item) => item.key === 'task:task_2')?.column, waited?.state, waited?.label],
+        ['Done', 'not-started', 'Not started'],
+        'it stops waiting, and its Start: manual keeps it from starting'
+      )
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C] }
+  ))
+
+const SHIP_C = `${HEAD_A}# Task: Ship it\n\n**Priority:** P1\n\nShip it.\n`
+const TRIAGE_C = `${HEAD_C}# Task: Triage — Ship it\n\n**Priority:** P2\n**Triages:** tasks/agent-a-ship-it.md (round 1)\n\nTriage it.\n`
+const FOLLOW_DROP = `${HEAD_A}# Task: Drop the cache\n\n**Priority:** P2\n**From:** Agent C (agent-c), through inbox/\n**Follow-up of:** Ship it\n\nDrop it.\n`
+const FOLLOW_STARTED = `${HEAD_A}# Task: Log the retries\n\n**Priority:** P2\n**From:** Agent C (agent-c), through inbox/\n**Follow-up of:** Ship it\n\nLog them.\n`
+const TRIAGE_C_BODY = [
+  '- [ready-for-agent] Retry on timeout — the upload hangs — task: Retry it',
+  '- [ready-for-agent] The cache is stale — nobody reads it — task: Drop the cache',
+  '- [ready-for-agent] Retries leave no trace — task: Log the retries',
+  '- [ready-for-human] Which base? — the spec names two',
+  '- [needs-info] Is the log kept? — nobody said',
+  '- [wontfix] Rewrite the parser — not worth it'
+].join('\n')
+
+test('Remove shows on a follow-up row that has not started; ticked "Not needed" records it in out-of-scope/ under a free name, and the History row reads "removed by you"', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIP_C, 'agent-c-triage-ship-it.md': TRIAGE_C, 'agent-a-retry-it.md': FOLLOW_RETRY, 'agent-a-drop-the-cache.md': FOLLOW_DROP, 'agent-a-log-the-retries.md': FOLLOW_STARTED },
+    async ({ dir, bin, fake, worker }) => {
+      const tasks: OrcaTaskRow[] = [
+        finish({ id: 'task_1', spec: SHIP_C, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }),
+        finish({ id: 'task_t', spec: TRIAGE_C, status: 'completed', task_title: 'Agent C: Triage — Ship it', created_at: '2026-11-09 09:00:00' }, 'Triaged', TRIAGE_C_BODY),
+        { id: 'task_l', spec: FOLLOW_STARTED, status: 'dispatched', task_title: 'Agent A: Log the retries', created_at: '2026-11-09 10:00:00' }
+      ]
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      // An earlier removal recorded the same concept: that file stays as it is.
+      mkdirSync(join(dir, 'out-of-scope'), { recursive: true })
+      writeFileSync(join(dir, 'out-of-scope', 'drop-the-cache.md'), 'Kept.\n')
+      const before = await loadBoard(worker)
+      const parent = before.items.find((item) => item.key === 'spec:agent-a-ship-it') as BoardItem
+      const rows = linkedCards(parent, before.items, before.renamed).followUps
+      assert.deepEqual(
+        rows.map((link) => [link.item.title, removableFollowUp(link.item)]),
+        [['Drop the cache', true], ['Log the retries', false], ['Retry it', true]],
+        'Remove on the rows not started, not on the started one'
+      )
+      const retryDetail = ((await worker.request('board.item', { key: 'spec:agent-a-retry-it' })) as { item: BoardItem }).item
+      assert.deepEqual(retryDetail.followUpWhy, [{ item: 'Retry on timeout', reason: 'the upload hangs' }])
+      const parentDetail = ((await worker.request('board.item', { key: parent.key })) as { item: BoardItem }).item
+      assert.deepEqual(parentDetail.triageCounts, { questions: 2, wontfix: 1 })
+
+      // The row's Remove opens the follow-up's own confirmation: its plan.
+      const { plan } = (await worker.request('task.removePlan', { key: 'spec:agent-a-drop-the-cache' })) as { plan: RemovalPlan }
+      assert.deepEqual([plan.title, plan.refused, plan.files], ['Drop the cache', null, ['tasks/agent-a-drop-the-cache.md']])
+      const refused = await worker.request('task.remove', { key: 'spec:agent-a-drop-the-cache', replacedBy: 'spec:agent-a-retry-it', outOfScope: true }).then(
+        () => null,
+        (error: Error) => error.message
+      )
+      assert.match(refused ?? '', /not recorded in out-of-scope/, 'never with a replacement')
+      const removed = (await worker.request('task.remove', { key: 'spec:agent-a-drop-the-cache', outOfScope: true })) as { message: string }
+      assert.match(removed.message, /Recorded it as not needed in out-of-scope\/drop-the-cache-2\.md\./)
+      assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-drop-the-cache.md')), 'the spec is gone')
+      assert.equal(readFileSync(join(dir, 'out-of-scope', 'drop-the-cache.md'), 'utf8'), 'Kept.\n', 'the existing file is unchanged')
+      assert.equal(
+        readFileSync(join(dir, 'out-of-scope', 'drop-the-cache-2.md'), 'utf8'),
+        "# Drop the cache\n\n**Decision:** Wontfix: the person removed this follow-up as not needed.\n\n**Why:**\n\n- The cache is stale — nobody reads it\n\n**Raised by:** Ship it (Agent C's triage)\n"
+      )
+      const record = JSON.parse(readFileSync(join(dir, 'state', 'removed-tasks.json'), 'utf8')) as { cards: Array<{ title: string; outOfScope?: string }> }
+      assert.deepEqual(record.cards.map((card) => [card.title, card.outOfScope]), [['Drop the cache', 'out-of-scope/drop-the-cache-2.md']])
+
+      // Unticked: nothing goes to out-of-scope/.
+      await worker.request('task.remove', { key: 'spec:agent-a-retry-it' })
+      assert.deepEqual(readdirSync(join(dir, 'out-of-scope')).sort(), ['drop-the-cache-2.md', 'drop-the-cache.md'])
+
+      const after = ((await worker.request('board.item', { key: parent.key })) as { item: BoardItem }).item
+      assert.deepEqual(after.removedFollowUps, [
+        { title: 'Retry it', outOfScope: null },
+        { title: 'Drop the cache', outOfScope: 'out-of-scope/drop-the-cache-2.md' }
+      ])
+      assert.equal(triageRowText('Drop the cache', after.removedFollowUps), 'Drop the cache · removed by you · recorded in out-of-scope/drop-the-cache-2.md')
+      assert.equal(triageRowText('Retry it', after.removedFollowUps), 'Retry it · removed by you')
+      assert.equal(triageRowText('Never written', after.removedFollowUps), 'Never written · not on the board')
+    },
+    { agents: [AGENT_A, AGENT_C], git: true }
+  ))
+
+test('a removal that fails after the out-of-scope file was written deletes that file again; with no out-of-scope choice none is written', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-team-'))
+  try {
+    // A folder in the spec's place cannot be deleted as a file: the last step fails.
+    mkdirSync(join(dir, 'tasks', 'agent-a-drop-it.md'), { recursive: true })
+    const untouched = async (): Promise<never> => {
+      throw new Error('a card with no Orca task and no branch calls neither Orca nor git')
+    }
+    const input = {
+      repoRoot: dir,
+      teamFolder: dir,
+      card: { key: 'spec:agent-a-drop-it', title: 'Drop it', specFile: 'tasks/agent-a-drop-it.md' },
+      taskIds: [],
+      running: [],
+      branch: null,
+      files: ['tasks/agent-a-drop-it.md'],
+      fileTasks: {},
+      keys: ['spec:agent-a-drop-it']
+    }
+    const failed = await removeCardSteps({ orca: untouched, git: untouched, stop: untouched }, { ...input, outOfScope: { title: 'Drop it', why: [], parent: 'Ship it', lead: 'the lead' } })
+    assert.equal(failed.ok, false)
+    assert.deepEqual(readdirSync(join(dir, 'out-of-scope')), [], 'the card stays, so its out-of-scope record goes')
+    assert.ok(!/out-of-scope\/drop-it\.md/.test(failed.message), 'the message does not claim the record')
+    rmSync(join(dir, 'tasks'), { recursive: true, force: true })
+    mkdirSync(join(dir, 'tasks'), { recursive: true })
+    writeFileSync(join(dir, 'tasks', 'agent-a-drop-it.md'), 'Drop it.\n')
+    const done = await removeCardSteps({ orca: untouched, git: untouched, stop: untouched }, input)
+    assert.equal(done.ok, true)
+    assert.deepEqual(readdirSync(join(dir, 'out-of-scope')), [], 'unticked: nothing in out-of-scope/')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

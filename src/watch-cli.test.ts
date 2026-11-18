@@ -239,3 +239,30 @@ test('with no sign of life from the board for the set time the watch says so onc
     }
     assert.deepEqual(shown(w), ['Ship it · In Progress · Running', quiet, 'The board gives signs of life again.'])
   }))
+
+test('watch <parent> --links follows the follow-up of a parent whose spec is gone, named with or without its agent', () =>
+  withTeam(async (t, started) => {
+    // Ship it's spec is gone: each of its rounds is a card titled as its Orca task, spec null, oldest first.
+    const specLess = (key: string, column: CardRow['column']): CardRow => ({ ...row(key, 'Agent A: Ship it', column), spec: null })
+    t.cards({
+      cards: [
+        row('spec:retry', 'Retry the upload', 'Backlog', { followUpOf: { text: 'Ship it', key: 'task:task_2' } }),
+        row('spec:other', 'Other', 'In Progress'),
+        specLess('task:task_1', 'Done'),
+        specLess('task:task_2', 'In Progress')
+      ],
+      tasks: []
+    })
+    const bare = watch(t.dir, ['Ship it', '--links'])
+    const prefixed = watch(t.dir, ['Agent A: Ship it', '--links'])
+    started.push(bare, prefixed)
+    await waitFor(() => bare.lines.length >= 2 && prefixed.lines.length >= 2, 'the first lines')
+    await sleep(300)
+    const first = ['Retry the upload · Backlog · Not started', 'Agent A: Ship it · In Progress · Running']
+    assert.deepEqual(shown(bare), first, 'the later round and its follow-up')
+    assert.deepEqual(shown(prefixed), first)
+    t.append(event('spec:retry', 'Retry the upload', 'Agent A starts round 1, started by you', { type: 'round-started' }), event('spec:other', 'Other', 'not followed'))
+    const last = 'Retry the upload · Agent A starts round 1, started by you'
+    await waitFor(() => has(bare, last) && has(prefixed, last), "the follow-up's event")
+    assert.ok(!has(bare, 'Other · not followed'))
+  }))

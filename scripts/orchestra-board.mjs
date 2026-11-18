@@ -438,12 +438,25 @@ function stampOf(file) {
   }
 }
 
-/** The card a name gives, as the other commands find one: by spec file, else by title (of several, the one not Done). */
+/** A card with no spec file: its title without the `<Agent>: ` its Orca task title starts with, when that names an agent; else null. */
+function specLessTitle(card) {
+  if (card.spec) return null
+  const colon = card.title.indexOf(':')
+  return colon > 0 && agentOf(card.title.slice(0, colon), false) ? card.title.slice(colon + 1) : null
+}
+
+/**
+ * The card a name gives, as the other commands find one: by spec file, else by title (of several, the one not Done).
+ * A card with no spec file is also found by its title without its `<Agent>: `; each of its rounds is a card in
+ * cards.json, oldest first, and the latest is the one, as the board's links pick it.
+ */
 function findCard(ref, cards) {
   const file = specName(ref)
   const byFile = cards.find((card) => card.spec && specName(card.spec) === file)
   if (byFile) return byFile
-  const titled = cards.filter((card) => folded(card.title) === folded(ref))
+  const exact = cards.filter((card) => folded(card.title) === folded(ref))
+  const titled = exact.length ? exact : cards.filter((card) => specLessTitle(card) !== null && folded(specLessTitle(card)) === folded(ref))
+  if (titled.length && titled.every((card) => !card.spec)) return titled.at(-1)
   const open = titled.filter((card) => card.column !== 'Done')
   const found = open.length ? open : titled
   if (found.length === 1) return found[0]

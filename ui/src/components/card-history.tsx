@@ -24,7 +24,9 @@ import {
   roundsOf,
   waitsForStart,
   type ReviewVerdict,
-  type StepTone
+  type StepTone,
+  cardNamed,
+  triageRowText
 } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -567,8 +569,9 @@ const startsAlone = (item: BoardItem) => waitsForStart(item) && (item.persona !=
 
 /**
  * The tasks a finished triage wrote, under its History entry: each by the title its report names, with its status, a
- * Start while it waits for one, and "not on the board" for a title no card has (inbox/ rejected it, or the lead never
- * wrote it). Start all starts every one that has an agent.
+ * Start while it waits for one. A title that names no card (cardNamed, the links' one rule) reads "removed by you" when
+ * it was removed, else "not on the board" (inbox/ rejected it, or the lead never wrote it). Start all starts every one
+ * that has an agent.
  */
 function TriageTasks({ card, triageKey, agents, actions }: { card: BoardItem; triageKey: string; agents: Agent[]; actions: FollowUpActions }) {
   const [busy, setBusy] = useState(false)
@@ -578,7 +581,7 @@ function TriageTasks({ card, triageKey, agents, actions }: { card: BoardItem; tr
   const titles = parseTriage(report?.body).items.flatMap((item) => (item.outcome === 'ready-for-agent' && item.task ? [item.task] : []))
   if (!titles.length) return null
   const cards = card.followUps ?? []
-  const rows = titles.map((title) => ({ title, item: cards.find((entry) => entry.title.trim().toLowerCase() === title.trim().toLowerCase()) ?? null }))
+  const rows = titles.map((title) => ({ title, item: cardNamed(title, cards) }))
   const ready = rows.flatMap((row) => (row.item && startsAlone(row.item) ? [row.item] : []))
   const startAll = async () => {
     setBusy(true)
@@ -613,8 +616,8 @@ function TriageTasks({ card, triageKey, agents, actions }: { card: BoardItem; tr
             )}
           </div>
         ) : (
-          <p key={row.title} className="truncate text-xs text-muted-foreground" title={row.title}>
-            {row.title} · not on the board
+          <p key={row.title} className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+            {triageRowText(row.title, card.removedFollowUps)}
           </p>
         )
       )}

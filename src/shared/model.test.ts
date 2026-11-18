@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange, watchStatusLine } from './model'
+import { alsoLine, cardNamed, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange, watchStatusLine } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -729,7 +729,7 @@ test('linked work tasks: a card blocks the cards whose Depends on names it and i
   const links = linkedCards(base, [base, byLine, byOrca, both, other])
   assert.deepEqual(links.blocks.map((entry) => entry.item.key), ['spec:one', 'spec:three', 'spec:two'])
   assert.deepEqual(links.blockedBy, [])
-  assert.deepEqual(linkedCards(other, [base, other]), { blockedBy: [], blocks: [], missing: [], waiting: false, followUpOf: null }, 'a card with no links')
+  assert.deepEqual(linkedCards(other, [base, other]), { blockedBy: [], blocks: [], missing: [], waiting: false, followUpOf: null, followUps: [], followUpsFrom: null }, 'a card with no links')
 })
 
 test('linked work tasks: only a card that waits to start marks what it waits for; a started or Done card marks none', () => {
@@ -1894,4 +1894,108 @@ test('Worker messages shows a terminal the watch replaced after the last message
   assert.equal(watchStatusLine({ ...watching, lastMessageAt: 300, lastReopenAt: 200 }, at).text, "Watching the board's Run · last message at 300")
   assert.equal(watchStatusLine({ ...watching, state: 'error', lastError: 'Orca is not answering', lastErrorAt: 50, lastReopenAt: 200 }, at).error, true)
   assert.equal(watchStatusLine(null, at).text, 'Reading the watch…')
+})
+
+test('the links match rule: a title or spec file first, else a card with no spec file by its title after its own agent, the round created last; a review, consult or triage never', () => {
+  const round1 = item({ key: 'task:t1', column: 'Done', state: 'inline-done', title: 'Agent A: Ship it', persona: 'agent-a', createdAt: '2026-11-09T08:00:00Z', taskId: 't1' })
+  const round2 = item({ key: 'task:t2', column: 'In Progress', state: 'working', title: 'Agent A: Ship it', persona: 'agent-a', createdAt: '2026-11-09T09:00:00Z', taskId: 't2' })
+  const review = item({ key: 'task:t3', column: 'Done', state: 'inline-done', title: 'Agent B: Review — Ship it', persona: 'agent-b', createdAt: '2026-11-09T10:00:00Z', taskId: 't3' })
+  const noAgent = item({ key: 'task:t4', column: 'Done', state: 'inline-done', title: 'Someone: Ship it', persona: '-', createdAt: '2026-11-09T11:00:00Z', taskId: 't4' })
+  const items = [round1, review, round2, noAgent]
+  assert.equal(cardNamed('ship it', items)?.key, 'task:t2', 'the later round, in any case; never the review or a card with no agent')
+  assert.equal(cardNamed('Agent A: Ship it', items)?.key, 'task:t2', 'its full title too: of the rounds, the one created last')
+  assert.equal(cardNamed('Review — Ship it', items), null, 'a review never matches by its title after the agent')
+  assert.equal(cardNamed('Ship it', [review, noAgent]), null)
+  assert.equal(isWorkCard(round1), true)
+  assert.equal(isWorkCard(review), false)
+  assert.equal(isWorkCard(item({ key: 'task:t5', title: 'Consult — Ship it', persona: '-' })), false, 'a title with no agent prefix')
+  const withSpec = item({ key: 'spec:agent-a-ship-it', title: 'Ship it', specFile: 'tasks/agent-a-ship-it.md' })
+  assert.equal(cardNamed('Ship it', [...items, withSpec])?.key, 'spec:agent-a-ship-it', 'a card with that title wins')
+  assert.equal(cardNamed('tasks/agent-a-ship-it.md', [...items, withSpec])?.key, 'spec:agent-a-ship-it')
+  assert.equal(cardNamed('Ship it', items, { except: 'task:t2' })?.key, 'task:t1', 'a card never names itself')
+  const docs = item({ key: 'spec:docs', column: 'Backlog', state: 'waiting', waitingFor: ['Agent A: Ship it'], title: 'Docs', dependsOn: ['Ship it', 'Ghost'] })
+  const links = linkedCards(docs, [...items, docs])
+  assert.deepEqual([links.blockedBy.map((link) => [link.item.key, link.waited]), links.missing], [[['task:t2', true]], ['Ghost']], '"not on the board" only for the line no card matches')
+})
+
+const lead = 'Lead (lead), through inbox/'
+const parentCard = (patch: Partial<BoardItem> = {}) => item({ key: 'spec:ship', persona: 'agent-a', column: 'Under Review', state: 'not-reviewed', title: 'Ship it', specFile: 'tasks/ship.md', taskId: 'task_s', ...patch })
+const followOf = (key: string, patch: Partial<BoardItem>) => item({ key, persona: 'agent-a', title: key.replace('spec:', ''), specFile: `tasks/${key.replace('spec:', '')}.md`, followUpOf: 'Ship it', followUpFrom: lead, ...patch })
+
+test("linked work tasks: a parent's follow-ups show both ways with their status, also once the parent is Done; a follow-up opens its parent", () => {
+  const backlog = followOf('spec:retry', { column: 'Backlog', state: 'not-started', taskId: null })
+  const working = followOf('spec:cache', { column: 'In Progress', state: 'working', taskId: 'task_c' })
+  const merged = followOf('spec:log', { column: 'Done', state: 'merged', taskId: 'task_l' })
+  for (const parent of [parentCard(), parentCard({ column: 'Done', state: 'merged' })]) {
+    const items = [parent, backlog, working, merged]
+    const links = linkedCards(parent, items)
+    const groups = linkGroups(links)
+    assert.deepEqual(groups.map((group) => group.label), ["Has follow-ups · from Lead's triage"], parent.column)
+    assert.deepEqual(links.followUps.map((link) => [link.item.key, linkStatus(link.item)]), [['spec:retry', 'Backlog'], ['spec:cache', 'In Progress'], ['spec:log', 'Merged']])
+    assert.equal(groups[0].kind === 'follow-ups' && groups[0].folded, null, 'not every follow-up is Done')
+    assert.equal(linkCount(links), 3, 'the count includes the follow-ups')
+    assert.deepEqual(links.followUps.map((link) => removableFollowUp(link.item)), [true, false, false], 'Remove only on the one not started')
+  }
+  const back = linkedCards(working, [parentCard(), backlog, working, merged])
+  assert.deepEqual(linkGroups(back).map((group) => group.label), ["Is a follow-up of · from Lead's triage"])
+  assert.equal(back.followUpOf?.item?.key, 'spec:ship', 'its row opens the parent')
+})
+
+test('linked work tasks: a follow-up that also depends on its parent shows once, under Has follow-ups, waiting for it while it waits', () => {
+  const parent = parentCard({ column: 'In Progress', state: 'working', status: 'dispatched' })
+  const waits = followOf('spec:retry', { column: 'Backlog', state: 'waiting', waitingFor: ['Ship it'], dependsOn: ['Ship it'], deps: ['task_s'] })
+  const other = item({ key: 'spec:docs', column: 'Backlog', state: 'waiting', waitingFor: ['Ship it'], title: 'Docs', dependsOn: ['Ship it'] })
+  const links = linkedCards(parent, [parent, waits, other])
+  assert.deepEqual(links.followUps.map((link) => [link.item.key, link.waited]), [['spec:retry', true]])
+  assert.deepEqual(links.blocks.map((link) => link.item.key), ['spec:docs'], 'not repeated under Blocks, by its line or its Orca dependency')
+  const done = linkedCards({ ...parent, column: 'Done', state: 'merged' }, [parent, { ...waits, state: 'not-started', waitingFor: [] }])
+  assert.deepEqual(done.followUps.map((link) => link.waited), [false], 'no longer once it does not wait')
+})
+
+test('linked work tasks: the groups follow the decided order, and Has follow-ups folds to one line when every follow-up is Done', () => {
+  const parent = parentCard({ followUpOf: 'Earlier work', followUpFrom: 'Other Lead (other)', dependsOn: ['Design', 'Gone'] })
+  const earlier = item({ key: 'spec:earlier', title: 'Earlier work', specFile: 'tasks/earlier.md' })
+  const design = item({ key: 'spec:design', title: 'Design', specFile: 'tasks/design.md' })
+  const after = item({ key: 'spec:after', column: 'Backlog', state: 'not-started', title: 'After', specFile: 'tasks/after.md', dependsOn: ['Ship it'] })
+  const first = followOf('spec:retry', { column: 'Done', state: 'merged' })
+  const second = followOf('spec:cache', { column: 'Done', state: 'closed' })
+  const links = linkedCards(parent, [parent, earlier, design, after, first, second])
+  const groups = linkGroups(links)
+  assert.deepEqual(groups.map((group) => group.kind), ['follow-up-of', 'follow-ups', 'blocked-by', 'blocks'])
+  assert.deepEqual(groups.map((group) => group.label), ["Is a follow-up of · from Other Lead's triage", "Has follow-ups · from Lead's triage", 'Is blocked by', 'Blocks'])
+  assert.equal(groups[1].kind === 'follow-ups' && groups[1].folded, '2 follow-ups, all Done')
+  assert.equal(linkCount(links), 1 + 2 + 1 + 1 + 1, 'follow-up of, two follow-ups, Design, the missing Gone and After')
+})
+
+test('the Also line counts the triage questions and wontfix items, and is absent when both are zero', () => {
+  const counts = triageCounts(parseTriage('- [ready-for-human] Which base? — two\n- [needs-info] Kept? — unknown\n- [wontfix] Rewrite — no\n- [ready-for-agent] Retry — task: Retry it').items)
+  assert.deepEqual(counts, { questions: 2, wontfix: 1 })
+  assert.equal(alsoLine(counts), 'Also: 2 questions for you · 1 wontfix → History')
+  assert.equal(alsoLine({ questions: 1, wontfix: 0 }), 'Also: 1 question for you → History')
+  assert.equal(alsoLine({ questions: 0, wontfix: 0 }), null)
+  assert.equal(alsoLine(null), null)
+})
+
+test("a follow-up's Why lines: each triage line naming its title, the item and the lead's reason without the task marker", () => {
+  const { items } = parseTriage(
+    [
+      '- [ready-for-agent] Retry on timeout — the upload hangs — task: Retry it',
+      '- [ready-for-agent] Retry on a lost link — task: "retry it"',
+      '- [ready-for-agent] Cache it — slow — task: Cache it',
+      '- [ready-for-agent] Retry on timeout — the upload hangs — task: Retry it'
+    ].join('\n')
+  )
+  const why = followUpWhy('Retry it', items)
+  assert.deepEqual(why, [
+    { item: 'Retry on timeout', reason: 'the upload hangs' },
+    { item: 'Retry on a lost link', reason: '' }
+  ], 'two lines, the repeated one once')
+  assert.deepEqual(why.map(whyText), ['Retry on timeout — the upload hangs', 'Retry on a lost link'])
+  assert.deepEqual(followUpWhy('Nothing', items), [])
+})
+
+test('Remove card offers "Not needed" only on a follow-up, and hides it while a replacement is picked', () => {
+  assert.equal(offersNotNeeded({ followUpOf: 'Ship it' }, ''), true)
+  assert.equal(offersNotNeeded({ followUpOf: 'Ship it' }, 'spec:other'), false, 'hidden while a replacement is picked')
+  assert.equal(offersNotNeeded({ followUpOf: null }, null), false, 'absent on a card with no Follow-up of line')
 })

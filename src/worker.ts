@@ -20,6 +20,7 @@ import {
   triageTasksOf,
   recordTriageWorktree,
   moveCardHistory,
+  followUpReasons,
   readCardHistory,
   recordAssignment,
   recordPick,
@@ -77,7 +78,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { assigneeChoice, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
+import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -117,6 +118,8 @@ import {
   removalLoss,
   removalWorktree,
   removeCardSteps,
+  readRemovedCards,
+  type OutOfScopeNote,
   removedTaskIds,
   withDependsOn,
   withReviewLine,
@@ -680,7 +683,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
     if (!item) return { item: null }
     const folder = await teamFolder()
     const runs = folder ? await readRuns(folder) : []
-    const answer = { item: await cardDetail(item, [...fullItems.values()], { repoRoot: folder ? dirname(folder) : null, teamFolder: folder, runs, agents: teamState?.config.agents ?? [], renamed: teamState?.config.renamed }) }
+    // A removed task a triage wrote reads as removed in its History entry; a record that does not read leaves it out.
+    const removed = folder ? await readRemovedCards(folder).catch(() => []) : []
+    const answer = { item: await cardDetail(item, [...fullItems.values()], { repoRoot: folder ? dirname(folder) : null, teamFolder: folder, runs, agents: teamState?.config.agents ?? [], renamed: teamState?.config.renamed, removed }) }
     // What a Done card still holds, for Clean up: open sessions, and on Merged its worktree. Reading it changes nothing.
     if (folder && item.column === 'Done') {
       const input = { repoRoot: dirname(folder), taskIds: cardTaskIds(item, [...fullItems.values()], runs, teamState?.config.renamed), branch: item.branch, merged: item.state === 'merged' }
@@ -1051,7 +1056,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
   async function writeWatchState(folder: string): Promise<void> {
     const resolvers = new Map(mergeViews.current(folder).flatMap((view) => (view.phase === 'resolving' && view.resolver ? [[view.key, view.resolver.agent] as const] : [])))
     const items = [...fullItems.values()]
-    await events.writeCards(folder, cardsState(items, (item) => cardOf(item), resolvers)).catch((error) => orca.log(`state/cards.json was not written: ${errorMessage(error)}`))
+    await events.writeCards(folder, cardsState(items, (item) => cardOf(item), resolvers, teamState?.config.renamed)).catch((error) => orca.log(`state/cards.json was not written: ${errorMessage(error)}`))
     await events.alive(folder).catch((error) => orca.log(`state/alive was not written: ${errorMessage(error)}`))
     if (!aliveTick && !stopped) {
       aliveTick = setInterval(() => {
@@ -4338,7 +4343,7 @@ ${section}` }
     // The event log first, whatever was told before: the read against the board's last view, and what the board tells.
     const drafts = told.flatMap((event) => eventDraft(event, (item) => cardOf(item)) ?? [])
     // A card being removed stays in the log's view: its removal is written by Remove card, with what replaces it.
-    await events.observe(folder, withAttention([...fullItems.values()], attention.current(folder)), drafts, { name, cardOf: (item) => cardOf(item) })
+    await events.observe(folder, withAttention([...fullItems.values()], attention.current(folder)), drafts, { name, cardOf: (item) => cardOf(item), renamed: teamState?.config.renamed })
     if (!(await sent.seeded(folder))) {
       await sent.add(folder, told.flatMap((event) => [event.key, ...(event.also ?? [])]), true)
       return
@@ -4647,12 +4652,15 @@ ${section}` }
    * runs (stop, close, remove the worktree and branch, record, delete). A step that fails throws its message, which
    * says what was done; the card stays until every step passed.
    */
-  async function removeAction(input: { key: string; replacedBy?: string | null }): Promise<{ message: string }> {
+  async function removeAction(input: { key: string; replacedBy?: string | null; outOfScope?: boolean }): Promise<{ message: string }> {
     const seen = await currentItem(String(input.key))
     const refused = removalBlocked(seen)
     if (refused) throw codedError('invalid_params', refused)
     const replacedBy = replacementKey(input.replacedBy)
-    if (!replacedBy) return cardCall(seen, 'remove', (item, lock, folder) => removeLocked(folder, item, lock, null))
+    const notNeeded = input.outOfScope === true
+    if (notNeeded && replacedBy) throw codedError('invalid_params', 'A card removed with a replacement is not recorded in out-of-scope/: name no replacement, or leave "Not needed" unticked.')
+    if (notNeeded && !seen.followUpOf) throw codedError('invalid_params', `"${seen.title}" is not a follow-up (it has no Follow-up of line), so it is not recorded in out-of-scope/.`)
+    if (!replacedBy) return cardCall(seen, 'remove', (item, lock, folder) => removeLocked(folder, item, lock, null, notNeeded))
     const replacement = fullItems.get(replacedBy)
     if (!replacement) throw codedError('invalid_params', 'The card named to replace it is no longer on the board: pick another.')
     const refusal = replacementRefused(seen, replacement)
@@ -4703,17 +4711,18 @@ ${section}` }
   }
 
   /** The removal under the card's lock (and its replacement's links', when `replacedBy` names one). */
-  async function removeLocked(folder: string, item: BoardItem, lock: CardLock, replacedBy: string | null): Promise<{ message: string }> {
+  async function removeLocked(folder: string, item: BoardItem, lock: CardLock, replacedBy: string | null, notNeeded = false): Promise<{ message: string }> {
     const { plan, moves, running, taskIds, keys, files, fileTasks, branch } = await removalPlan(folder, item, replacedBy)
     if (plan.refused) throw codedError('invalid_params', plan.refused)
     const replacement = replacedBy ? fullItems.get(replacedBy) : undefined
     const relink = replacement && moves ? { to: replacement.title, edits: relinkEdits(item, replacement, moves) } : undefined
+    const outOfScope = notNeeded && item.followUpOf ? await outOfScopeNote(folder, item) : undefined
     for (const key of keys) removing.keys.add(key)
     for (const taskId of taskIds) removing.taskIds.add(taskId)
     try {
       const outcome = await removeCardSteps(
         { ...cleanupDeps(), stop: stopDispatch },
-        { repoRoot: dirname(folder), teamFolder: folder, card: { key: lock.key, title: item.title, specFile: item.specFile }, taskIds, running, branch, files, fileTasks, keys, relink }
+        { repoRoot: dirname(folder), teamFolder: folder, card: { key: lock.key, title: item.title, specFile: item.specFile }, taskIds, running, branch, files, fileTasks, keys, relink, outOfScope }
       )
       if (!outcome.ok) throw codedError('action_failed', outcome.message)
       await forgetRemoved(folder, keys, taskIds)
@@ -4729,6 +4738,12 @@ ${section}` }
     }
   }
   orca.panels.handle('task.remove', (input) => removeAction(input))
+
+  /** What out-of-scope/ records of a follow-up removed as not needed: its title, the lead's Why lines, and its parent. */
+  async function outOfScopeNote(folder: string, item: BoardItem): Promise<OutOfScopeNote> {
+    const { parent, why } = await followUpReasons(item, [...fullItems.values()], folder, teamState?.config.renamed)
+    return { title: item.title, why, parent: parent?.title ?? (item.followUpOf as string), lead: leadOf(item) }
+  }
 
   /** What the board remembers of a removed card goes too: its merge view, its waits, its marks and its review error. */
   async function forgetRemoved(folder: string, keys: string[], taskIds: string[]): Promise<void> {

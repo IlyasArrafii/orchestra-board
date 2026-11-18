@@ -8,10 +8,10 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { landingMerge, safeBranch, type GitRunner } from './git-history'
 import { launchFlags, type LaunchSettings } from './launch'
-import type { Agent, BoardItem, CleanupLeft, CleanupPart, CleanupResult, Priority, TeamConfig } from './protocol'
+import type { Agent, BoardItem, FollowUpWhy, CleanupLeft, CleanupPart, CleanupResult, Priority, TeamConfig } from './protocol'
 import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import type { WorkspaceEntry } from './setup'
-import { briefSection, currentAgentId, isTaskCard, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwner, type ConsultLink, type LeftOver, type RenameMap, type ReviewVerdict } from './shared/model'
+import { briefSection, whyText, currentAgentId, isTaskCard, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwner, type ConsultLink, type LeftOver, type RenameMap, type ReviewVerdict } from './shared/model'
 import { GUIDE_FILE, INBOX_DIR } from './inbox'
 import { BOARD_TERMINAL_TITLE, boardTerminalCreateArgs, ensureBoardTerminal } from './board-terminal'
 import type { LauncherPlatform } from './node-launcher'
@@ -923,9 +923,10 @@ export async function writeWhole(file: string, text: string): Promise<void> {
 /**
  * A card removed from the board (Remove card, `orchestra-board remove`): its key, title and spec file when it had one,
  * and its Orca tasks. Orca cannot delete a task, so the board reader (board-read.ts) leaves these task IDs out everywhere, and a
- * `**Depends on:**` line naming the card's title or spec file waits for a removed task.
+ * `**Depends on:**` line naming the card's title or spec file waits for a removed task. `outOfScope`: the file the
+ * removal wrote in out-of-scope/ (a follow-up removed as not needed); left out when it wrote none.
  */
-export type RemovedCard = { key: string; title: string; specFile: string | null; taskIds: string[]; removedAt: string }
+export type RemovedCard = { key: string; title: string; specFile: string | null; taskIds: string[]; removedAt: string; outOfScope?: string | null }
 
 const removedFile = (teamFolder: string) => join(teamFolder, 'state', 'removed-tasks.json')
 
@@ -1625,6 +1626,45 @@ export async function readOutOfScope(teamFolder: string): Promise<Array<{ file: 
     record.push({ file: `${OUT_OF_SCOPE_DIR}/${name}`, text: total > OUT_OF_SCOPE_TOTAL_LIMIT ? '' : clipped })
   }
   return record
+}
+
+/**
+ * A follow-up the person removed as not needed, as out-of-scope/ records it: its title, the lead's Why lines (none when
+ * not found), and the card whose triage raised it with the lead.
+ */
+export type OutOfScopeNote = { title: string; why: FollowUpWhy[]; parent: string; lead: string }
+
+/** The text of a follow-up's out-of-scope file: a later triage reads it and reports the same item as rejected before. */
+export function outOfScopeText(note: OutOfScopeNote): string {
+  const why = note.why.map((line) => `- ${whyText(line)}`)
+  return [
+    `# ${note.title}`,
+    '',
+    '**Decision:** Wontfix: the person removed this follow-up as not needed.',
+    '',
+    ...(why.length ? ['**Why:**', '', ...why, ''] : []),
+    `**Raised by:** ${note.parent} (${note.lead}'s triage)`,
+    ''
+  ].join('\n')
+}
+
+/**
+ * Writes a follow-up's out-of-scope file, out-of-scope/<concept>.md (the title's file-name form), and returns its path
+ * in the team folder. An existing file is never overwritten: the next free numbered name (<concept>-2.md, ...) is used.
+ */
+export async function writeOutOfScope(teamFolder: string, note: OutOfScopeNote): Promise<string> {
+  const dir = join(teamFolder, OUT_OF_SCOPE_DIR)
+  await mkdir(dir, { recursive: true })
+  const concept = slugify(note.title) || 'follow-up'
+  for (let n = 1; ; n += 1) {
+    const name = `${concept}${n === 1 ? '' : `-${n}`}.md`
+    try {
+      await writeFile(join(dir, name), outOfScopeText(note), { encoding: 'utf8', flag: 'wx' })
+      return `${OUT_OF_SCOPE_DIR}/${name}`
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== 'EEXIST') throw error
+    }
+  }
 }
 
 export type TriageTarget = { name: string; specFile: string; title: string; priority: Priority; worker: string; taskId: string | null; round: number }
@@ -2405,6 +2445,8 @@ export type RemovalInput = {
   keys: string[]
   /** A replacement's links to move first (Remove card's "Replaced by"): every spec edit is written, or none. */
   relink?: { to: string; edits: SpecEdit[] }
+  /** A follow-up removed as not needed: recorded in out-of-scope/ before its spec is deleted. */
+  outOfScope?: OutOfScopeNote
 }
 
 /**
@@ -2421,6 +2463,7 @@ export async function removeCardSteps(deps: RemovalDeps, input: RemovalInput): P
   const record: RemovedCard = { key: input.card.key, title: input.card.title, specFile: input.card.specFile, taskIds: input.taskIds, removedAt: new Date().toISOString() }
   let recorded = false
   let recordedAt = -1
+  let outOfScopeFile: string | null = null
   const deleted: string[] = []
   const steps: Array<{ name: string; todo: string; run: () => Promise<void> }> = [
     // The links move before anything of the card goes: when they cannot, nothing is removed.
@@ -2478,6 +2521,19 @@ export async function removeCardSteps(deps: RemovalDeps, input: RemovalInput): P
         done.push(`Deleted the branch ${worktree.branch}${tip ? `, was ${tip}` : ''}.`)
       }
     },
+    ...(input.outOfScope
+      ? [
+          {
+            name: 'recording it in out-of-scope/',
+            todo: 'record it in out-of-scope/',
+            run: async () => {
+              outOfScopeFile = await writeOutOfScope(input.teamFolder, input.outOfScope as OutOfScopeNote)
+              record.outOfScope = outOfScopeFile
+              done.push(`Recorded it as not needed in ${outOfScopeFile}.`)
+            }
+          }
+        ]
+      : []),
     {
       name: 'recording its Orca tasks as removed',
       todo: 'record its Orca tasks as removed',
@@ -2527,6 +2583,18 @@ export async function removeCardSteps(deps: RemovalDeps, input: RemovalInput): P
             return ''
           },
           (undo: unknown) => ` Its Orca tasks stay recorded as removed: state/removed-tasks.json could not be written (${errorText(undo)}).`
+        )
+      }
+      if (outOfScopeFile) {
+        // The card stays, so the record of it as not needed goes: a later removal writes it again.
+        const file = outOfScopeFile
+        back += await rm(join(input.teamFolder, file)).then(
+          () => {
+            const at = done.findIndex((line) => line.includes(file))
+            if (at >= 0) done.splice(at, 1)
+            return ''
+          },
+          (undo: unknown) => ` ${file} stays: it could not be deleted (${errorText(undo)}).`
         )
       }
       return {
