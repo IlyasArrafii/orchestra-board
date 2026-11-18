@@ -635,7 +635,7 @@ test('the guides say that a start by the board waits for a free worker slot, and
 
   const picks = sessionBrief({ agent: ana, teamFolder: 'team', hasTeamPrompt: false, picksAgents: true })
   assert.match(picks, /the board starts the worker once a worker slot is free \(Settings → Decisions → Max concurrent workers\), and a queued card starts by itself as slots free up\./)
-  assert.ok(!/starts the worker at once/.test(picks))
+  assert.ok(!/starts the worker at once/.test(picks), `no "starts the worker at once" in: ${picks}`)
 })
 
 test("board and tasks show a card queued for a worker slot with the board's label and its place; every other line is unchanged", () => {

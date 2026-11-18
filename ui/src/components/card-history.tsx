@@ -13,7 +13,6 @@ import {
   latestReportOf,
   linkOf,
   historySteps,
-  parseTriage,
   parseUtc,
   personaName,
   relativeTime,
@@ -25,7 +24,7 @@ import {
   waitsForStart,
   type ReviewVerdict,
   type StepTone,
-  cardNamed,
+  triageTaskRows,
   triageRowText
 } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
@@ -564,11 +563,8 @@ export function ReviewerTab({
 /** What a triage's History entry does with the tasks it wrote: open one, start one (the same confirm as Start), or start them all. */
 export type FollowUpActions = { onOpen: (key: string) => void; onStart: (item: BoardItem) => void; onChanged: () => void }
 
-/** Whether Start all can start a follow-up without asking: it waits for Start and has an agent, assigned or suggested. */
-const startsAlone = (item: BoardItem) => waitsForStart(item) && (item.persona !== '-' || Boolean(item.proposedAssignee))
-
 /**
- * The tasks a finished triage wrote, under its History entry: each by the title its report names, with its status, a
+ * The tasks a finished triage wrote, under its History entry: each once, by the title its report names, with its status, a
  * Start while it waits for one. A title that names no card (cardNamed, the links' one rule) reads "removed by you" when
  * it was removed, else "not on the board" (inbox/ rejected it, or the lead never wrote it). Start all starts every one
  * that has an agent.
@@ -578,11 +574,8 @@ function TriageTasks({ card, triageKey, agents, actions }: { card: BoardItem; tr
   const triage = card.triageTasks?.find((entry) => entry.key === triageKey)
   if (!triage || triage.status !== 'completed') return null
   const report = latestReportOf(triage)
-  const titles = parseTriage(report?.body).items.flatMap((item) => (item.outcome === 'ready-for-agent' && item.task ? [item.task] : []))
-  if (!titles.length) return null
-  const cards = card.followUps ?? []
-  const rows = titles.map((title) => ({ title, item: cardNamed(title, cards) }))
-  const ready = rows.flatMap((row) => (row.item && startsAlone(row.item) ? [row.item] : []))
+  const { rows, ready } = triageTaskRows(report?.body, card.followUps ?? [])
+  if (!rows.length) return null
   const startAll = async () => {
     setBusy(true)
     const started: string[] = []
