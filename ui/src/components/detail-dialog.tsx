@@ -191,7 +191,8 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 function JevMark({ note }: { note: string }) {
   return (
     <span role="img" className="flex shrink-0 items-center text-status-progress" aria-label={note} title={note}>
-      <Sparkles className="size-3" />
+      {/* Its own colour: a Select trigger or item greys every svg that names no text- colour. */}
+      <Sparkles className="size-3 text-status-progress" />
     </span>
   )
 }
@@ -524,7 +525,8 @@ export function DetailDialog({
         <Select value={chosenReviewer} onValueChange={setReviewerChoice} disabled={busy !== null}>
           <Tooltip>
             <TooltipTrigger asChild>
-              <SelectTrigger size="sm" className="h-7 min-w-0 flex-1 text-xs" aria-label="Reviewer">
+              {/* h-7!, the Review button's height: the trigger's own data-[size=sm]:h-8 outranks a plain h-7 and comes after it in the CSS. */}
+              <SelectTrigger size="sm" className="h-7! min-w-0 flex-1 text-xs" aria-label="Reviewer">
                 <SelectValue placeholder="Reviewer">
                   {chosenReviewer && (
                     <span className="flex min-w-0 items-center gap-1.5">
@@ -671,7 +673,9 @@ export function DetailDialog({
   }
 
   const waited = links.blockedBy.filter((link) => link.waited)
-  const reviewerPickerHere = canReview && !step?.actions.some((action) => action.kind === 'review')
+  const reviewStep = Boolean(step?.actions.some((action) => action.kind === 'review'))
+  const otherActions = step?.actions.filter((action) => action.kind !== 'review') ?? []
+  const reviewerPickerHere = canReview && !reviewStep
   const fitGroups = fitsByLevel(decision)
   const time = roundTime(item, now)
 
@@ -779,18 +783,17 @@ export function DetailDialog({
                     ))}
                   </div>
                 )}
-                {step.actions.some((action) => action.kind === 'review') ? (
-                  <>
-                    {reviewerGroup(step.waiter === 'you')}
-                    {step.actions.length > 1 && <ButtonGroup>{step.actions.filter((action) => action.kind !== 'review').map((action) => actionButton(action, false))}</ButtonGroup>}
-                  </>
-                ) : step.actions.length > 0 ? (
-                  <ButtonGroup>{step.actions.map((action, index) => actionButton(action, index === 0))}</ButtonGroup>
-                ) : null}
-                {reportAvailable && (
-                  <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setReportOpen(true)}>
-                    <FileText /> Full report
-                  </Button>
+                {reviewStep && reviewerGroup(step.waiter === 'you')}
+                {/* The step's other actions and Full report share one row; the reviewer picker keeps its own, full width. */}
+                {(otherActions.length > 0 || reportAvailable) && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {otherActions.length > 0 && <ButtonGroup>{otherActions.map((action, index) => actionButton(action, !reviewStep && index === 0))}</ButtonGroup>}
+                    {reportAvailable && (
+                      <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setReportOpen(true)}>
+                        <FileText /> Full report
+                      </Button>
+                    )}
+                  </div>
                 )}
               </section>
             )}
@@ -927,7 +930,8 @@ export function DetailDialog({
                     {item.reviewer ? (
                       <button
                         type="button"
-                        className="flex max-w-full min-w-0 items-center gap-1.5 text-xs hover:underline"
+                        // text-left: a button centres its text, which would centre a short name inside its min-w-12 box.
+                        className="flex max-w-full min-w-0 items-center gap-1.5 text-left text-xs hover:underline"
                         title={`Open ${reviewerName}'s review of round ${item.reviewer.round}`}
                         onClick={() => showReviewer(item.reviewer?.key as string)}>
                         <AgentAvatar persona={item.reviewer.persona} agents={agents} className="size-4 text-[9px]" />
