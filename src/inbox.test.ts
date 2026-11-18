@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { BOARD_STATE_FILE, boardText, CLI_SCRIPT, cliCommand, cliScriptText, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState, writeReadyState } from './board-cli'
+import { BOARD_STATE_FILE, boardText, CLI_SCRIPT, cliCommand, cliScriptText, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, runtimeFolder, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState, writeReadyState } from './board-cli'
 import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, commandsText, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, SESSION_NEW_TAB_RULE, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, START_RULE, TEXT_RULE } from './inbox'
 import { ensureLauncher, launcherName, launcherText } from './node-launcher'
 import type { Agent, BoardItem, ReadyList } from './protocol'
@@ -801,4 +801,52 @@ test('ready prints Start next…\'s list as the board wrote it; start --next [n]
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('ORCHESTRA.md, the skill and the CLI name dev only for a board that runs from a runtime folder', async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'orchestra-repo-'))
+  const runtime = `${repo}-runtime`
+  try {
+    const team = join(repo, '.orca-team')
+    mkdirSync(team)
+    const skill = skillPath(repo)
+    const withSkill = { ...jevTeam, board: { ...jevTeam.board, commands: true } }
+    const mentionsDev = (text: string) => /orchestra-board dev\b|^## dev$| dev\b/m.test(text)
+
+    await ensureGuide(team, withSkill, runtime)
+    const manual = readFileSync(join(team, COMMANDS_FILE), 'utf8')
+    const taskLine = '\n    orchestra-board task <title>                 write a task for the board'
+    assert.ok(manual.includes(`    orchestra-board dev                          move the board's runtime folder to each merge, in the background${taskLine}`), 'the help line, the next one as before')
+    const section = manual.split('\n## dev\n\n')[1]?.split('\n## ')[0] ?? ''
+    assert.ok(section.includes(`the runtime folder ${runtime}`), section)
+    assert.ok(section.includes(`${cliCommand(team)} dev`))
+    assert.match(section, /Run the command in the background, as `watch` is run/)
+    assert.match(section, /Report each line to the person as it comes/)
+    assert.match(section, /are the person's: ask before running one/)
+    assert.match(readFileSync(skill, 'utf8'), /\(setup, help, agents, agent <name>, board, tasks, ready, watch, dev, task, /)
+    assert.ok(readFileSync(join(team, CLI_SCRIPT), 'utf8').includes(`"runtime":${JSON.stringify(runtime)}`), 'the CLI knows the runtime')
+
+    // An installed board, or one dev-loaded from the checkout: no dev anywhere.
+    await ensureGuide(team, withSkill)
+    assert.ok(!mentionsDev(readFileSync(join(team, COMMANDS_FILE), 'utf8')), 'ORCHESTRA.md')
+    assert.ok(readFileSync(join(team, COMMANDS_FILE), 'utf8').includes(`JSON lines${taskLine}`), 'the help list as before')
+    assert.ok(!mentionsDev(readFileSync(skill, 'utf8')), 'the skill')
+    assert.ok(!readFileSync(join(team, CLI_SCRIPT), 'utf8').includes('"runtime"'), 'the CLI')
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('runtimeFolder is the folder the board runs from when it is a detached worktree of the repository other than the checkout', async () => {
+  const block = (folder: string, last: string) => `worktree ${folder.replace(/\\/g, '/')}\nHEAD 0123\n${last}\n`
+  const repo = join(tmpdir(), 'board')
+  const runtime = join(tmpdir(), 'board-runtime')
+  const task = join(tmpdir(), 'board-task')
+  const git = async () => [block(repo, 'branch refs/heads/main'), block(runtime, 'detached'), block(task, 'branch refs/heads/orchestra/task')].join('\n')
+  assert.equal(await runtimeFolder(repo, runtime, git), runtime)
+  assert.equal(await runtimeFolder(repo, task, git), null, "a task's worktree, on its own branch")
+  assert.equal(await runtimeFolder(repo, `${runtime}/`, git), runtime, 'a trailing slash')
+  assert.equal(await runtimeFolder(repo, repo, git), null, 'the checkout itself')
+  assert.equal(await runtimeFolder(repo, join(tmpdir(), 'orca', 'plugins', 'orchestra-board'), git), null, 'an installed copy')
+  assert.equal(await runtimeFolder(repo, runtime, async () => Promise.reject(new Error('not a git repository'))), null, 'git cannot read it')
 })

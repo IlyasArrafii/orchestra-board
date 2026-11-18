@@ -163,8 +163,10 @@ ${askingSteps()}
 /**
  * Writes inbox/, requests/, CREATING-TASKS.md, sessions/<id>.md, ORCHESTRA.md and the Node CLI with its launcher
  * when they are missing or out of date, and removes the PowerShell scripts earlier boards wrote (board-cli.ts).
+ * `runtime`: the runtime folder the board runs from (runtimeFolder in board-cli.ts), which brings `orchestra-board dev`;
+ * null when it runs from an installed copy or the checkout.
  */
-export async function ensureGuide(teamFolder: string, team: Omit<GuideTeam, 'template'>): Promise<void> {
+export async function ensureGuide(teamFolder: string, team: Omit<GuideTeam, 'template'>, runtime: string | null = null): Promise<void> {
   await mkdir(join(teamFolder, INBOX_DIR), { recursive: true })
   // requests/ exists from the start, so the worker watches it and a request is served within seconds.
   await mkdir(join(teamFolder, REQUESTS_DIR), { recursive: true })
@@ -172,8 +174,8 @@ export async function ensureGuide(teamFolder: string, team: Omit<GuideTeam, 'tem
   const template = existsSync(templateFile) ? await readFile(templateFile, 'utf8') : null
   await writeIfChanged(join(teamFolder, GUIDE_FILE), guideText(teamFolder, { ...team, template }))
   await ensureSessions(teamFolder, team)
-  await ensureCli(teamFolder)
-  await ensureCommands(teamFolder, team)
+  await ensureCli(teamFolder, undefined, runtime)
+  await ensureCommands(teamFolder, team, runtime)
 }
 
 export const COMMANDS_FILE = 'ORCHESTRA.md'
@@ -184,9 +186,10 @@ export const skillPath = (repoRoot: string) => join(repoRoot, '.claude', 'skills
 /**
  * ORCHESTRA.md: the `orchestra-board` command. A CLI agent (Claude Code through the skill, any other CLI when told
  * to read this file) does what the person typed after `orchestra-board`. Nothing is installed: the commands run
- * `orca` and the board's Node CLI in the team folder, on the Node inside Orca (board-cli.ts).
+ * `orca` and the board's Node CLI in the team folder, on the Node inside Orca (board-cli.ts). `dev` shows only for a
+ * board that runs from a runtime folder (`runtime`).
  */
-export function commandsText(teamFolder: string): string {
+export function commandsText(teamFolder: string, runtime: string | null = null): string {
   const repo = dirname(teamFolder)
   const cli = cliCommand(teamFolder)
   return `# orchestra-board commands
@@ -217,7 +220,7 @@ Show this list, as it is:
     orchestra-board watch [<task> ...]           follow the board's events as they come, in the background
         --agent <name or id>, --links            an agent's events; also the cards that follow up or depend on <task>
         --until done, --since <minutes>, --json  end when the cards are Done; earlier events first; JSON lines
-    orchestra-board task <title>                 write a task for the board, as CREATING-TASKS.md says
+${runtime ? "    orchestra-board dev                          move the board's runtime folder to each merge, in the background\n" : ''}    orchestra-board task <title>                 write a task for the board, as CREATING-TASKS.md says
     orchestra-board assign <task> <agent>        put an agent on a card that has not started
     orchestra-board start <task> [agent]         start a card, as Start on the board does
     orchestra-board start --next [n]             start the first n cards of ready, as Start next… on the board does
@@ -316,7 +319,7 @@ A line shows when it matches any filter given. It first prints one line per watc
 - When the board has given no sign of life for 5 minutes, the watch prints one line saying so (the board may not be running in Orca, so no event comes), and one more when it is back. Silence is not "nothing happened".
 
 Report each line to the person as it comes: the watched cards it is about and what changed, in one sentence (for example "Ship it: Agent B approves; ready to merge"). Do not act on an event unless the person asked you to. Stop the watch when the person no longer needs it, or let \`--until done\` end it.
-
+${runtime ? devSection(cli, repo, runtime) : ''}
 ## assign <task> <agent>
 
 Run exactly this one command, with the task and the agent as the person typed them (leave out any " \` $ % in them, or name the card by its spec file):
@@ -384,12 +387,30 @@ ${ASKING_RULES.length + 1}. Write the file to ${join(teamFolder, INBOX_DIR)}, an
 `
 }
 
-/** The Claude Code skill: `orchestra-board help` (with or without /) runs the command from ORCHESTRA.md. */
-export function skillText(teamFolder: string): string {
+/**
+ * ORCHESTRA.md's `## dev` section, for a board that runs from the runtime folder `runtime` (README, "Developing the
+ * board"): the CLI moves the runtime to each merge, and the fixes it names stay the person's.
+ */
+function devSection(cli: string, repo: string, runtime: string): string {
+  return `
+## dev
+
+For a person who develops the board on this repository: the board runs from the runtime folder ${runtime}, a worktree of ${repo}, and the runtime does not follow the checkout's branch by itself (README, "Developing the board"). Run the command in the background, as \`watch\` is run (in Claude Code with the Monitor tool; in another CLI as a background job):
+
+    ${cli} dev
+
+It runs until stopped and prints \`[HH:MM:SS] Dev · <what happened>\` lines: first where the runtime stands against the checkout's branch (up to date, behind by how many commits, or ahead of it or apart from it, left as it is until the branch moves). After each Approve & merge, once the board logged its cleanup, it moves the runtime to the branch with \`node scripts/dev-runtime.mjs update\` (from the checkout), and the board reloads once; a commit or merge made outside the board is followed too, once no merge is running. It then names the old and the new commit, each card now live (the title of each card the board merged, or the commit's subject), and whether the board is back. When the board gives no sign of life after the update, when the update fails, or when the runtime folder is gone, it prints one line with the command that fixes it, and goes on.
+
+Report each line to the person as it comes, in one sentence. The fixes it names (going back to the previous commit, \`setup\` to recreate the runtime or to approve it in Orca) are the person's: ask before running one. Stop it when the person no longer needs it.
+`
+}
+
+/** The Claude Code skill: `orchestra-board help` (with or without /) runs the command from ORCHESTRA.md; `dev` only with a runtime folder. */
+export function skillText(teamFolder: string, runtime: string | null = null): string {
   const folder = basename(teamFolder)
   return `---
 name: orchestra-board
-description: Orchestra Board commands for this repository's agent team. Use when the user types "orchestra-board" with a command (setup, help, agents, agent <name>, board, tasks, ready, watch, task, assign, start, review, remove), or /orchestra-board, or asks to set up the board, call a board agent by name, or follow the board's cards as they move.
+description: Orchestra Board commands for this repository's agent team. Use when the user types "orchestra-board" with a command (setup, help, agents, agent <name>, board, tasks, ready, watch, ${runtime ? 'dev, ' : ''}task, assign, start, review, remove), or /orchestra-board, or asks to set up the board, call a board agent by name, or follow the board's cards as they move.
 ---
 <!-- ${SKILL_MARKER}: written by the Orchestra Board plugin; it rewrites this file. Turn it off in Settings → Board. -->
 
@@ -405,8 +426,8 @@ export const TEXT_RULE =
   'Text in a file: a shell acts on > < | & ^ % ! ` $ and quotes on a command line, and a line break ends the command; in a Windows shell a `>` even writes a stray file into the folder the command runs in. So put any update or topic that holds one of them, or more than one line, in a text file, written with your file tool outside the repository (in the system\'s temp folder), and pass `--text-file "<file>"` instead of the text, or `--text-file -` with the text on stdin. The command reads the text from the file as it is and writes the request itself. Remove the file afterwards.'
 
 /** ORCHESTRA.md always; the skill while `board.commands` is on, and never over a skill that is not ours. */
-async function ensureCommands(teamFolder: string, team: Omit<GuideTeam, 'template'>): Promise<void> {
-  await writeIfChanged(join(teamFolder, COMMANDS_FILE), commandsText(teamFolder))
+async function ensureCommands(teamFolder: string, team: Omit<GuideTeam, 'template'>, runtime: string | null): Promise<void> {
+  await writeIfChanged(join(teamFolder, COMMANDS_FILE), commandsText(teamFolder, runtime))
   const file = skillPath(dirname(teamFolder))
   const ours = existsSync(file) && (await readFile(file, 'utf8')).includes(SKILL_MARKER)
   if (!team.board.commands) {
@@ -418,7 +439,7 @@ async function ensureCommands(teamFolder: string, team: Omit<GuideTeam, 'templat
   }
   if (existsSync(file) && !ours) return
   await mkdir(dirname(file), { recursive: true })
-  await writeIfChanged(file, skillText(teamFolder))
+  await writeIfChanged(file, skillText(teamFolder, runtime))
 }
 
 export type InboxEntry = { file: string; name: string; text: string }
