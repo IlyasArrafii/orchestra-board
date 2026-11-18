@@ -3,10 +3,10 @@
 // full reports). Node only.
 import { access, open, readFile, rename, rm } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
-import type { Agent, BoardItem, MergeView, RoundCommit, RoundPick, SavedReportInfo, TaskRound } from './protocol'
-import { briefField, briefSection, followUpCards, followUps, isTaskCard, linkedSpecFile, ownerOf, personaName, type RenameMap } from './shared/model'
+import type { Agent, BoardItem, FollowUpWhy, MergeView, RoundCommit, RoundPick, SavedReportInfo, TaskRound } from './protocol'
+import { briefField, briefSection, cardNamed, followUpCards, followUps, followUpWhy, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, parseTriage, personaName, triageCounts, type RenameMap, type TriageItem } from './shared/model'
 import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
-import { consultAnswerFile, writeWhole, type CardConsult, type CardReport, type RecordedRun } from './task-actions'
+import { consultAnswerFile, writeWhole, type CardConsult, type CardReport, type RecordedRun, type RemovedCard } from './task-actions'
 
 export type DetailContext = {
   /** The repository the team folder sits in; null leaves the commits out. */
@@ -18,6 +18,8 @@ export type DetailContext = {
   /** team.json `renamed`: a review whose `**Reviews:**` line names a spec by its agent's old ID still belongs to the card. */
   renamed?: RenameMap
   git?: GitRunner
+  /** state/removed-tasks.json: a task a triage wrote that was removed reads as removed in the triage's History entry. */
+  removed?: RemovedCard[]
 }
 
 /** The agent of a round: the board's run record of its task, else the agent its Orca title names, else the card's. */
@@ -487,6 +489,59 @@ export function recordTriageWorktree(teamFolder: string, cardKey: string, task: 
   })
 }
 
+/**
+ * The items of a card's triages, as the Full report reads them: each triage's latest report from Orca, else the full
+ * report the card's history keeps for it, and a triage only the history keeps. Oldest triage first.
+ */
+export function cardTriageItems(card: BoardItem, all: BoardItem[], history: CardHistory | null, renamed: RenameMap = {}): TriageItem[] {
+  const tasks = triageTasksOf(card, all, renamed)
+  const texts: string[] = []
+  for (const task of tasks) {
+    const body = latestReportOf(task)?.body
+    const saved = savedReport(history, task.taskId ?? '')?.text
+    const text = parseTriage(body).items.length || !saved ? body : saved
+    if (text) texts.push(text)
+  }
+  const known = new Set(tasks.flatMap((task) => [task.key, task.taskId ?? '']))
+  for (const entry of history?.linked ?? []) {
+    if (entry.kind === 'triage' && !known.has(entry.key) && !known.has(entry.taskId) && entry.report?.text) texts.push(entry.report.text)
+  }
+  return texts.flatMap((text) => parseTriage(text).items)
+}
+
+/**
+ * Why a lead's triage wrote this follow-up: the lines of its parent's triages (cardNamed reaches the parent) that name
+ * it, from Orca or the parent's history file. None when it is no follow-up, its parent is not on the board, or no line
+ * names it.
+ */
+export async function followUpReasons(item: BoardItem, all: BoardItem[], teamFolder: string | null | undefined, renamed: RenameMap = {}): Promise<{ parent: BoardItem | null; why: FollowUpWhy[] }> {
+  const parent = item.followUpOf ? cardNamed(item.followUpOf, all, { except: item.key, renamed }) : null
+  if (!parent) return { parent: null, why: [] }
+  const history = teamFolder ? await readCardHistory(teamFolder, parent.key) : null
+  return { parent, why: followUpWhy(item.title, cardTriageItems(parent, all, history, renamed)) }
+}
+
+/**
+ * The cards a card's triages wrote: the cards whose `**Follow-up of:**` names it, and the cards its triages' `task:`
+ * titles name (cardNamed), each once; and the titles that name no card but a removed one, with the out-of-scope file
+ * the removal recorded.
+ */
+function triageWritten(item: BoardItem, all: BoardItem[], triaged: TriageItem[], context: DetailContext): { cards: BoardItem[]; removed: Array<{ title: string; outOfScope: string | null }> } {
+  const cards = followUpCards(item, all, context.renamed)
+  const removed: Array<{ title: string; outOfScope: string | null }> = []
+  for (const title of triaged.flatMap((entry) => (entry.task ? [entry.task] : []))) {
+    const card = cardNamed(title, all, { except: item.key, renamed: context.renamed })
+    if (card) {
+      if (!cards.some((entry) => entry.key === card.key)) cards.push(card)
+      continue
+    }
+    const wanted = title.trim().toLowerCase()
+    const record = (context.removed ?? []).filter((entry) => entry.title.trim().toLowerCase() === wanted).at(-1)
+    if (record && !removed.some((entry) => entry.title.trim().toLowerCase() === wanted)) removed.push({ title: record.title, outOfScope: record.outOfScope ?? null })
+  }
+  return { cards, removed }
+}
+
 export async function cardDetail(item: BoardItem, all: BoardItem[], context: DetailContext): Promise<BoardItem> {
   // Reviews and consults are read-only, so only a task card's own branch holds commits of its rounds.
   const taskCard = isTaskCard(item)
@@ -504,9 +559,13 @@ export async function cardDetail(item: BoardItem, all: BoardItem[], context: Det
   const reviewTasks = reviewTasksOf(item, all, context.renamed).map(linked)
   const consultTasks = consultTasksOf(item, all, context.renamed).map(linked)
   const triageTasks = triageTasksOf(item, all, context.renamed).map(linked)
+  const triaged = taskCard ? cardTriageItems(item, all, history, context.renamed) : []
+  const written = taskCard ? triageWritten(item, all, triaged, context) : { cards: [], removed: [] }
   // The cards a triage wrote, as the board shows them (no brief or report body), for the triage's Start buttons.
-  const followUps = taskCard ? followUpCards(item, all).map(({ brief: _brief, rounds: _rounds, ...card }) => ({ ...card, report: card.report ? { ...card.report, body: '' } : null })) : []
-  return withoutDuplicateReport({ ...item, rounds, reviewTasks, consultTasks, triageTasks, followUps })
+  const followUps = written.cards.map(({ brief: _brief, rounds: _rounds, ...card }) => ({ ...card, report: card.report ? { ...card.report, body: '' } : null }))
+  const counts = triageTasks.length ? triageCounts(triaged) : null
+  const why = item.followUpOf ? (await followUpReasons(item, all, context.teamFolder, context.renamed)).why : []
+  return withoutDuplicateReport({ ...item, rounds, reviewTasks, consultTasks, triageTasks, followUps, followUpWhy: why, triageCounts: counts, removedFollowUps: written.removed })
 }
 
 /** Orca refuses a panel answer over 1 MiB; board.item stops a little below it, leaving room for the envelope. */

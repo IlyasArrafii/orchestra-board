@@ -10,7 +10,7 @@ import type { BoardItem, Column, ItemAttention, MergeView } from './protocol'
 import { roundNumber, type BoardEvent } from './notify'
 import { STATE_DIR } from './board-cli'
 import { writeWhole } from './task-actions'
-import { isTaskCard, latestReportOf, parseTriage, reportedFailed, reviewVerdict, triageSummary } from './shared/model'
+import { cardNamed, isTaskCard, isWorkCard, latestReportOf, parseTriage, reportedFailed, reviewVerdict, triageSummary, type RenameMap } from './shared/model'
 
 export const EVENTS_FILE = 'events.ndjson'
 export const OLD_EVENTS_FILE = 'events.1.ndjson'
@@ -145,16 +145,12 @@ export function cardDraft(card: BoardItem, type: EventType, id: string, text: st
 
 export type CardLink = { text: string; key: string | null }
 
-/** The task card a link names: by title, else by spec file (`tasks/<name>.md`), as the board's dependency rule does. */
-function linkedCard(ref: string, cards: BoardItem[], self: string): BoardItem | null {
-  const text = ref.trim()
-  const spec = `tasks/${text.replace(/^tasks\//i, '').replace(/\.md$/i, '')}.md`
-  return cards.find((card) => card.key !== self && ieq(card.title, text)) ?? cards.find((card) => card.key !== self && ieq(card.specFile, spec)) ?? null
-}
-
-/** A card's `**Follow-up of:**` and `**Depends on:**` lines, each with the key of the card it names (null: none on the board). */
-export function linksOf(item: BoardItem, cards: BoardItem[]): { followUpOf: CardLink | null; dependsOn: CardLink[] } {
-  const link = (text: string): CardLink => ({ text, key: linkedCard(text, cards, item.key)?.key ?? null })
+/**
+ * A card's `**Follow-up of:**` and `**Depends on:**` lines, each with the key of the card it names among `items` by the
+ * links' one rule (cardNamed); null when it names none on the board.
+ */
+export function linksOf(item: BoardItem, items: BoardItem[], renamed: RenameMap = {}): { followUpOf: CardLink | null; dependsOn: CardLink[] } {
+  const link = (text: string): CardLink => ({ text, key: cardNamed(text, items, { except: item.key, renamed })?.key ?? null })
   return { followUpOf: item.followUpOf ? link(item.followUpOf) : null, dependsOn: item.dependsOn.map(link) }
 }
 
@@ -182,9 +178,12 @@ export type CardsState = { cards: CardRow[]; tasks: TaskRow[] }
 
 const OVER: ReadonlySet<string> = new Set(['completed', 'failed', 'cancelled', 'canceled'])
 
-/** state/cards.json's content: every task card with its links, then every review, triage and consult. */
-export function cardsState(items: BoardItem[], cardOf: (item: BoardItem) => BoardItem | null, resolvers: Map<string, string>): CardsState {
-  const cards = items.filter(isTaskCard)
+/**
+ * state/cards.json's content: every work card with its links (a card with no spec file too, with `spec` null), then
+ * every review, triage and consult. A card with no spec file lists each of its rounds as a card, oldest first.
+ */
+export function cardsState(items: BoardItem[], cardOf: (item: BoardItem) => BoardItem | null, resolvers: Map<string, string>, renamed: RenameMap = {}): CardsState {
+  const cards = [...items.filter(isTaskCard), ...items.filter((item) => !isTaskCard(item) && isWorkCard(item)).sort((a, b) => (a.createdAt ?? '').localeCompare(b.createdAt ?? ''))]
   return {
     cards: cards.map((item) => ({
       key: item.key,
@@ -195,7 +194,7 @@ export function cardsState(items: BoardItem[], cardOf: (item: BoardItem) => Boar
       round: roundOf(item),
       worker: workerOf(item),
       reviewer: item.reviewer?.persona ?? null,
-      ...linksOf(item, cards),
+      ...linksOf(item, items, renamed),
       resolver: resolvers.get(item.key) ?? null
     })),
     tasks: items
@@ -277,7 +276,7 @@ function startDraft(task: BoardItem, card: BoardItem, name: (id: string) => stri
 export function readDrafts(
   before: Record<string, CardView>,
   items: BoardItem[],
-  ctx: { name: (id: string) => string; cardOf: (item: BoardItem) => BoardItem | null; renamedFrom?: Map<string, string> }
+  ctx: { name: (id: string) => string; cardOf: (item: BoardItem) => BoardItem | null; renamedFrom?: Map<string, string>; renamed?: RenameMap }
 ): LogDraft[] {
   const drafts: LogDraft[] = []
   const after = viewsOf(items)
@@ -286,7 +285,7 @@ export function readDrafts(
   for (const card of cards) {
     const was = previous(card.key)
     if (!was) {
-      const { followUpOf, dependsOn } = linksOf(card, cards)
+      const { followUpOf, dependsOn } = linksOf(card, items, ctx.renamed)
       const parts = [
         followUpOf ? `follow-up of ${followUpOf.text}` : '',
         dependsOn.length ? `depends on ${dependsOn.map((link) => link.text).join('; ')}` : ''
@@ -552,7 +551,7 @@ export class EventLog {
    * After a read: what the cards say against the last view (readDrafts) and what the board tells (`told`, from
    * boardEvents). The first read of a folder with no memory writes nothing: what it shows is not news.
    */
-  observe(folder: string, items: BoardItem[], told: LogDraft[], ctx: { name: (id: string) => string; cardOf: (item: BoardItem) => BoardItem | null }): Promise<void> {
+  observe(folder: string, items: BoardItem[], told: LogDraft[], ctx: { name: (id: string) => string; cardOf: (item: BoardItem) => BoardItem | null; renamed?: RenameMap }): Promise<void> {
     return this.queue(async () => {
       const { memory, logged } = await this.load(folder)
       const renamedFrom = renames(memory.cards, items)

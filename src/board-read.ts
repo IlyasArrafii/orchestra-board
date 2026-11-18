@@ -15,6 +15,7 @@ import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import type { BoardItem, BoardReport, Column, ItemState, Priority, TaskRound } from './protocol'
 import { childEnv, COLUMNS, emptySnapshot, isTeamFolder, normalizeSnapshot, type ScriptSnapshot } from './board-source'
 import { orcaCandidates, readRemovedCards, type RemovedCard } from './task-actions'
+import { cardNamed } from './shared/model'
 
 /** One orca CLI call (`--json` is added by the runner); resolves with the answer's `result`, rejects on a failed call. */
 export type OrcaCall = (args: string[]) => Promise<unknown>
@@ -636,8 +637,7 @@ function itemOf(entry: Entry, spec: Spec | null, team: Team): BoardItem {
     title = spec.heading ? spec.heading.replace(HEADING_PREFIX, '') : spec.name
   } else {
     const taskTitle = psStr(task?.task_title)
-    const named = new RegExp(`^([A-Za-z][\\p{L}\\p{Mn}\\p{Nd}\\p{Pc}-]*):`, 'iu').exec(taskTitle)
-    persona = named && team.agentIds.includes(named[1].toLowerCase()) ? named[1].toLowerCase() : '-'
+    persona = titleAgent(taskTitle, team) ?? '-'
     title = taskTitle
   }
   const item = {
@@ -683,6 +683,24 @@ function itemOf(entry: Entry, spec: Spec | null, team: Team): BoardItem {
     review: spec && spec.reviewLines.length ? { verdict: spec.verdict, lines: [...spec.reviewLines] } : null
   }
   return item as unknown as BoardItem
+}
+
+/**
+ * The agent the `<Agent>: ` at the start of an Orca task title names, by its ID or its name (the board starts a task
+ * titled `<name>: <title>`); null when it names none. Of names, the longest wins, as a name may begin another.
+ */
+function titleAgent(taskTitle: string, team: Team): string | null {
+  const id = new RegExp(`^([A-Za-z][\\p{L}\\p{Mn}\\p{Nd}\\p{Pc}-]*):`, 'iu').exec(taskTitle)?.[1]?.toLowerCase()
+  if (id && team.agentIds.includes(id)) return id
+  let found: string | null = null
+  let length = 0
+  for (const [agent, name] of team.agentNames) {
+    if (name.length > length && taskTitle[name.length] === ':' && ieq(taskTitle.slice(0, name.length), name)) {
+      found = agent
+      length = name.length
+    }
+  }
+  return found
 }
 
 // ---- Links between cards ----
@@ -757,6 +775,7 @@ function labelTriages(items: BoardItem[], team: Team): void {
  * an edit of the line ends (waitingForRemoved, set only on a card that has one).
  */
 function waitForDependencies(items: BoardItem[], team: Team, removed: RemovedCard[]): void {
+  const renamed = Object.fromEntries(team.renamedIds)
   for (const item of items.filter((entry) => ieq(entry.state, 'not-started') && entry.dependsOn.length)) {
     const waiting: string[] = []
     const waitingRemoved: string[] = []
@@ -766,9 +785,8 @@ function waitForDependencies(items: BoardItem[], team: Team, removed: RemovedCar
       const ref = trim(psStr(dependency))
       const file = ref.replace(/^tasks\//i, '').replace(/\.md$/i, '')
       const specFile = `tasks/${file}.md`
-      const match =
-        items.find((entry) => !ieq(entry.key, item.key) && (ieq(entry.title, ref) || ieq(entry.specFile, specFile))) ??
-        findSpecItem(items, specFile, team, item.key)
+      // The links' one rule: a title or a spec file, else a card with no spec file by its title after `<Agent>: `.
+      const match = cardNamed(ref, items, { except: item.key, renamed })
       if (match) {
         if (!ieq(match.column, 'Done')) {
           waiting.push(match.title)

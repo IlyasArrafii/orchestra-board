@@ -349,3 +349,19 @@ test("a task Retry starts again that fails again is written again, once, also af
     rmSync(folder, { recursive: true, force: true })
   }
 })
+
+test('cards.json lists a work card with no spec file, each round oldest first with spec null, and a follow-up links to its later round; a spec-less review is a task of none', () => {
+  const round1 = item({ key: 'task:task_1', title: 'Agent A: Ship it', column: 'Done', state: 'inline-done', taskId: 'task_1', createdAt: '2026-11-09T08:00:00Z' })
+  const round2 = item({ key: 'task:task_2', title: 'Agent A: Ship it', column: 'In Progress', state: 'working', taskId: 'task_2', createdAt: '2026-11-09T09:00:00Z' })
+  const specLessReview = item({ key: 'task:task_3', title: 'Agent B: Review — Ship it', persona: 'agent-b', column: 'Done', state: 'inline-done', taskId: 'task_3', createdAt: '2026-11-09T10:00:00Z' })
+  const followUp = item({ key: 'spec:retry', title: 'Retry the upload', specFile: 'tasks/retry.md', followUpOf: 'Ship it' })
+  const state = cardsState([followUp, round2, specLessReview, round1], () => null, new Map())
+  assert.deepEqual(
+    state.cards.map((card) => [card.key, card.spec, card.followUpOf?.key ?? null]),
+    [
+      ['spec:retry', 'tasks/retry.md', 'task:task_2'],
+      ['task:task_1', null, null],
+      ['task:task_2', null, null]
+    ]
+  )
+})

@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, DetectedAgent, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, Verdict, WorkerSlot, WatchStatus } from '../protocol'
+import type { Agent, BoardItem, FollowUpWhy, TriageCounts, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, DetectedAgent, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, Verdict, WorkerSlot, WatchStatus } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -1006,10 +1006,9 @@ export function triageVerdict(item: BoardItem, triages: BoardItem[] | undefined,
   return { running: false, stopped: false, blocks, note: blocks.length ? triageHandbackNote({ lead, round, blocks }) : null, changed, sentBefore }
 }
 
-/** The cards a card's triages wrote: their `**Follow-up of:**` line names its title. */
-export function followUpCards(item: Pick<BoardItem, 'key' | 'title'>, items: BoardItem[]): BoardItem[] {
-  const title = item.title.trim().toLowerCase()
-  return items.filter((entry) => entry.key !== item.key && isTaskCard(entry) && entry.followUpOf?.trim().toLowerCase() === title)
+/** The cards a card's triages wrote: their `**Follow-up of:**` line names this card (cardNamed, the links' one rule). */
+export function followUpCards(item: Pick<BoardItem, 'key'>, items: BoardItem[], renamed: RenameMap = {}): BoardItem[] {
+  return items.filter((entry) => entry.key !== item.key && isTaskCard(entry) && Boolean(entry.followUpOf) && cardNamed(entry.followUpOf as string, items, { except: entry.key, renamed })?.key === item.key)
 }
 
 /** A card that only the person's Start starts (`**Start:** manual`, a triage's follow-up), not started yet. */
@@ -1262,35 +1261,100 @@ function refProblem(ref: string, agents: Agent[], renamed: RenameMap): string {
   return `names ${agent.name}, a lead who is never started`
 }
 
+/** A title after `<Agent>: ` that names a review, a consult or a triage, never a card's work. */
+const NOT_WORK_TITLE = /^(?:Review|Consult|Triage) — /i
+
 /**
- * The other card a `**Depends on:**` entry (a title or a spec file) names, as the reader (board-read.ts) matches it: a spec file named
- * by an agent's old ID reaches the card under the new one (team.json `renamed`). Null when none.
+ * The title of a card with no spec file without its leading `<Agent>: `, the form Orca's task title has; null for a
+ * card with a spec, a card with no agent, and a title with no such prefix. The reader (board-read.ts) gives such a
+ * card an agent only when the prefix names it, by its ID or its name, so the prefix is always the card's own agent.
  */
-export function dependencyCard(ref: string, item: BoardItem, items: BoardItem[], renamed: RenameMap = {}): BoardItem | null {
+function specLessTitle(item: Pick<BoardItem, 'specFile' | 'persona' | 'title'>): string | null {
+  if (item.specFile || !item.persona || item.persona === '-') return null
+  const colon = item.title.indexOf(':')
+  return colon > 0 ? item.title.slice(colon + 1).trim() : null
+}
+
+/**
+ * A card of the work itself: a task card with a spec, or a card with no spec file (its spec is gone, so the reader built
+ * it from its Orca task alone) that is not a review, a consult or a triage: `linkOf` names no card, and its title after
+ * the agent's name does not begin `Review — `, `Consult — ` or `Triage — `.
+ */
+export function isWorkCard(item: Pick<BoardItem, 'specFile' | 'reviews' | 'consults' | 'triages' | 'persona' | 'title'>): boolean {
+  if (isTaskCard(item)) return true
+  if (item.specFile || linkOf(item)) return false
+  return !NOT_WORK_TITLE.test(specLessTitle(item) ?? item.title.trim())
+}
+
+/**
+ * The card a link line names (`**Depends on:**`, `**Follow-up of:**`, a triage's `task:`), one rule for every link
+ * (README, "Linked work tasks"):
+ * 1. a card with that exact title (in any case), else that spec file (`tasks/<name>.md`), or that spec file under its
+ *    agent's new ID (team.json `renamed`); when every card with that exact title is a round of a card with no spec file
+ *    (`<Agent>: <title>`), the round whose Orca task was created last, as in step 2;
+ * 2. else a work card with no spec file whose title without its leading `<Agent>: ` is that title; of several (each
+ *    round of such a card is a card of its own), the one whose Orca task was created last;
+ * 3. else none: the line names no card on the board.
+ * `except`: the card the line is on, which never names itself.
+ */
+export function cardNamed(ref: string, items: BoardItem[], options: { except?: string; renamed?: RenameMap } = {}): BoardItem | null {
   const wanted = ref.trim().toLowerCase()
+  if (!wanted) return null
   const file = `tasks/${wanted.replace(/^tasks\//, '').replace(/\.md$/, '')}.md`
-  const others = items.filter((other) => other.key !== item.key)
-  const named = others.find((other) => other.title.toLowerCase() === wanted || other.specFile?.toLowerCase() === file)
-  if (named) return named
-  const moved = renamedSpecFile(file, renamed)
-  return (moved && others.find((other) => other.specFile?.toLowerCase() === moved)) || null
+  const others = options.except === undefined ? items : items.filter((other) => other.key !== options.except)
+  const named = others.filter((other) => other.title.toLowerCase() === wanted || other.specFile?.toLowerCase() === file)
+  // Every round of a card with no spec file has the same full title `<Agent>: <title>`: of those, the latest round.
+  if (named.length) return named.every(specLessRound) ? latestRound(named) : named[0]
+  const moved = renamedSpecFile(file, options.renamed)
+  const renamedCard = moved ? others.find((other) => other.specFile?.toLowerCase() === moved) : undefined
+  if (renamedCard) return renamedCard
+  return latestRound(others.filter((other) => specLessRound(other) && specLessTitle(other)?.toLowerCase() === wanted))
+}
+
+/** A round of a work card with no spec file, which a link may name by its title after `<Agent>: `. */
+const specLessRound = (item: BoardItem) => specLessTitle(item) !== null && isWorkCard(item)
+
+/** The card whose Orca task was created last; of the same time, the later one (the reader lists rounds oldest first). */
+function latestRound(items: BoardItem[]): BoardItem | null {
+  let latest: BoardItem | null = null
+  for (const item of items) {
+    // ISO times compare as text.
+    if (!latest || (item.createdAt ?? '') >= (latest.createdAt ?? '')) latest = item
+  }
+  return latest
+}
+
+/** The other card a `**Depends on:**` entry (a title or a spec file) names: cardNamed, never the card itself. */
+export function dependencyCard(ref: string, item: BoardItem, items: BoardItem[], renamed: RenameMap = {}): BoardItem | null {
+  return cardNamed(ref, items, { except: item.key, renamed })
 }
 
 /**
  * One card in a "Linked work tasks" group. `waited` in `blockedBy`: the card keeps this one from starting (this one
- * waits, or Orca queues its start behind this Orca dependency, and the card is not Done); in `blocks`: the card is not Done.
+ * waits, or Orca queues its start behind this Orca dependency, and the card is not Done); in `blocks`: the card is not
+ * Done; in `followUps`: the follow-up also depends on this card and waits for it.
  */
 export type LinkedCard = { item: BoardItem; waited: boolean }
 /**
  * `blockedBy`: the cards this card depends on, those still waited for first (while it waits, or the Orca dependencies
- * its queued start waits for); `blocks`: the cards that depend on it; `missing`: its `**Depends on:**` entries that name
- * no card on the board; `waiting`: the card waits to start, so its waited-for cards and missing entries keep it waiting.
+ * its queued start waits for); `blocks`: the cards that depend on it, its follow-ups left out; `missing`: its
+ * `**Depends on:**` entries that name no card on the board; `waiting`: the card waits to start, so its waited-for cards
+ * and missing entries keep it waiting. `followUpOf`: the card this one follows up; `followUps`: the cards that follow
+ * this one up (followUpCards), with `followUpsFrom`, the leads whose triages wrote them (null when there is none).
  */
-export type LinkedCards = { blockedBy: LinkedCard[]; blocks: LinkedCard[]; missing: string[]; waiting: boolean; followUpOf: FollowUpLink | null }
+export type LinkedCards = {
+  blockedBy: LinkedCard[]
+  blocks: LinkedCard[]
+  missing: string[]
+  waiting: boolean
+  followUpOf: FollowUpLink | null
+  followUps: LinkedCard[]
+  followUpsFrom: string | null
+}
 
 /**
- * The card a lead's triage wrote this follow-up from (`followUpOf`, matched by title as dependencyCard does), and the
- * lead who wrote it (`followUpFrom`, else "the lead"). `item` is null when no card on the board has that title.
+ * The card a lead's triage wrote this follow-up from (`followUpOf`, matched by cardNamed), and the lead who wrote it
+ * (`followUpFrom`, else "the lead"). `item` is null when no card on the board matches.
  */
 export type FollowUpLink = { title: string; from: string; item: BoardItem | null }
 
@@ -1305,8 +1369,9 @@ function queuedBehindDeps(item: BoardItem): boolean {
 }
 
 /**
- * A card's links in both directions, from `**Depends on:**` lines (dependencyCard, renames included) and Orca's task
- * dependencies (`deps`), each card once.
+ * A card's links in both directions, from `**Depends on:**` lines (dependencyCard, renames included), Orca's task
+ * dependencies (`deps`) and `**Follow-up of:**` lines, each card once: a follow-up that also depends on this card is
+ * one of its follow-ups only.
  */
 export function linkedCards(item: BoardItem, items: BoardItem[], renamed: RenameMap = {}): LinkedCards {
   const missing: string[] = []
@@ -1335,11 +1400,107 @@ export function linkedCards(item: BoardItem, items: BoardItem[], renamed: Rename
   // A stable sort: the cards still waited for first, each part in the order the spec and Orca name them. A card that
   // no longer waits marks none, so they keep that order. A start Orca queues marks only the Orca dependencies holding it.
   const blockedBy = linked(before, (card) => waiting || (queued && unfinishedDeps.has(card.key))).sort((a, b) => Number(b.waited) - Number(a.waited))
-  const followUpOf = item.followUpOf
-    ? { title: item.followUpOf, from: item.followUpFrom ? fromName(item.followUpFrom) : 'the lead', item: dependencyCard(item.followUpOf, item, items, renamed) }
-    : null
-  return { blockedBy, blocks: linked([...after, ...dependentsOf(item, items)], () => true), missing, waiting, followUpOf }
+  const followUpOf = item.followUpOf ? { title: item.followUpOf, from: leadOf(item), item: dependencyCard(item.followUpOf, item, items, renamed) } : null
+  const ownFollowUps = followUpCards(item, items, renamed)
+  const followUpKeys = new Set(ownFollowUps.map((card) => card.key))
+  const followUps = ownFollowUps.map((card) => ({
+    item: card,
+    waited: item.column !== 'Done' && waitsToStart(card) && card.dependsOn.some((ref) => dependencyCard(ref, card, items, renamed)?.key === item.key)
+  }))
+  const leads = [...new Set(ownFollowUps.map(leadOf))]
+  const blocks = linked([...after, ...dependentsOf(item, items)], () => true).filter((link) => !followUpKeys.has(link.item.key))
+  return { blockedBy, blocks, missing, waiting, followUpOf, followUps, followUpsFrom: leads.length ? leads.join(', ') : null }
 }
+
+/** The lead whose triage wrote a follow-up, from its `**From:**` line; "the lead" when it names none. */
+export const leadOf = (item: Pick<BoardItem, 'followUpFrom'>) => (item.followUpFrom ? fromName(item.followUpFrom) : 'the lead')
+
+/** The groups of "Linked work tasks", in the order the panel shows them: open work first, finished links in one line. */
+export type LinkGroup =
+  | { kind: 'follow-up-of'; label: string; link: FollowUpLink }
+  | { kind: 'follow-ups'; label: string; links: LinkedCard[]; folded: string | null }
+  | { kind: 'blocked-by'; label: string }
+  | { kind: 'blocks'; label: string; links: LinkedCard[] }
+
+/**
+ * The panel's groups that have a row, in order: "Is a follow-up of", "Has follow-ups", "Is blocked by", "Blocks". The
+ * follow-up groups name the lead's triage; "Has follow-ups" folds to "<n> follow-ups, all Done" once every one is Done.
+ */
+export function linkGroups(links: LinkedCards): LinkGroup[] {
+  const groups: LinkGroup[] = []
+  if (links.followUpOf) groups.push({ kind: 'follow-up-of', label: `Is a follow-up of · from ${links.followUpOf.from}'s triage`, link: links.followUpOf })
+  if (links.followUps.length) {
+    const n = links.followUps.length
+    const allDone = links.followUps.every((link) => link.item.column === 'Done')
+    groups.push({ kind: 'follow-ups', label: `Has follow-ups · from ${links.followUpsFrom ?? 'the lead'}'s triage`, links: links.followUps, folded: allDone ? `${n} ${n === 1 ? 'follow-up' : 'follow-ups'}, all Done` : null })
+  }
+  if (links.blockedBy.length || links.missing.length) groups.push({ kind: 'blocked-by', label: 'Is blocked by' })
+  if (links.blocks.length) groups.push({ kind: 'blocks', label: 'Blocks', links: links.blocks })
+  return groups
+}
+
+/** How many rows "Linked work tasks" counts: every linked card and every title that names none. */
+export function linkCount(links: LinkedCards): number {
+  return links.blockedBy.length + links.blocks.length + links.missing.length + links.followUps.length + (links.followUpOf ? 1 : 0)
+}
+
+/**
+ * A follow-up's row in its parent's "Has follow-ups" offers Remove only before it started: no Orca task yet. A started
+ * one has a worker, a worktree and a branch, which its own Remove card lists.
+ */
+export function removableFollowUp(item: Pick<BoardItem, 'taskId' | 'olderTaskIds'>): boolean {
+  return !item.taskId && !item.olderTaskIds.length
+}
+
+/** The counts of a parent's triage items. */
+export function triageCounts(items: TriageItem[]): TriageCounts {
+  return {
+    questions: items.filter((entry) => entry.outcome === 'ready-for-human' || entry.outcome === 'needs-info').length,
+    wontfix: items.filter((entry) => entry.outcome === 'wontfix').length
+  }
+}
+
+/** "Also: 2 questions for you · 1 wontfix → History" under a parent's follow-ups; null when both counts are zero. */
+export function alsoLine(counts: TriageCounts | null | undefined): string | null {
+  if (!counts || (!counts.questions && !counts.wontfix)) return null
+  const parts = [counts.questions ? `${counts.questions} ${counts.questions === 1 ? 'question' : 'questions'} for you` : '', counts.wontfix ? `${counts.wontfix} wontfix` : '']
+  return `Also: ${parts.filter(Boolean).join(' · ')} → History`
+}
+
+/**
+ * The Why lines of a follow-up titled `title`, from its parent's triage items: each line whose `— task: <title>` names
+ * it (in any case), once each, with the item and the lead's reason as written (the `task:` marker left out).
+ */
+export function followUpWhy(title: string, items: TriageItem[]): FollowUpWhy[] {
+  const wanted = title.trim().toLowerCase()
+  const lines: FollowUpWhy[] = []
+  for (const entry of items) {
+    if (!entry.task || entry.task.trim().toLowerCase() !== wanted) continue
+    const reason = entry.detail.replace(/(?:^|\s[—–-]\s)task:\s*.*$/i, '').trim()
+    if (!lines.some((line) => line.item === entry.text && line.reason === reason)) lines.push({ item: entry.text, reason })
+  }
+  return lines
+}
+
+/** Remove card's "Not needed" box: on a follow-up (a card with a `**Follow-up of:**` line), hidden while a replacement is picked. */
+export function offersNotNeeded(item: Pick<BoardItem, 'followUpOf'>, replacedBy: string | null | undefined): boolean {
+  return Boolean(item.followUpOf?.trim()) && !replacedBy
+}
+
+/**
+ * A triage's History row for a task it wrote that names no card: "<title> · removed by you" (with the out-of-scope file
+ * the removal recorded) when state/removed-tasks.json has it, else "<title> · not on the board" (inbox/ rejected it, or
+ * the lead never wrote it). A removal records no signer, so every removal reads as the person's.
+ */
+export function triageRowText(title: string, removed: Array<{ title: string; outOfScope: string | null }> | undefined): string {
+  const wanted = title.trim().toLowerCase()
+  const record = (removed ?? []).find((entry) => entry.title.trim().toLowerCase() === wanted)
+  if (!record) return `${title} · not on the board`
+  return `${title} · removed by you${record.outOfScope ? ` · recorded in ${record.outOfScope}` : ''}`
+}
+
+/** "Retry the upload — it fails on slow links", or the item alone when the lead gave no reason. */
+export const whyText = (why: FollowUpWhy) => (why.reason ? `${why.item} — ${why.reason}` : why.item)
 
 const DONE_VERDICTS: Verdict[] = ['Merged', 'Approved', 'Closed']
 

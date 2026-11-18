@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Loader2, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, RemovalPlan, ReplacementPlan } from '@protocol'
-import { isTaskCard, REMOVAL_WORK_LABEL } from '@shared/model'
+import { isTaskCard, offersNotNeeded, REMOVAL_WORK_LABEL } from '@shared/model'
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { messageOf, request } from '@/lib/orca'
@@ -95,18 +95,23 @@ function ReplacementMoves({ replacement, removed }: { replacement: ReplacementPl
 /**
  * Remove card's confirmation: what the removal stops, closes and deletes, read from the board, Orca and git when it
  * opens. The removal cannot be undone, so Remove stays off until that list is read, and while the board refuses.
- * Replaced by names the card that takes its place: the list is read again with how the links follow it.
+ * Replaced by names the card that takes its place: the list is read again with how the links follow it. A follow-up
+ * removed with no replacement can be recorded as not needed in out-of-scope/ (unticked by default).
  */
 export function RemoveDialog({ item, items, open, onOpenChange, onRemoved }: { item: BoardItem; items: BoardItem[]; open: boolean; onOpenChange: (open: boolean) => void; onRemoved: () => void }) {
   const [plan, setPlan] = useState<RemovalPlan | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [replacedBy, setReplacedBy] = useState(NO_REPLACEMENT)
+  const [notNeeded, setNotNeeded] = useState(false)
+  const offersBox = offersNotNeeded(item, replacedBy)
   const replacements = items.filter((other) => other.key !== item.key && other.column !== 'Done' && isTaskCard(other))
   const options = [{ value: NO_REPLACEMENT, label: 'No replacement' }, ...replacements.map((other) => ({ value: other.key, label: other.title, hint: other.column }))]
 
   useEffect(() => {
-    if (!open) setReplacedBy(NO_REPLACEMENT)
+    if (open) return
+    setReplacedBy(NO_REPLACEMENT)
+    setNotNeeded(false)
   }, [open])
 
   useEffect(() => {
@@ -126,7 +131,7 @@ export function RemoveDialog({ item, items, open, onOpenChange, onRemoved }: { i
   const remove = async () => {
     setBusy(true)
     try {
-      const result = await request('task.remove', { key: item.key, replacedBy: replacedBy || null })
+      const result = await request('task.remove', { key: item.key, replacedBy: replacedBy || null, ...(offersBox && notNeeded ? { outOfScope: true } : {}) })
       toast.success(result.message)
       onRemoved()
     } catch (failure) {
@@ -151,6 +156,12 @@ export function RemoveDialog({ item, items, open, onOpenChange, onRemoved }: { i
         <Section title="Replaced by (optional)">
           <Combobox value={replacedBy} options={options} onChange={setReplacedBy} placeholder="No replacement" searchPlaceholder="Type a card's title…" emptyText="No card that is not Done." disabled={busy} />
         </Section>
+        {offersBox && (
+          <label className="flex items-start gap-2 text-[13px] leading-snug [overflow-wrap:anywhere]">
+            <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={notNeeded} disabled={busy} onChange={(event) => setNotNeeded(event.target.checked)} />
+            <span>Not needed: record it in out-of-scope/, so a later triage reports it as rejected before</span>
+          </label>
+        )}
         {error ? (
           <p className="text-sm text-destructive">{error}</p>
         ) : !plan ? (

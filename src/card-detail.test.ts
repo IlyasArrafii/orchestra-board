@@ -279,3 +279,68 @@ test("an assign's pick waits in the history until the start, follows the spec's 
     rmSync(team, { recursive: true, force: true })
   }
 })
+
+// A lead's triage of a parent card and the follow-ups it wrote: the Why lines, the other outcomes and removed tasks.
+const PARENT = item({ key: 'spec:agent-a-ship-it', title: 'Ship it', specFile: 'tasks/agent-a-ship-it.md', column: 'Done', state: 'merged', taskId: 'task_1' })
+const triageReport = (body: string) => ({ outcome: 'succeeded', subject: 'Triaged', body, filesModified: [] })
+const TRIAGE_BODY = [
+  '- [ready-for-agent] Retry on timeout — the upload hangs on slow links — task: Retry the upload',
+  '- [ready-for-agent] Retry on a lost connection — it fails the same way — task: Retry the upload',
+  '- [ready-for-agent] Drop the cache — task: Drop the cache',
+  '- [ready-for-human] Which base? — the spec names two',
+  '- [needs-info] Is the log kept? — nobody said',
+  '- [wontfix] Rewrite the parser — not worth it'
+].join('\n')
+const triageOf = (patch: Partial<BoardItem> = {}) =>
+  item({ key: 'spec:lead-triage-ship-it', title: 'Triage — Ship it', persona: 'lead', specFile: 'tasks/lead-triage-ship-it.md', triages: 'tasks/agent-a-ship-it.md', triageRound: 1, taskId: 'task_t', status: 'completed', column: 'Done', report: triageReport(TRIAGE_BODY), ...patch })
+const followUpCard = (title: string, patch: Partial<BoardItem> = {}) =>
+  item({ key: `spec:agent-a-${title.toLowerCase().replace(/ /g, '-')}`, title, specFile: `tasks/agent-a-${title.toLowerCase().replace(/ /g, '-')}.md`, column: 'Backlog', state: 'not-started', status: null, followUpOf: 'Ship it', followUpFrom: 'Lead (lead), through inbox/', ...patch })
+
+test("a follow-up's details quote each line of its parent's triage that names it, as Why lines; none when no line names it", async () => {
+  const retry = followUpCard('Retry the upload')
+  const other = followUpCard('Something else')
+  const all = [PARENT, triageOf(), retry, other]
+  const detail = await cardDetail(retry, all, { repoRoot: null, runs: [], agents })
+  assert.deepEqual(detail.followUpWhy, [
+    { item: 'Retry on timeout', reason: 'the upload hangs on slow links' },
+    { item: 'Retry on a lost connection', reason: 'it fails the same way' }
+  ])
+  assert.deepEqual((await cardDetail(other, all, { repoRoot: null, runs: [], agents })).followUpWhy, [], 'no line names it: no Why line')
+  assert.deepEqual((await cardDetail(followUpCard('Drop the cache'), all, { repoRoot: null, runs: [], agents })).followUpWhy, [{ item: 'Drop the cache', reason: '' }], 'a line with no reason')
+  assert.deepEqual((await cardDetail(retry, [retry], { repoRoot: null, runs: [], agents })).followUpWhy, [], 'its parent is not on the board')
+})
+
+test("a follow-up's Why line also comes from a triage that only its parent's history file kept", async () => {
+  const team = mkdtempSync(join(tmpdir(), 'orchestra-why-'))
+  try {
+    mkdirSync(join(team, 'state', 'history'), { recursive: true })
+    const saved = { path: 'report.md', savedAt: '2026-11-10T10:00:00.000Z', missing: false, cut: false, text: '- [ready-for-agent] Retry on timeout — the upload hangs — task: Retry the upload\n- [wontfix] Rewrite it — no' }
+    writeFileSync(
+      join(team, 'state', 'history', 'agent-a-ship-it.json'),
+      JSON.stringify({ version: 1, savedAt: '', rounds: [], linked: [{ kind: 'triage', key: 'spec:lead-triage-ship-it', round: 1, taskId: 'task_gone', report: saved }] })
+    )
+    const retry = followUpCard('Retry the upload')
+    const detail = await cardDetail(retry, [PARENT, retry], { repoRoot: null, teamFolder: team, runs: [], agents })
+    assert.deepEqual(detail.followUpWhy, [{ item: 'Retry on timeout', reason: 'the upload hangs' }])
+    // The triage card is still on the board with an empty Orca report: the full report the history kept for its task.
+    const kept = triageOf({ taskId: 'task_gone', report: triageReport('Triaged.') })
+    assert.deepEqual((await cardDetail(retry, [PARENT, kept, retry], { repoRoot: null, teamFolder: team, runs: [], agents })).followUpWhy, [{ item: 'Retry on timeout', reason: 'the upload hangs' }])
+    assert.deepEqual((await cardDetail(PARENT, [PARENT, kept, retry], { repoRoot: null, teamFolder: team, runs: [], agents })).triageCounts, { questions: 0, wontfix: 1 })
+  } finally {
+    rmSync(team, { recursive: true, force: true })
+  }
+})
+
+test("a parent's details count its triage's questions and wontfix items, list the cards it wrote, and the removed ones with their out-of-scope file", async () => {
+  const retry = followUpCard('Retry the upload', { column: 'In Progress', state: 'working', taskId: 'task_r' })
+  const all = [PARENT, triageOf(), retry]
+  const removed = [
+    { key: 'spec:agent-a-drop-the-cache', title: 'Drop the cache', specFile: 'tasks/agent-a-drop-the-cache.md', taskIds: [], removedAt: '2026-11-11T10:00:00.000Z', outOfScope: 'out-of-scope/drop-the-cache.md' },
+    { key: 'spec:agent-a-other', title: 'Other', specFile: 'tasks/agent-a-other.md', taskIds: [], removedAt: '2026-11-11T10:00:00.000Z' }
+  ]
+  const detail = await cardDetail(PARENT, all, { repoRoot: null, runs: [], agents, removed })
+  assert.deepEqual(detail.triageCounts, { questions: 2, wontfix: 1 }, 'ready-for-human and needs-info are questions')
+  assert.deepEqual(detail.followUps?.map((card) => card.key), ['spec:agent-a-retry-the-upload'])
+  assert.deepEqual(detail.removedFollowUps, [{ title: 'Drop the cache', outOfScope: 'out-of-scope/drop-the-cache.md' }], 'only a removed task its triage wrote')
+  assert.equal((await cardDetail(PARENT, [PARENT], { repoRoot: null, runs: [], agents })).triageCounts, null, 'a card with no triage')
+})

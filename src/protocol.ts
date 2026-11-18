@@ -279,10 +279,22 @@ export type BoardItem = {
   /** Only `board.item`: the lead's triages of this card, every round, oldest first, each in full like a review. */
   triageTasks?: BoardItem[]
   /**
-   * Only `board.item`: the cards a triage of this card wrote (their `**Follow-up of:**` names this card's title), so
-   * the triage's History entry links them and offers Start.
+   * Only `board.item`: the cards a triage of this card wrote (their `**Follow-up of:**` names this card), and the cards
+   * its triages' `task:` titles name, so the triage's History entry links them and offers Start.
    */
   followUps?: BoardItem[]
+  /**
+   * Only `board.item`, for a follow-up: the lines of its parent's triage reports that name it (`— task: <title>`), each
+   * with its item and the lead's reason. Empty when none is found.
+   */
+  followUpWhy?: FollowUpWhy[]
+  /** Only `board.item`, for a card with a triage: its triages' other outcomes, counted. */
+  triageCounts?: TriageCounts | null
+  /**
+   * Only `board.item`: the tasks its triages wrote that were removed from the board (state/removed-tasks.json), by
+   * title, with the out-of-scope file the removal recorded (null when none).
+   */
+  removedFollowUps?: Array<{ title: string; outOfScope: string | null }>
   /**
    * Only `board.item`, for a Done card: what it still holds (open sessions, and on Merged its worktree or branch), which
    * Clean up (`task.cleanup`) closes and removes. Left out when nothing is left or Orca could not be read.
@@ -410,6 +422,12 @@ export type CleanupResult = {
   worktree: CleanupPart
   branch: CleanupPart
 }
+
+/** A Why line of a follow-up: the item of its parent's triage line that names it, and the lead's reason, as written. */
+export type FollowUpWhy = { item: string; reason: string }
+
+/** A triage's outcomes besides its tasks: questions for the person (ready-for-human and needs-info) and wontfix items. */
+export type TriageCounts = { questions: number; wontfix: number }
 
 /** One Orca task of a card that Remove card stops: its work, a review, a consult, the lead's triage or a conflict resolver. */
 export type RemovalWork = { kind: 'work' | 'review' | 'consult' | 'triage' | 'resolve'; agent: string; taskId: string }
@@ -815,7 +833,8 @@ declare module 'orca' {
      * wait for it instead, and it gains the removed card's waits when it has not started; when they cannot move,
      * nothing is removed.
      */
-    'task.remove': { input: { key: string; replacedBy?: string | null }; output: { message: string } }
+    /** `outOfScope`: a follow-up removed as not needed is recorded in out-of-scope/ first (left out while a replacement is named). */
+    'task.remove': { input: { key: string; replacedBy?: string | null; outOfScope?: boolean }; output: { message: string } }
     /**
      * Starts the same agent again on the same Orca task and worktree, after the board stopped a worker that left no
      * report; for a worker that is not answering, it stops the dispatch first.

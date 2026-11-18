@@ -421,7 +421,7 @@ export function DetailDialog({
   const brief = briefBody(detail?.brief ?? '')
   // The board's card is the fresher one; the details add the brief, the full reports, the rounds and the reviews.
   const card: BoardItem = detail
-    ? { ...item, brief: detail.brief, report: detail.report, rounds: detail.rounds, reviewTasks: detail.reviewTasks, consultTasks: detail.consultTasks, triageTasks: detail.triageTasks, followUps: detail.followUps }
+    ? { ...item, brief: detail.brief, report: detail.report, rounds: detail.rounds, reviewTasks: detail.reviewTasks, consultTasks: detail.consultTasks, triageTasks: detail.triageTasks, followUps: detail.followUps, removedFollowUps: detail.removedFollowUps }
     : item
   // A review from the Reviewer tab, or a consult from History: both open in the left column until Back.
   const openReview = openReviewKey ? [...(detail?.reviewTasks ?? []), ...(detail?.consultTasks ?? []), ...(detail?.triageTasks ?? [])].find((entry) => entry.key === openReviewKey) : undefined
@@ -1042,7 +1042,18 @@ export function DetailDialog({
               )}
             </div>
 
-            <LinkedWorkTasks links={links} agents={agents} onOpen={onOpen} />
+            <LinkedWorkTasks
+              links={links}
+              agents={agents}
+              items={snapshot.items}
+              detail={detail}
+              onOpen={onOpen}
+              onHistory={() => {
+                setOpenReviewKey(null)
+                setTab('history')
+              }}
+              onChanged={() => onChanged()}
+            />
 
             <Separator className="my-3" />
             <More>
