@@ -5146,7 +5146,7 @@ function oneTriage(board: Record<string, unknown>): Promise<void> {
       const spec = readFileSync(join(dir, 'tasks', TRIAGE_SPEC), 'utf8')
       assert.match(spec, /^# Agent C\n/)
       assert.match(spec, /\n\*\*Triages:\*\* tasks\/agent-a-ship-it\.md \(round 1\)\n/)
-      assert.match(spec, /\n1\. \(from Agent A's report, follow-up\) Retry the upload on a timeout\n2\. \(from Agent A's report, follow-up\) Cache the agent list\n/)
+      assert.match(spec, /\n1\. \(Agent A, round 1, follow-up\) Retry the upload on a timeout\n2\. \(Agent A, round 1, follow-up\) Cache the agent list\n/)
       assert.match(spec, /### Open cards on the board/)
       assert.match(spec, /### Rejected before\n.*out-of-scope/)
       assert.match(spec, /## Procedure\n/)
@@ -5337,7 +5337,7 @@ test('a report whose body is three sentences, with its Follow-ups in the saved f
       const start = await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
       await startRecorded(dir, fake.tasks[2].id)
       assert.equal(specArg(start), TRIAGE_SPEC)
-      assert.match(readFileSync(join(dir, 'tasks', TRIAGE_SPEC), 'utf8'), /\n1\. \(from Agent A's report, follow-up\) Retry the upload on a timeout\n/)
+      assert.match(readFileSync(join(dir, 'tasks', TRIAGE_SPEC), 'utf8'), /\n1\. \(Agent A, round 1, follow-up\) Retry the upload on a timeout\n/)
     },
     { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
   ))
@@ -6173,7 +6173,7 @@ test("state/board.md and state/tasks.md show a queued card with the board's labe
       const next = (await boardItems(worker)).find((item) => item.title === 'Next') as BoardItem
       assert.ok(!next.slot)
       assert.equal(lineOf(started, '| Next |'), `In Progress | bagas | ${next.label} | Next | tasks/bagas-next.md`)
-      assert.doesNotMatch(started, /Queued for a worker slot/)
+      assert.ok(!/Queued for a worker slot/.test(started))
       assert.equal(lineOf(started, 'By hand'), 'Backlog | bagas | Not started | By hand | tasks/bagas-by-hand.md')
     },
     { board: { ...LEAD_PICKS, maxWorkers: 1 }, inbox: { 'a.md': slotTask('Busy'), 'b.md': slotTask('Next') } }

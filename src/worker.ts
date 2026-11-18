@@ -21,6 +21,8 @@ import {
   recordTriageWorktree,
   moveCardHistory,
   followUpReasons,
+  recordTriageItems,
+  triageRounds,
   readCardHistory,
   recordAssignment,
   recordPick,
@@ -78,7 +80,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageLead, triagePlan, triageSendBack, type LeftOver, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
+import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -3667,31 +3669,36 @@ ${section}` }
   async function startTriages(folder: string): Promise<void> {
     const config = await readConfig(folder)
     if (!triageLead(config.board, config.agents)) return
-    const plan = (item: BoardItem, fullReport?: string | null) => {
+    const all = [...fullItems.values()]
+    const runs = await readRuns(folder)
+    // Every round's follow-ups go to the triage: each round read as a consult's context reads it (triageRounds).
+    const plan = (item: BoardItem, history: CardHistory | null = null) => {
+      // Only a card under review can triage: no other card's rounds are read.
+      if (item.column !== 'Under Review') return null
       const id = item.reviewer?.persona ?? ''
       const reviewer = { id, name: config.agents.find((agent) => agent.id === id)?.name ?? id }
-      return triagePlan(item, item.reviewer ? fullItems.get(item.reviewer.key) : null, config.board, config.agents, reviewer, fullReport)
+      const { worker, earlier } = triageRounds(item, all, { runs, agents: config.agents, renamed: config.renamed }, history)
+      // A worker that keeps its report's body to three sentences puts its Follow-ups in its full report file: the copy
+      // the board saved in the card's history is read when the body lists none.
+      const fullReport = item.taskId ? (savedReport(history, item.taskId)?.text ?? null) : null
+      return triagePlan(item, item.reviewer ? fullItems.get(item.reviewer.key) : null, config.board, config.agents, reviewer, { fullReport, worker, earlier })
     }
-    // A worker that keeps its report's body to three sentences puts its Follow-ups in its full report file: the copy
-    // the board saved in the card's history is read when the body lists none (only for a card that could triage now).
-    const savedText = async (item: BoardItem) =>
-      item.taskId && item.column === 'Under Review' && item.reviewer?.status === 'completed'
-        ? (savedReport(await readCardHistory(folder, item.key).catch(() => null), item.taskId)?.text ?? null)
-        : null
+    // The card's history is read only for a card that could triage now.
+    const historyOf = async (item: BoardItem) =>
+      item.taskId && item.column === 'Under Review' && item.reviewer?.status === 'completed' ? await readCardHistory(folder, item.key).catch(() => null) : null
     const started: string[] = []
-    const all = [...fullItems.values()]
     for (const seen of all) {
       if (stopped) break
       const tried = `${seen.key}#${roundOf(seen)}`
       if (triageTried.has(tried) || cards.busy(seen.key, 'triage') || !isTaskCard(seen)) continue
       // The round's triage has started already: nothing to read from disk.
       if (triageTasksOf(seen, all, config.renamed).some((triage) => triage.triageRound === roundOf(seen) && triage.taskId)) continue
-      if (!plan(seen) && !plan(seen, await savedText(seen))) continue
+      if (!plan(seen) && !plan(seen, await historyOf(seen))) continue
       triageTried.add(tried)
       try {
         // The card as it is now: a person's verdict or Send back got there first, and no triage starts.
         const done = await onCard(seen.key, 'triage', seen, async (item, lock) => {
-          const now = plan(item) ?? plan(item, await savedText(item))
+          const now = plan(item, await historyOf(item))
           return now ? startTriage(folder, config, lock, item, now) : null
         })
         triageErrors.delete(seen.key)
@@ -3723,7 +3730,7 @@ ${section}` }
     config: TeamConfig,
     lock: CardLock,
     item: BoardItem,
-    plan: { lead: Agent; round: number; items: LeftOver[] }
+    plan: { lead: Agent; round: number; items: TriageEntry[] }
   ): Promise<{ name: string; taskId: string; items: number } | null> {
     if (!item.specFile) return null
     const specs = await triageSpecsOf(folder, config, item.specFile, plan.round)
@@ -3768,6 +3775,14 @@ ${section}` }
         picked: { card: lock.key, task: { kind: 'triage', key: spec.key, round: plan.round }, how: { by: 'fallback', why: "the team's lead" } },
         ...(before ? { before } : {})
       })
+      // The item list as the spec numbers it (a spec a cut-off start wrote may differ from this plan's), kept in the
+      // card's history so who raised each group still shows once the spec is gone.
+      const listed = triageItemList(splitSpec(await readFile(specPathOf(folder, spec.key).file, 'utf8').catch(() => '')).body)
+      if (listed) {
+        await recordTriageItems(folder, lock.key, { key: spec.key, round: plan.round, taskId: started.taskId }, listed).catch((error) =>
+          orca.log(`The board could not keep the item list of "${spec?.title}" in the card's history: ${errorMessage(error)}`)
+        )
+      }
       return { name: started.name, taskId: started.taskId, items: plan.items.length }
     } catch (error) {
       // A launch Orca refused leaves no triage, so a later pass writes a new spec; one it may have started keeps its spec.
@@ -4329,7 +4344,9 @@ ${section}` }
         triageFollows: (card) => {
           const id = card.reviewer?.persona ?? ''
           const reviewer = { id, name: name(id) }
-          return Boolean(triagePlan(card, card.reviewer ? fullItems.get(card.reviewer.key) : null, config.board, config.agents, reviewer))
+          // Every round's follow-ups count, read from the bodies (whom they came from does not matter here).
+          const { earlier } = triageRounds(card, items, { runs: [], agents: config.agents, renamed: config.renamed }, null)
+          return Boolean(triagePlan(card, card.reviewer ? fullItems.get(card.reviewer.key) : null, config.board, config.agents, reviewer, { earlier }))
         },
         roundsUsed: (item) => roundsUsedHold(item, config.board.reviewRounds),
         // Its review runs or the board starts it in this pass: a reviewer of this round, a start cut off, or a clear pick.

@@ -11,7 +11,7 @@ import { launchFlags, type LaunchSettings } from './launch'
 import type { Agent, BoardItem, FollowUpWhy, CleanupLeft, CleanupPart, CleanupResult, Priority, TeamConfig } from './protocol'
 import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import type { WorkspaceEntry } from './setup'
-import { briefSection, whyText, currentAgentId, isTaskCard, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwner, type ConsultLink, type LeftOver, type RenameMap, type ReviewVerdict } from './shared/model'
+import { briefSection, whyText, currentAgentId, isTaskCard, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwner, type ConsultLink, type LeftOver, type LeftOverSource, type TriageEntry, type RenameMap, type ReviewVerdict } from './shared/model'
 import { GUIDE_FILE, INBOX_DIR } from './inbox'
 import { BOARD_TERMINAL_TITLE, boardTerminalCreateArgs, ensureBoardTerminal } from './board-terminal'
 import type { LauncherPlatform } from './node-launcher'
@@ -1189,7 +1189,8 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
     '',
     '## Evidence & reporting',
     `- ${FOREGROUND_RULE}`,
-    `- ${FOLLOW_UPS_RULE}`,
+    `- ${REVIEW_FOLLOW_UPS_RULE}`,
+    `- ${CARRIED_OVER_RULE}`,
     '- Finish with worker_done, outcome succeeded once the review is done, whatever the verdict; put the verdict in the subject.',
     ''
   ]
@@ -1301,13 +1302,29 @@ export function consultParagraph(input: { way: ConsultWay; teamFolder: string; t
 }
 
 /**
- * Every work and review spec asks for this, whatever the CLI: what the task leaves over goes in the report, one per
- * line, so the team's lead can triage it (or the person sees it) instead of it sitting in prose.
+ * Every work spec asks for this, whatever the CLI: what the task leaves over goes in the report, one per line, so the
+ * team's lead can triage it (or the person sees it) instead of it sitting in prose. The board collects every round's
+ * follow-ups for the lead, so a worker writes only new ones.
  */
 export const FOLLOW_UPS_RULE =
   'End the `--body` of your worker_done with a **Follow-ups** section, after your summary: out-of-scope work you noticed, risks and ideas, one per line ' +
   '(write "None." when there are none), and repeat it in your full report file when you write one. ' +
+  'Follow-ups written in an earlier round, by you or by a review, are kept for the lead, so write only new ones. ' +
+  'A review finding you chose not to do goes there once, with the reason. ' +
   'Keep anything that blocks this task out of it: that is a finding, or work still to do.'
+
+/**
+ * Every review spec asks for this in place of the work spec's rule: the worker's follow-ups and every earlier round's
+ * already go to the lead, so a reviewer adds only what is new, or says where the worker's is wrong.
+ */
+export const REVIEW_FOLLOW_UPS_RULE =
+  'End the `--body` of your worker_done with a **Follow-ups** section, after the findings, and repeat it in your full report file when you write one. ' +
+  "The worker's Follow-ups and those of earlier rounds already go to the lead: do not repeat them. Write only, one per line: " +
+  'a follow-up no one has named; `Disagree with the worker\'s follow-up "<its first words>": <why>` when one is wrong (a bug in this change is a finding, not a follow-up); ' +
+  'or "None new." when you have neither.'
+
+/** Every review spec: a finding of an earlier round that the reviewer still holds is one finding, not a copy per round. */
+export const CARRIED_OVER_RULE = 'A finding from an earlier round that you still hold is listed once among the findings, marked "carried over".'
 
 /** The section the board writes into a work spec at its first start: the consult paragraph, the commit paragraph, the follow-ups rule, then the foreground rule. */
 export function workRulesSection(consult: string): string {
@@ -1389,8 +1406,11 @@ export type ConsultTarget = { name: string; specFile: string; title: string; pri
 /** The code of the asking task as the consultant finds it: the worktree, its branch and base, and git's summaries. */
 export type ConsultCode = { worktree: string; branch: string | null; base: string | null; status: string; committed: string | null; uncommitted: string }
 
-/** One earlier report, review or consult of the card, as the consult and review specs quote it. */
-export type CardReport = { round: number; who: string; subject: string | null; body: string; filesModified?: string[] }
+/**
+ * One earlier report, review or consult of the card, as the consult and review specs quote it. `taskId`: a round's
+ * Orca task, to find the full report the card's history saved for it.
+ */
+export type CardReport = { round: number; who: string; subject: string | null; body: string; filesModified?: string[]; taskId?: string }
 export type CardConsult = { round: number; who: string; picked: string | null; question: string; subject: string | null; body: string }
 
 /**
@@ -1674,7 +1694,7 @@ export type TriageTarget = { name: string; specFile: string; title: string; prio
  * (to find duplicates), the out-of-scope record, and where the code is (to place an item, never to review it).
  */
 export type TriageContext = {
-  items: LeftOver[]
+  items: TriageEntry[]
   report: CardReport | null
   reviews: CardReport[]
   openCards: Array<{ title: string; column: string; label: string }>
@@ -1686,21 +1706,27 @@ const OPEN_CARDS_SHOWN = 200
 
 const LEFT_OVER_LABEL: Record<LeftOver['kind'], string> = { 'follow-up': 'follow-up', finding: 'advisory finding', changes: 'asked by the review' }
 
+/** Where a triage item comes from: `<agent>, round <r>, <kind>`, each writer of a repeated item, `; ` between them. */
+export function triageItemSource(sources: LeftOverSource[]): string {
+  return sources.map((source) => `${source.who || 'the review'}, round ${source.round}, ${LEFT_OVER_LABEL[source.kind]}`).join('; ')
+}
+
 /**
  * The procedure every triage follows, whatever the lead's prompt says (after the triage idea of mattpocock/skills, in
- * the board's words): a category, a check for work done or planned, a check of the out-of-scope record, then one
- * outcome per item. Generic: no team or agent is named.
+ * the board's words): read every item and group them, then for each group a category, a check for work done or
+ * planned and a check of the out-of-scope record, one outcome per group, and only then the tasks and records. A lead
+ * that decided item by item would write a task before it saw the copy. Generic: no team or agent is named.
  */
 export function triageProcedure(input: { inbox: string; guide: string; outOfScope: string; lead: string; title: string }): string[] {
   return [
-    'For each item, in order:',
-    '',
-    '1. **Category:** bug (something the task or the code does wrong) or enhancement (something it could do better or also do).',
-    '2. **Already done or already planned?** Search the code by concept, not by the item\'s wording, and the open cards above. Say where you found it (a path, or a card title).',
-    `3. **Rejected before?** Read the out-of-scope record above (\`${input.outOfScope}\`). An item it covers is a wontfix rejected before.`,
-    '4. **One outcome:**',
+    '1. **Read every item first, and group them.** Items about the same thing are one group, and so are items that would end in one task. An item like no other is a group of its own. Every item is in exactly one group.',
+    '2. **For each group:**',
+    '   - **Category:** bug (something the task or the code does wrong) or enhancement (something it could do better or also do).',
+    "   - **Already done or already planned?** Search the code by concept, not by the items' wording, and the open cards above. Say where you found it (a path, or a card title). A group that a later round already did is a wontfix with `— already done: <where>`, and gets no out-of-scope record: the record is for rejections.",
+    `   - **Rejected before?** Read the out-of-scope record above (\`${input.outOfScope}\`). A group it covers is a wontfix rejected before.`,
+    '3. **One outcome per group:**',
     "   - **blocks:** it must be fixed before this task merges. Give the reason. The board sends it back to the worker by itself once per task, using no review round, and the fix is reviewed; a later blocking item waits for the person, who may send it back.",
-    `   - **ready-for-agent:** a worker can do it alone. Write one task file to \`${input.inbox}\` as \`${input.guide}\` says, with these three lines under its title, indented here only so the board does not read them from this spec:`,
+    `   - **ready-for-agent:** a worker can do it alone. At step 4, write one task file for the group to \`${input.inbox}\` as \`${input.guide}\` says, with these three lines under its title, indented here only so the board does not read them from this spec:`,
     '',
     `         **From:** ${input.lead}`,
     '         **Start:** manual',
@@ -1709,7 +1735,8 @@ export function triageProcedure(input: { inbox: string; guide: string; outOfScop
     '     The brief says the current behaviour, the desired behaviour, the acceptance criteria and what is out of scope. It describes behaviour and interfaces, names files by their path from the repository root as hints only, and never names line numbers, so it stays true while the code changes. Its card waits in Backlog until the person starts it.',
     '   - **ready-for-human:** it needs a person\'s judgment or access. Write no task: give the question.',
     '   - **needs-info:** a question the code cannot answer. Write no task: give the specific question.',
-    `   - **wontfix:** not worth doing. Create or extend \`${input.outOfScope}/<concept>.md\`, one file per concept (a short lowercase name such as \`retry-on-timeout\`): the decision, the reason, and the tasks that raised it (add this task's title). A later triage reads it there.`,
+    `   - **wontfix:** not worth doing. At step 4, create or extend \`${input.outOfScope}/<concept>.md\`, one file per concept (a short lowercase name such as \`retry-on-timeout\`): the decision, the reason, and the tasks that raised it (add this task's title). A later triage reads it there. Create or extend no record for a group that is already done.`,
+    '4. **Only when every group is decided,** write the task files and the out-of-scope records: one task at most per group.',
     '5. Read the diff only to place an item (where it is, whether it is done), never to review the change again: the review is the only code review.'
   ]
 }
@@ -1741,11 +1768,13 @@ export async function createTriageSpec(teamFolder: string, config: TeamConfig, t
     `**Triages:** ${target.specFile} (round ${target.round})`,
     '',
     '## Goal',
-    `The review of round ${target.round} of "${target.title}" approves. As the team's lead, triage what the task leaves over: give each item below exactly one outcome. ` +
+    `The review of round ${target.round} of "${target.title}" approves. As the team's lead, triage what the task leaves over: group the items below, and give each group exactly one outcome. ` +
       'You do not review the code again: the review is the only code review. Then the person decides the card.',
     '',
     '## Items',
-    ...context.items.map((item, index) => `${index + 1}. (${item.from === 'report' ? `from ${workerName}'s report` : 'from the review'}, ${LEFT_OVER_LABEL[item.kind]}) ${item.text.replace(/\n+/g, ' ')}`),
+    'What every round of the task leaves over, each once: the follow-ups of every round, and what this round\'s review leaves. Each item names who wrote it, in which round and as what; an item written again word for word names each of its writers.',
+    '',
+    ...context.items.map((item, index) => `${index + 1}. (${triageItemSource(item.sources)}) ${item.text.replace(/\n+/g, ' ')}`),
     '',
     '## Context',
     '### The task',
@@ -1785,11 +1814,11 @@ export async function createTriageSpec(teamFolder: string, config: TeamConfig, t
     '',
     '## Evidence & reporting',
     `- ${FOREGROUND_RULE}`,
-    '- Finish with worker_done, outcome succeeded, the counts in the subject (for example "Triaged: 1 task, 1 wontfix, 1 question"). In `--body`, one line per item, in the board\'s format, which the board reads:',
+    '- Finish with worker_done, outcome succeeded, the counts of groups in the subject (for example "Triaged: 1 task, 1 wontfix, 1 question"). In `--body`, one line per group, never per item, in the board\'s format, which the board reads:',
     '',
-    '      - [<outcome>] <the item, in a few words> — <the reason, the question or the detail>',
+    '      - [<outcome>] <the thing, in a few words> (items <n>, <n>) — <the reason, the question or the detail>',
     '',
-    '  `<outcome>` is one of blocks, ready-for-agent, ready-for-human, needs-info, wontfix. A ready-for-agent line ends with `— task: <the exact title of the task you wrote>`. A wontfix the record already held ends with `— rejected before: out-of-scope/<concept>.md`. Add the category and where you looked to the detail.',
+    '  Every line names its items: `(items 1, 3)`, or `(item 2)` for a group of one. Every item is on exactly one line. `<outcome>` is one of blocks, ready-for-agent, ready-for-human, needs-info, wontfix. A ready-for-agent line ends with `— task: <the exact title of the task you wrote>`. A wontfix the record already held ends with `— rejected before: out-of-scope/<concept>.md`; one a later round already did, with `— already done: <where>`. Add the category and where you looked to the detail. The board shows who raised each group\'s items: do not write it.',
     ''
   ]
   await writeFile(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')), 'utf8')

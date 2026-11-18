@@ -157,6 +157,9 @@ export type TaskConflicts =
   | { state: 'clean'; base: string; branch: string }
   | { state: 'failed'; base: string; branch: string; message: string }
 
+/** One item of a lead's triage as its spec numbered it: the number, and the agents that wrote it (none for an old list). */
+export type TriageListed = { n: number; names: string[] }
+
 /** One Orca task of a card: the first start is round 1, and each rework adds a round. */
 export type TaskRound = {
   round: number
@@ -257,6 +260,11 @@ export type BoardItem = {
    */
   triages?: string | null
   triageRound?: number | null
+  /**
+   * Only `board.item`, on a triage: its item list as the card's history kept it (each item's number and who raised
+   * it), read when its spec no longer holds the list.
+   */
+  triageItems?: TriageListed[] | null
   /** A task a lead's triage wrote: the title of the task it follows up (`**Follow-up of:**`). */
   followUpOf?: string | null
   /** A follow-up's `**From:**` line, as written ("Budi (budi), through inbox/"): the lead whose triage wrote it. */

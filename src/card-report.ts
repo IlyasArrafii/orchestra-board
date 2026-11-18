@@ -1,10 +1,11 @@
 // The one Full report of a finished card, built by the board from what it keeps: each round's report, each review,
 // the notes that sent a round back, the consults, the lead's triage, and Approve & merge's landing. Nothing runs and
 // nothing is read from an agent, so the same text builds today and after the task's worktree and branch are gone.
-import type { Agent, BoardItem, BoardReport, RoundCommit, TaskRound } from './protocol'
+import type { Agent, BoardItem, BoardReport, RoundCommit, TaskRound, TriageListed } from './protocol'
 import {
   consultTasksOf,
   historyEntry,
+  keptTriageItems,
   reviewTasksOf,
   roundPersona,
   savedReport,
@@ -29,7 +30,10 @@ import {
   roundStarts,
   roundStatus,
   roundsOf,
+  triageListOf,
+  triageRaisedBy,
   triageSummary,
+  triageUnplaced,
   type RenameMap,
   type ReviewEntry,
   type TriageItem
@@ -66,6 +70,8 @@ type LinkedTask = {
   question: string | null
   /** A triage: what it changed in the task's worktree, as the board saw on its completion. */
   worktreeChanged: string | null
+  /** A triage: its item list, from its spec, else as the card's history kept it; null when neither holds it. */
+  items: TriageListed[] | null
 }
 
 type Context = {
@@ -152,7 +158,8 @@ function linkedTasks(kind: 'review' | 'consult' | 'triage', cards: BoardItem[], 
       status: card.status,
       workerEnded: card.workerEnded,
       question: kind === 'consult' ? briefSection(card.brief, 'Question') || null : null,
-      worktreeChanged: kind === 'triage' ? (card.rounds?.at(-1)?.worktreeChanged ?? null) : null
+      worktreeChanged: kind === 'triage' ? (card.rounds?.at(-1)?.worktreeChanged ?? null) : null,
+      items: kind === 'triage' ? triageListOf({ brief: card.brief, triageItems: keptTriageItems(history, card.taskId) }) : null
     })
   }
   const linked: HistoryLinked[] = (history?.linked ?? []).filter((entry) => entry.kind === kind)
@@ -168,7 +175,8 @@ function linkedTasks(kind: 'review' | 'consult' | 'triage', cards: BoardItem[], 
       saved: entry.report ?? null,
       status: null,
       question: null,
-      worktreeChanged: null
+      worktreeChanged: null,
+      items: triageListOf({ triageItems: entry.items })
     })
   }
   // A stable sort by round keeps the order the board linked them in (oldest first), which a key sort loses.
@@ -281,6 +289,15 @@ const OUTCOME_LABEL: Record<TriageItem['outcome'], string> = {
   wontfix: 'Wontfix'
 }
 
+/**
+ * Who raised a group's items, at the end of the group's own line (triageRaisedBy): the board shows the report with a
+ * Markdown that has no nested lists, so a sub-bullet would read as one more group. Nothing for a line from before groups.
+ */
+function raisedBy(item: TriageItem, list: TriageListed[] | null): string {
+  const raised = triageRaisedBy(item, list)
+  return raised ? ` · ${raised}` : ''
+}
+
 function triageSection(context: Context): string[] {
   const out: string[] = ['## Triage', '']
   for (const triage of context.triages) {
@@ -295,15 +312,18 @@ function triageSection(context: Context): string[] {
     out.push(`_${triageSummary(parsed.items)}_`, '')
     if (!parsed.items.length && !triage.saved?.text) out.push(NOT_KEPT, '')
     for (const item of parsed.items) {
-      // The parser leaves the item's `— task: …` in its detail too: it shows once, after the reason.
-      const detail = item.task ? item.detail.split(/\s+[—–-]\s+task:/i)[0].trim() : item.detail
-      out.push(`- **${OUTCOME_LABEL[item.outcome]}** — ${item.text}${detail ? ` — ${detail}` : ''}${item.task ? ` — task: ${item.task}` : ''}`)
+      // The parser leaves the item's `— task: …` in its detail too: it shows once, after the reason (if any).
+      const detail = item.task ? item.detail.split(/(?:^|\s+[—–-]\s+)task:/i)[0].trim() : item.detail
+      out.push(`- **${OUTCOME_LABEL[item.outcome]}** — ${item.text}${detail ? ` — ${detail}` : ''}${item.task ? ` — task: ${item.task}` : ''}${raisedBy(item, triage.items)}`)
     }
     if (parsed.items.length) out.push('')
+    const unplaced = triageUnplaced(parsed.items, triage.items)
+    if (unplaced) out.push(unplaced, '')
+    // One line per group, so a question two agents raised is asked once.
     const questions = parsed.items.filter((item) => item.outcome === 'ready-for-human' || item.outcome === 'needs-info')
     if (questions.length) {
       out.push('**Questions for you:**', '')
-      for (const item of questions) out.push(`- ${item.text}${item.detail ? ` — ${item.detail}` : ''}`)
+      for (const item of questions) out.push(`- ${item.text}${item.detail ? ` — ${item.detail}` : ''}${raisedBy(item, triage.items)}`)
       out.push('')
     }
     if (triage.saved?.text) out.push(savedNote(triage.saved), '', triage.saved.text.trim(), '')
