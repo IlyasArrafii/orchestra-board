@@ -11,7 +11,7 @@ import { CLIS_WITHOUT_EFFORT, launchFlags, SCRIPT_CLIS } from './launch'
 import { ensureLauncher, launcherCommand, launcherName, launcherPlatform, type LauncherPlatform } from './node-launcher'
 import type { Agent, BoardItem, ReadyList } from './protocol'
 import { comparable } from './setup'
-import { queuedPlace, slotLine, slotPlace } from './shared/model'
+import { linkOf, queuedPlace, slotLine, slotPlace } from './shared/model'
 
 export const CLI_SCRIPT = 'orchestra-board.mjs'
 export const STATE_DIR = 'state'
@@ -140,7 +140,7 @@ const OPEN_RANK: Record<string, number> = { Backlog: 0, 'In Progress': 1, 'Under
 /** The open cards: not Done, and not a consult, triage or review task (a review shows on the card it reviews). */
 function openCards(items: BoardItem[]): BoardItem[] {
   return items
-    .filter((item) => item.column !== 'Done' && !item.consults && !item.reviews && !item.triages)
+    .filter((item) => item.column !== 'Done' && !linkOf(item))
     .sort((a, b) => rank(OPEN_RANK, a.column) - rank(OPEN_RANK, b.column) || rank(PRIORITY_RANK, a.priority) - rank(PRIORITY_RANK, b.priority) || byTime(a, b))
 }
 

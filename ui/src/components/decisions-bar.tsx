@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
-import { AlertTriangle, Loader2 } from 'lucide-react'
+import { AlertTriangle, Loader2, MessageCircleQuestionMark } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, BoardSnapshot, CardIssue, CardProblem } from '@protocol'
-import { cardsNeedingReviewer, cardsRoundsUsed, dependencyCard, personaName, suggestedAssignee, suggestedReviewer, unassignedCards } from '@shared/model'
+import { cardsNeedingReviewer, cardsRoundsUsed, cardsWithQuestions, dependencyCard, personaName, suggestedAssignee, suggestedReviewer, unassignedCards } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { messageOf, request } from '@/lib/orca'
@@ -28,20 +28,32 @@ export function problemSummary(problems: CardProblem[]): string[] {
 /**
  * The board's open questions to you: work that reported and needs a reviewer the board does not start itself, a
  * rework whose review rounds are used up (one more review, or open the card to merge or send it back), tasks
- * with no assignee, and cards the team check flagged. Here the team's picker (Jev, the lead, or nobody) only
+ * with no assignee, cards the team check flagged, and the lead's questions for you (Open shows the first card that
+ * has one; its History has the command that answers it). Here the team's picker (Jev, the lead, or nobody) only
  * suggests; you confirm, so nothing starts without you here, and the check never edits a spec by itself.
  */
-export function DecisionsBar({ snapshot, onChanged }: { snapshot: BoardSnapshot; onChanged: () => Promise<void> }) {
+export function DecisionsBar({ snapshot, onChanged, onOpen }: { snapshot: BoardSnapshot; onChanged: () => Promise<void>; onOpen: (key: string) => void }) {
   const [open, setOpen] = useState<'assign' | 'review' | 'rounds' | 'fix' | null>(null)
   const unassigned = unassignedCards(snapshot.items)
   const reviews = cardsNeedingReviewer(snapshot)
   const roundsUsed = cardsRoundsUsed(snapshot)
   const problems = snapshot.problems
-  if (!unassigned.length && !reviews.length && !roundsUsed.length && !problems.length && !open) return null
+  const asked = cardsWithQuestions(snapshot.items)
+  const questions = asked.reduce((sum, item) => sum + (item.openQuestions ?? 0), 0)
+  if (!unassigned.length && !reviews.length && !roundsUsed.length && !problems.length && !questions && !open) return null
   return (
     <>
-      {(unassigned.length > 0 || reviews.length > 0 || roundsUsed.length > 0 || problems.length > 0) && (
+      {(unassigned.length > 0 || reviews.length > 0 || roundsUsed.length > 0 || problems.length > 0 || questions > 0) && (
         <div className="mx-4 mt-2 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-md border px-3 py-2 text-[13px]" role="status">
+          {questions > 0 && (
+            <span className="flex flex-wrap items-center gap-2">
+              <MessageCircleQuestionMark className="size-3.5 text-status-review" aria-hidden />
+              {plural(questions, 'question for you', 'questions for you')}
+              <Button size="xs" variant="outline" onClick={() => onOpen(asked[0].key)}>
+                Open
+              </Button>
+            </span>
+          )}
           {problems.length > 0 && (
             <span className="flex flex-wrap items-center gap-2">
               <AlertTriangle className="size-3.5 text-status-review" aria-hidden />

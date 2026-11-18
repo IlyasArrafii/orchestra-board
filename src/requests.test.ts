@@ -10,7 +10,7 @@ test('a request names an action, a task and, except for start, an agent', () => 
   assert.deepEqual(parseRequest('﻿{"action":"start","task":"tasks/bagas-build-the-api.md","agent":null}'), { action: 'start', task: 'tasks/bagas-build-the-api.md', agent: null })
   assert.deepEqual(parseRequest('{"action":"start","task":"x"}'), { action: 'start', task: 'x', agent: null })
   assert.deepEqual(parseRequest('{"action":"review","task":"x","agent":""}'), { error: 'review needs an agent: orchestra-board review <task> <agent>.' })
-  assert.deepEqual(parseRequest('{"action":"merge","task":"x"}'), { error: '"action" must be one of assign, start, review, steer, remove, session, next.' })
+  assert.deepEqual(parseRequest('{"action":"merge","task":"x"}'), { error: '"action" must be one of assign, start, review, steer, remove, session, next, answer.' })
   assert.deepEqual(parseRequest(JSON.stringify({ action: 'steer', task: 'x', agent: null, update: '  Log the version.\nKeep the flag. ' })), { action: 'steer', task: 'x', agent: null, update: 'Log the version.\nKeep the flag.' })
   assert.deepEqual(parseRequest('{"action":"steer","task":"x","agent":"agent-c","update":"Log it."}'), { action: 'steer', task: 'x', agent: 'agent-c', update: 'Log it.' }, 'the agent signs a steer')
   assert.deepEqual(parseRequest('{"action":"steer","task":"x","update":" "}'), { error: 'steer needs the update: orchestra-board steer <task> "<update>".' })

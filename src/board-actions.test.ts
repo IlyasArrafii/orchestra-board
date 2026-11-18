@@ -13,9 +13,9 @@ import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, ST
 import { pathOrca, setBoardOrca } from './board-read'
 import { setWaitSpawner, setWatchTiming, type AttentionEntry, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
-import type { Agent, BoardItem, BoardResult, CleanupResult, MergeView, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
+import type { Agent, BoardItem, BoardResult, CleanupResult, MergeView, QuestionRecord, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
-import { readyText } from './board-cli'
+import { CLI_SCRIPT, cliScriptText, readyText } from './board-cli'
 import { cardsNeedingYou, firstTicks, historySteps, linkedCards, linkGroups, nextStep, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
@@ -7263,3 +7263,362 @@ test('a removal that fails after the out-of-scope file was written deletes that 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+// The lead's questions: Agent C's triage of Ship it asks the person, and the person's answers go back to Agent C.
+type Ctx = { dir: string; bin: string; fake: FakeOrca; worker: Awaited<ReturnType<typeof mountWorker>> }
+const QUESTIONS_TEAM = { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me' as const, lead: 'agent-c', reviews: 'ask' as const, reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+const OTHER_SPEC = '# Agent A\nYou build.\n\n---\n\n# Task: Other\n\n**Priority:** P3\n\nOther.\n'
+const ASKS = [
+  '- [ready-for-agent] Retry on timeout (item 1) — enhancement — task: Retry the upload on a timeout',
+  '- [ready-for-agent] Retry once more (item 1) — task: retry the upload on a timeout',
+  '- [ready-for-human] Retry policy (item 2) — Retry a 5xx three times or never? — recommends: three times, with backoff',
+  '- [needs-info] Quota (item 2) — What is the provider quota per minute?'
+]
+const THIRD_ASK = '- [ready-for-human] Logs (item 2) — Keep the upload logs a week or a month?'
+const eventLines = (dir: string): Array<Record<string, any>> => {
+  const file = join(dir, 'state', 'events.ndjson')
+  return existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []
+}
+const questionLines = (dir: string) => eventLines(dir).filter((line) => line.type === 'needs-you' && line.reason === 'question')
+const storedQuestions = (dir: string): QuestionRecord[] => JSON.parse(readFileSync(join(dir, 'state', 'questions.json'), 'utf8')).questions
+const answerStarts = (fake: FakeOrca) => fake.starts.filter((args) => /-answer-/.test(specArg(args)))
+const orcaNow = () => new Date().toISOString().slice(0, 19).replace('T', ' ')
+
+/** Ship it's round is approved, and Agent C's triage, reported now, asks `asks` questions; the board read it. */
+async function triageAsked(ctx: Ctx, lines = ASKS): Promise<void> {
+  const { dir, bin, fake, worker } = ctx
+  await approvedRound(ctx, TWO_FOLLOW_UPS)
+  await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+  await startRecorded(dir, fake.tasks[2].id)
+  Object.assign(finish(fake.tasks[2], 'Triaged: 1 task, questions', lines.join('\n')), { completed_at: orcaNow() })
+  boardSees(bin, fake.tasks)
+  const asked = lines.filter((line) => /\[(ready-for-human|needs-info)\]/.test(line)).length
+  await refreshUntil(worker, () => questionLines(dir).length === asked || undefined)
+}
+
+/** Sends an answer request as `orchestra-board answer` writes it, and waits for the board's outcome. */
+async function sendAnswer(ctx: Ctx, name: string, fields: Record<string, unknown>): Promise<{ ok: boolean; message: string }> {
+  writeRequest(ctx.dir, name, { action: 'answer', task: 'Ship it', ...fields })
+  return requestOutcome(ctx.worker, ctx.dir, name)
+}
+
+/** The lead's runs on answers in the stand-in's tasks: their specs carry the `**Answers:**` line. */
+const answerTasks = (fake: FakeOrca) => fake.tasks.filter((task) => /\n\*\*Answers:\*\* /.test(String(task.spec ?? '')))
+
+/**
+ * The lead's `count`th run on an answer started, and the board reads it. The stand-in counts a start before it adds its
+ * task, so the task is the `count`th answer task, never the newest task at that moment.
+ */
+async function answerRun(ctx: Ctx, count: number): Promise<OrcaTaskRow> {
+  const { dir, bin, fake, worker } = ctx
+  await refreshUntil(worker, () => (answerStarts(fake).length === count && answerTasks(fake).length === count) || undefined)
+  const task = answerTasks(fake)[count - 1]
+  await startRecorded(dir, task.id)
+  boardSees(bin, fake.tasks)
+  return task
+}
+
+/** The lead reports on an answer with `line`, and the board writes what it did. */
+async function leadActs(ctx: Ctx, task: OrcaTaskRow, line: string, acted: number): Promise<Record<string, any>> {
+  Object.assign(finish(task, 'Answer', `Done.\n\n${line}`), { completed_at: orcaNow() })
+  boardSees(ctx.bin, ctx.fake.tasks)
+  return refreshUntil(ctx.worker, () => eventLines(ctx.dir).filter((entry) => entry.type === 'acted')[acted - 1])
+}
+
+const questionHistory = async (worker: Ctx['worker']) => {
+  const detail = ((await worker.request('board.item', { key: TASK_A_KEY })) as { item: BoardItem }).item
+  return historySteps(detail, [AGENT_A, AGENT_B, AGENT_C].map((agent) => ({ ...agent, team: null, model: null, effort: null, color: '', note: '' })))
+}
+
+/** A spec's verdict line, as a person's verdict outside the board writes it: the card is Done. */
+function decide(dir: string, file: string, verdict: 'Merged' | 'Closed'): void {
+  const path = join(dir, 'tasks', file)
+  const text = readFileSync(path, 'utf8')
+  writeFileSync(path, `${text}${/\n## Review\n/.test(text) ? '' : '\n## Review\n'}${verdict} — 2026-11-18 10:00 UTC (user).\n`)
+}
+
+test("a triage's two questions are two needs-you lines; an answer is recorded and acted on once by the lead, read-only, in the team's checkout, and its task waits for Start", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      await triageAsked(ctx)
+      assert.deepEqual(
+        questionLines(dir).map((line) => [line.card, line.question, line.of, line.ask, line.recommends, line.outcome, line.text]),
+        [
+          [TASK_A_KEY, 1, 2, 'Retry a 5xx three times or never?', 'three times, with backoff', 'ready-for-human', 'Agent C asks (1 of 2): Retry a 5xx three times or never?'],
+          [TASK_A_KEY, 2, 2, 'What is the provider quota per minute?', null, 'needs-info', 'Agent C asks (2 of 2): What is the provider quota per minute?']
+        ]
+      )
+      const triaged = eventLines(dir).filter((line) => line.type === 'triaged')
+      assert.equal(triaged.length, 1)
+      assert.deepEqual(triaged[0].tasks, ['Retry the upload on a timeout'], 'each task once')
+      assert.deepEqual(triaged[0].questions.map((question: { text: string }) => question.text), ['Retry a 5xx three times or never?', 'What is the provider quota per minute?'])
+      assert.equal((await taskACard(worker))?.openQuestions, 2, "the card's badge")
+      assert.match(readFileSync(join(dir, 'state', 'questions.md'), 'utf8'), /\n## Ship it · question 1 of 2\n\nCard: Ship it \(tasks\/agent-a-ship-it\.md\)\nStatus: open\n/)
+
+      const answer = 'Three times, with backoff; never on a 4xx.'
+      assert.deepEqual(await sendAnswer(ctx, 'a1.json', { question: 1, answer }), { ok: true, message: 'Your answer to question 1 of "Ship it" is recorded. Agent C acts on it in a read-only run.' })
+      assert.deepEqual(eventLines(dir).filter((line) => line.type === 'answered').map((line) => [line.question, line.text, line.relayedBy]), [[1, `you answered question 1: ${answer}`, null]])
+      const run = await answerRun(ctx, 1)
+      const start = answerStarts(fake)[0]
+      assert.equal(specArg(start), 'agent-c-answer-ship-it-q1.md')
+      assert.equal(flagOf(start, '--worktree'), `path:${dirname(dir).replace(/\\/g, '/')}`, "the task's worktree is gone: the team's checkout, never a new worktree")
+      const spec = readFileSync(join(dir, 'tasks', 'agent-c-answer-ship-it-q1.md'), 'utf8')
+      assert.match(spec, /^# Agent C\n/)
+      assert.match(spec, /\n\*\*Answers:\*\* tasks\/agent-a-ship-it\.md \(question 1\)\n/)
+      assert.match(spec, /\n- Question 1: Retry a 5xx three times or never\?\n/)
+      assert.match(spec, /\n- Your recommendation: three times, with backoff\n/)
+      assert.ok(spec.includes(`\n> ${answer}\n`), "the person's answer")
+      assert.match(spec, /\n {9}\*\*Start:\*\* manual\n {9}\*\*Follow-up of:\*\* Ship it\n/)
+      assert.ok(!/^\*\*(Follow-up of|Start|Triages|Reviews):\*\*/m.test(spec))
+      // The record names the run's task once the launch returned it.
+      const stored = await refreshUntil(worker, () => (storedQuestions(dir)[0].run?.taskId ? storedQuestions(dir)[0] : undefined))
+      assert.deepEqual([stored.status, stored.answer?.text, stored.answer?.relayedBy, stored.run?.taskId], ['answered', answer, null, run.id])
+      let steps = await questionHistory(worker)
+      assert.ok(steps.some((step) => step.title === 'Question 1 for you' && step.aside === 'answered · Agent C acts on it' && step.detail.includes(`answered by you at `) && !step.command))
+      assert.ok(steps.some((step) => step.title === 'Question 2 for you' && step.aside === 'open' && step.command === 'orchestra-board answer "Ship it" 2 "<answer>"'))
+      await settle(worker, 2)
+      assert.equal(answerStarts(fake).length, 1, 'one run per answer')
+
+      // Agent C writes the task to inbox/ and reports it.
+      mkdirSync(join(dir, 'inbox'), { recursive: true })
+      const old = new Date(Date.now() - 60_000)
+      writeFileSync(join(dir, 'inbox', 'retry-5xx.md'), '# Task: Retry a 5xx three times\n\n**Priority:** P2\n**From:** agent-c\n**Start:** manual\n**Follow-up of:** Ship it\n\nRetry a 5xx three times, with backoff.\n')
+      utimesSync(join(dir, 'inbox', 'retry-5xx.md'), old, old)
+      const acted = await leadActs(ctx, run, '- [ready-for-agent] Retry policy — retry a 5xx three times — task: Retry a 5xx three times', 1)
+      assert.deepEqual([acted.question, acted.outcome, acted.task, acted.text], [1, 'ready-for-agent', 'Retry a 5xx three times', 'Agent C wrote a task from your answer: Retry a 5xx three times'])
+      const followUp = await refreshUntil(worker, async () => ((await worker.request('board.load', { force: true })) as BoardResult & { ok: true }).snapshot.items.find((item) => item.title === 'Retry a 5xx three times'))
+      assert.deepEqual([followUp.column, followUp.startManual, followUp.followUpOf], ['Backlog', true, 'Ship it'])
+      assert.equal(storedQuestions(dir)[0].status, 'acted')
+      assert.equal((await taskACard(worker))?.openQuestions, 1)
+      steps = await questionHistory(worker)
+      assert.ok(steps.some((step) => step.title === 'Question 1 for you' && step.aside === 'acted on · Agent C wrote a task from your answer: Retry a 5xx three times'))
+      assert.equal(fake.starts.filter((args) => specArg(args).includes('retry-a-5xx')).length, 0, 'the task waits for Start')
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('each refusal of an answer names its reason; --dismiss closes a question with no lead run, and a merged card keeps its open question', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A, 'agent-a-other.md': OTHER_SPEC },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      await triageAsked(ctx)
+      const refusals: Array<[Record<string, unknown>, string]> = [
+        [{ task: 'Ship the moon', question: 1, answer: 'yes' }, 'No card on the board is titled "Ship the moon" or has that spec file. `orchestra-board tasks` lists the cards.'],
+        [{ task: 'Other', question: 1, answer: 'yes' }, '"Other" has no question from the lead.'],
+        [{ question: 3, answer: 'yes' }, '"Ship it" has no question 3: "Ship it" has 2 questions.'],
+        [{ question: 1, answer: '   ' }, 'The answer is empty: give the answer, or close the question with --dismiss.'],
+        [{ question: 2, done: true }, 'Question 2 of "Ship it" is not an action for you: answer it, or close it with --dismiss.']
+      ]
+      for (const [index, [fields, message]] of refusals.entries()) assert.deepEqual(await sendAnswer(ctx, `refused-${index}.json`, fields), { ok: false, message })
+      assert.deepEqual(await sendAnswer(ctx, 'dismiss.json', { question: 2, dismiss: true }), { ok: true, message: 'Dismissed question 2 of "Ship it": it is closed, and no lead acts on it.' })
+      const again = await sendAnswer(ctx, 'dismiss-again.json', { question: 2, answer: 'fine' })
+      assert.equal(again.ok, false)
+      assert.match(again.message, /^Question 2 of "Ship it" is already dismissed by you at \d{4}-\d\d-\d\d \d\d:\d\d\.$/)
+      await settle(worker, 2)
+      assert.equal(answerStarts(fake).length, 0, 'a dismiss needs no lead')
+      assert.deepEqual(eventLines(dir).filter((line) => line.type === 'answered').map((line) => line.text), ['you dismissed question 2'])
+      assert.equal(storedQuestions(dir)[1].status, 'dismissed')
+
+      // Merged: the card is Done, and its open question stays, on the card and in questions.md.
+      decide(dir, 'agent-a-ship-it.md', 'Merged')
+      const card = await waitForTaskA(worker, (item) => item.column === 'Done')
+      assert.equal(card.openQuestions, 1, 'the badge in Done too')
+      await settle(worker, 1)
+      const md = readFileSync(join(dir, 'state', 'questions.md'), 'utf8')
+      const [open, closed] = md.split('# Answered and closed')
+      assert.ok(open.includes('## Ship it · question 1 of 2') && !open.includes('question 2 of 2'))
+      assert.ok(closed.includes('## Ship it · question 2 of 2') && closed.includes('Status: dismissed by you'))
+      const answered = await sendAnswer(ctx, 'after-merge.json', { question: 1, answer: 'Never.' })
+      assert.equal(answered.ok, true)
+      await answerRun(ctx, 1)
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('the lead acts on answers one at a time per card: wontfix, an action for the person due after another task, and nothing to do each write their acted line; --done closes the action', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A, 'agent-a-other.md': OTHER_SPEC },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      await triageAsked(ctx, [...ASKS, THIRD_ASK])
+      for (const n of [1, 2, 3]) assert.equal((await sendAnswer(ctx, `a${n}.json`, { question: n, answer: `answer ${n}`, agent: 'agent-b' })).ok, true)
+      assert.deepEqual(eventLines(dir).filter((line) => line.type === 'answered').map((line) => line.text), [1, 2, 3].map((n) => `you answered question ${n} (relayed by Agent B): answer ${n}`))
+      const first = await answerRun(ctx, 1)
+      await settle(worker, 2)
+      assert.equal(answerStarts(fake).length, 1, 'the next answer waits for the run before it')
+      const wontfix = await leadActs(ctx, first, '- [wontfix] Retry policy — the person says never — record: out-of-scope/retry-policy.md', 1)
+      assert.deepEqual([wontfix.outcome, wontfix.text], ['wontfix', 'Agent C recorded your answer as a wontfix: Retry policy (out-of-scope/retry-policy.md)'])
+
+      const second = await answerRun(ctx, 2)
+      await leadActs(ctx, second, '- [for-you] Provider access — grant the team read access to the provider console — after: Other', 2)
+      const opened = await refreshUntil(worker, () => eventLines(dir).find((line) => line.type === 'needs-you' && line.reason === 'action'))
+      assert.deepEqual([opened.question, opened.text], [2, 'action for you (2): grant the team read access to the provider console (after Other)'])
+      const steps = await questionHistory(worker)
+      assert.ok(steps.some((step) => step.title === 'Action 2 for you' && step.aside === 'action for you · open · after Other' && step.command === 'orchestra-board answer "Ship it" 2 --done'))
+
+      const third = await answerRun(ctx, 3)
+      const none = await leadActs(ctx, third, '- [none] Logs — the logs are kept a month already (src/logs.ts)', 3)
+      assert.equal(none.text, 'Agent C found nothing to do with your answer: the logs are kept a month already (src/logs.ts)')
+
+      // Other is Done: the action is due again, once.
+      decide(dir, 'agent-a-other.md', 'Closed')
+      const due = await refreshUntil(worker, () => eventLines(dir).find((line) => line.type === 'needs-you' && line.reason === 'action' && line.due))
+      assert.equal(due.text, 'action 2 is due now that Other is Done: grant the team read access to the provider console (after Other)')
+      await settle(worker, 1)
+      assert.equal(eventLines(dir).filter((line) => line.reason === 'action').length, 2)
+      assert.deepEqual(await sendAnswer(ctx, 'done.json', { question: 2, done: true }), { ok: true, message: 'Action 2 of "Ship it" is done.' })
+      assert.deepEqual(storedQuestions(dir).map((question) => [question.status, question.closed?.by ?? null]), [['acted', null], ['acted', 'done'], ['acted', null]])
+      assert.equal((await taskACard(worker))?.openQuestions ?? 0, 0)
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('with the lead inactive an answer waits for the lead and runs once it is active again; with no lead it is kept for the person to act on', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      await triageAsked(ctx)
+      const team = () => JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8'))
+      const setTeam = (change: (config: any) => void) => {
+        const config = team()
+        change(config)
+        writeFileSync(join(dir, 'team.json'), JSON.stringify(config))
+      }
+      setTeam((config) => (config.agents.find((agent: Agent) => agent.id === 'agent-c').active = false))
+      assert.deepEqual(await sendAnswer(ctx, 'inactive.json', { question: 1, answer: 'three times' }), {
+        ok: true,
+        message: 'Your answer to question 1 of "Ship it" is kept and waits for the lead: Agent C is inactive, and acts on it once active again.'
+      })
+      await settle(worker, 2)
+      assert.equal(answerStarts(fake).length, 0)
+      assert.equal(storedQuestions(dir)[0].status, 'waits-for-lead')
+      assert.ok((await questionHistory(worker)).some((step) => step.title === 'Question 1 for you' && step.aside === 'answered · waits for the lead'))
+      setTeam((config) => (config.agents.find((agent: Agent) => agent.id === 'agent-c').active = true))
+      await answerRun(ctx, 1)
+      assert.equal(storedQuestions(dir)[0].status, 'answered')
+
+      setTeam((config) => (config.board.lead = null))
+      assert.deepEqual(await sendAnswer(ctx, 'no-lead.json', { question: 2, answer: '600 a minute' }), {
+        ok: true,
+        message: 'Your answer to question 2 of "Ship it" is kept, with no lead to act on it (no lead is set in Settings → Decisions): act on it yourself.'
+      })
+      assert.ok((await questionHistory(worker)).some((step) => step.title === 'Question 2 for you' && step.aside === 'answered · no lead to act on it: act on it yourself'))
+      assert.equal(eventLines(dir).filter((line) => line.type === 'acted').at(-1)?.outcome, 'no-lead')
+      await settle(worker, 2)
+      assert.equal(answerStarts(fake).length, 1)
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('on the first read after the change, the questions of the triages the board holds show as open, and no line is written for them', () => {
+  const triageSpec = `# Agent C\n\n---\n\n# Task: Triage — Ship it (round 1)\n\n**Priority:** P1\n**Triages:** tasks/agent-a-ship-it.md (round 1)\n\nTriage it.\n`
+  const shipped = Object.assign(finish(taskA('task_1'), 'feat: ship it', TWO_FOLLOW_UPS), { completed_at: '2026-11-09 08:30:00' })
+  const triaged = Object.assign(finish({ id: 'task_3', spec: triageSpec, status: 'completed', task_title: 'Agent C: Triage — Ship it (round 1)', created_at: '2026-11-09 09:00:00' }, 'Triaged', ASKS.join('\n')), { completed_at: '2026-11-09 09:10:00' })
+  return withBoard(
+    { 'agent-a-ship-it.md': TASK_A, 'agent-c-triage-ship-it-r1.md': triageSpec },
+    async ({ dir, bin, worker }) => {
+      boardSees(bin, [shipped, triaged])
+      await refreshUntil(worker, () => existsSync(join(dir, 'state', 'questions.json')) && storedQuestions(dir).length === 2 || undefined)
+      await settle(worker, 2)
+      assert.deepEqual(storedQuestions(dir).map((question) => [question.n, question.status]), [[1, 'open'], [2, 'open']])
+      assert.deepEqual(questionLines(dir), [], 'not news')
+      assert.equal((await taskACard(worker))?.openQuestions, 2)
+    },
+    { ...QUESTIONS_TEAM, tasks: [shipped, triaged] }
+  )
+})
+
+test('answer --text-file records an answer with > < | & ^ % ! as written, and leaves no file in the folder the command ran in', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, worker } = ctx
+      await triageAsked(ctx)
+      writeFileSync(join(dir, CLI_SCRIPT), cliScriptText(), 'utf8')
+      const text = 'Retry > 3 < 5 | "never" & cap ^ 2 at 100% !now\nsecond line'
+      const scratch = mkdtempSync(join(tmpdir(), 'answer-text-'))
+      const cwd = mkdtempSync(join(tmpdir(), 'answer-cwd-'))
+      writeFileSync(join(scratch, 'answer.txt'), text, 'utf8')
+      const child = spawn(process.execPath, [join(dir, CLI_SCRIPT), 'answer', 'Ship it', '1', '--text-file', join(scratch, 'answer.txt'), 'Agent B'], { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+      let out = ''
+      child.stdout?.on('data', (chunk: Buffer) => (out += chunk.toString('utf8')))
+      let code: number | null = null
+      child.on('exit', (exit) => (code = exit ?? -1))
+      await refreshUntil(worker, () => code !== null || undefined)
+      assert.equal(code, 0, out)
+      assert.equal(out.trim(), 'Your answer (relayed by Agent B) to question 1 of "Ship it" is recorded. Agent C acts on it in a read-only run.')
+      assert.deepEqual([storedQuestions(dir)[0].answer?.text, storedQuestions(dir)[0].answer?.relayedBy], [text, 'agent-b'])
+      assert.deepEqual(readdirSync(cwd), [], 'no stray file')
+      rmSync(scratch, { recursive: true, force: true })
+      rmSync(cwd, { recursive: true, force: true })
+    },
+    QUESTIONS_TEAM
+  ))
+
+test("Clean up waits while the lead acts on an answer, and closes the answer run's session with the card's once it reported", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      await triageAsked(ctx)
+      assert.equal((await sendAnswer(ctx, 'a1.json', { question: 1, answer: 'three times' })).ok, true)
+      const run = await answerRun(ctx, 1)
+      // Its session stays open after it reports, as a worker's does, until the card's cleanup closes it.
+      fake.workers.push(retained(run.id))
+      decide(dir, 'agent-a-ship-it.md', 'Closed')
+      await waitForTaskA(worker, (item) => item.column === 'Done')
+      const before = cleanupCalls(fake).length
+      const waiting = (await worker.request('task.cleanup', { key: TASK_A_KEY })) as { message: string }
+      assert.equal(waiting.message, 'The cleanup waits: Agent C is still acting on your answer to question 1. Clean up once it reports.')
+      assert.equal(cleanupCalls(fake).length, before, 'no session of the card is closed while the lead acts')
+      assert.equal(workerState(fake)[run.id], 'retained')
+      await leadActs(ctx, run, '- [none] Retry policy — the client retries already (src/client.ts)', 1)
+      const cleaned = (await worker.request('task.cleanup', { key: TASK_A_KEY })) as { message: string }
+      assert.notEqual(cleaned.message, waiting.message)
+      assert.ok(cleanupCalls(fake).length > before, "the card's sessions, the answer run's among them, close now")
+      assert.notEqual(workerState(fake)[run.id], 'retained')
+    },
+    QUESTIONS_TEAM
+  ))
+
+test("an answer run's report file is not kept as a round of the card, and a merged card's printed command reaches it after a newer card took its title", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, worker } = ctx
+      const scratch = mkdtempSync(join(tmpdir(), 'orchestra-lead-'))
+      try {
+        await triageAsked(ctx)
+        assert.equal((await sendAnswer(ctx, 'a1.json', { question: 1, answer: 'three times' })).ok, true)
+        const run = await answerRun(ctx, 1)
+        const file = join(scratch, 'answer-ship-it.md')
+        writeFileSync(file, '# Answer\n\n- [none] Retry policy — the client retries already\n')
+        Object.assign(run, {
+          status: 'completed',
+          completed_at: orcaNow(),
+          result: JSON.stringify({ outcome: 'succeeded', subject: 'Answer', body: 'Done.\n\n- [none] Retry policy — the client retries already', filesModified: [], reportPath: file })
+        })
+        boardSees(bin, ctx.fake.tasks)
+        sendMail(bin, { type: 'worker_done', subject: 'Answer', payload: { taskId: run.id, dispatchId: `ctx_${run.id}`, outcome: 'succeeded' } })
+        await refreshUntil(worker, () => eventLines(dir).find((line) => line.type === 'acted'))
+        await settle(worker, 2)
+        const history = historyOf(dir, 'agent-a-ship-it')
+        assert.ok(!history?.rounds.some((round) => round.taskId === run.id), "the lead's answer report is no round of the card")
+
+        // Merged, and a newer card takes the title: the command its question printed still reaches it.
+        decide(dir, 'agent-a-ship-it.md', 'Merged')
+        await waitForTaskA(worker, (item) => item.column === 'Done')
+        writeFileSync(join(dir, 'tasks', 'agent-a-ship-it-again.md'), TASK_A.replace('orchestra/agent-a-ship-it', 'orchestra/agent-a-ship-it-again'))
+        await refreshUntil(worker, async () => ((await worker.request('board.item', { key: 'spec:agent-a-ship-it-again' })) as { item: BoardItem | null }).item ?? undefined)
+        assert.deepEqual(await sendAnswer(ctx, 'a2.json', { question: 2, dismiss: true }), { ok: true, message: 'Dismissed question 2 of "Ship it": it is closed, and no lead acts on it.' })
+        assert.equal(storedQuestions(dir)[1].status, 'dismissed')
+      } finally {
+        rmSync(scratch, { recursive: true, force: true })
+      }
+    },
+    QUESTIONS_TEAM
+  ))

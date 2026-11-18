@@ -314,7 +314,7 @@ function triageSection(context: Context): string[] {
     for (const item of parsed.items) {
       // The parser leaves the item's `— task: …` in its detail too: it shows once, after the reason (if any).
       const detail = item.task ? item.detail.split(/(?:^|\s+[—–-]\s+)task:/i)[0].trim() : item.detail
-      out.push(`- **${OUTCOME_LABEL[item.outcome]}** — ${item.text}${detail ? ` — ${detail}` : ''}${item.task ? ` — task: ${item.task}` : ''}${raisedBy(item, triage.items)}`)
+      out.push(`- **${OUTCOME_LABEL[item.outcome]}** — ${item.text}${detail ? ` — ${detail}` : ''}${item.task ? ` — task: ${item.task}` : ''}${item.recommends ? ` — recommends: ${item.recommends}` : ''}${raisedBy(item, triage.items)}`)
     }
     if (parsed.items.length) out.push('')
     const unplaced = triageUnplaced(parsed.items, triage.items)
@@ -323,7 +323,7 @@ function triageSection(context: Context): string[] {
     const questions = parsed.items.filter((item) => item.outcome === 'ready-for-human' || item.outcome === 'needs-info')
     if (questions.length) {
       out.push('**Questions for you:**', '')
-      for (const item of questions) out.push(`- ${item.text}${item.detail ? ` — ${item.detail}` : ''}${raisedBy(item, triage.items)}`)
+      for (const item of questions) out.push(`- ${item.text}${item.detail ? ` — ${item.detail}` : ''}${item.recommends ? ` (${context.name(triage.persona)} recommends: ${item.recommends})` : ''}${raisedBy(item, triage.items)}`)
       out.push('')
     }
     if (triage.saved?.text) out.push(savedNote(triage.saved), '', triage.saved.text.trim(), '')

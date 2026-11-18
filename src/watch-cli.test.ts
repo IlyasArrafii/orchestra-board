@@ -1,7 +1,7 @@
 // `orchestra-board watch` on a prepared team folder: the CLI as the board writes it, run on this Node, reading a
 // state/cards.json and a state/events.ndjson the test writes and appends to while the watch runs.
 import { spawn, type ChildProcess } from 'node:child_process'
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
@@ -265,4 +265,132 @@ test('watch <parent> --links follows the follow-up of a parent whose spec is gon
     const last = 'Retry the upload · Agent A starts round 1, started by you'
     await waitFor(() => has(bare, last) && has(prefixed, last), "the follow-up's event")
     assert.ok(!has(bare, 'Other · not followed'))
+  }))
+
+/** Runs a command of the CLI to its end: its exit code and output. */
+function run(dir: string, args: string[], cwd = dir): Promise<{ code: number; out: string; err: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [join(dir, CLI_SCRIPT), ...args], { cwd, env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    let out = ''
+    let err = ''
+    child.stdout?.on('data', (chunk: Buffer) => (out += chunk.toString('utf8')))
+    child.stderr?.on('data', (chunk: Buffer) => (err += chunk.toString('utf8')))
+    child.on('exit', (code) => resolve({ code: code ?? -1, out, err }))
+  })
+}
+
+/** A triage with two blocking items, two tasks and two questions, then what came of the first question. */
+function triageEvents(): LogLine[] {
+  const lead = { worker: 'agent-a', lead: 'agent-c' }
+  return [
+    event('spec:ship', 'Ship it', 'Agent C triaged · 6 items: 2 blockers, 2 tasks, 2 questions; 2 items block the merge', {
+      type: 'triaged',
+      agents: lead,
+      blocks: ['The name misleads', 'AC 3 fails'],
+      tasks: ['Retry the upload', 'Cache the agent list'],
+      questions: [{ text: 'Retry a 5xx three times or never?' }, { text: 'What is the quota?' }]
+    }),
+    event('spec:ship', 'Ship it', 'Agent C asks (1 of 2): Retry a 5xx three times or never?', { type: 'needs-you', reason: 'question', agents: lead, question: 1, of: 2, asker: 'Agent C', recommends: 'three times, with backoff', cardName: 'Ship it' }),
+    event('spec:ship', 'Ship it', 'Agent C asks (2 of 2): What is the quota?', { type: 'needs-you', reason: 'question', agents: lead, question: 2, of: 2, asker: 'Agent C', recommends: null, cardName: 'Ship it' }),
+    event('spec:ship', 'Ship it', 'In Progress · Changes requested', { type: 'moved', column: 'In Progress', label: 'Changes requested' }),
+    event('spec:ship', 'Ship it', 'The tests: running', { type: 'merge-step' }),
+    event('spec:ship', 'Ship it', 'you answered question 1: three times', { type: 'answered', agents: lead, question: 1 }),
+    event('spec:ship', 'Ship it', 'Agent C wrote a task from your answer: Retry a 5xx three times', { type: 'acted', agents: { lead: 'agent-c' }, question: 1 })
+  ]
+}
+
+const ASK_LINES = [
+  'Ship it · needs-you · Agent C asks (1 of 2): Retry a 5xx three times or never?',
+  'Ship it · Agent C recommends: three times, with backoff',
+  'Ship it · answer: orchestra-board answer "Ship it" 1 "<answer>"',
+  'Ship it · needs-you · Agent C asks (2 of 2): What is the quota?',
+  'Ship it · answer: orchestra-board answer "Ship it" 2 "<answer>"'
+]
+
+test("watch prints a triage's blocking items and tasks, and each question with its recommendation and the command that answers it, every line with the time and the card's title", () =>
+  withTeam(async (t, started) => {
+    const all = watch(t.dir, ['Ship it'])
+    started.push(all)
+    await waitFor(() => all.lines.length >= 1, 'the first line')
+    t.append(...triageEvents())
+    const last = 'Ship it · Agent C wrote a task from your answer: Retry a 5xx three times'
+    await waitFor(() => has(all, last), 'the last line')
+    assert.deepEqual(shown(all).slice(1), [
+      'Ship it · Agent C triaged · 6 items: 2 blockers, 2 tasks, 2 questions; 2 items block the merge',
+      'Ship it · blocks: The name misleads',
+      'Ship it · blocks: AC 3 fails',
+      'Ship it · task: Retry the upload',
+      'Ship it · task: Cache the agent list',
+      ...ASK_LINES,
+      'Ship it · In Progress · Changes requested',
+      'Ship it · The tests: running',
+      'Ship it · you answered question 1: three times',
+      last
+    ])
+    assert.ok(all.lines.every((text) => /^\[\d\d:\d\d:\d\d\] Ship it · /.test(text)), 'each line reads alone')
+  }))
+
+test("watch --needs-you prints the question lines and the answers, and no column change or merge step; a merged card's question lines still show", () =>
+  withTeam(async (t, started) => {
+    const needs = watch(t.dir, ['--needs-you'])
+    started.push(needs)
+    await sleep(300)
+    assert.deepEqual(needs.lines, [], 'no standing lines')
+    t.append(event('spec:ship', 'Ship it', 'Done · Merged', { type: 'moved', column: 'Done', label: 'Merged' }), ...triageEvents())
+    const last = 'Ship it · Agent C wrote a task from your answer: Retry a 5xx three times'
+    await waitFor(() => has(needs, last), 'the last line')
+    await sleep(200)
+    assert.deepEqual(shown(needs), [...ASK_LINES, 'Ship it · you answered question 1: three times', last])
+  }))
+
+test("questions prints the open questions, --all the closed ones too, and <task> one card's; answer refuses an empty answer, a missing number and both --dismiss and --done", () =>
+  withTeam(async (t) => {
+    const md = [
+      '# Questions for you',
+      '',
+      "1 open: the lead's questions and the actions for you, each with the command that answers it.",
+      '',
+      '## Ship it · question 1 of 2',
+      '',
+      'Card: Ship it (tasks/ship.md)',
+      'Status: open',
+      'Asks: Retry three times or never?',
+      'Command: orchestra-board answer "Ship it" 1 "<answer>"',
+      '',
+      '# Answered and closed',
+      '',
+      '## Ship it · question 2 of 2',
+      '',
+      'Card: Ship it (tasks/ship.md)',
+      'Status: dismissed by you',
+      'Asks: What is the quota?',
+      '',
+      '## Other · question 1 of 1',
+      '',
+      'Card: Other (tasks/other.md)',
+      'Status: acted on · Agent C found nothing to do with your answer: done already',
+      ''
+    ].join('\n')
+    writeFileSync(join(t.dir, 'state', 'questions.md'), md, 'utf8')
+    const open = await run(t.dir, ['questions'])
+    assert.equal(open.code, 0)
+    assert.match(open.out, /^As the board wrote it at .+\n\n# Questions for you\n/)
+    assert.ok(open.out.includes('## Ship it · question 1 of 2') && !open.out.includes('question 2 of 2') && !open.out.includes('Other'))
+    const all = await run(t.dir, ['questions', '--all'])
+    assert.ok(all.out.includes('## Ship it · question 2 of 2') && all.out.includes('## Other · question 1 of 1'))
+    const one = await run(t.dir, ['questions', 'tasks/other.md', '--all'])
+    assert.ok(one.out.includes('## Other · question 1 of 1') && !one.out.includes('## Ship it'))
+    const none = await run(t.dir, ['questions', 'Other'])
+    assert.match(none.out, /No open question or action for "Other"\./)
+    const refusals: Array<[string[], string]> = [
+      [['answer', 'Ship it', '1', '  '], 'The answer is empty: give the answer, or close the question with --dismiss.'],
+      [['answer', 'Ship it', 'one', 'yes'], 'answer needs the number of the question after the task'],
+      [['answer', 'Ship it', '1', '--dismiss', '--done'], 'answer takes --dismiss or --done, not both.']
+    ]
+    for (const [args, said] of refusals) {
+      const refused = await run(t.dir, args)
+      assert.equal(refused.code, 1, args.join(' '))
+      assert.ok(refused.err.includes(said), refused.err)
+    }
+    assert.ok(!existsSync(join(t.dir, 'requests')) || readdirSync(join(t.dir, 'requests')).every((name) => !name.endsWith('.json')), 'a refused command writes no request')
   }))

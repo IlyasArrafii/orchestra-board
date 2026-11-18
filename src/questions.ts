@@ -1,0 +1,410 @@
+// The lead's questions to the person: every ready-for-human or needs-info line of a card's triages, kept in
+// state/questions.json of the team folder (they outlive the card's worktree and its merge), numbered per card in the
+// order its triages asked them. The person answers one with `orchestra-board answer` (a request, worker.ts), the lead
+// acts on the answer once in a read-only run (an answer spec, task-actions.ts), and an action only the person can take
+// stays open until it is marked done. This module is the record and its words: what a read adds, the answer's
+// refusals, the lead's report, the event log's lines and state/questions.md. Node only.
+import { existsSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { QuestionActed, QuestionRecord } from './protocol'
+import { clipLine, type LogDraft } from './event-log'
+import { STATE_DIR } from './board-cli'
+import { writeWhole } from './task-actions'
+import { answerCommand, answeredText, bracketedLine, commandCardName, DETAIL_SEPARATOR, isAction, isQuestionOutcome, questionOpen, questionStatusText, questionTime, unquoteTitle, type TriageItem } from './shared/model'
+
+export const QUESTIONS_FILE = 'questions.json'
+/** What `orchestra-board questions` prints: the CLI's contract. */
+export const QUESTIONS_MD = 'questions.md'
+
+/**
+ * `seeded`: the board has read its triages once, so a question it adds now is news (the first read adds the questions
+ * of the triages it already holds, and writes no event for them). `triages`: the Orca tasks of the triages read.
+ */
+export type QuestionsState = { version: 1; seeded: boolean; triages: string[]; questions: QuestionRecord[] }
+
+export const emptyQuestions = (): QuestionsState => ({ version: 1, seeded: false, triages: [], questions: [] })
+
+const fileOf = (folder: string, name: string) => join(folder, STATE_DIR, name)
+
+/** state/questions.json; a missing or broken file reads as none, not seeded. */
+export async function readQuestions(folder: string): Promise<QuestionsState> {
+  const file = fileOf(folder, QUESTIONS_FILE)
+  if (!existsSync(file)) return emptyQuestions()
+  try {
+    const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<QuestionsState>
+    if (parsed?.version !== 1 || !Array.isArray(parsed.questions)) return emptyQuestions()
+    return { version: 1, seeded: parsed.seeded === true, triages: Array.isArray(parsed.triages) ? parsed.triages.filter((id) => typeof id === 'string') : [], questions: parsed.questions }
+  } catch {
+    return emptyQuestions()
+  }
+}
+
+/** Writes a state file whole, only when its text changed. */
+async function writeIfChanged(file: string, text: string): Promise<boolean> {
+  if (existsSync(file) && (await readFile(file, 'utf8').catch(() => '')) === text) return false
+  await writeWhole(file, text)
+  return true
+}
+
+/** state/questions.json and state/questions.md, each written only when its text changed. */
+export async function writeQuestions(folder: string, state: QuestionsState, name: (id: string) => string): Promise<void> {
+  await writeIfChanged(fileOf(folder, QUESTIONS_FILE), `${JSON.stringify(state, null, 1)}\n`)
+  await writeIfChanged(fileOf(folder, QUESTIONS_MD), questionsMarkdown(state, name))
+}
+
+/**
+ * The record's changes, one after another per folder: each reads the file, changes it and writes it whole, so a read's
+ * pass and an answer that come together never drop each other's change. A job's error goes to its caller.
+ */
+export class QuestionStore {
+  private chain: Promise<unknown> = Promise.resolve()
+
+  constructor(private readonly name: () => (id: string) => string) {}
+
+  change<T>(folder: string, job: (state: QuestionsState) => T | Promise<T>): Promise<T> {
+    const next = this.chain.then(async () => {
+      const state = await readQuestions(folder)
+      const result = await job(state)
+      await writeQuestions(folder, state, this.name())
+      return result
+    })
+    this.chain = next.catch(() => undefined)
+    return next
+  }
+
+  read(folder: string): Promise<QuestionsState> {
+    const next = this.chain.then(() => readQuestions(folder))
+    this.chain = next.catch(() => undefined)
+    return next
+  }
+}
+
+const folded = (text: string) => text.replace(/\s+/g, ' ').trim().toLowerCase()
+
+/** A card's questions and actions, by number. */
+export const questionsOf = (state: Pick<QuestionsState, 'questions'>, card: string): QuestionRecord[] =>
+  state.questions.filter((question) => question.card === card).sort((a, b) => a.n - b.n)
+
+/** How many of a card's questions and actions are still open, by card key. */
+export function openCounts(state: Pick<QuestionsState, 'questions'>): Map<string, number> {
+  const counts = new Map<string, number>()
+  for (const question of state.questions) if (questionOpen(question)) counts.set(question.card, (counts.get(question.card) ?? 0) + 1)
+  return counts
+}
+
+/** A triage of a card that finished with a report: the questions it asked are read from its items. */
+export type FinishedTriage = { card: string; title: string; spec: string | null; triage: string; taskId: string; round: number | null; lead: string; at: string; items: TriageItem[] }
+
+/** The triage report's line a question came from, written back in the report's own format (History's is model.ts's). */
+function reportLine(item: TriageItem): string {
+  const marker = item.items.length ? ` (${item.items.length === 1 ? 'item' : 'items'} ${item.items.join(', ')})` : ''
+  return `- [${item.outcome}] ${item.text}${marker}${item.detail ? ` — ${item.detail}` : ''}${item.recommends ? ` — recommends: ${item.recommends}` : ''}`
+}
+
+/**
+ * Adds the questions of the triages not read before (by their Orca task), numbered after the card's last, in the order
+ * each triage asked them. A question word for word the same as an open one of the same card adds nothing. Returns the
+ * new questions, and `quiet` on the first read, whose questions are not news.
+ */
+export function addQuestions(state: QuestionsState, triages: FinishedTriage[]): { added: QuestionRecord[]; quiet: boolean } {
+  const quiet = !state.seeded
+  const added: QuestionRecord[] = []
+  const read = new Set(state.triages)
+  for (const triage of [...triages].sort((a, b) => a.at.localeCompare(b.at))) {
+    if (read.has(triage.taskId)) continue
+    read.add(triage.taskId)
+    state.triages.push(triage.taskId)
+    for (const item of triage.items) {
+      if (!isQuestionOutcome(item.outcome)) continue
+      const text = item.detail || item.text
+      const mine = questionsOf(state, triage.card)
+      if (mine.some((question) => question.status === 'open' && !question.closed && folded(question.text) === folded(text))) continue
+      const question: QuestionRecord = {
+        card: triage.card,
+        title: triage.title,
+        spec: triage.spec,
+        n: (mine.at(-1)?.n ?? 0) + 1,
+        thing: item.text,
+        text,
+        recommends: item.recommends,
+        outcome: item.outcome,
+        line: reportLine(item),
+        triage: triage.triage,
+        triageTask: triage.taskId,
+        round: triage.round,
+        lead: triage.lead,
+        askedAt: triage.at,
+        status: 'open',
+        answer: null,
+        run: null,
+        acted: null,
+        closed: null
+      }
+      state.questions.push(question)
+      added.push(question)
+    }
+  }
+  state.seeded = true
+  return { added, quiet }
+}
+
+/** Closes the open questions and actions of removed cards as "card removed"; returns how many. */
+export function closeForRemoved(state: QuestionsState, cards: string[], at: string): number {
+  let closed = 0
+  for (const question of state.questions) {
+    if (!cards.includes(question.card) || question.closed || question.status === 'dismissed') continue
+    // A question the lead acted on is settled; an action for the person is still open.
+    if (question.status === 'acted' && !isAction(question)) continue
+    question.closed = { by: 'card-removed', relayedBy: null, at }
+    closed += 1
+  }
+  return closed
+}
+
+/**
+ * The open questions of cards that left the board another way than Remove card. A card whose spec file was renamed
+ * reads as a new card of the same title (as the event log reads it): its questions move to it. Any other card is gone,
+ * so nobody could answer them: they close as "card removed". `cards` are the task cards of a read that succeeded.
+ */
+export function followCards(state: QuestionsState, cards: Array<{ key: string; title: string; specFile: string | null }>, at: string): void {
+  const keys = new Set(cards.map((card) => card.key))
+  const gone = [...new Set(state.questions.filter((question) => !keys.has(question.card) && questionOpen(question)).map((question) => question.card))]
+  const asked = new Set(state.questions.map((question) => question.card))
+  const removed: string[] = []
+  for (const key of gone) {
+    const title = folded(state.questions.find((question) => question.card === key)?.title ?? '')
+    const renamed = cards.find((card) => !asked.has(card.key) && folded(card.title) === title)
+    if (!renamed) {
+      removed.push(key)
+      continue
+    }
+    asked.add(renamed.key)
+    for (const question of state.questions.filter((entry) => entry.card === key)) {
+      question.card = renamed.key
+      question.spec = renamed.specFile ?? question.spec
+    }
+  }
+  closeForRemoved(state, removed, at)
+}
+
+// ---- the answer ----
+
+/** What the person sends: an answer's text, a dismiss, or an action marked done; `relayedBy`: the agent that relayed it. */
+export type AnswerInput = { kind: 'answer' | 'dismiss' | 'done'; text: string | null; relayedBy: string | null }
+
+/**
+ * Why the board refuses an answer, in the board's words; null when it takes it. `count` is how many questions the
+ * card has. A question may be answered again only after its lead stopped without acting on it.
+ */
+export function answerRefusal(card: { title: string }, questions: QuestionRecord[], n: number, input: AnswerInput, name: (id: string) => string = (id) => id): string | null {
+  const title = `"${card.title}"`
+  if (!questions.length) return `${title} has no question from the lead.`
+  const question = questions.find((entry) => entry.n === n)
+  if (!question) return `${title} has no question ${n}: ${title} has ${questions.length} ${questions.length === 1 ? 'question' : 'questions'}.`
+  const what = `Question ${n} of ${title}`
+  if (question.closed?.by === 'card-removed') return `${what} was closed when its card was removed.`
+  if (question.closed?.by === 'dismissed') return `${what} is already dismissed by you at ${questionTime(question.closed.at)}.`
+  if (question.closed?.by === 'done') return `${what} is already done: you marked it done at ${questionTime(question.closed.at)}.`
+  if (input.kind === 'done') return isAction(question) ? null : `${what} is not an action for you: answer it, or close it with --dismiss.`
+  if (input.kind === 'answer' && !input.text?.trim()) return 'The answer is empty: give the answer, or close the question with --dismiss.'
+  if (isAction(question)) return input.kind === 'dismiss' ? null : `${what} is an action for you now: mark it done with --done, or close it with --dismiss.`
+  if (question.status === 'open') return null
+  // An answer the lead did not act on yet, did not act on, or that no lead can act on, may be dismissed: a run that
+  // never ends leaves the person a way out, and its report is then left alone. One the lead stopped on may be answered again.
+  const settled = !question.acted || question.acted.outcome === 'not-acted' || question.acted.outcome === 'no-lead'
+  if (input.kind === 'dismiss' && settled) return null
+  if (input.kind === 'answer' && question.acted?.outcome === 'not-acted') return null
+  return `${what} is already ${answeredText(question, name) ?? questionStatusText(question, name)}.`
+}
+
+/** Records the person's answer, dismiss or done on a question the board takes (answerRefusal said null). */
+export function recordAnswer(question: QuestionRecord, input: AnswerInput, at: string): void {
+  if (input.kind === 'dismiss' || input.kind === 'done') {
+    question.closed = { by: input.kind === 'dismiss' ? 'dismissed' : 'done', relayedBy: input.relayedBy, at }
+    if (input.kind === 'dismiss' && !isAction(question)) question.status = 'dismissed'
+    return
+  }
+  question.answer = { text: (input.text ?? '').trim(), relayedBy: input.relayedBy, at }
+  question.status = 'answered'
+  question.run = null
+  question.acted = null
+}
+
+/** A question whose answer waits for a lead run: answered or waiting for the lead, not started, not acted on, not closed. */
+export const answerDue = (question: QuestionRecord): boolean =>
+  !question.closed && Boolean(question.answer) && !question.run && !question.acted && (question.status === 'answered' || question.status === 'waits-for-lead')
+
+/** A lead run on an answer that started and was not settled yet. */
+export const answerRunning = (question: QuestionRecord): boolean => Boolean(question.run) && !question.acted && !question.closed
+
+// ---- the lead's report on an answer ----
+
+export type AnswerOutcome = 'ready-for-agent' | 'wontfix' | 'for-you' | 'none'
+const ANSWER_OUTCOMES: AnswerOutcome[] = ['ready-for-agent', 'wontfix', 'for-you', 'none']
+
+/** The lead's one line on an answer: `- [<outcome>] <the thing> — <detail>`, with its task, record or after. */
+export type AnswerLine = { outcome: AnswerOutcome; thing: string; detail: string; task: string | null; record: string | null; after: string | null }
+
+/** The first line of the lead's report in the board's format whose outcome is one of the four; null when there is none. */
+export function parseAnswerReport(body: string | null | undefined): AnswerLine | null {
+  for (const raw of (body ?? '').replace(/\r\n/g, '\n').split('\n')) {
+    const bracketed = bracketedLine(raw)
+    if (!bracketed) continue
+    const outcome = bracketed.outcome as AnswerOutcome
+    if (!ANSWER_OUTCOMES.includes(outcome)) continue
+    let rest = bracketed.rest
+    const take = (marker: string): string | null => {
+      const found = new RegExp(`\\s+[—–-]\\s+${marker}:\\s*(.+?)\\s*(?=\\s+[—–-]\\s+(?:task|record|after):|$)`, 'i').exec(rest)
+      if (!found) return null
+      rest = `${rest.slice(0, found.index)}${rest.slice(found.index + found[0].length)}`
+      return unquoteTitle(found[1]) || null
+    }
+    const task = take('task')
+    const record = take('record')
+    const after = take('after')
+    const parts = rest.split(DETAIL_SEPARATOR)
+    return { outcome, thing: parts[0].trim(), detail: parts.slice(1).join(' — ').trim(), task, record: record ?? /out-of-scope\/[^\s`]+\.md/.exec(rest)?.[0] ?? null, after }
+  }
+  return null
+}
+
+/** What the lead did with an answer, in the board's words, from its line; a run with no line acted on nothing. */
+export function actedOf(line: AnswerLine | null, lead: string, at: string): QuestionActed {
+  if (!line) return { outcome: 'not-acted', text: `${lead} did not act on your answer: its report has no line in the board's format`, at }
+  const said = line.detail || line.thing
+  switch (line.outcome) {
+    case 'ready-for-agent':
+      return { outcome: 'ready-for-agent', text: `${lead} wrote a task from your answer: ${line.task ?? line.thing}`, task: line.task ?? line.thing, at }
+    case 'wontfix':
+      return { outcome: 'wontfix', text: `${lead} recorded your answer as a wontfix: ${line.thing}${line.record ? ` (${line.record})` : ''}`, record: line.record, at }
+    case 'for-you':
+      return { outcome: 'for-you', text: `${lead} says this is for you to do: ${said}${line.after ? ` (after ${line.after})` : ''}`, after: line.after, at }
+    case 'none':
+      return { outcome: 'none', text: `${lead} found nothing to do with your answer: ${said}`, at }
+  }
+}
+
+/** A run that ended without a report. */
+export const notActed = (lead: string, at: string): QuestionActed => ({ outcome: 'not-acted', text: `${lead} did not act on your answer: the run stopped without a report. Answer again to start it once more.`, at })
+
+/** An answer no lead can act on: no lead is set, or it has no agent CLI. */
+export const noLead = (why: string, at: string): QuestionActed => ({ outcome: 'no-lead', text: `No lead to act on your answer (${why}): act on it yourself.`, at })
+
+// ---- the event log's lines ----
+
+function draft(question: QuestionRecord, type: LogDraft['type'], id: string, text: string, extra: Partial<LogDraft> = {}): LogDraft {
+  return {
+    id,
+    type,
+    card: question.card,
+    title: question.title,
+    spec: question.spec,
+    round: question.round,
+    column: null,
+    label: null,
+    agents: question.lead ? { lead: question.lead } : {},
+    text,
+    question: question.n,
+    ...extra
+  }
+}
+
+/** A question the lead asks: `needs-you` with reason question, its number of the card's `of`, its text and recommendation. */
+export function askedDraft(question: QuestionRecord, of: number, lead: string): LogDraft {
+  return draft(question, 'needs-you', `question:${question.card}:${question.n}:${question.triageTask ?? question.askedAt}`, `${lead} asks (${question.n} of ${of}): ${oneLine(question.text)}`, {
+    reason: 'question',
+    of,
+    asker: lead,
+    ask: question.text,
+    thing: question.thing,
+    recommends: question.recommends,
+    outcome: question.outcome,
+    command: answerCommand(question),
+    cardName: commandCardName(question)
+  })
+}
+
+/** The person's answer, dismiss or done, with the agent that relayed it. */
+export function answeredDraft(question: QuestionRecord, input: AnswerInput, at: string, name: (id: string) => string): LogDraft {
+  const what = isAction(question) ? 'action' : 'question'
+  const relayed = input.relayedBy ? ` (relayed by ${name(input.relayedBy)})` : ''
+  const text =
+    input.kind === 'answer'
+      ? `you answered question ${question.n}${relayed}: ${oneLine(input.text ?? '')}`
+      : input.kind === 'dismiss'
+        ? `you dismissed ${what} ${question.n}${relayed}`
+        : `you marked action ${question.n} done${relayed}`
+  return draft(question, 'answered', `answered:${question.card}:${question.n}:${at}`, text, { kind: input.kind, answer: input.kind === 'answer' ? input.text : null, relayedBy: input.relayedBy })
+}
+
+/** What the lead did with an answer (or that nobody acted on it). */
+export function actedDraft(question: QuestionRecord, acted: QuestionActed): LogDraft {
+  // Its id names the run (or the answer, with no run), not the time it was read: a pass written again writes it once.
+  return draft(question, 'acted', `acted:${question.card}:${question.n}:${question.run?.key ?? 'none'}:${question.run?.at ?? question.answer?.at ?? acted.at}`, oneLine(acted.text), {
+    agents: question.run ? { lead: question.run.lead } : question.lead ? { lead: question.lead } : {},
+    outcome: acted.outcome,
+    task: acted.task ?? null,
+    record: acted.record ?? null,
+    after: acted.after ?? null
+  })
+}
+
+/** An action for the person: when it opens, and again (`due`) once the card it waits for is Done. */
+export function actionDraft(question: QuestionRecord, due: boolean): LogDraft {
+  const action = question.acted?.text.replace(/^.*? says this is for you to do: /, '') ?? question.text
+  const text = due ? `action ${question.n} is due now that ${question.acted?.after ?? 'the task it waits for'} is Done: ${oneLine(action)}` : `action for you (${question.n}): ${oneLine(action)}`
+  return draft(question, 'needs-you', `action:${question.card}:${question.n}:${due ? 'due' : 'open'}:${question.run?.at ?? question.acted?.at ?? ''}`, text, {
+    reason: 'action',
+    after: question.acted?.after ?? null,
+    due,
+    command: answerCommand(question),
+    cardName: commandCardName(question)
+  })
+}
+
+const oneLine = (text: string) => clipLine(text, 500)
+
+// ---- state/questions.md ----
+
+/** The open questions and actions first, then (under their own heading, for `--all`) the answered and closed ones. */
+export const CLOSED_HEADING = '# Answered and closed'
+
+function block(question: QuestionRecord, of: number, name: (id: string) => string): string[] {
+  const lead = question.lead ? name(question.lead) : 'The lead'
+  const action = isAction(question)
+  const lines = [
+    `## ${question.title} · ${action ? 'action' : 'question'} ${question.n} of ${of}`,
+    '',
+    `Card: ${question.title}${question.spec ? ` (${question.spec})` : ''}`,
+    `Status: ${questionStatusText(question, name)}`,
+    `${action ? 'Question' : 'Asks'}: ${oneLine(question.text)}`
+  ]
+  if (question.recommends) lines.push(`${lead} recommends: ${oneLine(question.recommends)}`)
+  const answered = answeredText(question, name)
+  if (answered) lines.push(`Answer: ${oneLine(answered)}`)
+  if (question.acted) lines.push(`${action ? 'Action' : 'Lead'}: ${oneLine(question.acted.text)}`)
+  if (questionOpen(question) || question.acted?.outcome === 'not-acted') lines.push(`Command: ${answerCommand(question)}`)
+  return [...lines, '']
+}
+
+export function questionsMarkdown(state: QuestionsState, name: (id: string) => string = (id) => id): string {
+  const count = new Map<string, number>()
+  for (const question of state.questions) count.set(question.card, (count.get(question.card) ?? 0) + 1)
+  const byCard = (a: QuestionRecord, b: QuestionRecord) => a.askedAt.localeCompare(b.askedAt) || a.card.localeCompare(b.card) || a.n - b.n
+  const open = state.questions.filter(questionOpen).sort(byCard)
+  const rest = state.questions.filter((question) => !questionOpen(question)).sort(byCard)
+  const lines = [
+    '# Questions for you',
+    '',
+    open.length
+      ? `${open.length} open: the lead's questions and the actions for you, each with the command that answers it. Answer with the person's own words only.`
+      : 'No open questions or actions.',
+    ''
+  ]
+  for (const question of open) lines.push(...block(question, count.get(question.card) ?? 1, name))
+  lines.push(CLOSED_HEADING, '')
+  if (!rest.length) lines.push('None.', '')
+  for (const question of rest) lines.push(...block(question, count.get(question.card) ?? 1, name))
+  return `${lines.join('\n').trimEnd()}\n`
+}

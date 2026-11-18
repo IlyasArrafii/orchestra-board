@@ -10,7 +10,7 @@ import type { BoardItem, Column, ItemAttention, MergeView } from './protocol'
 import { roundNumber, type BoardEvent } from './notify'
 import { STATE_DIR } from './board-cli'
 import { writeWhole } from './task-actions'
-import { cardNamed, isTaskCard, isWorkCard, latestReportOf, parseTriage, reportedFailed, reviewVerdict, triageSummary, type RenameMap } from './shared/model'
+import { cardNamed, isQuestionOutcome, isTaskCard, isWorkCard, latestReportOf, linkOf, parseTriage, reportedFailed, reviewVerdict, triageSummary, triageTaskTitles, type RenameMap } from './shared/model'
 
 export const EVENTS_FILE = 'events.ndjson'
 export const OLD_EVENTS_FILE = 'events.1.ndjson'
@@ -56,6 +56,8 @@ export type EventType =
   | 'resolver-gone'
   | 'merged'
   | 'cleanup'
+  | 'answered'
+  | 'acted'
 
 /** The IDs of the agents an event involves, by their part in it. */
 export type EventAgents = { worker?: string; reviewer?: string; lead?: string; resolver?: string; consultant?: string }
@@ -171,8 +173,8 @@ export type CardRow = {
   resolver: string | null
 }
 
-/** A review, triage or consult of a card, with whether it still runs (`open`). */
-export type TaskRow = { kind: 'review' | 'triage' | 'consult'; key: string; card: string | null; agent: string; column: Column; open: boolean }
+/** A review, triage, consult or the lead's run on an answer of a card, with whether it still runs (`open`). */
+export type TaskRow = { kind: 'review' | 'triage' | 'consult' | 'answer'; key: string; card: string | null; agent: string; column: Column; open: boolean }
 
 export type CardsState = { cards: CardRow[]; tasks: TaskRow[] }
 
@@ -198,9 +200,9 @@ export function cardsState(items: BoardItem[], cardOf: (item: BoardItem) => Boar
       resolver: resolvers.get(item.key) ?? null
     })),
     tasks: items
-      .filter((item) => !isTaskCard(item) && (item.reviews || item.triages || item.consults) && item.taskId)
+      .filter((item) => !isTaskCard(item) && linkOf(item) && item.taskId)
       .map((item) => ({
-        kind: item.reviews ? 'review' : item.triages ? 'triage' : 'consult',
+        kind: item.reviews ? 'review' : item.triages ? 'triage' : item.answers ? 'answer' : 'consult',
         key: item.key,
         card: cardOf(item)?.key ?? null,
         agent: item.persona,
@@ -366,7 +368,9 @@ export function eventDraft(event: BoardEvent, cardOf: (item: BoardItem) => Board
         agents: { ...(worker ? { worker } : {}), lead: item.persona },
         summary: triageSummary(triaged),
         blocks: triaged.filter((entry) => entry.outcome === 'blocks').map((entry) => entry.text),
-        tasks: triaged.filter((entry) => entry.outcome === 'ready-for-agent').map((entry) => entry.task ?? entry.text)
+        // Each task once, as the triage's History entry lists them; the questions as asked, numbered by questions.ts.
+        tasks: triageTaskTitles(triaged),
+        questions: triaged.filter((entry) => isQuestionOutcome(entry.outcome)).map((entry) => ({ thing: entry.text, text: entry.detail || entry.text, recommends: entry.recommends, outcome: entry.outcome }))
       })
     }
     case 'failed':
@@ -461,10 +465,12 @@ export function mergeDrafts(before: MergeView | null, next: MergeView, card: Mer
   return drafts
 }
 
-const oneLine = (text: string) => {
+/** A text on one line, cut at `max` characters. */
+export const clipLine = (text: string, max: number): string => {
   const line = text.replace(/\s+/g, ' ').trim()
-  return line.length > 300 ? `${line.slice(0, 299)}…` : line
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line
 }
+const oneLine = (text: string) => clipLine(text, 300)
 
 // ---- the writer ----
 

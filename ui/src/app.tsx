@@ -237,7 +237,7 @@ export function App() {
           {snapshot ? '\nShowing the last board that loaded.' : ''}
         </div>
       )}
-      {snapshot && prefs.view !== 'settings' && <DecisionsBar snapshot={snapshot} onChanged={() => board.load(true)} />}
+      {snapshot && prefs.view !== 'settings' && <DecisionsBar snapshot={snapshot} onChanged={() => board.load(true)} onOpen={openCard} />}
       <main className="relative min-h-0 flex-1">
         {prefs.view === 'settings' ? (
           <SettingsView

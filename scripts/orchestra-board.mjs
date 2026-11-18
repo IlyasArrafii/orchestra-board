@@ -2,7 +2,7 @@
 // The board writes this file into the team folder with its settings on the BOARD line, next to the launchers that
 // run it (orchestra-board.cmd on Windows, orchestra-board.sh elsewhere), and rewrites them when they change.
 // It reads only the team folder: the board files the worker keeps current (state/board.md, state/tasks.md, state/ready.md,
-// state/cards.json, the event log state/events.ndjson, state/alive, team.json, sessions/<id>.md) and the requests/ the
+// state/questions.md, state/cards.json, the event log state/events.ndjson, state/alive, team.json, sessions/<id>.md) and the requests/ the
 // worker serves. Plain JavaScript, no dependencies. ORCHESTRA_WATCH_POLL_MS and ORCHESTRA_WATCH_QUIET_SECONDS set how
 // often `watch` reads the log and how long a board without a sign of life stays unremarked (tests shorten both);
 // ORCHESTRA_DEV_POLL_MS, ORCHESTRA_DEV_GIT_MS and ORCHESTRA_DEV_BACK_SECONDS do the same for `dev`, which also runs git and, for a board run
@@ -32,7 +32,16 @@ const USAGE = `Usage: orchestra-board <command>
                                           task, once no card is In Progress or Under Review; with --agent, once that
                                           agent has no open work
       --since <minutes>                   first print the events of those last minutes
+      --needs-you                         only what needs you: the lead's questions, the actions for you and the
+                                          other needs-you events, and the answered and acted lines that follow them
       --json                              print the event log's lines (JSON) as they are
+  questions [<task>]                      the lead's open questions and the open actions for you, each with the command
+                                          that answers it; with a task, that card's only
+      --all                               also the answered, acted-on and dismissed ones
+  answer <task> <n> "<answer>" [agent]    answer the lead's question n on a card, in the person's words; the lead acts
+                                          on the answer once, read-only. [agent]: the agent whose session relays it
+      --dismiss                           close the question with no answer, and no lead run
+      --done                              mark action n for you done
   dev                                     for a board run from a runtime folder (README, "Developing the board"): move
                                           the runtime to the checkout's branch after each merge, and say what is live
   assign <task> <agent>                   put an agent on a card that has not started
@@ -50,16 +59,18 @@ const USAGE = `Usage: orchestra-board <command>
       --new-tab                           start the agent in a new Orca tab, through the board
 ${BOARD.noEffort.map((cli) => `${cli} takes no effort flag, so it starts on the agent's model without its effort.
 `).join('')}
-steer and session also take --text-file <path> (or --text-file - for stdin): the update or the topic is read from
-that file, as it is. Use it for any text with > < | & ^ % ! or quotes in it, or with line breaks: a shell acts on
+steer, session and answer also take --text-file <path> (or --text-file - for stdin): the update, the topic or the
+answer is read from that file, as it is. Use it for any text with > < | & ^ % ! or quotes in it, or with line breaks: a shell acts on
 those characters when they are on a command line.
 watch first prints where each watched card stands, then each event as [HH:MM:SS] <card title> · <what happened>, and
-one line when the board has given no sign of life for 5 minutes (it may not be running), and one when it is back. It
-runs until stopped: run it in the background.
+one line when the board has given no sign of life for 5 minutes (it may not be running), and one when it is back.
+Every line stands on its own: a triage's blocking items and tasks, and each of the lead's questions with its
+recommendation and the command that answers it, come as lines of their own. It runs until stopped: run it in the
+background, and run questions when it starts.
 dev prints [HH:MM:SS] Dev · <what happened> lines and also runs until stopped, in the background: it runs the
 checkout's scripts/dev-runtime.mjs update once a merge's cleanup is logged, and names the fix when the board is not
 back after it, the update fails or the runtime folder is gone. It never repairs on its own.
-assign, start, start --next, review, steer, remove and session --new-tab wait up to --timeout <seconds> (default ${BOARD.waitSeconds}) for the
+assign, start, start --next, review, steer, remove, answer and session --new-tab wait up to --timeout <seconds> (default ${BOARD.waitSeconds}) for the
 board's outcome. Exit code 0: done. 1: the board refused, or the command was wrong. 2: no outcome in time.`
 
 class UsageError extends Error {}
@@ -245,6 +256,50 @@ async function cardRequest(action, args) {
   if (action !== 'start' && !rest[0]?.trim()) throw new UsageError(`${action} needs an agent: orchestra-board ${action} <task> <agent>.`)
   if (rest.length > 1) throw new UsageError(`${action} takes a task and an agent, nothing after them: orchestra-board ${action} <task> <agent>.`)
   return sendRequest({ action, task: task.trim(), agent: rest[0]?.trim() || null }, timeout)
+}
+
+/**
+ * answer <task> <n> "<answer>" [agent], or --text-file, --dismiss or --done: the person's answer to the lead's question n
+ * on a card. The answer is always the person's; an agent's session that relays it names itself as the last argument.
+ */
+async function answer(args) {
+  const { values, options } = parseOptions(args, ['text-file', 'timeout'], ['dismiss', 'done'])
+  const timeout = timeoutOf(options)
+  const usage = 'orchestra-board answer <task> <n> "<answer>" [agent]'
+  const [task = '', number = '', ...rest] = values
+  if (!task.trim()) throw new UsageError(`answer needs a task: ${usage}.`)
+  if (!/^\s*\d+\s*$/.test(number) || Number(number) < 1) throw new UsageError(`answer needs the number of the question after the task: ${usage}. \`orchestra-board questions\` lists them.`)
+  if (options.dismiss && options.done) throw new UsageError('answer takes --dismiss or --done, not both.')
+  const closing = options.dismiss ? 'dismiss' : options.done ? 'done' : null
+  if (closing && options['text-file'] !== undefined) throw new UsageError(`--${closing} takes no answer: orchestra-board answer <task> <n> --${closing} [agent].`)
+  // The answer comes from --text-file, or where the agent would be.
+  const text = closing ? null : options['text-file'] !== undefined ? readText(options['text-file']) : rest.shift() ?? ''
+  if (!closing && !text.trim()) throw new UsageError('The answer is empty: give the answer, or close the question with --dismiss.')
+  if (rest.length > 1) throw new UsageError(`answer takes a task, the number, the answer and the agent who relays it, nothing after them: ${usage}.`)
+  const agent = rest[0]?.trim() || null
+  return sendRequest({ action: 'answer', task: task.trim(), question: Number(number), ...(closing ? { [closing]: true } : { answer: text }), ...(agent ? { agent } : {}) }, timeout)
+}
+
+/** questions.md: the open questions and actions first, then under "# Answered and closed" the rest (--all). */
+const CLOSED_HEADING = /^# Answered and closed[ \t]*$/m
+
+/** questions [<task>] [--all]: the board's state/questions.md, its open part, or one card's blocks. */
+function questions(args) {
+  const { values, options } = parseOptions(args, [], ['all'])
+  if (values.length > 1) throw new UsageError('questions takes one task at most: orchestra-board questions [<task>] [--all].')
+  const file = stateFile('questions.md')
+  const text = readFileSync(file, 'utf8').replace(/\r\n/g, '\n')
+  const heading = CLOSED_HEADING.exec(text)
+  const open = heading ? text.slice(0, heading.index) : text
+  if (!values.length) return printState(file, options.all ? text : open)
+  const wanted = values[0]
+  const blocks = (options.all ? text : open).split(/^(?=## )/m).filter((part) => part.startsWith('## '))
+  const mine = blocks.filter((part) => {
+    const card = /^Card: (.*?)(?: \((tasks\/[^)]*\.md)\))?[ \t]*$/m.exec(part)
+    return card && (folded(card[1]) === folded(wanted) || (card[2] && specName(card[2]) === specName(wanted)))
+  })
+  const none = options.all ? `No question of the lead's names "${wanted}".` : `No open question or action for "${wanted}". \`orchestra-board questions "${wanted}" --all\` also lists the answered and closed ones.`
+  printState(file, mine.length ? mine.map((part) => part.trim()).join('\n\n') : none)
 }
 
 /** start --next [n]: Start next... with the first n cards of the list ticked; without n, as many as there are free slots. */
@@ -581,13 +636,44 @@ const agentsOf = (event) => Object.values(event.agents ?? {}).map(folded)
 /** The keys of the cards a card or an added event links to (Follow-up of, Depends on). */
 const linkKeys = (entry) => [entry.followUpOf?.key, ...(entry.dependsOn ?? []).map((link) => link?.key)].filter(Boolean)
 
+/** The lines about the lead's questions: they outlive their card, so a card's Done hides none of them. */
+const QUESTION_TYPES = new Set(['answered', 'acted'])
+const aboutQuestions = (event) => QUESTION_TYPES.has(event.type) || (event.type === 'needs-you' && (event.reason === 'question' || event.reason === 'action'))
+/** What --needs-you shows: every needs-you line, and the answered and acted lines that follow them. */
+const needsYouLine = (event) => event.type === 'needs-you' || QUESTION_TYPES.has(event.type)
+
+const flat = (text) => String(text ?? '').replace(/\s+/g, ' ').trim()
+
 /**
- * watch [<task> ...] [--agent <name or id>] [--links] [--until done] [--since <minutes>] [--json]: first where each
- * followed card stands, then one line per event of the board's log as it comes, until stopped or, with --until done,
- * until the followed cards are Done.
+ * The lines an event prints, each with the time and the card's title, so each reads alone in a background notice or a
+ * grep: a triage's blocking items and its tasks after its line, and a question's recommendation and the command that
+ * answers it after the question.
+ */
+function eventLines(event) {
+  const head = `[${clockTime(event.time)}] ${event.title} · `
+  const card = flat(event.cardName ?? event.title)
+  if (event.type === 'needs-you' && event.reason === 'question') {
+    const lines = [`${head}needs-you · ${event.text}`]
+    if (event.recommends) lines.push(`${head}${event.asker ?? 'The lead'} recommends: ${flat(event.recommends)}`)
+    lines.push(`${head}answer: orchestra-board answer "${card}" ${event.question} "<answer>"`)
+    return lines
+  }
+  if (event.type === 'needs-you' && event.reason === 'action') return [`${head}needs-you · ${event.text}`, `${head}done: orchestra-board answer "${card}" ${event.question} --done`]
+  const lines = [`${head}${event.text}`]
+  if (event.type === 'triaged') {
+    for (const item of Array.isArray(event.blocks) ? event.blocks : []) lines.push(`${head}blocks: ${flat(item)}`)
+    for (const task of Array.isArray(event.tasks) ? event.tasks : []) lines.push(`${head}task: ${flat(task)}`)
+  }
+  return lines
+}
+
+/**
+ * watch [<task> ...] [--agent <name or id>] [--links] [--until done] [--since <minutes>] [--needs-you] [--json]: first
+ * where each followed card stands, then the lines of each event of the board's log as it comes, until stopped or, with
+ * --until done, until the followed cards are Done.
  */
 async function watch(args) {
-  const { values, options } = parseOptions(args, ['agent', 'until', 'since'], ['links', 'json'])
+  const { values, options } = parseOptions(args, ['agent', 'until', 'since'], ['links', 'json', 'needs-you'])
   if (options.until !== undefined && options.until !== 'done') throw new UsageError('--until takes done: orchestra-board watch --until done.')
   if (options.links && !values.length) throw new UsageError('--links follows the cards you name: orchestra-board watch <task> --links.')
   let since = null
@@ -646,9 +732,14 @@ async function watch(args) {
     if (column) columns.set(event.card, { column, at: Date.parse(event.time) || Date.now() })
   }
 
-  /** A line shows when it matches any filter given; with none, when its card was not Done before it (its move to Done shows). */
+  /**
+   * A line shows when it matches any filter given; with none, when its card was not Done before it (its move to Done
+   * shows), or when it is about the lead's questions. --needs-you keeps only what needs the person.
+   */
+  const needsYou = Boolean(options['needs-you'])
   const shows = (event, wasDone) => {
-    if (!values.length && !agent) return !wasDone
+    if (needsYou && !needsYouLine(event)) return false
+    if (!values.length && !agent) return !wasDone || aboutQuestions(event)
     if (values.length && followed(event.card, event.title)) return true
     if (options.links && event.type === 'added' && linkKeys(event).some((key) => keys.has(key))) {
       keys.add(event.card)
@@ -657,7 +748,10 @@ async function watch(args) {
     }
     return Boolean(agent && agentsOf(event).includes(agent))
   }
-  const print = ({ raw, event }) => out(json ? raw : `[${clockTime(event.time)}] ${event.title} · ${event.text}`)
+  const print = ({ raw, event }) => {
+    if (json) out(raw)
+    else for (const line of eventLines(event)) out(line)
+  }
 
   // --since: the log's events of those last minutes first, each card's Done-ness as the earlier lines say it.
   if (since !== null) {
@@ -673,7 +767,7 @@ async function watch(args) {
   const ownWork = (card) =>
     [card.worker, card.reviewer, card.resolver].some((id) => folded(id) === agent) || state.tasks.some((task) => task.open && task.card === card.key && folded(task.agent) === agent)
   const standing = state.cards.filter((card) => {
-    if (isDone(card.column)) return false
+    if (isDone(card.column) || needsYou) return false
     if (!values.length && !agent) return true
     return (values.length && followed(card.key, card.title)) || (agent && ownWork(card))
   })
@@ -952,6 +1046,11 @@ async function main() {
     case 'steer':
     case 'remove':
       return cardRequest(command, args)
+    case 'answer':
+      return answer(args)
+    case 'questions':
+      questions(args)
+      return 0
     case 'session':
       return session(args)
     case 'watch':

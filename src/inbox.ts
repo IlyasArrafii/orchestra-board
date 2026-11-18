@@ -220,6 +220,9 @@ Show this list, as it is:
     orchestra-board watch [<task> ...]           follow the board's events as they come, in the background
         --agent <name or id>, --links            an agent's events; also the cards that follow up or depend on <task>
         --until done, --since <minutes>, --json  end when the cards are Done; earlier events first; JSON lines
+        --needs-you                              only what needs the person: the lead's questions, actions, answers
+    orchestra-board questions [<task>]           the lead's open questions and the actions for the person (--all: every one)
+    orchestra-board answer <task> <n> "<answer>" send the person's answer to the lead's question n (--dismiss, --done)
 ${runtime ? "    orchestra-board dev                          move the board's runtime folder to each merge, in the background\n" : ''}    orchestra-board task <title>                 write a task for the board, as CREATING-TASKS.md says
     orchestra-board assign <task> <agent>        put an agent on a card that has not started
     orchestra-board start <task> [agent]         start a card, as Start on the board does
@@ -310,15 +313,38 @@ Follow the board as it moves, without asking it again and again. Run the command
     ${cli} watch "<task>" --links                    the card, its follow-ups and the cards that depend on it, and so on
     ${cli} watch "<task>" --until done               exits 0 once the card is Done (Merged, Closed or removed)
 
-A line shows when it matches any filter given. It first prints one line per watched card that is not Done, with its column and label, then one line per event as the board writes it to its event log (state/events.ndjson in this folder): \`[HH:MM:SS] <card title> · <what happened>\`. The events are a card added or removed, its column or label changed, a round started (by the board or by you), a round reported (or reported failed), a review started or finished with its verdict, the lead's triage started or finished with what blocks and the tasks it wrote, a card sent back (by whom, and whether it used a review round), a card that waits for the person and why, a worker paused, needing the person or failed, and the Merge section: Approve & merge started, a step running or failed, a conflict with its files, a resolver started, reported or gone, the merge with its commit, and the cleanup.
+A line shows when it matches any filter given. It first prints one line per watched card that is not Done, with its column and label, then the lines of each event as the board writes it to its event log (state/events.ndjson in this folder): \`[HH:MM:SS] <card title> · <what happened>\`. Every line starts with the time and the card's title, so each reads on its own: after a triage's line, one \`blocks: <item>\` line per item that blocks the merge and one \`task: <title>\` line per task the lead wrote; for each of the lead's questions, \`needs-you · <lead> asks (1 of 2): <question>\`, then \`<lead> recommends: <answer>\` when the lead recommends one, then \`answer: orchestra-board answer "<card>" 1 "<answer>"\` (run it as below); for an action only the person can take, \`needs-you · action for you (<n>): <action>\` and its \`done:\` command. The person's answers and what the lead did with them come as one line each. Questions outlive their card: their lines show also once the card is Done. The events are a card added or removed, its column or label changed, a round started (by the board or by you), a round reported (or reported failed), a review started or finished with its verdict, the lead's triage started or finished with what blocks and the tasks it wrote, a card sent back (by whom, and whether it used a review round), a card that waits for the person and why, a worker paused, needing the person or failed, and the Merge section: Approve & merge started, a step running or failed, a conflict with its files, a resolver started, reported or gone, the merge with its commit, and the cleanup.
 
 - \`--until done\` ends the watch by itself: with tasks, once each is Done; with no task, once no card is In Progress or Under Review; with \`--agent\`, once that agent has no open work.
 - \`--since <minutes>\` prints the events of those last minutes first, for what happened before the watch started.
+- \`--needs-you\` prints only what needs the person: the lead's questions, the actions for the person and the other needs-you lines, and the answered and acted lines that follow them.
 - \`--json\` prints the log's lines as they are, one JSON object per line (time, type, card, title, spec, round, column, label, agents, text and the fields of its type); the first lines are \`{"type":"state",…}\`.
 - A task that matches no card exits 1 and says so; check the name with \`${cli} tasks\`.
 - When the board has given no sign of life for 5 minutes, the watch prints one line saying so (the board may not be running in Orca, so no event comes), and one more when it is back. Silence is not "nothing happened".
 
+When you start a watch, also run \`${cli} questions\` once and show the person what is open: a question asked before the watch started shows there, not in the watch.
+
 Report each line to the person as it comes: the watched cards it is about and what changed, in one sentence (for example "Ship it: Agent B approves; ready to merge"). Do not act on an event unless the person asked you to. Stop the watch when the person no longer needs it, or let \`--until done\` end it.
+
+On a question line, show the person the question and the lead's recommendation, and ask for their answer. Never answer a question yourself, and never pick the recommendation for them: only the person answers. Send their words as they gave them, with \`answer\` (see below).
+
+## questions [<task>]
+
+Run this and show its output as it is:
+
+    ${cli} questions
+
+It prints the lead's open questions and the open actions for the person, as the board wrote them after its last read: one block per question, with its card, its number of how many the card has, where it stands, the question, the lead's recommendation when there is one, and the command that answers it. A question stays open until the person answers or dismisses it, also after its card is merged. \`<task>\` keeps one card's; \`--all\` also lists the answered, acted-on and dismissed ones.
+
+## answer <task> <n> "<answer>"
+
+Ask the person, never answer yourself. Write the person's answer, in their words, to a text file (see "Text in a file" above), then run exactly this one command. When this session is an agent of the team (\`agent <name>\`), put that agent's ID last, so the board records that you relayed it; the answer is always recorded as the person's:
+
+    ${cli} answer "<task>" <n> --text-file "<file>" "<your id>"
+
+An answer of plain words only (letters, digits, spaces and . , : ; ? -) may go on the command line instead: \`${cli} answer "<task>" <n> "<answer>" "<your id>"\`.
+
+The board records the answer in the card's History and starts the team's lead once, read-only, to act on it: the lead writes a task (it waits in Backlog for the person's Start), records a wontfix, names an action only the person can take, or says there is nothing to do; each comes as a watch line. With the lead inactive the answer waits for the lead; with no lead it is kept for the person to act on. When the person wants no answer, \`${cli} answer "<task>" <n> --dismiss\` closes the question with no lead run. When the person has taken an action the lead named, \`${cli} answer "<task>" <n> --done\` closes it. The board refuses, and the line says why: no such card, a card with no question, no question <n> (it says how many the card has), a question already answered or dismissed, an empty answer, and \`--done\` on a question that is not an action.
 ${runtime ? devSection(cli, repo, runtime) : ''}
 ## assign <task> <agent>
 
@@ -372,9 +398,9 @@ An agent that replaces a task it wrote (a rewritten brief: a wrong scope, or con
 
 The links follow the replacement before anything is removed. Each card that waited for the old task and has not started waits for the new one instead (its **Depends on:** line names the new task's title, or its spec file when another card has the same title; its other entries stay). The new task, when it has not started, also waits for every task the old one waited for. A started or Done card's spec is never edited: a started dependent keeps its line, and a started replacement does not gain the old task's waits (the line the command prints names them). The replacement's History says "Replaces <old title>", and each moved card's says "Now waits for <new title> (replaced <old title>)". The board refuses a replacement that is the removed card itself, one that is Done, and one it cannot find, and then changes nothing; when a link cannot move, nothing is removed. The command prints what moved.
 
-### How assign, start, review, steer and remove run
+### How assign, start, review, steer, remove and answer run
 
-The command writes one request file to ${join(teamFolder, REQUESTS_DIR)}, \`{ "action": "assign" | "start" | "review" | "steer" | "remove", "task": "<title or spec file>", "agent": "<name or id>" }\` (a steer adds \`"update"\`, and its agent is the one who signs it; a remove names no agent, and \`--replaced-by\` adds \`"replacedBy": "<title or spec file>"\`; \`start --next [n]\` writes \`{ "action": "next", "count": <n> | null }\`; \`session --new-tab\` writes \`{ "action": "session", "agent": "<id>", "topic": "<topic>" }\`), and waits up to ${REQUEST_WAIT_SECONDS} seconds for the board's outcome in requests/done/. The board runs it exactly as its own button (Assign or Start in a card's details, Start next… in the board's header, Review on an Under Review card, Steer on a running card, Remove card, or Start session) and refuses what the button refuses. Show the line the command prints, as it is. Exit code 0: done. 1: the board refused, and the line says why. 2: no outcome within ${REQUEST_WAIT_SECONDS} seconds, and the line says which case it is: the board is not running in Orca, so the command withdrew the request and nothing changed (send it again once the board runs); or the board is still working on it (check with \`tasks\`, and do not send it again).
+The command writes one request file to ${join(teamFolder, REQUESTS_DIR)}, \`{ "action": "assign" | "start" | "review" | "steer" | "remove", "task": "<title or spec file>", "agent": "<name or id>" }\` (a steer adds \`"update"\`, and its agent is the one who signs it; a remove names no agent, and \`--replaced-by\` adds \`"replacedBy": "<title or spec file>"\`; \`answer\` writes \`{ "action": "answer", "task": "<title or spec file>", "question": <n>, "answer": "<text>" }\`, with \`"dismiss": true\` or \`"done": true\` in place of \`"answer"\`, and \`"agent"\` for the agent that relays it; \`start --next [n]\` writes \`{ "action": "next", "count": <n> | null }\`; \`session --new-tab\` writes \`{ "action": "session", "agent": "<id>", "topic": "<topic>" }\`), and waits up to ${REQUEST_WAIT_SECONDS} seconds for the board's outcome in requests/done/. The board runs it exactly as its own button (Assign or Start in a card's details, Start next… in the board's header, Review on an Under Review card, Steer on a running card, Remove card, or Start session) and refuses what the button refuses. Show the line the command prints, as it is. Exit code 0: done. 1: the board refused, and the line says why. 2: no outcome within ${REQUEST_WAIT_SECONDS} seconds, and the line says which case it is: the board is not running in Orca, so the command withdrew the request and nothing changed (send it again once the board runs); or the board is still working on it (check with \`tasks\`, and do not send it again).
 
 The file way is always safe, whatever the text holds, because no shell reads it: write that JSON yourself with your file tool to requests/<any name>.tmp, rename it to the same name ending in .json, wait for requests/done/<that name> (\`{ "ok": true | false, "message": "<what the board did>" }\`), show its message and remove it.
 
@@ -410,11 +436,13 @@ export function skillText(teamFolder: string, runtime: string | null = null): st
   const folder = basename(teamFolder)
   return `---
 name: orchestra-board
-description: Orchestra Board commands for this repository's agent team. Use when the user types "orchestra-board" with a command (setup, help, agents, agent <name>, board, tasks, ready, watch, ${runtime ? 'dev, ' : ''}task, assign, start, review, remove), or /orchestra-board, or asks to set up the board, call a board agent by name, or follow the board's cards as they move.
+description: Orchestra Board commands for this repository's agent team. Use when the user types "orchestra-board" with a command (setup, help, agents, agent <name>, board, tasks, ready, watch, questions, answer, ${runtime ? 'dev, ' : ''}task, assign, start, review, remove), or /orchestra-board, or asks to set up the board, call a board agent by name, follow the board's cards as they move, or answer the lead's questions.
 ---
 <!-- ${SKILL_MARKER}: written by the Orchestra Board plugin; it rewrites this file. Turn it off in Settings → Board. -->
 
 Do the \`orchestra-board\` command the user typed, as ${folder}/${COMMANDS_FILE} (at the repository root) describes. With no command, do \`help\`. Its commands run the board's command line, ${folder}/${launcherName(CLI_SCRIPT)}, on the Node inside Orca; text with special characters goes in a file, through \`--text-file\`, as that file says.
+
+The lead's questions: when you start a watch, also run \`questions\`. On a question line, show the person the question and the lead's recommendation and ask; never answer it yourself. Send the person's own words with \`answer\`, through \`--text-file\` when the text holds shell characters.
 `
 }
 
@@ -423,7 +451,7 @@ Do the \`orchestra-board\` command the user typed, as ${folder}/${COMMANDS_FILE}
  * folder the command runs in (one in the team's checkout blocks Approve & merge). So text goes through a file.
  */
 export const TEXT_RULE =
-  'Text in a file: a shell acts on > < | & ^ % ! ` $ and quotes on a command line, and a line break ends the command; in a Windows shell a `>` even writes a stray file into the folder the command runs in. So put any update or topic that holds one of them, or more than one line, in a text file, written with your file tool outside the repository (in the system\'s temp folder), and pass `--text-file "<file>"` instead of the text, or `--text-file -` with the text on stdin. The command reads the text from the file as it is and writes the request itself. Remove the file afterwards.'
+  'Text in a file: a shell acts on > < | & ^ % ! ` $ and quotes on a command line, and a line break ends the command; in a Windows shell a `>` even writes a stray file into the folder the command runs in. So put any update, topic or answer that holds one of them, or more than one line, in a text file, written with your file tool outside the repository (in the system\'s temp folder), and pass `--text-file "<file>"` instead of the text, or `--text-file -` with the text on stdin. The command reads the text from the file as it is and writes the request itself. Remove the file afterwards.'
 
 /** ORCHESTRA.md always; the skill while `board.commands` is on, and never over a skill that is not ours. */
 async function ensureCommands(teamFolder: string, team: Omit<GuideTeam, 'template'>, runtime: string | null): Promise<void> {

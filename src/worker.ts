@@ -70,16 +70,18 @@ import { DecisionEngine } from './decisions'
 import { safeBranch } from './git-history'
 import { runtimeFolder, writeBoardState, writeReadyState } from './board-cli'
 import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt, startsManually } from './inbox'
-import { claimRequest, finishRequest, findRequestCard, readyRequests, recoverRequests, REQUESTS_DIR, type BoardRequest, type RequestOutcome } from './requests'
+import { claimRequest, finishRequest, findRequestCard, readyRequests, recoverRequests, REQUESTS_DIR, type AnswerRequest, type BoardRequest, type RequestOutcome } from './requests'
+import { actedDraft, actedOf, actionDraft, addQuestions, followCards, answerDue, answeredDraft, answerRefusal, answerRunning, askedDraft, closeForRemoved, noLead, notActed, openCounts, parseAnswerReport, QuestionStore, questionsOf, recordAnswer, type AnswerInput, type FinishedTriage } from './questions'
 import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
 import { AttentionStore, settleFailedStop, dispatchHealth, workerEnded, hiddenMark, readKilledCheck, RunWatcher, terminalClosed, watchTiming, withAttention, type AttentionEntry, type DispatchHealth } from './run-watch'
-import { cardDraft, cardsState, eventDraft, EventLog, mergeCard, mergeDrafts, resolverAsks } from './event-log'
+import { cardDraft, cardsState, eventDraft, EventLog, mergeCard, mergeDrafts, resolverAsks, type LogDraft } from './event-log'
 import { boardEvents, classifyEscalation, clock, CONTINUE_NOTE, pauseTiming, reviewerWaits, roundNumber, SentLog, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
-import { NOTIFY_SETTINGS, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
+import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
+import { cardNamed, isAction, latestReportOf, parseTriage, parseUtc, questionOpen } from './shared/model'
 import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
@@ -102,6 +104,7 @@ import {
   consultWay,
   createConsultSpec,
   createTriageSpec,
+  createAnswerSpec,
   readOutOfScope,
   triageSpecsOf,
   CONSULT_ANSWER_LIMIT,
@@ -433,7 +436,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const items = [...fullItems.values()]
     return {
       ...base,
-      items: withSlots(withResolverMarks(withAttention(items, attention.current(folder)), folder)).map(lightItem),
+      items: withQuestionCounts(withSlots(withResolverMarks(withAttention(items, attention.current(folder)), folder))).map(lightItem),
       agents: state.config.agents,
       teams: state.config.teams,
       board: state.config.board,
@@ -480,7 +483,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   function post(result: BoardResult): void {
     const next = result.ok
       ? `${result.snapshot.teamFolder}\n${boardSignature(result.snapshot.items)}\n${JSON.stringify(result.snapshot.decisions)}\n${JSON.stringify(result.snapshot.agents)}\n${JSON.stringify(result.snapshot.board)}\n${JSON.stringify(result.snapshot.renamed)}\n${JSON.stringify(result.snapshot.problems)}\n${JSON.stringify(result.snapshot.reviewFailed)}\n${JSON.stringify(result.snapshot.items.map((item) => item.attention ?? null))}
-${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
+${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}
+${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       : `error:${result.error}`
     if (next === signature) return
     signature = next
@@ -618,6 +622,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
         await checkTriages(folder)
         await sendBackTriages(folder)
         await startTriages(folder)
+        await startAnswers(folder)
         await importInbox(folder)
         await retryPicks(folder)
         await startReady(folder)
@@ -693,6 +698,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
     // A removed task a triage wrote reads as removed in its History entry; a record that does not read leaves it out.
     const removed = folder ? await readRemovedCards(folder).catch(() => []) : []
     const answer = { item: await cardDetail(item, [...fullItems.values()], { repoRoot: folder ? dirname(folder) : null, teamFolder: folder, runs, agents: teamState?.config.agents ?? [], renamed: teamState?.config.renamed, removed }) }
+    // The lead's questions on the card, with where each stands: History shows them.
+    const asked = folder && isTaskCard(item) ? questionsOf(await questionsStore.read(folder).catch(() => ({ questions: [] })), item.key) : []
+    if (asked.length) answer.item.questions = asked
     // What a Done card still holds, for Clean up: open sessions, and on Merged its worktree. Reading it changes nothing.
     if (folder && item.column === 'Done') {
       const input = { repoRoot: dirname(folder), taskIds: cardTaskIds(item, [...fullItems.values()], runs, teamState?.config.renamed), branch: item.branch, merged: item.state === 'merged' }
@@ -1074,9 +1082,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
     }
   }
 
-  /** The card a task belongs to: the card itself, for a review task the card it reviews, for a consult the card that asked, for a triage the card it triages. */
+  /** The card a task belongs to: the card itself, for a review task the card it reviews, for a consult the card that asked, for a triage or an answer run the card it triages or answers. */
   function cardOf(item: BoardItem): BoardItem {
-    if (item.consults || item.triages) return cardOwner(item, [...fullItems.values()], teamState?.config.renamed) ?? item
+    if (item.consults || item.triages || item.answers) return cardOwner(item, [...fullItems.values()], teamState?.config.renamed) ?? item
     if (!item.reviews) return item
     return [...fullItems.values()].find((entry) => entry.reviewer?.key === item.key) ?? item
   }
@@ -1152,7 +1160,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
    */
   function reportTarget(taskId: string, all: BoardItem[], reportPath?: string | null): { card: BoardItem; task: HistoryTask; path: string; title: string } | null {
     const item = all.find((entry) => entry.taskId === taskId || entry.olderTaskIds.includes(taskId))
-    if (!item) return null
+    // The lead's run on an answer is kept in the question's record and History, not as a task of the Full report.
+    if (!item || item.answers) return null
     const round = item.rounds?.find((entry) => entry.taskId === taskId)
     const path = reportPath ?? round?.report?.reportPath ?? (item.taskId === taskId ? item.report?.reportPath : null)
     if (!path) return null
@@ -1794,7 +1803,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
         await sent.forget(folder, [`failed:${taskId}`])
         await events.forget(folder, [`failed:${taskId}`])
         const { model, effort } = launchSettings(agent)
-        await recordRun(folder, { ...again, key: run?.key ?? ran.key, agent: agent.id, kind: run?.kind ?? (ran.reviews ? 'review' : ran.triages ? 'triage' : 'work'), worktree, model, effort })
+        await recordRun(folder, { ...again, key: run?.key ?? ran.key, agent: agent.id, kind: run?.kind ?? (ran.reviews ? 'review' : ran.triages ? 'triage' : ran.answers ? 'answer' : 'work'), worktree, model, effort })
         return again
       })
       // The person's Retry never waits for a worker slot; beyond the limit it says so.
@@ -1905,6 +1914,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.slot ?? null))}`
   /** cleanUpCard's sentence, with what it did part by part for the Merge section's Cleanup step (null when it failed). */
   async function cleanUpCardResult(folder: string, item: BoardItem, key: string, merged: boolean): Promise<{ message: string; result: CleanupResult | null }> {
     try {
+      // The lead's run on an answer reads the card's worktree (or the checkout) under one of the card's sessions:
+      // closing it, or removing the worktree, would stop it. The cleanup waits, and Clean up does it once it reported.
+      const acting = questionsOf(await questionsStore.read(folder), item.key).find(answerRunning)
+      if (acting?.run) return { message: `The cleanup waits: ${agentNameOf(acting.run.lead)} is still acting on your answer to question ${acting.n}. Clean up once it reports.`, result: null }
       const taskIds = cardTaskIds(item, [...fullItems.values()], await readRuns(folder), teamState?.config.renamed)
       const repoRoot = dirname(folder)
       // Before the branch goes, each round's commits are kept in state/history/ for the Report tab.
@@ -2892,7 +2905,7 @@ ${section}` }
    */
   function launch(...args: Parameters<typeof launchNow>): ReturnType<typeof launchNow> {
     const [, , key, , , options] = args
-    return whileStarting(options?.picked?.card ?? key, () => launchNow(...args))
+    return whileStarting(options?.picked?.card ?? options?.card ?? key, () => launchNow(...args))
   }
 
   /** launch's work; its card holds a worker slot while it runs (whileStarting). */
@@ -2914,6 +2927,8 @@ ${section}` }
       terminal?: string
       /** A triage: HEAD and `git status` of the worktree it starts in, kept with its run (checkTriages). */
       before?: RecordedRun['before']
+      /** The card a task with no pick belongs to (the lead's run on an answer): it holds that card's worker slot. */
+      card?: string
     } = {}
   ): Promise<{ name: string; taskId: string; reused: boolean }> {
     refuseIfStopped(title)
@@ -2955,7 +2970,8 @@ ${section}` }
     if (options.picked) await recordStartPick(folder, agent, started.taskId, options.picked)
     const { model, effort } = launchSettings(agent)
     // Its run record holds its card's slot under the name the read lists, until the read lists this spec.
-    if (options.picked && options.picked.card !== key) linkedSinceRead.set(key, options.picked.card)
+    const slotCard = options.picked?.card ?? options.card
+    if (slotCard && slotCard !== key) linkedSinceRead.set(key, slotCard)
     await recordRun(folder, { ...started, key, agent: agent.id, kind, worktree: where, model, effort, ...(options.consult ?? {}), ...(options.before ? { before: options.before } : {}) })
     return { name: agent.name, taskId: started.taskId, reused }
   }
@@ -3903,6 +3919,304 @@ ${section}` }
     }
   }
 
+  // ── The lead's questions to the person (questions.ts) ──────────────────────────────────────────────────────────
+
+  /** An agent's name by its ID (after renames); the ID when the team does not have it. */
+  function agentNameOf(id: string): string {
+    return (teamState ? findAgent(id, teamState.config.agents, teamState.config.renamed)?.name : null) ?? id
+  }
+  const questionsStore = new QuestionStore(() => agentNameOf)
+  /** Open questions and actions by card key, for the card's badge and the decisions bar. */
+  let openQuestionCounts = new Map<string, number>()
+  /** The last reason a card's answer run did not start, so a start that keeps failing is said once. */
+  const answerErrors = new Map<string, string>()
+  /** Answer runs this worker is starting now (`<card>#<n>`), so no pass starts one twice. */
+  const answersStarting = new Set<string>()
+  /** A run that the record shows started but no read shows after this long ended without acting. */
+  const ANSWER_START_LOST_MS = 10 * 60_000
+
+  /** The team's lead for an answer: one that can act, one that is inactive, or why there is none. */
+  function answerLead(config: TeamConfig): { lead: Agent } | { inactive: Agent } | { none: string } {
+    const lead = config.board.lead ? findAgent(config.board.lead, config.agents, config.renamed) : null
+    if (!lead) return { none: 'no lead is set in Settings → Decisions' }
+    if (!lead.agent) return { none: `${lead.name} has no agent CLI` }
+    return lead.active ? { lead } : { inactive: lead }
+  }
+
+  /** The finished triages of every card on the board, as the question record reads them. */
+  function finishedTriages(): FinishedTriage[] {
+    const all = [...fullItems.values()]
+    const renamed = teamState?.config.renamed
+    const found: FinishedTriage[] = []
+    for (const card of all) {
+      if (!isTaskCard(card) || removing.keys.has(card.key)) continue
+      for (const triage of triageTasksOf(card, all, renamed)) {
+        if (triage.status !== 'completed' || !triage.taskId) continue
+        const at = new Date(parseUtc(triage.completedAt) ?? parseUtc(triage.time) ?? Date.now()).toISOString()
+        found.push({ card: card.key, title: card.title, spec: card.specFile, triage: triage.key, taskId: triage.taskId, round: triage.triageRound ?? null, lead: triage.persona, at, items: parseTriage(latestReportOf(triage)?.body).items })
+      }
+    }
+    return found
+  }
+
+  /**
+   * After each read, once the event log has the read's lines: the questions of the triages that finished (one
+   * needs-you line each; the first read adds the ones the board holds already, silently), the lead's runs on answers
+   * that ended (what it did, compared with the worktree as it found it), and the actions whose `after` card is Done.
+   */
+  async function questionsPass(folder: string): Promise<void> {
+    const all = [...fullItems.values()]
+    const renamed = teamState?.config.renamed
+    const triages = finishedTriages()
+    const drafts: LogDraft[] = []
+    const changedTrees: string[] = []
+    await questionsStore.change(folder, async (state) => {
+      const now = new Date().toISOString()
+      const { added, quiet } = addQuestions(state, triages)
+      if (!quiet) for (const question of added) drafts.push(askedDraft(question, questionsOf(state, question.card).length, agentNameOf(question.lead ?? '')))
+      // A card renamed or gone without Remove card (its spec moved or deleted by hand); a removal running now closes its own.
+      const cards = all.filter((item) => isTaskCard(item) || removing.keys.has(item.key))
+      if (cards.length) followCards(state, cards, now)
+      for (const question of state.questions) {
+        if (!answerRunning(question) || !question.run) continue
+        const run = fullItems.get(question.run.key) ?? (question.run.taskId ? all.find((item) => item.taskId === question.run?.taskId) : undefined)
+        const lead = agentNameOf(question.run.lead)
+        // A start cut off before Orca named its task (the record has none, and no read shows one) acted on nothing.
+        const lost = !question.run.taskId && !run?.taskId && Date.now() - (Date.parse(question.run.at) || 0) > ANSWER_START_LOST_MS && !answersStarting.has(`${question.card}#${question.n}`)
+        if (!lost && (!run?.taskId || (run.status !== 'completed' && !countsAsFailed(run)))) continue
+        const acted = run?.status === 'completed' ? actedOf(parseAnswerReport(latestReportOf(run)?.body), lead, now) : notActed(lead, now)
+        if (run?.taskId) {
+          question.run.taskId = run.taskId
+          const found = await triageWorktree(folder, run.taskId).catch(() => null)
+          if (found?.changed) {
+            acted.changed = found.changed
+            changedTrees.push(`${lead}'s run on your answer to question ${question.n} of "${question.title}" changed the worktree it ran in (${found.changed}).`)
+          }
+        }
+        question.acted = acted
+        question.status = acted.outcome === 'not-acted' ? 'answered' : 'acted'
+        drafts.push(actedDraft(question, acted))
+        if (acted.outcome !== 'for-you') continue
+        drafts.push(actionDraft(question, false))
+        // An action whose task is Done already is due at once: it needs no second line.
+        const after = acted.after ? cardNamed(acted.after, all, { renamed }) : null
+        if (after) question.afterKey = after.key
+        if (after?.column === 'Done') question.afterDue = true
+      }
+      for (const question of state.questions) {
+        if (!questionOpen(question) || !isAction(question) || !question.acted?.after || question.afterDue) continue
+        const after = cardNamed(question.acted.after, all, { renamed })
+        if (after) question.afterKey = after.key
+        // Done: merged or closed, or removed (the card it named is gone).
+        const done = after ? after.column === 'Done' : Boolean(question.afterKey) && !fullItems.has(question.afterKey as string)
+        if (!done) continue
+        question.afterDue = true
+        drafts.push(actionDraft(question, true))
+      }
+      // The lines before the record: a write that fails leaves the record as it was, and the next pass writes both.
+      if (drafts.length) await events.write(folder, drafts)
+    })
+    for (const text of changedTrees) notice(text, 'warning')
+    await refreshQuestionCounts(folder)
+  }
+
+  /** The open counts the board shows, from the record; the board is published again when they changed. */
+  async function refreshQuestionCounts(folder: string): Promise<void> {
+    const next = openCounts(await questionsStore.read(folder))
+    const same = next.size === openQuestionCounts.size && [...next].every(([key, count]) => openQuestionCounts.get(key) === count)
+    if (same) return
+    openQuestionCounts = next
+    await republish()
+  }
+
+  /** The cards with their open questions and actions counted (openQuestions). */
+  function withQuestionCounts(items: BoardItem[]): BoardItem[] {
+    if (!openQuestionCounts.size) return items
+    return items.map((item) => (openQuestionCounts.get(item.key) ? { ...item, openQuestions: openQuestionCounts.get(item.key) } : item))
+  }
+
+  /**
+   * After each refresh: each answer that waits for the lead gets one read-only lead run, one card at a time (its
+   * oldest answer first, through the card's queue and lock), whether or not the lead triages new cards. With no lead, or
+   * a lead with no agent CLI, the answer is kept for the person to act on; with the lead inactive it waits for the lead.
+   */
+  async function startAnswers(folder: string): Promise<void> {
+    const due = (await questionsStore.read(folder)).questions.filter(answerDue)
+    if (!due.length) return
+    const config = await readConfig(folder)
+    const lead = answerLead(config)
+    if ('none' in lead) {
+      const drafts: LogDraft[] = []
+      await questionsStore.change(folder, async (state) => {
+        for (const question of state.questions.filter(answerDue)) {
+          question.status = 'answered'
+          question.acted = noLead(lead.none, new Date().toISOString())
+          drafts.push(actedDraft(question, question.acted))
+        }
+        if (drafts.length) await events.write(folder, drafts)
+      })
+      await refreshQuestionCounts(folder)
+      return
+    }
+    if ('inactive' in lead) {
+      await questionsStore.change(folder, (state) => {
+        for (const question of state.questions.filter(answerDue)) question.status = 'waits-for-lead'
+      })
+      return
+    }
+    const state = await questionsStore.read(folder)
+    const running = new Set(state.questions.filter(answerRunning).map((question) => question.card))
+    const next = new Map<string, QuestionRecord>()
+    for (const question of state.questions.filter(answerDue).sort((a, b) => (a.answer?.at ?? '').localeCompare(b.answer?.at ?? ''))) {
+      if (!running.has(question.card) && !next.has(question.card) && !answersStarting.has(`${question.card}#${question.n}`)) next.set(question.card, question)
+    }
+    const started: string[] = []
+    for (const question of next.values()) {
+      if (stopped) break
+      const card = fullItems.get(question.card)
+      if (!card?.specFile) continue
+      const tag = `${question.card}#${question.n}`
+      answersStarting.add(tag)
+      try {
+        const done = await onCard(card.key, 'answer', card, (item, lock) => startAnswer(folder, config, lock, item, question.n, lead.lead))
+        answerErrors.delete(question.card)
+        if (done) started.push(`${done.name} acts on your answer to question ${question.n} of "${card.title}"`)
+      } catch (error) {
+        const text = errorMessage(error)
+        if (stopped || answerErrors.get(question.card) === text) orca.log(text)
+        else {
+          answerErrors.set(question.card, text)
+          notice(`The lead's run on your answer to question ${question.n} of "${card.title}" did not start: ${text}`, 'warning')
+        }
+      } finally {
+        answersStarting.delete(tag)
+      }
+    }
+    if (started.length) {
+      notice(`Started: ${started.join('; ')}.`, 'success')
+      void load(true)
+    }
+  }
+
+  /**
+   * Starts the lead read-only on an answer spec, in the card's worktree while it exists, else in the team's checkout
+   * (never a new worktree), and keeps HEAD and `git status` as the lead found them, as a triage does. The record holds
+   * the run from before the launch, so no other pass starts it again.
+   */
+  async function startAnswer(folder: string, config: TeamConfig, lock: CardLock, item: BoardItem, n: number, lead: Agent): Promise<{ name: string; taskId: string } | null> {
+    if (!item.specFile) return null
+    const question = questionsOf(await questionsStore.read(folder), item.key).find((entry) => entry.n === n)
+    if (!question?.answer || !answerDue(question)) return null
+    const runs = await readRuns(folder)
+    const keys = [lock.key, item.key]
+    const work = runs.filter((run) => run.kind === 'work' && keys.includes(run.key)).pop()
+    const branch = safeBranch(item.branch)
+    const repoRoot = dirname(folder)
+    let worktree = work?.worktree ?? (branch && branch !== 'new' && branch !== 'current' ? worktreeSelector(branch, repoRoot) : null)
+    let path = worktree ? await selectorPath(worktree) : null
+    const inWorktree = Boolean(path && existsSync(path))
+    if (!inWorktree) {
+      worktree = worktreeSelector('current', repoRoot)
+      path = repoRoot
+    }
+    const all = [...fullItems.values()]
+    const spec = await createAnswerSpec(
+      folder,
+      config,
+      { name: specPathOf(folder, lock.key).name, specFile: item.specFile, title: item.title, priority: item.priority, worker: item.persona },
+      lead.id,
+      {
+        question: { n, text: question.text, thing: question.thing, recommends: question.recommends, line: question.line },
+        answer: question.answer.text,
+        openCards: all.filter((card) => isTaskCard(card) && card.column !== 'Done' && card.key !== item.key).map((card) => ({ title: card.title, column: card.column, label: card.label })),
+        outOfScope: await readOutOfScope(folder),
+        code: { path, checkout: !inWorktree }
+      }
+    )
+    const at = new Date().toISOString()
+    await questionsStore.change(folder, (state) => {
+      const now = questionsOf(state, item.key).find((entry) => entry.n === n)
+      if (now) {
+        now.run = { key: spec.key, taskId: null, lead: lead.id, at }
+        now.status = 'answered'
+      }
+    })
+    const before = path ? await worktreeState(path).catch(() => null) : null
+    try {
+      const started = await launch(folder, lead.id, spec.key, 'answer', spec.title, { worktree: worktree as string, card: lock.key, ...(before ? { before } : {}) })
+      await questionsStore.change(folder, (state) => {
+        const now = questionsOf(state, item.key).find((entry) => entry.n === n)
+        if (now?.run?.key === spec.key) now.run.taskId = started.taskId
+      })
+      return { name: started.name, taskId: started.taskId }
+    } catch (error) {
+      // A launch Orca refused started nothing: the answer waits for the next pass. One that may have started keeps its run.
+      if (!(error instanceof OrcaError && error.timedOut)) {
+        await rm(spec.specPath, { force: true })
+        await questionsStore.change(folder, (state) => {
+          const now = questionsOf(state, item.key).find((entry) => entry.n === n)
+          if (now?.run?.key === spec.key) now.run = null
+        })
+      }
+      throw error
+    }
+  }
+
+  /**
+   * `orchestra-board answer`: the person's answer to a question of the lead's, a dismiss, or an action marked done.
+   * The answer is always the person's; an agent's session that passes it on is named as relaying it. A text answer
+   * goes to the lead (startAnswers), unless no lead can act on it.
+   */
+  /**
+   * The card an answer names: of several cards with its title, the one with the lead's questions, so the command a merged
+   * card printed reaches it even after a newer card took its title. Without such a card, the cards as any request finds them.
+   */
+  async function answerCard(folder: string, task: string): Promise<BoardItem | { error: string }> {
+    const items = [...fullItems.values()]
+    const asked = new Set((await questionsStore.read(folder)).questions.map((question) => question.card))
+    const found = findRequestCard(task, items.filter((item) => asked.has(item.key)))
+    return 'error' in found ? findRequestCard(task, items) : found
+  }
+
+  async function answerQuestionRequest(folder: string, request: AnswerRequest, card: BoardItem): Promise<RequestOutcome> {
+    const config = await readConfig(folder)
+    const relay = request.agent ? namedAgent(request.agent, config.agents, config.renamed) : null
+    if (request.agent && !relay) return { ok: false, message: `"${request.agent}" is no agent of the team. The agents are: ${config.agents.map((entry) => `${entry.name} (${entry.id})`).join(', ') || 'none'}.` }
+    const input: AnswerInput = { kind: request.kind, text: request.answer, relayedBy: relay?.id ?? null }
+    const lead = answerLead(config)
+    const at = new Date().toISOString()
+    // The lead whose run on this answer still acts when the person dismisses it: its report is then left alone.
+    let acting: string | null = null
+    const refused = await questionsStore.change(folder, async (state) => {
+      const drafts: LogDraft[] = []
+      const mine = questionsOf(state, card.key)
+      const refusal = answerRefusal(card, mine, request.question, input, agentNameOf)
+      if (refusal) return refusal
+      const question = mine.find((entry) => entry.n === request.question) as QuestionRecord
+      acting = answerRunning(question) && question.run ? agentNameOf(question.run.lead) : null
+      drafts.push(answeredDraft(question, input, at, agentNameOf))
+      recordAnswer(question, input, at)
+      if (input.kind === 'answer' && 'none' in lead) {
+        question.acted = noLead(lead.none, at)
+        drafts.push(actedDraft(question, question.acted))
+      } else if (input.kind === 'answer' && 'inactive' in lead) question.status = 'waits-for-lead'
+      // The lines before the record: a write that fails records nothing, and the request says so.
+      await events.write(folder, drafts)
+      return null
+    })
+    if (refused) return { ok: false, message: refused }
+    await refreshQuestionCounts(folder)
+    void load(true)
+    const what = `question ${request.question} of "${card.title}"`
+    if (input.kind === 'dismiss' && acting) return { ok: true, message: `Dismissed ${what}: it is closed, and what ${acting}'s run on it still reports is left alone.` }
+    if (input.kind === 'dismiss') return { ok: true, message: `Dismissed ${what}: it is closed, and no lead acts on it.` }
+    if (input.kind === 'done') return { ok: true, message: `Action ${request.question} of "${card.title}" is done.` }
+    const said = relay ? `Your answer (relayed by ${relay.name})` : 'Your answer'
+    if ('none' in lead) return { ok: true, message: `${said} to ${what} is kept, with no lead to act on it (${lead.none}): act on it yourself.` }
+    if ('inactive' in lead) return { ok: true, message: `${said} to ${what} is kept and waits for the lead: ${lead.inactive.name} is inactive, and acts on it once active again.` }
+    return { ok: true, message: `${said} to ${what} is recorded. ${lead.lead.name} acts on it in a read-only run.` }
+  }
+
   /** Card rounds (`<key>#<round>#<status>`) whose commits this worker saved after the round ended (saveReportedRounds). */
   const savedRounds = new Set<string>()
   /** The last save error logged for a card round, so a save that keeps failing is logged once, not every pass. */
@@ -4366,6 +4680,8 @@ ${section}` }
     const drafts = told.flatMap((event) => eventDraft(event, (item) => cardOf(item)) ?? [])
     // A card being removed stays in the log's view: its removal is written by Remove card, with what replaces it.
     await events.observe(folder, withAttention([...fullItems.values()], attention.current(folder)), drafts, { name, cardOf: (item) => cardOf(item), renamed: teamState?.config.renamed })
+    // The lead's questions after the triage that asked them, and what came of the answers.
+    await questionsPass(folder).catch((error) => orca.log(`The lead's questions were not read: ${errorMessage(error)}`))
     if (!(await sent.seeded(folder))) {
       await sent.add(folder, told.flatMap((event) => [event.key, ...(event.also ?? [])]), true)
       return
@@ -4780,6 +5096,10 @@ ${section}` }
         reviewErrors.delete(key)
       }
       for (const taskId of taskIds) await attention.delete(folder, taskId)
+      // Its open questions close with it; the removal's own line says so, with no line per question.
+      const at = new Date().toISOString()
+      await questionsStore.change(folder, (state) => closeForRemoved(state, keys, at))
+      await refreshQuestionCounts(folder)
     } catch (error) {
       orca.log(`What the board remembered of a removed card was not all forgotten: ${errorMessage(error)}`)
     }
@@ -5094,7 +5414,9 @@ ${section}` }
           ? `session ${request.agent}`
           : request.action === 'next'
             ? `start --next${request.count === null ? '' : ` ${request.count}`}`
-            : `${request.action} "${request.task}"${request.agent ? ` ${request.agent}` : ''}${request.replacedBy ? ` --replaced-by "${request.replacedBy}"` : ''}`
+            : request.action === 'answer'
+              ? `answer "${request.task}" ${request.question}${request.kind === 'answer' ? '' : ` --${request.kind}`}${request.agent ? ` ${request.agent}` : ''}`
+              : `${request.action} "${request.task}"${request.agent ? ` ${request.agent}` : ''}${request.replacedBy ? ` --replaced-by "${request.replacedBy}"` : ''}`
     notice(`orchestra-board ${what}: ${outcome.message}`, outcome.ok ? 'success' : 'warning')
   }
 
@@ -5104,8 +5426,9 @@ ${section}` }
       const board = await freshLoad()
       if (!board.ok) return { ok: false, message: 'The board could not be read, so nothing changed. The plugin log has the error.' }
       if (request.action === 'next') return await nextRequest(folder, request.count)
-      const card = findRequestCard(request.task, [...fullItems.values()], request.action === 'remove')
+      const card = request.action === 'answer' ? await answerCard(folder, request.task) : findRequestCard(request.task, [...fullItems.values()], request.action === 'remove')
       if ('error' in card) return { ok: false, message: card.error }
+      if (request.action === 'answer') return await answerQuestionRequest(folder, request, card)
       // Remove card, as the button runs it: the same refusals, and the message says what went.
       if (request.action === 'remove') {
         let replacedBy: string | null = null
