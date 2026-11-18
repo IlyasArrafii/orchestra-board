@@ -55,6 +55,11 @@ export function triageTasksOf(item: BoardItem, all: BoardItem[], renamed: Rename
   return linkedTasksOf(item, all, renamed, (entry) => entry.triages, (entry) => entry.triageRound)
 }
 
+/** The lead's runs on the person's answers to a card's questions, linked by their `**Answers:**` line as triages are. */
+export function answerTasksOf(item: BoardItem, all: BoardItem[], renamed: RenameMap = {}): BoardItem[] {
+  return linkedTasksOf(item, all, renamed, (entry) => entry.answers, (entry) => entry.answerQuestion)
+}
+
 function linkedTasksOf(
   item: BoardItem,
   all: BoardItem[],
@@ -153,7 +158,7 @@ export function triageRounds(
  * that the board has not linked yet. A triage runs in the card's worktree, so the cleanup closes it with the rest.
  */
 export function cardTaskIds(item: BoardItem, all: BoardItem[], runs: RecordedRun[], renamed: RenameMap = {}): string[] {
-  const cards = [item, ...reviewTasksOf(item, all, renamed), ...consultTasksOf(item, all, renamed), ...triageTasksOf(item, all, renamed)]
+  const cards = [item, ...reviewTasksOf(item, all, renamed), ...consultTasksOf(item, all, renamed), ...triageTasksOf(item, all, renamed), ...answerTasksOf(item, all, renamed)]
   const keys = new Set(cards.map((card) => card.key))
   const ids = [...cards.flatMap((card) => [card.taskId, ...card.olderTaskIds]), ...runs.filter((run) => keys.has(run.key)).map((run) => run.taskId)]
   return [...new Set(ids.filter((id): id is string => Boolean(id)))]
@@ -182,7 +187,8 @@ export function cardRemoval(
   const linked: Array<[BoardItem, RecordedRun['kind']]> = [
     ...reviewTasksOf(item, all, renamed).map((entry): [BoardItem, RecordedRun['kind']] => [entry, 'review']),
     ...consultTasksOf(item, all, renamed).map((entry): [BoardItem, RecordedRun['kind']] => [entry, 'consult']),
-    ...triageTasksOf(item, all, renamed).map((entry): [BoardItem, RecordedRun['kind']] => [entry, 'triage'])
+    ...triageTasksOf(item, all, renamed).map((entry): [BoardItem, RecordedRun['kind']] => [entry, 'triage']),
+    ...answerTasksOf(item, all, renamed).map((entry): [BoardItem, RecordedRun['kind']] => [entry, 'answer'])
   ]
   const entries: Array<[BoardItem, RecordedRun['kind']]> = [[item, 'work'], ...linked]
   const agentOf = (taskId: string, fallback: string) => runs.filter((run) => run.taskId === taskId).at(-1)?.agent ?? fallback

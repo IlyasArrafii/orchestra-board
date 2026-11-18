@@ -36,6 +36,7 @@ import { cn } from '@/lib/utils'
 import { DiffDialog } from './diff-view'
 import { MergeSection, type MergeProps } from './merge-section'
 import { AgentAvatar } from './icons'
+import { CopyButton } from './copy-button'
 import { Markdown } from './markdown'
 
 export const fullTime = new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' })
@@ -656,6 +657,14 @@ export function HistoryTab({ card, agents, now, onOpenConsult, followUp }: { car
               <Clamp lines={2} toggle="click" className="mt-0.5 text-xs text-muted-foreground">
                 <Markdown source={step.detail} className="text-xs leading-relaxed" />
               </Clamp>
+            )}
+            {step.command && (
+              <div className="mt-1 flex min-w-0 items-center gap-1">
+                <code className="min-w-0 truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]" title={step.command}>
+                  {step.command}
+                </code>
+                <CopyButton text={step.command} label="Copy the command" />
+              </div>
             )}
             {step.consult && onOpenConsult && (() => {
               const consult = card.consultTasks?.find((entry) => entry.key === step.consult)

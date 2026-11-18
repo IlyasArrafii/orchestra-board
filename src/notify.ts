@@ -141,7 +141,8 @@ export function boardEvents(
 ): BoardEvent[] {
   const events: BoardEvent[] = []
   for (const item of items) {
-    if (!item.taskId || item.consults) continue
+    // A consult answers its worker, and the lead's run on an answer is told with its question (questions.ts).
+    if (!item.taskId || item.consults || item.answers) continue
     // A failed task that is Done (cancelled, or a verdict closed it) is over.
     const failed = item.column !== 'Done' && (item.status === 'failed' || (item.status === 'blocked' && item.workerEnded === true))
     if (item.triages) {

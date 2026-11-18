@@ -1,4 +1,4 @@
-import { CircleDot } from 'lucide-react'
+import { CircleDot, MessageCircleQuestionMark } from 'lucide-react'
 import type { Agent, BoardItem, Decision } from '@protocol'
 import { activityTime, followUpLabel, markNeedsYou, ordinal, relativeTime, shortLabel, slotPlace, stateTone, waitsForStart } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
@@ -46,6 +46,19 @@ export function NeedsYouBadge({ item }: { item: BoardItem }) {
   return (
     <Badge variant="outline" className={cn('h-5 shrink-0 rounded-full px-2 text-[11px] font-normal', TONE_CLASS.danger)} title={`${item.attention.agent}: ${item.attention.text}`}>
       Needs you
+    </Badge>
+  )
+}
+
+/** The lead's open questions and the open actions for you on the card, in any column, Done included. */
+export function QuestionsBadge({ item }: { item: BoardItem }) {
+  const count = item.openQuestions ?? 0
+  if (!count) return null
+  const said = `${count} open ${count === 1 ? 'question or action' : 'questions and actions'} for you from the lead: History has the command that answers each`
+  return (
+    <Badge variant="outline" className={cn('h-5 shrink-0 gap-1 rounded-full px-2 text-[11px] font-normal tabular-nums', TONE_CLASS.warning)} title={said} aria-label={said}>
+      <MessageCircleQuestionMark className="size-3" aria-hidden />
+      {count}
     </Badge>
   )
 }
@@ -118,6 +131,7 @@ export function BoardCard({
         {!compact && <AgentAvatar persona={item.persona} agents={agents} />}
         <StateBadge item={item} className={compact ? 'min-w-0 shrink' : undefined} />
         <NeedsYouBadge item={item} />
+        <QuestionsBadge item={item} />
         {!compact && <FitBadge decision={decision} />}
         {time !== null && <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">{relativeTime(time, now)}</span>}
       </div>

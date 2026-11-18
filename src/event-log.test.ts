@@ -365,3 +365,21 @@ test('cards.json lists a work card with no spec file, each round oldest first wi
     ]
   )
 })
+
+test("a triage's line lists each task it wrote once, and its questions with their recommendations", () => {
+  const card = ship({ column: 'Under Review', state: 'reviewed', taskId: 'task_1' })
+  const body = [
+    '- [ready-for-agent] Retry on timeout (item 1) — task: Retry the upload',
+    '- [ready-for-agent] Retry on 5xx (item 2) — task: retry the upload',
+    '- [ready-for-agent] Cache (item 3) — task: Cache the list',
+    '- [ready-for-human] Retry policy (item 4) — Retry three times or never? — recommends: three times',
+    '- [needs-info] Quota (item 5) — What is the quota?'
+  ].join('\n')
+  const triaged = triage({ column: 'Done', status: 'completed', report: { subject: 'Triaged', body, outcome: 'succeeded' } as BoardItem['report'] })
+  const draft = eventDraft(told('triage:task_3', 'Ship it: Agent C triaged · 5 items: 3 tasks, 2 questions; ready to merge', triaged), () => card)
+  assert.deepEqual(draft?.tasks, ['Retry the upload', 'Cache the list'])
+  assert.deepEqual(draft?.questions, [
+    { thing: 'Retry policy', text: 'Retry three times or never?', recommends: 'three times', outcome: 'ready-for-human' },
+    { thing: 'Quota', text: 'What is the quota?', recommends: null, outcome: 'needs-info' }
+  ])
+})

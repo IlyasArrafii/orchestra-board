@@ -27,6 +27,7 @@ export type ItemState =
   | 'review-done'
   | 'consult-done'
   | 'triage-done'
+  | 'answer-done'
   | 'unknown'
 
 export type Priority = 'P1' | 'P2' | 'P3' | '-'
@@ -261,6 +262,19 @@ export type BoardItem = {
   triages?: string | null
   triageRound?: number | null
   /**
+   * Answer runs: the spec of the card whose question the person answered (`**Answers:** tasks/x.md (question n)`), and
+   * the question's number. The lead's read-only run on the person's answer lives inside that card, as a triage does.
+   */
+  answers?: string | null
+  answerQuestion?: number | null
+  /**
+   * The lead's questions and the actions for the person on this card that are still open (state/questions.json), on
+   * every card that has one, Done included; left out when there is none.
+   */
+  openQuestions?: number
+  /** Only `board.item`: every question of this card's triages, and every action for the person, by number. */
+  questions?: QuestionRecord[]
+  /**
    * Only `board.item`, on a triage: its item list as the card's history kept it (each item's number and who raised
    * it), read when its spec no longer holds the list.
    */
@@ -438,7 +452,7 @@ export type FollowUpWhy = { item: string; reason: string }
 export type TriageCounts = { questions: number; wontfix: number }
 
 /** One Orca task of a card that Remove card stops: its work, a review, a consult, the lead's triage or a conflict resolver. */
-export type RemovalWork = { kind: 'work' | 'review' | 'consult' | 'triage' | 'resolve'; agent: string; taskId: string }
+export type RemovalWork = { kind: 'work' | 'review' | 'consult' | 'triage' | 'answer' | 'resolve'; agent: string; taskId: string }
 
 /**
  * What Remove card takes away, for its confirmation (`task.removePlan`). Nothing changes while it is read.
@@ -925,4 +939,59 @@ declare module 'orca' {
     /** A card's Merge section changed: a step ran, the merge landed, the resolver started or reported. */
     'merge.changed': MergeView
   }
+}
+
+/**
+ * A question the lead's triage asked the person (a ready-for-human or needs-info line), as the board keeps it in
+ * state/questions.json, numbered per card in the order the card's triages asked them. After an answer the lead acts on
+ * it once; an action for the person (`for-you`) stays open on the same number until the person marks it done.
+ */
+export type QuestionStatus = 'open' | 'answered' | 'waits-for-lead' | 'acted' | 'dismissed'
+
+/** What came of an answer: the lead's outcome, or that no lead acted on it. */
+export type QuestionActed = {
+  outcome: 'ready-for-agent' | 'wontfix' | 'for-you' | 'none' | 'not-acted' | 'no-lead'
+  /** The lead's line, or why nothing was done, in the board's words. */
+  text: string
+  /** ready-for-agent: the task's title. */
+  task?: string | null
+  /** wontfix: the out-of-scope record. */
+  record?: string | null
+  /** for-you: the exact title of the task after which the action is due. */
+  after?: string | null
+  /** What a read-only run changed in the worktree it ran in, when it changed something. */
+  changed?: string | null
+  at: string
+}
+
+export type QuestionRecord = {
+  /** The card's key, title and spec file when it was asked (the record outlives the card). */
+  card: string
+  title: string
+  spec: string | null
+  n: number
+  /** The thing the triage line is about, and the question it asks (its detail, else the thing). */
+  thing: string
+  text: string
+  recommends: string | null
+  outcome: 'ready-for-human' | 'needs-info'
+  /** The triage line the question came from, in the board's format. */
+  line: string
+  /** The triage spec's key and its Orca task, the round it triaged and its lead's ID. */
+  triage: string
+  triageTask: string | null
+  round: number | null
+  lead: string | null
+  askedAt: string
+  status: QuestionStatus
+  /** The person's latest answer; `relayedBy`: the agent whose session passed it on (null: the person's own). */
+  answer: { text: string; relayedBy: string | null; at: string } | null
+  /** The lead's run on the answer: its spec key and Orca task (null while it starts). */
+  run: { key: string; taskId: string | null; lead: string; at: string } | null
+  acted: QuestionActed | null
+  /** Closed: dismissed by the person, an action marked done, or its card removed. */
+  closed: { by: 'dismissed' | 'done' | 'card-removed'; relayedBy: string | null; at: string } | null
+  /** An action with `after`: the after card's key once seen, and whether the board said again that it is due. */
+  afterKey?: string | null
+  afterDue?: boolean
 }

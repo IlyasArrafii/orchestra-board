@@ -43,6 +43,7 @@ const STATE_LABELS: Record<string, string> = {
   'review-done': 'Review delivered',
   'consult-done': 'Consult delivered',
   'triage-done': 'Triage delivered',
+  'answer-done': 'Answer acted on',
   'failed-resolved': 'Failed, resolved',
   'inline-done': 'Inline: reviewed in parent spec',
   approved: 'Approved',
@@ -263,6 +264,8 @@ type Spec = {
   consultRound: number | null
   triages: string | null
   triageRound: number | null
+  answers: string | null
+  answerQuestion: number | null
   followUpOf: string | null
   from: string | null
   startManual: boolean
@@ -287,6 +290,7 @@ const linkLine = (field: string, roundWord: string) =>
 const REVIEWS_LINE = linkLine('Reviews', `round${S}*`)
 const CONSULTS_LINE = linkLine('Consults', `(?:round${S}*)?`)
 const TRIAGES_LINE = linkLine('Triages', `(?:round${S}*)?`)
+const ANSWERS_LINE = linkLine('Answers', `question${S}*`)
 
 const lf = (text: string) => text.replace(/\r\n/g, '\n')
 
@@ -336,6 +340,7 @@ function readSpec(fileName: string, raw: string, modified: Date, team: Team): Sp
   const reviewed = linkOf(beforeReview, REVIEWS_LINE)
   const consulted = reviewed ? null : linkOf(beforeReview, CONSULTS_LINE)
   const triaged = reviewed || consulted ? null : linkOf(beforeReview, TRIAGES_LINE)
+  const answered = reviewed || consulted || triaged ? null : linkOf(beforeReview, ANSWERS_LINE)
   // A line keeps its indent: an indented line continues the note above it and is never a verdict.
   const reviewLines = review === null ? [] : review.split('\n').map(trimEnd).filter((line) => trim(line) !== '')
   const separator = SEPARATOR.exec(beforeReview)
@@ -361,6 +366,8 @@ function readSpec(fileName: string, raw: string, modified: Date, team: Team): Sp
     consultRound: consulted?.round ?? null,
     triages: triaged?.file ?? null,
     triageRound: triaged?.round ?? null,
+    answers: answered?.file ?? null,
+    answerQuestion: answered?.round ?? null,
     followUpOf: specField(briefPart, 'Follow-up of'),
     from: specField(briefPart, 'From'),
     startManual: new RegExp(`^manual(?!${W})`, 'iu').test(specField(briefPart, 'Start') ?? ''),
@@ -604,6 +611,7 @@ function placement(entry: OrcaTask | null, spec: Spec | null): [Column, ItemStat
     if (spec.reviews && !spec.verdict) return ['Done', 'review-done']
     if (spec.consults && !spec.verdict) return ['Done', 'consult-done']
     if (spec.triages && !spec.verdict) return ['Done', 'triage-done']
+    if (spec.answers && !spec.verdict) return ['Done', 'answer-done']
     if (spec.verdict === 'Changes requested') return ['In Progress', 'changes-requested']
     if (spec.verdict === 'Interim') return ['Under Review', 'interim']
     return ['Under Review', 'not-reviewed']
@@ -658,6 +666,8 @@ function itemOf(entry: Entry, spec: Spec | null, team: Team): BoardItem {
     consultRound: spec ? spec.consultRound : null,
     triages: spec ? spec.triages : null,
     triageRound: spec ? spec.triageRound : null,
+    // Only on an answer run, so the items the reader built before it read the same.
+    ...(spec?.answers ? { answers: spec.answers, answerQuestion: spec.answerQuestion } : {}),
     followUpOf: spec ? spec.followUpOf : null,
     followUpFrom: spec && spec.followUpOf ? spec.from : null,
     startManual: spec ? spec.startManual : false,
@@ -939,7 +949,7 @@ export async function readBoard(teamFolder: string, orca: OrcaCall = boardOrca()
     // Orca keeps the spec as it was at start; reviews are only appended, so the file starts with it.
     let hits = known.filter((task) => task.spec && spec.text.startsWith(task.spec))
     // A spec edited after start links by its heading; a review, consult or triage spec only by its start.
-    if (!hits.length && spec.heading && !spec.reviews && !spec.consults && !spec.triages) {
+    if (!hits.length && spec.heading && !spec.reviews && !spec.consults && !spec.triages && !spec.answers) {
       const heading = spec.heading
       hits = known.filter((task) => task.spec.split('\n').includes(heading))
     }

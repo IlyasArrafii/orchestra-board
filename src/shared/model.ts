@@ -1,6 +1,6 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
-import type { Agent, BoardItem, FollowUpWhy, TriageCounts, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, DetectedAgent, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, TriageListed, Verdict, WorkerSlot, WatchStatus } from '../protocol'
+import type { Agent, BoardItem, FollowUpWhy, QuestionRecord, TriageCounts, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, DetectedAgent, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, TriageListed, Verdict, WorkerSlot, WatchStatus } from '../protocol'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -48,15 +48,16 @@ export function filterItems(items: BoardItem[], filters: Filters): BoardItem[] {
 }
 
 /**
- * The card a review, a consult or a lead's triage belongs to, as its spec's `**Reviews:**`, `**Consults:**` or
- * `**Triages:**` line names it; null for any other item. Every place that tells those tasks from cards asks this.
+ * The card a review, a consult, a lead's triage or the lead's run on an answer belongs to, as its spec's
+ * `**Reviews:**`, `**Consults:**`, `**Triages:**` or `**Answers:**` line names it; null for any other item. Every place
+ * that tells those tasks from cards asks this.
  */
-export function linkOf(item: Pick<BoardItem, 'reviews' | 'consults' | 'triages'>): string | null {
-  return item.reviews ?? item.consults ?? item.triages ?? null
+export function linkOf(item: Pick<BoardItem, 'reviews' | 'consults' | 'triages' | 'answers'>): string | null {
+  return item.reviews ?? item.consults ?? item.triages ?? item.answers ?? null
 }
 
-/** A card of its own with a spec: not a review, a consult or a triage, which live inside the card they name. */
-export function isTaskCard(item: Pick<BoardItem, 'specFile' | 'reviews' | 'consults' | 'triages'>): boolean {
+/** A card of its own with a spec: not a review, a consult, a triage or an answer run, which live inside the card they name. */
+export function isTaskCard(item: Pick<BoardItem, 'specFile' | 'reviews' | 'consults' | 'triages' | 'answers'>): boolean {
   return Boolean(item.specFile) && !linkOf(item)
 }
 
@@ -932,12 +933,33 @@ export const TRIAGE_OUTCOMES: TriageOutcome[] = ['blocks', 'ready-for-agent', 'r
  * One line of a triage's report, one group of items: `- [<outcome>] <the thing> (items 1, 3) — <reason or detail>`. A
  * ready-for-agent line names the inbox task it wrote (`— task: <exact title>`); a wontfix the record already held names
  * it (`— rejected before: out-of-scope/<concept>.md`). `items`: the item numbers its `(items …)` marker names, which
- * `text` leaves out; empty for a line without one, which is one item, as before groups.
+ * `text` leaves out; empty for a line without one, which is one item, as before groups. `recommends`: the lead's
+ * recommended answer to a question, from a line's last `— recommends: <answer>` (left out of `detail`); null without one.
  */
-export type TriageItem = { outcome: TriageOutcome; text: string; detail: string; task: string | null; rejectedBefore: string | null; items: number[] }
+export type TriageItem = { outcome: TriageOutcome; text: string; detail: string; task: string | null; rejectedBefore: string | null; items: number[]; recommends: string | null }
+
+/** A triage outcome that asks the person a question instead of writing a task. */
+export const isQuestionOutcome = (outcome: TriageOutcome): outcome is 'ready-for-human' | 'needs-info' => outcome === 'ready-for-human' || outcome === 'needs-info'
+
+/** A line's last `— recommends: <answer>`, and the line without it; null when it has none. */
+const RECOMMENDS = /\s+[—–-]\s+recommends:\s*(.+?)\s*$/i
+function recommendation(rest: string): { recommends: string; rest: string } | null {
+  const match = RECOMMENDS.exec(rest)
+  return match && match[1].trim() ? { recommends: match[1].trim(), rest: rest.slice(0, match.index) } : null
+}
 
 const TRIAGE_LINE = /^\s*(?:[-*+]|\d+[.)])?\s*`?\[([a-z-]+)\]`?\s*(.+?)\s*$/i
-const DETAIL_SEPARATOR = /\s+[—–-]\s+/
+/** The ` — ` between a line's parts (an en dash or a hyphen reads too). */
+export const DETAIL_SEPARATOR = /\s+[—–-]\s+/
+
+/** A line in the board's bracketed format, `- [<outcome>] <rest>`, as the lead's triage and answer reports write it; null otherwise. */
+export function bracketedLine(line: string): { outcome: string; rest: string } | null {
+  const match = TRIAGE_LINE.exec(line)
+  return match ? { outcome: match[1].toLowerCase(), rest: match[2] } : null
+}
+
+/** A title or path as a report quotes it, without its quotes or a closing period. */
+export const unquoteTitle = (text: string): string => text.replace(/^["'`“]+|["'`”.]+$/g, '').trim()
 /** A line's `(items 1, 3)` or `(item 2)`; a range (`items 1–3`) and "and" read too. */
 const ITEM_MARKER = /\s*\(\s*items?\s+(\d+(?:\s*(?:,|and|&|[–-])\s*\d+)*)\s*\)/i
 /** The most items a range in a marker names: a typo such as `items 1-9999` reads as no range. */
@@ -971,16 +993,18 @@ export function parseTriage(body: string | null | undefined): { items: TriageIte
   const items: TriageItem[] = []
   const raw: string[] = []
   for (const line of (body ?? '').replace(/\r\n/g, '\n').split('\n')) {
-    const match = TRIAGE_LINE.exec(line)
-    if (!match) continue
-    const outcome = match[1].toLowerCase() as TriageOutcome
+    const bracketed = bracketedLine(line)
+    if (!bracketed) continue
+    const outcome = bracketed.outcome as TriageOutcome
     if (!TRIAGE_OUTCOMES.includes(outcome)) {
       raw.push(line.trim())
       continue
     }
-    const marker = itemMarker(match[2])
-    const rest = marker?.rest ?? match[2]
-    const task = /(?:^|\s[—–-]\s)task:\s*(.+?)\s*$/i.exec(rest)?.[1]?.replace(/^["'`“]+|["'`”.]+$/g, '').trim() || null
+    const marker = itemMarker(bracketed.rest)
+    const recommended = recommendation(marker?.rest ?? bracketed.rest)
+    const rest = recommended?.rest ?? marker?.rest ?? bracketed.rest
+    const found = /(?:^|\s[—–-]\s)task:\s*(.+?)\s*$/i.exec(rest)?.[1]
+    const task = found ? unquoteTitle(found) || null : null
     const rejectedBefore = /rejected before:\s*`?([^\s`]+?)`?\s*(?:$|[—–-]\s)/i.exec(rest)?.[1] ?? null
     let parts = rest.split(DETAIL_SEPARATOR)
     if (parts.length === 1) {
@@ -988,7 +1012,7 @@ export function parseTriage(body: string | null | undefined): { items: TriageIte
       const colon = /^(.+?):\s+(.+)$/.exec(rest)
       if (colon && !/^(task|rejected before)$/i.test(colon[1].trim())) parts = [colon[1], colon[2]]
     }
-    items.push({ outcome, text: parts[0].trim(), detail: parts.slice(1).join(' — ').trim(), task, rejectedBefore, items: marker?.items ?? [] })
+    items.push({ outcome, text: parts[0].trim(), detail: parts.slice(1).join(' — ').trim(), task, rejectedBefore, items: marker?.items ?? [], recommends: recommended?.recommends ?? null })
   }
   return { items, raw }
 }
@@ -1293,11 +1317,12 @@ export const NOW_WAITS_HEAD = 'Now waits for'
 export const nowWaitsNote = (replacement: string, removed: string) => `${replacement} (replaced ${removed})`
 
 /** What each running Orca task of a card is, as Remove card names it: "<agent>'s <label>". */
-export const REMOVAL_WORK_LABEL: Record<'work' | 'review' | 'consult' | 'triage' | 'resolve', string> = {
+export const REMOVAL_WORK_LABEL: Record<'work' | 'review' | 'consult' | 'triage' | 'answer' | 'resolve', string> = {
   work: 'work',
   review: 'review',
   consult: 'consult',
   triage: 'triage',
+  answer: 'run on an answer',
   resolve: 'conflict resolution'
 }
 
@@ -1400,7 +1425,7 @@ function refProblem(ref: string, agents: Agent[], renamed: RenameMap): string {
 }
 
 /** A title after `<Agent>: ` that names a review, a consult or a triage, never a card's work. */
-const NOT_WORK_TITLE = /^(?:Review|Consult|Triage) — /i
+const NOT_WORK_TITLE = /^(?:Review|Consult|Triage|Answer) — /i
 
 /**
  * The title of a card with no spec file without its leading `<Agent>: `, the form Orca's task title has; null for a
@@ -1418,7 +1443,7 @@ function specLessTitle(item: Pick<BoardItem, 'specFile' | 'persona' | 'title'>):
  * it from its Orca task alone) that is not a review, a consult or a triage: `linkOf` names no card, and its title after
  * the agent's name does not begin `Review — `, `Consult — ` or `Triage — `.
  */
-export function isWorkCard(item: Pick<BoardItem, 'specFile' | 'reviews' | 'consults' | 'triages' | 'persona' | 'title'>): boolean {
+export function isWorkCard(item: Pick<BoardItem, 'specFile' | 'reviews' | 'consults' | 'triages' | 'answers' | 'persona' | 'title'>): boolean {
   if (isTaskCard(item)) return true
   if (item.specFile || linkOf(item)) return false
   return !NOT_WORK_TITLE.test(specLessTitle(item) ?? item.title.trim())
@@ -1635,6 +1660,87 @@ export function triageRowText(title: string, removed: Array<{ title: string; out
   const record = (removed ?? []).find((entry) => entry.title.trim().toLowerCase() === wanted)
   if (!record) return `${title} · not on the board`
   return `${title} · removed by you${record.outOfScope ? ` · recorded in ${record.outOfScope}` : ''}`
+}
+
+/** The titles of the tasks a triage's report wrote, each once in any case, in the order of its first ready-for-agent line. */
+export function triageTaskTitles(items: TriageItem[]): string[] {
+  const titles: string[] = []
+  for (const entry of items) {
+    if (entry.outcome !== 'ready-for-agent') continue
+    const title = entry.task ?? entry.text
+    if (!titles.some((seen) => seen.trim().toLowerCase() === title.trim().toLowerCase())) titles.push(title)
+  }
+  return titles
+}
+
+// ── The lead's questions to the person ──────────────────────────────────────────────────────────────────────────
+
+/** An action for the person: the lead's `for-you` outcome on an answer, open until it is marked done or dismissed. */
+export const isAction = (question: Pick<QuestionRecord, 'acted'>): boolean => question.acted?.outcome === 'for-you'
+
+/** Whether a question or an action still waits for the person: a question not answered, or an action not done. */
+export function questionOpen(question: Pick<QuestionRecord, 'status' | 'acted' | 'closed'>): boolean {
+  if (question.closed) return false
+  return question.status === 'open' || (question.status === 'acted' && isAction(question))
+}
+
+/** How the command line names a card: its title, or its spec file when the title holds a character a shell acts on. */
+export function commandCardName(question: Pick<QuestionRecord, 'title' | 'spec'>): string {
+  return question.spec && /["`$%!^&|<>\\]/.test(question.title) ? question.spec : question.title
+}
+
+/** The command that answers a question, or marks an action done. */
+export function answerCommand(question: Pick<QuestionRecord, 'title' | 'spec' | 'n' | 'acted'>): string {
+  const card = `"${commandCardName(question)}" ${question.n}`
+  return isAction(question) ? `orchestra-board answer ${card} --done` : `orchestra-board answer ${card} "<answer>"`
+}
+
+/** A record's time as "YYYY-MM-DD HH:MM" on this machine's clock; the text as it is when it does not parse. */
+export function questionTime(at: string): string {
+  const date = new Date(at)
+  if (Number.isNaN(date.getTime())) return at
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+const relayed = (by: string | null | undefined, name: (id: string) => string) => (by ? `, relayed by ${name(by)}` : '')
+
+/**
+ * Where a question stands, in the board's words: "open", "answered · <lead> acts on it", "waits for the lead",
+ * "answered · no lead to act on it: act on it yourself", "acted on · <what the lead did>", "action for you · open",
+ * "dismissed by you", and so on. `name` gives an agent's name from its ID.
+ */
+export function questionStatusText(question: QuestionRecord, name: (id: string) => string = (id) => id): string {
+  const lead = question.run ? name(question.run.lead) : question.lead ? name(question.lead) : 'the lead'
+  if (question.closed?.by === 'card-removed') return 'closed · card removed'
+  if (question.closed?.by === 'dismissed') return `dismissed by you${relayed(question.closed.relayedBy, name)}`
+  if (question.closed?.by === 'done') return `done${relayed(question.closed.relayedBy, name)}`
+  switch (question.status) {
+    case 'open':
+      return 'open'
+    case 'waits-for-lead':
+      return 'answered · waits for the lead'
+    case 'answered':
+      if (question.acted?.outcome === 'no-lead') return 'answered · no lead to act on it: act on it yourself'
+      if (question.acted?.outcome === 'not-acted') return `answered · ${lead} did not act on it`
+      return `answered · ${lead} acts on it`
+    case 'acted':
+      if (isAction(question)) return `action for you · open${question.acted?.after ? ` · after ${question.acted.after}` : ''}`
+      return `acted on · ${question.acted?.text ?? ''}`.trim()
+    case 'dismissed':
+      return 'dismissed by you'
+  }
+}
+
+/** The cards with open questions or actions for the person, the one asked longest ago first (by its card's time). */
+export function cardsWithQuestions(items: BoardItem[]): BoardItem[] {
+  return items.filter((item) => (item.openQuestions ?? 0) > 0).sort((a, b) => (a.time ?? '').localeCompare(b.time ?? '') || a.key.localeCompare(b.key))
+}
+
+/** "answered by you at 2026-11-18 14:02: <answer>", with who relayed it; null before an answer. */
+export function answeredText(question: QuestionRecord, name: (id: string) => string = (id) => id): string | null {
+  if (!question.answer) return null
+  return `answered by you at ${questionTime(question.answer.at)}${relayed(question.answer.relayedBy, name)}: ${question.answer.text}`
 }
 
 /**
@@ -2584,7 +2690,8 @@ export type StepTone = 'backlog' | 'progress' | 'review' | 'done' | 'danger' | '
  * One History step. `when` is the exact time; a review line written with only a date has `when` null and `date`.
  * `estimated`: the spec was saved again after the task started, so its first save is not known; `when` is the first start.
  */
-export type Step = { title: string; aside: string; when: number | null; date: string | null; by: string | null; detail: string; tone: StepTone; estimated?: boolean; consult?: string; triage?: string }
+/** `command`: a command the person may copy (a question's answer command). */
+export type Step = { title: string; aside: string; when: number | null; date: string | null; by: string | null; detail: string; tone: StepTone; estimated?: boolean; consult?: string; triage?: string; command?: string }
 
 function lineTone(head: string): StepTone {
   if (/^(Approved|Merged|Closed)/.test(head)) return 'done'
@@ -2675,7 +2782,7 @@ const OUTCOME_LABEL: Record<TriageOutcome, string> = {
  */
 function triageLine(item: TriageItem, list: TriageListed[] | null): string {
   const raised = triageRaisedBy(item, list)
-  return `- **${OUTCOME_LABEL[item.outcome]}:** ${item.text}${item.detail ? ` — ${item.detail}` : ''}${raised ? ` · ${raised}` : ''}`
+  return `- **${OUTCOME_LABEL[item.outcome]}:** ${item.text}${item.detail ? ` — ${item.detail}` : ''}${item.recommends ? ` — recommends: ${item.recommends}` : ''}${raised ? ` · ${raised}` : ''}`
 }
 
 /** A triage's item list: its spec's, else the one the card's history kept (triageItems). */
@@ -2870,6 +2977,33 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
       : [warning, `The triage gave no items in the board's format, so nothing blocks and the card goes to you.${report?.subject ? ` Its report: **${report.subject}**` : ''}`, ...parsed.raw.map((line) => `- ${line}`)].filter(Boolean).join('\n\n')
     const aside = changed ? 'changed the worktree' : blocks ? 'blocks the merge' : 'ready to merge'
     timed.push({ key: finished, title: `${lead} triaged · ${triageSummary(parsed.items)}`, aside, when: finished, date: null, by: lead, detail, tone: blocks || changed ? 'danger' : 'done', triage: triage.key })
+  }
+  // The lead's questions, each with where it stands, the answer and what the lead did with it.
+  const agentName = (id: string) => personaName(id, agents)
+  for (const question of item.questions ?? []) {
+    const asked = Date.parse(question.askedAt)
+    if (Number.isNaN(asked)) continue
+    const action = isAction(question)
+    const lead = question.lead ? agentName(question.lead) : 'The lead'
+    const detail = [
+      question.text,
+      question.recommends ? `${lead} recommends: ${question.recommends}` : '',
+      answeredText(question, agentName) ?? '',
+      question.acted ? `${question.acted.text}${question.acted.changed ? ` (**the run changed the worktree:** ${question.acted.changed})` : ''}` : ''
+    ].filter(Boolean)
+    const open = questionOpen(question)
+    timed.push({
+      key: asked + 0.3,
+      title: `${action ? 'Action' : 'Question'} ${question.n} for you`,
+      aside: questionStatusText(question, agentName),
+      when: asked,
+      date: null,
+      by: lead,
+      detail: detail.join('\n\n'),
+      tone: open ? 'review' : question.status === 'acted' || question.closed ? 'done' : 'note',
+      // An open question, or one its lead did not act on, which may be answered again.
+      ...(open || question.acted?.outcome === 'not-acted' ? { command: answerCommand(question) } : {})
+    })
   }
   for (const round of rounds) {
     const reported = parseUtc(round.completedAt)

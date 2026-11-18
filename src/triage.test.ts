@@ -76,6 +76,10 @@ test('the triage spec holds the items, the reports and reviews, the open cards, 
     assert.match(text, /- \[<outcome>\] <the thing, in a few words> \(items <n>, <n>\) — <the reason, the question or the detail>/)
     assert.match(text, /`— task: <the exact title of the task you wrote>`/)
     assert.match(text, /`— rejected before: out-of-scope\/<concept>\.md`/)
+    // A question is asked only when no task can be written without the person, never to confirm a task, with its recommendation.
+    assert.match(text, /\*\*ready-for-human:\*\* you cannot write the task without the person: a choice of behaviour or of a rule, a team setting, or an access only the person has\./)
+    assert.match(text, /\*\*Ask only when you cannot write a task without the person\.\*\* A group you can write a task for is ready-for-agent[^\n]*Never ask the person to confirm a task\./)
+    assert.match(text, /may end with `— recommends: <the answer you recommend>`/)
     assert.ok(!/Review the change on two axes|## How to review/.test(text), 'no code review')
     // The lines a follow-up gets are indented: the reader reads no Follow-up of, Start, Reviews or Consults line from it.
     assert.ok(!/^\*\*(Follow-up of|Start|Reviews|Consults|Assignee|Reviewer|Depends on):\*\*/m.test(text))

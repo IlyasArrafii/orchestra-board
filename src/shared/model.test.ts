@@ -1389,7 +1389,7 @@ test("a triage report's lines name their items: the marker gives the numbers, ou
   assert.equal(items[0].detail, 'enhancement; not in src/ — task: Retry the import on a timeout')
   assert.equal(items[3].detail, 'already done: src/flags.ts')
   // A line without a marker parses exactly as before groups.
-  assert.deepEqual(items[2], { outcome: 'wontfix', text: 'Rename the flag', detail: 'not worth it — rejected before: out-of-scope/flag-names.md', task: null, rejectedBefore: 'out-of-scope/flag-names.md', items: [] })
+  assert.deepEqual(items[2], { outcome: 'wontfix', text: 'Rename the flag', detail: 'not worth it — rejected before: out-of-scope/flag-names.md', task: null, rejectedBefore: 'out-of-scope/flag-names.md', items: [], recommends: null })
   // Only a marker before the detail names items; one the detail quotes is the detail's.
   assert.deepEqual(parseTriage('- [wontfix] Rename it — the same as (item 2)').items[0].items, [])
   // One per line, that is one per group: two lines that cover four items.

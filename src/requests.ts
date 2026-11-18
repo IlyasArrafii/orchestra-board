@@ -1,4 +1,4 @@
-// Board actions from any CLI. `orchestra-board assign|start|review|steer|remove`, `start --next` and `session --new-tab` (ORCHESTRA.md,
+// Board actions from any CLI. `orchestra-board assign|start|review|steer|remove|answer`, `start --next` and `session --new-tab` (ORCHESTRA.md,
 // through the board's Node CLI, board-cli.ts) write one JSON file per request in <team folder>/requests; the worker claims it (requests/processing/), runs it through the
 // card queue like the board's own button, and writes the outcome to requests/done/<same name>. Node only.
 import { existsSync } from 'node:fs'
@@ -11,19 +11,24 @@ import { isTaskCard, linkOf } from './shared/model'
 export { REQUESTS_DIR }
 const PROCESSING_DIR = 'processing'
 const DONE_DIR = 'done'
-export const REQUEST_ACTIONS = ['assign', 'start', 'review', 'steer', 'remove', 'session', 'next'] as const
+export const REQUEST_ACTIONS = ['assign', 'start', 'review', 'steer', 'remove', 'session', 'next', 'answer'] as const
 
 export type RequestAction = (typeof REQUEST_ACTIONS)[number]
 /**
  * A request on a card. `update`: a steer's update to the task; its `agent`, when given, signs the Steer line.
  * `replacedBy`: a removal's replacement (a card's title or spec file), whose links follow it.
  */
-export type CardRequest = { action: Exclude<RequestAction, 'session' | 'next'>; task: string; agent: string | null; update?: string; replacedBy?: string }
+export type CardRequest = { action: Exclude<RequestAction, 'session' | 'next' | 'answer'>; task: string; agent: string | null; update?: string; replacedBy?: string; question?: never }
 /** Start session for an agent, in a new Orca tab, with an optional topic. */
 export type SessionRequest = { action: 'session'; agent: string; topic: string }
 /** `start --next [n]`: Start next… with the first `count` cards of its list ticked; null: as many as there are free slots. */
 export type NextRequest = { action: 'next'; count: number | null }
-export type BoardRequest = CardRequest | SessionRequest | NextRequest
+/**
+ * `orchestra-board answer <task> <n>`: the person's answer to the lead's question `question` of the card, or `dismiss`
+ * (close it) or `done` (an action for the person, taken). `agent`: the agent whose session relays it, when given.
+ */
+export type AnswerRequest = { action: 'answer'; task: string; question: number; kind: 'answer' | 'dismiss' | 'done'; answer: string | null; agent: string | null; replacedBy?: never }
+export type BoardRequest = CardRequest | SessionRequest | NextRequest | AnswerRequest
 export type RequestOutcome = { ok: boolean; message: string }
 
 export const INTERRUPTED_MESSAGE =
@@ -34,7 +39,9 @@ export const INTERRUPTED_MESSAGE =
  * and for steer `"update": "<the update>"` (its agent is optional: who signs the line); remove names no agent, and may
  * name `"replacedBy": "<title or spec file>"`, the card that replaces it; or
  * `{ "action": "session", "agent": "<name or id>", "topic": "<topic>" }` (the topic is optional); or
- * `{ "action": "next", "count": <n> | null }` (`start --next [n]`).
+ * `{ "action": "next", "count": <n> | null }` (`start --next [n]`); or
+ * `{ "action": "answer", "task": "<title or spec file>", "question": <n>, "answer": "<text>" }`, with `"dismiss": true` or
+ * `"done": true` in place of `"answer"`, and `"agent"` for the agent whose session relays it.
  */
 export function parseRequest(text: string): BoardRequest | { error: string } {
   let value: unknown
@@ -62,6 +69,7 @@ export function parseRequest(text: string): BoardRequest | { error: string } {
   if (typeof task !== 'string' || !task.trim()) return { error: '"task" must name a card by its title or spec file.' }
   if (agent !== undefined && agent !== null && typeof agent !== 'string') return { error: '"agent" must be an agent name or ID.' }
   const named = typeof agent === 'string' && agent.trim() ? agent.trim() : null
+  if (action === 'answer') return parseAnswer(value as Record<string, unknown>, task.trim(), named)
   if (action === 'steer') {
     if (typeof update !== 'string' || !update.trim()) return { error: 'steer needs the update: orchestra-board steer <task> "<update>".' }
     return { action, task: task.trim(), agent: named, update: update.trim() }
@@ -75,6 +83,19 @@ export function parseRequest(text: string): BoardRequest | { error: string } {
   // Start may name an agent, remove never needs one.
   if (!named && action !== 'start') return { error: `${action} needs an agent: orchestra-board ${action} <task> <agent>.` }
   return { action: action as CardRequest['action'], task: task.trim(), agent: named }
+}
+
+/** An answer request: one of `"answer": "<text>"`, `"dismiss": true` or `"done": true`, and the question's number. */
+function parseAnswer(value: Record<string, unknown>, task: string, agent: string | null): AnswerRequest | { error: string } {
+  const { question, answer, dismiss, done } = value
+  if (!(typeof question === 'number' && Number.isInteger(question) && question > 0)) return { error: '"question" must be the number of the question, a whole number above 0: orchestra-board answer <task> <n> "<answer>".' }
+  const given = [answer !== undefined && answer !== null, dismiss === true, done === true].filter(Boolean).length
+  if (given !== 1) return { error: 'An answer request has exactly one of "answer": "<text>", "dismiss": true or "done": true.' }
+  if (dismiss === true) return { action: 'answer', task, question, kind: 'dismiss', answer: null, agent }
+  if (done === true) return { action: 'answer', task, question, kind: 'done', answer: null, agent }
+  if (typeof answer !== 'string') return { error: '"answer" must be text.' }
+  if (!answer.trim()) return { error: 'The answer is empty: give the answer, or close the question with --dismiss.' }
+  return { action: 'answer', task, question, kind: 'answer', answer, agent }
 }
 
 /**

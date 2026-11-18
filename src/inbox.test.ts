@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { BOARD_STATE_FILE, boardText, CLI_SCRIPT, cliCommand, cliScriptText, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, runtimeFolder, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState, writeReadyState } from './board-cli'
-import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, commandsText, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, SESSION_NEW_TAB_RULE, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, START_RULE, TEXT_RULE } from './inbox'
+import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, commandsText, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, SESSION_NEW_TAB_RULE, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, skillText, START_RULE, TEXT_RULE } from './inbox'
 import { ensureLauncher, launcherName, launcherText } from './node-launcher'
 import type { Agent, BoardItem, ReadyList } from './protocol'
 
@@ -823,13 +823,13 @@ test('ORCHESTRA.md, the skill and the CLI name dev only for a board that runs fr
     assert.match(section, /Run the command in the background, as `watch` is run/)
     assert.match(section, /Report each line to the person as it comes/)
     assert.match(section, /are the person's: ask before running one/)
-    assert.match(readFileSync(skill, 'utf8'), /\(setup, help, agents, agent <name>, board, tasks, ready, watch, dev, task, /)
+    assert.match(readFileSync(skill, 'utf8'), /\(setup, help, agents, agent <name>, board, tasks, ready, watch, questions, answer, dev, task, /)
     assert.ok(readFileSync(join(team, CLI_SCRIPT), 'utf8').includes(`"runtime":${JSON.stringify(runtime)}`), 'the CLI knows the runtime')
 
     // An installed board, or one dev-loaded from the checkout: no dev anywhere.
     await ensureGuide(team, withSkill)
     assert.ok(!mentionsDev(readFileSync(join(team, COMMANDS_FILE), 'utf8')), 'ORCHESTRA.md')
-    assert.ok(readFileSync(join(team, COMMANDS_FILE), 'utf8').includes(`JSON lines${taskLine}`), 'the help list as before')
+    assert.ok(readFileSync(join(team, COMMANDS_FILE), 'utf8').includes(`(--dismiss, --done)${taskLine}`), 'the help list as before')
     assert.ok(!mentionsDev(readFileSync(skill, 'utf8')), 'the skill')
     assert.ok(!readFileSync(join(team, CLI_SCRIPT), 'utf8').includes('"runtime"'), 'the CLI')
   } finally {
@@ -849,4 +849,23 @@ test('runtimeFolder is the folder the board runs from when it is a detached work
   assert.equal(await runtimeFolder(repo, repo, git), null, 'the checkout itself')
   assert.equal(await runtimeFolder(repo, join(tmpdir(), 'orca', 'plugins', 'orchestra-board'), git), null, 'an installed copy')
   assert.equal(await runtimeFolder(repo, runtime, async () => Promise.reject(new Error('not a git repository'))), null, 'git cannot read it')
+})
+
+test("ORCHESTRA.md and the skill tell a session to show the lead's questions and ask the person, never answer itself, relay the answer with answer, and run questions when a watch starts", () => {
+  const manual = commandsText('team')
+  const watch = manual.split('## watch [<task> ...]\n')[1].split('\n## ')[0]
+  assert.match(watch, /When you start a watch, also run `.+ questions` once/)
+  assert.match(watch, /On a question line, show the person the question and the lead's recommendation, and ask for their answer\. Never answer a question yourself/)
+  assert.match(watch, /`needs-you · <lead> asks \(1 of 2\): <question>`, then `<lead> recommends: <answer>`/)
+  assert.match(watch, /--needs-you/)
+  const answer = manual.split('## answer <task> <n> "<answer>"\n')[1].split('\n## ')[0]
+  assert.match(answer, /^\nAsk the person, never answer yourself\. Write the person's answer, in their words, to a text file/)
+  assert.match(answer, /answer "<task>" <n> --text-file "<file>" "<your id>"/)
+  assert.match(answer, /--dismiss[^]*--done/)
+  assert.match(manual, /\n## questions \[<task>\]\n/)
+  assert.match(manual, /orchestra-board questions \[<task>\] {11}the lead's open questions/)
+  assert.match(manual, /"action": "answer", "task": "<title or spec file>", "question": <n>, "answer": "<text>"/)
+  const skill = skillText('team')
+  assert.match(skill, /watch, questions, answer, task/)
+  assert.match(skill, /when you start a watch, also run `questions`\. On a question line, show the person the question and the lead's recommendation and ask; never answer it yourself\. Send the person's own words with `answer`, through `--text-file`/)
 })

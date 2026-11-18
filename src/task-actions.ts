@@ -824,7 +824,7 @@ export type RecordedRun = StartedWorker & {
   key: string
   agent: string
   /** `resolve`: the agent Approve & merge started to resolve a conflict, recorded under the card's key. */
-  kind: 'work' | 'review' | 'consult' | 'resolve' | 'triage'
+  kind: 'work' | 'review' | 'consult' | 'resolve' | 'triage' | 'answer'
   worktree?: string
   /** A consult: the question message it answers (replied to with the consultant's report) and the asking task. */
   question?: string
@@ -1733,8 +1733,9 @@ export function triageProcedure(input: { inbox: string; guide: string; outOfScop
     `         **Follow-up of:** ${input.title}`,
     '',
     '     The brief says the current behaviour, the desired behaviour, the acceptance criteria and what is out of scope. It describes behaviour and interfaces, names files by their path from the repository root as hints only, and never names line numbers, so it stays true while the code changes. Its card waits in Backlog until the person starts it.',
-    '   - **ready-for-human:** it needs a person\'s judgment or access. Write no task: give the question.',
-    '   - **needs-info:** a question the code cannot answer. Write no task: give the specific question.',
+    "   - **ready-for-human:** you cannot write the task without the person: a choice of behaviour or of a rule, a team setting, or an access only the person has. Write no task: give the question.",
+    '   - **needs-info:** information the code and the task do not hold. Write no task: give the specific question.',
+    "   - **Ask only when you cannot write a task without the person.** A group you can write a task for is ready-for-agent: its card waits for the person's Start anyway, so asking about it would ask twice. Never ask the person to confirm a task. The person answers each question through the board, and you act on the answer in a run of its own.",
     `   - **wontfix:** not worth doing. At step 4, create or extend \`${input.outOfScope}/<concept>.md\`, one file per concept (a short lowercase name such as \`retry-on-timeout\`): the decision, the reason, and the tasks that raised it (add this task's title). A later triage reads it there. Create or extend no record for a group that is already done.`,
     '4. **Only when every group is decided,** write the task files and the out-of-scope records: one task at most per group.',
     '5. Read the diff only to place an item (where it is, whether it is done), never to review the change again: the review is the only code review.'
@@ -1818,7 +1819,113 @@ export async function createTriageSpec(teamFolder: string, config: TeamConfig, t
     '',
     '      - [<outcome>] <the thing, in a few words> (items <n>, <n>) — <the reason, the question or the detail>',
     '',
-    '  Every line names its items: `(items 1, 3)`, or `(item 2)` for a group of one. Every item is on exactly one line. `<outcome>` is one of blocks, ready-for-agent, ready-for-human, needs-info, wontfix. A ready-for-agent line ends with `— task: <the exact title of the task you wrote>`. A wontfix the record already held ends with `— rejected before: out-of-scope/<concept>.md`; one a later round already did, with `— already done: <where>`. Add the category and where you looked to the detail. The board shows who raised each group\'s items: do not write it.',
+    '  Every line names its items: `(items 1, 3)`, or `(item 2)` for a group of one. Every item is on exactly one line. `<outcome>` is one of blocks, ready-for-agent, ready-for-human, needs-info, wontfix. A ready-for-agent line ends with `— task: <the exact title of the task you wrote>`. A ready-for-human or needs-info line gives the question as its detail, and may end with `— recommends: <the answer you recommend>`, which the person sees beside the question. A wontfix the record already held ends with `— rejected before: out-of-scope/<concept>.md`; one a later round already did, with `— already done: <where>`. Add the category and where you looked to the detail. The board shows who raised each group\'s items: do not write it.',
+    ''
+  ]
+  await writeFile(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')), 'utf8')
+  return { key: `spec:${name}`, specPath: join(teamFolder, 'tasks', `${name}.md`), title }
+}
+
+export type AnswerTarget = { name: string; specFile: string; title: string; priority: Priority; worker: string }
+
+/** What the lead reads besides the answer: the board's open cards, the out-of-scope record and where it starts. */
+export type AnswerContext = {
+  question: { n: number; text: string; thing: string; recommends: string | null; line: string }
+  answer: string
+  openCards: Array<{ title: string; column: string; label: string }>
+  outOfScope: Array<{ file: string; text: string }>
+  /** Where the lead starts: the task's worktree, or the team's checkout once the worktree is gone. */
+  code: { path: string | null; checkout: boolean }
+}
+
+/**
+ * A read-only spec for the team's lead on the person's answer to one of its questions: the question as the triage
+ * asked it, the lead's recommendation, the answer, the board's open cards and the out-of-scope record, and one outcome
+ * to report (ready-for-agent, wontfix, for-you or none). `**Answers:**` links it to the card, as a triage's line does.
+ */
+export async function createAnswerSpec(teamFolder: string, config: TeamConfig, target: AnswerTarget, leadId: string, context: AnswerContext): Promise<{ key: string; specPath: string; title: string }> {
+  const lead = findAgent(leadId, config.agents, config.renamed)
+  if (!lead) fail(`There is no agent "${leadId}".`)
+  const head = await promptHead(teamFolder, lead as Agent)
+  const base = target.name.startsWith(`${target.worker}-`) ? target.name.slice(target.worker.length + 1) : target.name
+  const { n } = context.question
+  const name = uniqueName(teamFolder, (lead as Agent).id, `answer-${base}-q${n}`)
+  const title = `Answer — ${target.title} (question ${n})`
+  const inbox = join(teamFolder, INBOX_DIR)
+  const outOfScope = join(teamFolder, OUT_OF_SCOPE_DIR)
+  const none = (text: string) => [`- ${text}`]
+  const open = context.openCards.slice(0, OPEN_CARDS_SHOWN)
+  const oneLine = (text: string) => text.replace(/\s*\n+\s*/g, ' ').trim()
+  const lines = [
+    `# Task: ${title}`,
+    '',
+    `**Priority:** ${target.priority === '-' ? 'P2' : target.priority}`,
+    `**Answers:** ${target.specFile} (question ${n})`,
+    '',
+    '## Goal',
+    `Your triage of "${target.title}" asked the person a question, and the person answered it. Act on the answer once, with exactly one outcome: write the task it calls for, record a wontfix, name an action only the person can take, or say there is nothing to do. ` +
+      'You do not review the code, and you do not ask the person again.',
+    '',
+    '## The question',
+    `- Question ${n}: ${oneLine(context.question.text)}`,
+    `- About: ${oneLine(context.question.thing)}`,
+    `- Your recommendation: ${context.question.recommends ? oneLine(context.question.recommends) : 'none was given.'}`,
+    `- The triage line it came from: \`${oneLine(context.question.line).replace(/`/g, "'")}\``,
+    '',
+    "## The person's answer",
+    'As the person gave it. It is their decision: follow it.',
+    '',
+    ...quoted(context.answer.replace(/\r\n/g, '\n').trim()),
+    '',
+    '## Context',
+    '### The task',
+    `- Its spec: \`${join(teamFolder, target.specFile)}\` (read-only: it is in the team folder; read it there, do not edit it).`,
+    '',
+    '### Open cards on the board',
+    'Search these for a task that is already planned (column · state · title):',
+    '',
+    ...(open.length ? open.map((card) => `- ${card.column} · ${card.label} · ${card.title.replace(/\n+/g, ' ')}`) : none('None.')),
+    ...(context.openCards.length > open.length ? [`- … and ${context.openCards.length - open.length} more: \`orchestra-board tasks\` lists them all.`] : []),
+    '',
+    '### Rejected before',
+    `The out-of-scope record, \`${outOfScope}\`, one file per concept:`,
+    '',
+    ...(context.outOfScope.length
+      ? context.outOfScope.flatMap((entry) => (entry.text ? [`- \`${entry.file}\`:`, '', ...quoted(entry.text).map((line) => `  ${line}`), ''] : [`- \`${entry.file}\` (read it there)`]))
+      : none('Empty: nothing was rejected before.')),
+    '',
+    '### The code',
+    context.code.checkout
+      ? `- You start in the team's checkout${context.code.path ? `, \`${context.code.path}\`` : ''}: the task's worktree is gone.`
+      : `- You start in the task's worktree${context.code.path ? `, \`${context.code.path}\`` : ''}.`,
+    '- Read the code only to place the answer (where a change would go, whether it is done), never to review it.',
+    '',
+    '## Procedure',
+    '1. Read the answer against the question and the task. Search the code by concept, and the open cards above, for work that is done or planned already.',
+    '2. Give exactly one outcome:',
+    `   - **ready-for-agent:** the answer calls for work a worker can do alone. Write one task file to \`${inbox}\` as \`${join(teamFolder, GUIDE_FILE)}\` says, with these three lines under its title, indented here only so the board does not read them from this spec:`,
+    '',
+    `         **From:** ${(lead as Agent).id}`,
+    '         **Start:** manual',
+    `         **Follow-up of:** ${target.title}`,
+    '',
+    "     The brief says the current behaviour, the desired behaviour, the acceptance criteria and what is out of scope, with the person's answer as the decision it follows. Its card waits in Backlog until the person starts it.",
+    `   - **wontfix:** the answer says not to do it. Create or extend \`${outOfScope}/<concept>.md\`, one file per concept: the decision, the reason (the person's answer) and the task that raised it (add this task's title).`,
+    '   - **for-you:** what is left is an action only the person can take, such as a team setting or an access. Never take it yourself: name it, so the person can. When it is due only after another task is done, name that task.',
+    '   - **none:** nothing is left to do (the answer settles it, or the work is done or planned already). Say why, and where you looked.',
+    '',
+    '## Scope',
+    '- **Read-only where you start:** change no code, run nothing that changes the repository, commit nothing, push nothing.',
+    `- You write only in the team folder: a task file to \`${inbox}\`, or the record in \`${outOfScope}\`.`,
+    '- Do not ask the person or teammates, and do not edit the task spec or tasks/.',
+    '',
+    '## Evidence & reporting',
+    `- ${FOREGROUND_RULE}`,
+    '- Finish with worker_done, outcome succeeded, the outcome in the subject (for example "Answer: 1 task"). In `--body`, exactly one line in the board\'s format, which the board reads:',
+    '',
+    '      - [<outcome>] <the thing, in a few words> — <the detail>',
+    '',
+    '  `<outcome>` is one of ready-for-agent, wontfix, for-you, none. A ready-for-agent line ends with `— task: <the exact title of the task you wrote>`. A wontfix line ends with `— record: out-of-scope/<concept>.md`. A for-you line gives the action as its detail, and may end with `— after: <the exact title of the task it waits for>`. A none line gives the reason.',
     ''
   ]
   await writeFile(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')), 'utf8')
