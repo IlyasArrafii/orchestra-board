@@ -400,6 +400,7 @@ function AgentsPanel({ state, onState }: { state: TeamState; onState: (state: Te
   const [detected, setDetected] = useState<DetectedAgent[]>([])
   const [detectError, setDetectError] = useState<string | null>(null)
   const [catalogError, setCatalogError] = useState<string | null>(null)
+  const [fallbackReason, setFallbackReason] = useState<string | null>(null)
   const [detectedAt, setDetectedAt] = useState<number | null>(null)
   const [detecting, setDetecting] = useState(false)
   // Read inside the callback: the list a Detect again compares with, and whether a run is still out.
@@ -417,6 +418,7 @@ function AgentsPanel({ state, onState }: { state: TeamState; onState: (state: Te
       .then((result) => {
         setDetected(result.agents)
         setCatalogError(result.catalogError ?? null)
+        setFallbackReason(result.fallbackReason ?? null)
         setDetectedAt(result.detectedAt ?? null)
         if (result.error) return failed(result.error)
         setDetectError(null)
@@ -480,6 +482,7 @@ function AgentsPanel({ state, onState }: { state: TeamState; onState: (state: Te
         detected={detected}
         detectError={detectError}
         catalogError={catalogError}
+        fallbackReason={fallbackReason}
         detectedAt={detectedAt}
         detecting={detecting}
         onRedetect={() => detect(true)}

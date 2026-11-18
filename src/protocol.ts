@@ -812,10 +812,14 @@ declare module 'orca' {
     'jev.assess': { input: { key: string }; output: { decision: Decision | null; error: string | null } }
     /** Queue every card whose decision is missing or stale (`all`: every card). */
     'jev.assessAll': { input: { all?: boolean }; output: JevStatus }
-    /** Agent CLIs from Orca: its model catalog, its disabled list, and which binaries this machine has. */
+    /** Agent CLIs from Orca: `orca agent installed`, or (older Orca) its disabled list and which binaries this machine has; models from its catalog. */
     /** `error`: detection failed. `catalogError`: why Orca's model list could not be read (the agents carry no models). */
     /** `detectedAt`: when this result was read (epoch ms; a cached result keeps its time), null when it failed. */
-    'agents.detect': { input: { refresh?: boolean }; output: { agents: DetectedAgent[]; error: string | null; catalogError: string | null; detectedAt: number | null } }
+    /** `fallbackReason`: why the agents were read from Orca's files instead of `orca agent installed` (null when it answered). */
+    'agents.detect': {
+      input: { refresh?: boolean }
+      output: { agents: DetectedAgent[]; error: string | null; catalogError: string | null; fallbackReason: string | null; detectedAt: number | null }
+    }
     /** The brief template for a new task, without its title and priority lines. */
     'task.template': { output: { brief: string } }
     /** A new spec in tasks/. `assignee`: an agent id, 'jev' (Jev picks the best fit now) or 'later' (decided at start). */
