@@ -629,6 +629,8 @@ export type RoundsHold = { round: number; reviewed: number; reviewer: string; ro
  * start one more review, Approve & merge, or Send back. Null for any other card: a first report, a report after the
  * board's own send-back with rounds left, a report after the person's Send back (never counted: it is reviewed as
  * Start reviews says), and a report after a send-back for the lead's triage (no review round: always reviewed).
+ * A round whose worker reported it as failed (reportedFailed) is not held: it waits for its review like any round
+ * reported as failed, and Approve & merge runs only once that review approves.
  */
 export function roundsUsedHold(item: BoardItem, reviewRounds: number): RoundsHold | null {
   if (!item.taskId || !needsReviewer(item)) return null
