@@ -565,7 +565,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * The board's own work once a refresh is done, one pass at a time: finish the cards merged outside the board, start
    * the next steps of cards in flight (send-backs, reviews, triages), then import inbox/, ask the picker again about the
    * inbox cards it had no choice for, start the cards whose dependencies are Done and the cards the person queued. Card
-   * changes go through the card queue like a person's. A refresh during a pass (the pass's own included) asks for one
+   * changes go through the card queue like a person's. A step that throws is logged and the pass goes on with the next
+   * one (passStep). A refresh during a pass (the pass's own included) asks for one
    * more pass when it ends. The board's Run is not read here: its mail arrives
    * through the watch (RunWatcher), so a refresh only reads.
    */
@@ -589,6 +590,20 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     serveRequests()
   }
 
+  /**
+   * One step of a pass on its own: an error it throws is logged with its name and the pass goes on with the next
+   * step, so a step that fails on every pass never keeps the others (the inbox import, the starts) from running. A
+   * stopped worker runs no further step; the pass ends as the step it was in ends.
+   */
+  async function passStep(name: string, run: () => Promise<void>): Promise<void> {
+    if (stopped) return
+    try {
+      await run()
+    } catch (error) {
+      orca.log(`Board step ${name} failed: ${errorMessage(error)}`)
+    }
+  }
+
   function boardPass(): void {
     if (stopped) return
     if (automatic) {
@@ -610,23 +625,24 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         if (!folder || stopped) return
         // The checkout's state is read again by the pass's first start that needs it.
         dirtyReads.clear()
-        await notifyBoard(folder)
-        await settleQueue(folder)
-        await sweepChecks(folder)
-        await finishOutsideMerges(folder)
+        const step = (name: string, run: (folder: string) => Promise<void>) => passStep(name, () => run(folder))
+        await step('notifyBoard', notifyBoard)
+        await step('settleQueue', settleQueue)
+        await step('sweepChecks', sweepChecks)
+        await step('finishOutsideMerges', finishOutsideMerges)
         // A card's own next step takes the slot its agent freed before a new card's first start: each start counts
         // for its card from the moment it starts (whileStarting, linkedSinceRead), so the new cards see it.
         passRead = fullItems
-        await sendBackReviews(folder)
-        await startReviews(folder)
-        await checkTriages(folder)
-        await sendBackTriages(folder)
-        await startTriages(folder)
-        await startAnswers(folder)
-        await importInbox(folder)
-        await retryPicks(folder)
-        await startReady(folder)
-        await startQueued(folder)
+        await step('sendBackReviews', sendBackReviews)
+        await step('startReviews', startReviews)
+        await step('checkTriages', checkTriages)
+        await step('sendBackTriages', sendBackTriages)
+        await step('startTriages', startTriages)
+        await step('startAnswers', startAnswers)
+        await step('importInbox', importInbox)
+        await step('retryPicks', retryPicks)
+        await step('startReady', startReady)
+        await step('startQueued', startQueued)
       } while (again && !stopped)
     })()
       .catch((error) => orca.log(`Board work after a refresh failed: ${errorMessage(error)}`))

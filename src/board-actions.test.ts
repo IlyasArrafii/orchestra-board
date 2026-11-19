@@ -7622,3 +7622,163 @@ test("an answer run's report file is not kept as a round of the card, and a merg
     },
     QUESTIONS_TEAM
   ))
+
+// ---- A step of the board's pass that throws does not skip the steps after it ----
+
+/** The plugin log's lines for a step of the pass that failed (the board logs the step's name and its error). */
+const failedStep = (worker: { logs: readonly string[] }, step: string) => worker.logs.filter((line) => line.startsWith(`Board step ${step} failed: `))
+
+/** The lead's question on `card`, which the person answered: its answer waits for the lead's run (startAnswers). */
+function answeredQuestion(card: { key: string; title: string; spec: string }, n = 1): QuestionRecord {
+  const at = new Date().toISOString()
+  return {
+    card: card.key,
+    title: card.title,
+    spec: card.spec,
+    n,
+    thing: 'Retry policy',
+    text: 'Retry a 5xx three times or never?',
+    recommends: null,
+    outcome: 'ready-for-human',
+    line: '- [ready-for-human] Retry policy — Retry a 5xx three times or never?',
+    triage: 'agent-c-triage-ship-it-r1',
+    triageTask: null,
+    round: 1,
+    lead: 'agent-c',
+    askedAt: at,
+    status: 'answered',
+    answer: { text: 'Three times.', relayedBy: null, at },
+    run: null,
+    acted: null,
+    closed: null
+  }
+}
+const SHIP_IT = { key: 'spec:bagas-ship-it', title: 'Ship it', spec: 'tasks/bagas-ship-it.md' }
+const MANUAL_SHIP_IT = { 'bagas-ship-it.md': slotSpec('Ship it', 'P2', '**Start:** manual\n') }
+
+/** state/questions.md is a folder: the board cannot write the questions file, so no answer can be recorded. */
+function blockQuestionsFile(dir: string): void {
+  const file = join(dir, 'state', 'questions.md')
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      // A pass may write the file again between these two calls.
+      rmSync(file, { recursive: true, force: true })
+      mkdirSync(file)
+      return
+    } catch (error) {
+      if (attempt >= 20) throw error
+    }
+  }
+}
+const holdQuestions = (dir: string, ...questions: QuestionRecord[]) =>
+  writeFileSync(join(dir, 'state', 'questions.json'), JSON.stringify({ version: 1, seeded: true, triages: [], questions }))
+/**
+ * Refreshes until startAnswers has failed once, and returns the log line. The answer is written again at each
+ * refresh: a pass that read the questions file while it was written may write it back without the answer.
+ */
+const untilAnswersFail = (worker: Awaited<ReturnType<typeof mountWorker>>, dir: string) =>
+  refreshUntil(worker, () => {
+    holdQuestions(dir, answeredQuestion(SHIP_IT))
+    return failedStep(worker, 'startAnswers')[0]
+  })
+/** The lead is Agent C, who is inactive; the picker is the lead, so Bagas gets the cards the lead's Assignee lines name. */
+const INACTIVE_LEAD = {
+  agents: [{ ...AGENT_C, active: false }],
+  board: { picker: 'lead', lead: 'agent-c', reviews: 'ask', reviewRounds: 3, maxWorkers: 1 }
+}
+const ANSWERS_FAIL = /^Board step startAnswers failed: .+questions\.md/
+
+test("a step that throws on every pass is logged with its name and its error; inbox/ is still imported and a queued card still starts when a slot frees up", () =>
+  withBoard(
+    MANUAL_SHIP_IT,
+    async ({ dir, bin, fake, worker }) => {
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Bagas. Assigned and queued (1 of 1 workers busy): "Next" for Bagas.'))
+      // The lead is inactive, so the person's answer waits for it; the questions file cannot be written, so recording
+      // that throws inside startAnswers, before it looks at any card.
+      blockQuestionsFile(dir)
+      const failure = await untilAnswersFail(worker, dir)
+      assert.match(failure, ANSWERS_FAIL)
+
+      // The step keeps failing; the passes still import inbox/.
+      dropInbox(dir, { 'c.md': slotTask('Third') })
+      const imported = await refreshUntil(worker, () => notices(worker).find((message) => message === 'New tasks from inbox/. Assigned and queued (1 of 1 workers busy): "Third" for Bagas.'))
+      assert.ok(existsSync(join(dir, 'tasks', 'bagas-third.md')), 'a card')
+      assert.ok(worker.logs.indexOf(failure) < worker.logs.indexOf(imported), 'the failing step ran in the passes before the import')
+
+      // A slot frees up: the queued card starts, in a pass whose startAnswers failed again.
+      const before = failedStep(worker, 'startAnswers').length
+      reported(fake, bin, 'Busy')
+      await refreshUntil(worker, () => freedUp(worker, 'Next'))
+      assert.deepEqual(startedSpecs(fake), ['bagas-busy.md', 'bagas-next.md'])
+      assert.ok(failedStep(worker, 'startAnswers').length > before, 'the step failed again in that pass')
+      assert.deepEqual((await queuedCards(worker)).map((item) => item.title), ['Third'])
+    },
+    { ...INACTIVE_LEAD, inbox: { 'a.md': slotTask('Busy'), 'b.md': slotTask('Next') } }
+  ))
+
+test("once a step stops failing, a later pass of the same worker runs it again: the lead's run on the answer starts", () =>
+  withBoard(
+    MANUAL_SHIP_IT,
+    async ({ dir, fake, worker }) => {
+      blockQuestionsFile(dir)
+      assert.match(await untilAnswersFail(worker, dir), ANSWERS_FAIL)
+      assert.equal(answerStarts(fake).length, 0)
+
+      // The questions file can be written again and the lead is active: no reload, the next pass starts the run.
+      rmSync(join(dir, 'state', 'questions.md'), { recursive: true })
+      const config = JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8'))
+      config.agents.find((agent: Agent) => agent.id === 'agent-c').active = true
+      writeFileSync(join(dir, 'team.json'), JSON.stringify(config))
+      await refreshUntil(worker, () => (answerStarts(fake).length === 1 ? true : undefined))
+      assert.equal(specArg(answerStarts(fake)[0]), 'agent-c-answer-ship-it-q1.md')
+      const failures = failedStep(worker, 'startAnswers').length
+      await settle(worker, 2)
+      assert.equal(failedStep(worker, 'startAnswers').length, failures, 'the step fails no more')
+      assert.equal(answerStarts(fake).length, 1, 'one run per answer')
+    },
+    INACTIVE_LEAD
+  ))
+
+test('startAnswers that throws while it records an answer kept for the person is logged with its name and its error, and inbox/ is still imported', () =>
+  withBoard(
+    MANUAL_SHIP_IT,
+    async ({ dir, fake, worker }) => {
+      await waitFor(() => (existsSync(join(dir, 'state', 'questions.md')) ? true : undefined))
+      // No lead is set, so the board keeps the answer for the person; the questions file cannot be written.
+      blockQuestionsFile(dir)
+      dropInbox(dir, { 'c.md': slotTask('Third') })
+      assert.match(await untilAnswersFail(worker, dir), ANSWERS_FAIL)
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Third" by Bagas.'))
+      assert.deepEqual(startedSpecs(fake), ['bagas-third.md'])
+      assert.ok(existsSync(join(dir, 'tasks', 'bagas-third.md')))
+    },
+    { board: { picker: 'lead', lead: null, reviews: 'ask' } }
+  ))
+
+test('a worker that stops while a step runs runs no step after it: no inbox import, and the steps that would fail do not run', () => {
+  const gate = deferred()
+  return withBoard(
+    MANUAL_SHIP_IT,
+    async ({ dir, bin, fake, worker }) => {
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Task 1" by Bagas.'))
+      // Passes run startAnswers, which fails, while the worker lives.
+      blockQuestionsFile(dir)
+      assert.match(await untilAnswersFail(worker, dir), ANSWERS_FAIL)
+      // Task 1 reported: the pass starts its review, and Orca holds the start.
+      fake.holds['orchestration worker-start'] = gate.promise
+      reported(fake, bin, 'Task 1')
+      await worker.request('board.load', { force: true })
+      await waitFor(() => (fake.starts.length === 2 ? true : undefined))
+      dropInbox(dir, { 'c.md': slotTask('Third') })
+      await worker.deactivate()
+      const failures = failedStep(worker, 'startAnswers').length
+      gate.resolve()
+      await waitFor(() => (fake.tasks.length === 2 ? true : undefined))
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      assert.equal(failedStep(worker, 'startAnswers').length, failures, 'startAnswers did not run')
+      assert.ok(existsSync(join(dir, 'inbox', 'c.md')), 'inbox/ was not imported')
+      assert.ok(!existsSync(join(dir, 'tasks', 'bagas-third.md')))
+    },
+    { ...INACTIVE_LEAD, board: { ...INACTIVE_LEAD.board, reviews: 'auto', maxWorkers: 3 }, agents: [TRIS, ...INACTIVE_LEAD.agents], inbox: { 'a.md': reviewedTask('Task 1') } }
+  )
+})
