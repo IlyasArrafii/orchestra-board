@@ -3,7 +3,8 @@
 // appends to while `dev` runs. The update is the real scripts/dev-runtime.mjs (it only runs git for `update`), except
 // where a stand-in records the folder it runs in.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -102,6 +103,16 @@ const line = (d: Dev, match: (text: string) => boolean) => shown(d).find(match)
 const head = (b: Bench) => git(b.runtime, 'rev-parse', 'HEAD')
 const samePath = (a: string, b: string) => resolve(a).toLowerCase() === resolve(b).toLowerCase()
 
+/**
+ * Removes a test's temporary folder. On Windows a git or an update that `dev` started a moment before it was killed can
+ * still work in the folder, and the removal is refused (EPERM, EBUSY) until it ends. Node tries again on those errors,
+ * waiting a little longer each time (100 ms, then 200 ms, … about 3.6 s in all). A folder that is still held after that
+ * throws: it is a leak. It is `rm`, not `rmSync`: on Node 24.14 for Windows `rmSync` ignores its retries for this error.
+ */
+async function removeFolder(folder: string): Promise<void> {
+  await rm(folder, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+}
+
 async function withBench(run: (b: Bench, started: Dev[]) => Promise<void>, cli?: BenchOptions): Promise<void> {
   const b = bench(cli)
   const started: Dev[] = []
@@ -110,9 +121,34 @@ async function withBench(run: (b: Bench, started: Dev[]) => Promise<void>, cli?:
   } finally {
     for (const d of started) d.stop()
     await Promise.all(started.map((d) => Promise.race([d.exit, sleep(2000)])))
-    rmSync(b.root, { recursive: true, force: true })
+    await removeFolder(b.root)
   }
 }
+
+test('removing a test folder waits for a process that still works in it and ends within a second', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'dev-cli-'))
+  // Stands for a git or an update that `dev` started: its working directory is the folder, and it ends by itself.
+  // It says when it runs: a new process holds its working directory only a moment after spawn returns.
+  const holder = spawn(process.execPath, ['-e', "console.log('running'); setTimeout(() => {}, 800)"], {
+    cwd: folder,
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true
+  })
+  let said = ''
+  holder.stdout?.on('data', (chunk: Buffer) => (said += chunk.toString('utf8')))
+  const exit = new Promise<void>((done) => holder.on('exit', () => done()))
+  try {
+    await waitFor(() => said.includes('running'), 'the process in the folder')
+    assert.equal(holder.exitCode, null, 'the process still works in the folder when the removal starts')
+    await removeFolder(folder)
+    assert.ok(!existsSync(folder), 'the folder is gone')
+  } finally {
+    holder.kill()
+    await Promise.race([exit, sleep(2000)])
+    await removeFolder(folder)
+  }
+})
 
 test('a merged card moves the runtime only once its cleanup is logged, and the output names the card; the merge events make dev ask git at once', () =>
   withBench(async (b, started) => {
