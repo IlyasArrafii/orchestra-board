@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange, watchStatusLine } from './model'
+import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange, watchStatusLine } from './model'
 import { parseMarkdown } from './markdown'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
@@ -1093,6 +1093,40 @@ test("the rework of the last review round is held: with 1, 2 and 5 rounds, after
   assert.equal(roundsUsedHold(reported(2, triaged), 1), null)
   // A review of the held round that started (the person's Review) ends the hold.
   assert.equal(roundsUsedHold(reported(2, boardRound(1), { reviewer: { key: 'spec:c-review-x-r2', persona: 'c', round: 2, status: 'dispatched' } }), 1), null)
+})
+
+test('a rework of the last review round its worker reported as failed is not held: it waits for its review, and Approve & merge only after it approves', () => {
+  const team = [agent('a', 'Agent A'), agent('b', 'Agent B')]
+  const board = { picker: 'jev' as const, reviews: 'auto' as const, reviewRounds: 1 }
+  const card = (patch: Partial<BoardItem>) => reported(2, boardRound(1), { branch: 'orchestra/a-x', ...patch })
+  const failed = card({ state: 'failed', label: 'Failed: needs a look', status: 'failed', report: { outcome: 'failed', subject: 'The typecheck fails outside the change', body: '', filesModified: [] } })
+  const completed = card({})
+  // The hold is for a round the worker said was done: completed round 2 is held, the same round reported as failed is not.
+  assert.ok(roundsUsedHold(completed, 1))
+  assert.equal(roundsUsedHold(failed, 1), null)
+
+  const step = (entry: BoardItem) => {
+    const found = nextStep({ item: entry, board, agents: team, decision: undefined })
+    if (!found) throw new Error('no step')
+    return found
+  }
+  const failedStep = step(failed)
+  assert.equal(failedStep.case, 'reported-failed')
+  assert.equal(failedStep.text, 'Agent A reported round 2 as failed: The typecheck fails outside the change')
+  assert.deepEqual(failedStep.actions, [{ kind: 'review' }, { kind: 'send-back' }, { kind: 'done', options: ['Merged', 'Approved', 'Closed'] }], 'Review, Send back and the Done menu, no Go to merge')
+  const heldStep = step(completed)
+  assert.equal(heldStep.case, 'rounds-used')
+  assert.deepEqual(heldStep.actions.map((action) => action.kind), ['review', 'merge', 'send-back'])
+
+  // Its review decides, as for any round reported as failed: no merge before an approving review.
+  assert.equal(mergeBlocker(failed, null, 1), 'Round 2 has no review yet.')
+  const reviewed = { ...failed, state: 'reviewed' as const, label: 'Reviewed by Agent B', reviewer: { key: 'spec:b-review-x-r2', persona: 'b', round: 2, status: 'completed' } }
+  const approval = item({ key: 'spec:b-review-x-r2', status: 'completed', report: { outcome: 'succeeded', subject: 'Approve: the failing check is not this change', body: '', filesModified: [] } })
+  const changes = item({ key: 'spec:b-review-x-r2', status: 'completed', report: { outcome: 'succeeded', subject: 'Request changes: fix the check', body: '', filesModified: [] } })
+  assert.equal(mergeBlocker(reviewed, approval, 1), null)
+  assert.equal(mergeBlocker(reviewed, changes, 1), 'The review of round 2 asks for changes.')
+  // The completed rework merges as it is, with no review of its round.
+  assert.equal(mergeBlocker(completed, null, 1), null)
 })
 
 test('a held card waits for you, and is not one that waits for a reviewer', () => {

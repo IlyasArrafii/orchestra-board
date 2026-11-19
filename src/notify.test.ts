@@ -155,6 +155,14 @@ test('a report says whether the review starts or waits for a reviewer; a review 
   const held = boardEvents([reported], { ...ctx(true), roundsUsed: () => ({ round: 2, reviewed: 1, reviewer: 'Ben', rounds: 2 }) })[0]
   assert.equal(held.body, 'Build it: Ana finished round 2; review rounds used (2 of 2), it waits for you')
   assert.deepEqual(held.also, [], 'no reviewer to pick')
+  // A rework of the last review round its worker reported as failed: the hold the same round gets completed must not
+  // replace the failure notice.
+  const failedRework = card({ key: 'spec:a-rework-it', title: 'Rework it', taskId: 'task_10', olderTaskIds: ['task_3'], status: 'failed', state: 'failed', report: { outcome: 'failed', subject: 'The typecheck fails outside the change', body: '', filesModified: [] } })
+  const told = boardEvents([failedRework], { ...ctx(true), roundsUsed: () => ({ round: 2, reviewed: 1, reviewer: 'Ben', rounds: 1 }) })[0]
+  assert.equal(told.key, 'failed:task_10')
+  assert.equal(told.kind, 'problems')
+  assert.equal(told.title, 'Worker reported failure')
+  assert.equal(told.body, 'Rework it: Ana reported round 2 as failed: The typecheck fails outside the change')
   // A round its worker reported as failed is a problem too, said with the report's subject; a blocked worker that
   // ended without a report fails without one.
   const flagged = card({ key: 'spec:a-flag-it', title: 'Flag it', taskId: 'task_7', olderTaskIds: ['task_3'], status: 'failed', state: 'failed', report: { outcome: 'failed', subject: 'The typecheck fails outside the change', body: '', filesModified: [] } })
