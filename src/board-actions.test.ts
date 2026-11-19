@@ -5466,27 +5466,48 @@ test('when the update cannot be sent, the spec has no Steer line and the board s
       taskAWorking(fake, bin)
       await taskACard(worker)
       fake.failSend = 'Orca is not running.'
-      await assert.rejects(
-        () => worker.request('task.steer', { key: TASK_A_KEY, update: 'Also log the version.' }),
-        /The steer did not reach Agent A: Orca is not running\. Nothing was recorded in the spec; send it again once Orca answers\./
+      // A refused send fails: it never answers, with or without the unconfirmed flag.
+      const failure = await worker.request('task.steer', { key: TASK_A_KEY, update: 'Also log the version.' }).then(
+        (answer) => `answered ${JSON.stringify(answer)}`,
+        (error: unknown) => (error as Error).message
       )
+      assert.match(failure, /^The steer did not reach Agent A: Orca is not running\. Nothing was recorded in the spec; send it again once Orca answers\.$/)
       assert.equal(taskASpec(dir), TASK_A, 'the line was taken back')
+      assert.ok(!/Steer/.test(taskASpec(dir)), 'no Steer line')
     },
     STEER_TEAM
   ))
 
-test('when Orca does not answer the update in time, the Steer line stays, as the note may have gone, and the board says so', () =>
+test('when Orca does not answer the update in time, the board answers that it is unconfirmed, and the Steer line stays once, as the note may have gone', () =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
     async ({ dir, bin, fake, worker }) => {
       taskAWorking(fake, bin)
       await taskACard(worker)
       fake.failSend = new OrcaError('orca was stopped', { timedOut: true })
-      await assert.rejects(
-        () => worker.request('task.steer', { key: TASK_A_KEY, update: STEER_UPDATE }),
-        /Orca did not answer in time, so the board cannot tell whether Agent A got the update on "Ship it"\. It stays recorded in the spec as a Steer line: check Agent A's session before you send it again\./
-      )
+      const reply = await worker.request('task.steer', { key: TASK_A_KEY, update: STEER_UPDATE })
+      assert.deepEqual(reply, {
+        unconfirmed: true,
+        message: `Orca did not answer in time, so the board cannot tell whether Agent A got the update on "Ship it". It stays recorded in the spec as a Steer line: check Agent A's session before you send it again.`
+      })
       assert.match(taskASpec(dir), STEER_LINE, 'the line is kept')
+      assert.equal(taskASpec(dir).match(/^Steer — /gm)?.length, 1, 'one Steer line')
+
+      // The card the board shows has the line too: the answer came with a refresh.
+      const detail = ((await worker.request('board.item', { key: TASK_A_KEY })) as { item: BoardItem }).item
+      assert.equal(historySteps(detail).filter((entry) => entry.title.startsWith('Steered')).length, 1)
+    },
+    STEER_TEAM
+  ))
+
+test('a delivered steer answers without the unconfirmed flag', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ bin, fake, worker }) => {
+      taskAWorking(fake, bin)
+      await taskACard(worker)
+      const reply = (await worker.request('task.steer', { key: TASK_A_KEY, update: STEER_UPDATE })) as { message: string; unconfirmed?: true }
+      assert.equal('unconfirmed' in reply, false)
     },
     STEER_TEAM
   ))
@@ -5581,6 +5602,32 @@ test('orchestra-board steer through a request file steers as the button does, si
       steer('empty.json', {})
       assert.deepEqual(await requestOutcome(worker, dir, 'empty.json'), { ok: false, message: 'steer needs the update: orchestra-board steer <task> "<update>".' })
       assert.equal(steerNotes(fake).length, 1, 'only the first steer went out')
+    },
+    STEER_TEAM
+  ))
+
+test('orchestra-board steer never reports an update Orca did not confirm as delivered: it says the board cannot tell, and exits 1', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      taskAWorking(fake, bin)
+      await taskACard(worker)
+      fake.failSend = new OrcaError('orca was stopped', { timedOut: true })
+      const unconfirmed = `Orca did not answer in time, so the board cannot tell whether Agent A got the update on "Ship it". It stays recorded in the spec as a Steer line: check Agent A's session before you send it again.`
+
+      writeRequest(dir, 'steer.json', { action: 'steer', task: 'Ship it', agent: 'Agent B', update: 'Also log the version.' })
+      assert.deepEqual(await requestOutcome(worker, dir, 'steer.json'), { ok: false, message: unconfirmed })
+      assert.match(taskASpec(dir), /\n## Review\nSteer — .+ UTC \(agent-b via Orchestra Board\)\. Also log the version\.\n$/, 'the line stays, signed with the agent')
+
+      // The command itself, as an agent runs it: the board's outcome is printed as it is, with the exit code of a refusal.
+      const cli = spawn(process.execPath, [join(dir, 'orchestra-board.mjs'), 'steer', 'Ship it', 'Also log the version.', 'agent-b'], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true })
+      let printed = ''
+      cli.stdout.on('data', (chunk) => (printed += String(chunk)))
+      const exited = new Promise<number | null>((resolve) => cli.on('close', resolve))
+      await refreshUntil(worker, () => (cli.exitCode !== null ? true : undefined))
+      assert.equal(await exited, 1)
+      assert.equal(printed.trim(), unconfirmed)
+      assert.ok(!/in its session/.test(printed), 'never said delivered')
     },
     STEER_TEAM
   ))
