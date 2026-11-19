@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { rename as renameFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { assert, test } from 'orca/testing'
@@ -22,6 +23,7 @@ import {
   createSpec,
   createTaskWorktree,
   dispatchTerminal,
+  dropRunRecords,
   ensureBoardHome,
   lastRun,
   openTerminal,
@@ -42,12 +44,14 @@ import {
   recordRun,
   refuseUncommitted,
   removeSpecLine,
+  renameRunRecords,
   reviewLink,
   reviewsRound,
   REVIEW_AXES,
   REVIEW_FINDINGS,
   setOrcaRunner,
   setPriority,
+  setRunVerdict,
   setSpecBranch,
   setSpecLine,
   splitSpec,
@@ -67,7 +71,8 @@ import {
   workerStartArgs,
   worktreeLine,
   worktreePlan,
-  worktreeSelector
+  worktreeSelector,
+  writeWhole
 } from './task-actions'
 import { launchFlags, launchSettings } from './launch'
 
@@ -303,6 +308,131 @@ test('runs the board started are kept in state/orchestra-runs.json', () =>
     assert.equal(runs[0].startedAt, '2026-11-08T00:00:00.000Z')
     writeFileSync(join(dir, 'state', 'orchestra-runs.json'), 'not json')
     assert.deepEqual(await readRuns(dir), [])
+  }))
+
+const runRecord = (patch: Partial<RecordedRun>): RecordedRun => ({ runId: 'run_board', taskId: 't', dispatchId: 'ctx', key: 'spec:a-x', agent: 'a', kind: 'work', startedAt: '2026-11-09T00:00:00.000Z', ...patch })
+const newRun = (n: number): Omit<RecordedRun, 'startedAt'> => ({ runId: 'run_board', taskId: `task_new_${n}`, dispatchId: `ctx_new_${n}`, key: `spec:a-new-${n}`, agent: 'a', kind: 'work' })
+const runsFile = (dir: string) => join(dir, 'state', 'orchestra-runs.json')
+const seedRuns = (dir: string, runs: RecordedRun[]) => {
+  mkdirSync(join(dir, 'state'), { recursive: true })
+  writeFileSync(runsFile(dir), JSON.stringify({ runs }))
+}
+const stateFiles = (dir: string) => readdirSync(join(dir, 'state')).sort()
+
+test('two run records written at the same time both end up in the file', () =>
+  withFolder(async (dir) => {
+    await Promise.all([recordRun(dir, newRun(1)), recordRun(dir, newRun(2))])
+    assert.deepEqual((await readRuns(dir)).map((run) => run.taskId).sort(), ['task_new_1', 'task_new_2'])
+  }))
+
+test('a run record and a consult verdict written at the same time both take effect', () =>
+  withFolder(async (dir) => {
+    seedRuns(dir, [runRecord({ taskId: 'task_work' }), runRecord({ taskId: 'task_consult', kind: 'consult', key: 'spec:b-consult-x', agent: 'b', verdict: null })])
+    await Promise.all([recordRun(dir, newRun(1)), setRunVerdict(dir, 'task_consult', 'approve')])
+    const runs = await readRuns(dir)
+    assert.deepEqual(runs.map((run) => run.taskId), ['task_work', 'task_consult', 'task_new_1'])
+    assert.equal(runs[1].verdict, 'approve')
+    assert.equal(runs[0].verdict, undefined, "another record's verdict stays as it was")
+  }))
+
+test('a run record and an agent rename written at the same time both take effect', () =>
+  withFolder(async (dir) => {
+    seedRuns(dir, [runRecord({ taskId: 'task_old', key: 'spec:old-x', agent: 'old' }), runRecord({ taskId: 'task_other', key: 'spec:b-y', agent: 'b' })])
+    await Promise.all([recordRun(dir, newRun(1)), renameRunRecords(dir, new Map([['old-x', 'fresh-x']]), 'old', 'fresh')])
+    const runs = await readRuns(dir)
+    assert.deepEqual(runs.map((run) => [run.taskId, run.key, run.agent]), [
+      ['task_old', 'spec:fresh-x', 'fresh'],
+      ['task_other', 'spec:b-y', 'b'],
+      ['task_new_1', 'spec:a-new-1', 'a']
+    ])
+  }))
+
+test('a run record written at the same time as a removal is kept, and the removed records are gone', () =>
+  withFolder(async (dir) => {
+    for (const recordFirst of [true, false]) {
+      seedRuns(dir, [runRecord({ taskId: 'task_gone', key: 'spec:gone-x' }), runRecord({ taskId: 'task_gone_2', key: 'spec:other-key' }), runRecord({ taskId: 'task_stays', key: 'spec:stays-x' })])
+      const record = () => recordRun(dir, newRun(1))
+      const drop = () => dropRunRecords(dir, new Set(['spec:gone-x']), new Set(['task_gone_2']))
+      const [first, second] = await Promise.all(recordFirst ? [record(), drop()] : [drop(), record()])
+      assert.equal(recordFirst ? second : first, 2, 'the count of dropped records')
+      assert.deepEqual((await readRuns(dir)).map((run) => run.taskId), ['task_stays', 'task_new_1'])
+    }
+  }))
+
+test('a run record change whose write fails does not stop the next one', () =>
+  withFolder(async (dir) => {
+    const broken = join(dir, 'broken-team')
+    mkdirSync(broken)
+    writeFileSync(join(broken, 'state'), 'a file where the state folder should be')
+    const [failed, written] = await Promise.allSettled([recordRun(broken, newRun(1)), recordRun(dir, newRun(2))])
+    assert.equal(failed.status, 'rejected')
+    assert.equal(written.status, 'fulfilled')
+    assert.deepEqual((await readRuns(dir)).map((run) => run.taskId), ['task_new_2'])
+    await recordRun(dir, newRun(3))
+    assert.deepEqual((await readRuns(dir)).map((run) => run.taskId), ['task_new_2', 'task_new_3'], 'and the queue goes on')
+  }))
+
+test('after a burst of run record writes the file parses and the state folder holds no temporary file', () =>
+  withFolder(async (dir) => {
+    seedRuns(dir, [runRecord({ taskId: 'task_consult', kind: 'consult', key: 'spec:b-consult-x', agent: 'b' }), runRecord({ taskId: 'task_gone', key: 'spec:gone-x', agent: 'old' })])
+    const burst: Promise<unknown>[] = []
+    for (let n = 1; n <= 20; n += 1) burst.push(recordRun(dir, newRun(n)))
+    burst.push(setRunVerdict(dir, 'task_consult', 'request-changes'), renameRunRecords(dir, new Map([['gone-x', 'kept-x']]), 'old', 'fresh'), dropRunRecords(dir, new Set(['spec:nothing']), new Set(['task_nothing'])))
+    await Promise.all(burst)
+    const parsed = JSON.parse(readFileSync(runsFile(dir), 'utf8')) as { runs: RecordedRun[] }
+    assert.equal(parsed.runs.length, 22, 'no record was lost')
+    assert.equal(parsed.runs[0].verdict, 'request-changes')
+    assert.deepEqual([parsed.runs[1].key, parsed.runs[1].agent], ['spec:kept-x', 'fresh'])
+    assert.deepEqual(stateFiles(dir), ['orchestra-runs.json'])
+  }))
+
+test('writeWhole whose rename fails for good throws, leaves no temporary file and keeps the earlier file', () =>
+  withFolder(async (dir) => {
+    const file = join(dir, 'state', 'whole.json')
+    await writeWhole(file, 'earlier')
+    let tries = 0
+    const refused = async () => {
+      tries += 1
+      throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+    }
+    await assert.rejects(writeWhole(file, 'later', refused), /disk full/)
+    assert.equal(tries, 1, 'only a refusal for a moment is tried again')
+    assert.equal(readFileSync(file, 'utf8'), 'earlier')
+    assert.deepEqual(stateFiles(dir), ['whole.json'])
+  }))
+
+test('writeWhole gives up on a rename refused every time, after a few tries within about a second', () =>
+  withFolder(async (dir) => {
+    const file = join(dir, 'state', 'whole.json')
+    await writeWhole(file, 'earlier')
+    let tries = 0
+    const refused = async () => {
+      tries += 1
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    }
+    const started = Date.now()
+    await assert.rejects(writeWhole(file, 'later', refused), /busy/)
+    assert.ok(tries > 2 && tries <= 10, `tried ${tries} times`)
+    assert.ok(Date.now() - started < 3000, 'it does not wait for long')
+    assert.equal(readFileSync(file, 'utf8'), 'earlier')
+    assert.deepEqual(stateFiles(dir), ['whole.json'])
+  }))
+
+test('a rename refused once is tried again, and the change is written', () =>
+  withFolder(async (dir) => {
+    for (const code of ['EPERM', 'EACCES', 'EBUSY']) {
+      const file = join(dir, 'state', `${code}.json`)
+      let tries = 0
+      const refusedOnce = async (from: string, to: string) => {
+        tries += 1
+        if (tries === 1) throw Object.assign(new Error(`${code}: operation not permitted`), { code })
+        await renameFile(from, to)
+      }
+      await writeWhole(file, 'written', refusedOnce)
+      assert.equal(tries, 2, code)
+      assert.equal(readFileSync(file, 'utf8'), 'written', code)
+    }
+    assert.deepEqual(stateFiles(dir), ['EACCES.json', 'EBUSY.json', 'EPERM.json'], 'no temporary file is left')
   }))
 
 test('a start goes to the board Run as the board terminal, never to whichever session is current', () => {

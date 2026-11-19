@@ -852,7 +852,9 @@ export async function readRuns(teamFolder: string): Promise<RecordedRun[]> {
 
 /**
  * The changes of state/orchestra-runs.json, one after another: each reads the file, changes it and writes it whole, so
- * two at once (starts that run together, as Start next… makes them) would each drop the other's run.
+ * two at once (starts that run together, as Start next… makes them) would each drop the other's run. One queue for the
+ * whole worker is enough, since the board's worker is the only program that writes the file; a change that throws
+ * does not stop the ones after it.
  */
 let runChanges: Promise<unknown> = Promise.resolve()
 function changeRuns<T>(job: () => Promise<T>): Promise<T> {
@@ -861,14 +863,17 @@ function changeRuns<T>(job: () => Promise<T>): Promise<T> {
   return next
 }
 
+/** Writes the run records, the last 500, whole: a write cut off leaves the earlier file, never half of a new one. */
+function writeRuns(teamFolder: string, runs: RecordedRun[]): Promise<void> {
+  return writeWhole(runsFile(teamFolder), `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`)
+}
+
 /** Records a task the board started, for review automation and for coordinator tooling that should leave it alone. */
 export function recordRun(teamFolder: string, entry: Omit<RecordedRun, 'startedAt'>, now = new Date()): Promise<void> {
   return changeRuns(async () => {
-    const file = runsFile(teamFolder)
     const runs = await readRuns(teamFolder)
     runs.push({ ...entry, startedAt: now.toISOString() })
-    await mkdir(dirname(file), { recursive: true })
-    await writeFile(file, `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, 'utf8')
+    await writeRuns(teamFolder, runs)
   })
 }
 
@@ -879,7 +884,7 @@ export function setRunVerdict(teamFolder: string, taskId: string, verdict: Revie
     const run = runs.filter((entry) => entry.taskId === taskId && entry.kind === 'consult').pop()
     if (!run) return
     run.verdict = verdict
-    await writeFile(runsFile(teamFolder), `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, 'utf8')
+    await writeRuns(teamFolder, runs)
   })
 }
 
@@ -907,17 +912,46 @@ export function dropRunRecords(teamFolder: string, keys: ReadonlySet<string>, ta
     const runs = await readRuns(teamFolder)
     const kept = runs.filter((run) => !keys.has(run.key) && !taskIds.has(run.taskId))
     if (kept.length === runs.length) return 0
-    await writeWhole(runsFile(teamFolder), `${JSON.stringify({ runs: kept }, null, 2)}\n`)
+    await writeRuns(teamFolder, kept)
     return runs.length - kept.length
   })
 }
 
-/** Writes a file whole, then renames it into place: a cut-off write never leaves half a file. */
-export async function writeWhole(file: string, text: string): Promise<void> {
+/** What Windows answers a rename onto a file that is being read at that moment; a moment later it goes through. */
+const RENAME_REFUSED = new Set(['EPERM', 'EACCES', 'EBUSY'])
+
+/** The waits (ms) between the tries of a refused rename: six tries within about a second. */
+const RENAME_WAITS = [25, 50, 100, 200, 400]
+
+type RenameFile = (from: string, to: string) => Promise<void>
+
+async function renameRetrying(from: string, to: string, renameFile: RenameFile): Promise<void> {
+  for (const wait of RENAME_WAITS) {
+    try {
+      return await renameFile(from, to)
+    } catch (error) {
+      if (!RENAME_REFUSED.has((error as { code?: string }).code ?? '')) throw error
+    }
+    await new Promise((resolve) => setTimeout(resolve, wait))
+  }
+  return renameFile(from, to)
+}
+
+/**
+ * Writes a file whole, then renames it into place: a cut-off write never leaves half a file. A rename that is refused
+ * for a moment is tried again; when the write or the rename fails for good, the temporary file is removed and the
+ * error thrown, so the folder and the earlier file stay as they were. `renameFile` is for tests; callers pass none.
+ */
+export async function writeWhole(file: string, text: string, renameFile: RenameFile = rename): Promise<void> {
   await mkdir(dirname(file), { recursive: true })
   const temp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
-  await writeFile(temp, text, 'utf8')
-  await rename(temp, file)
+  try {
+    await writeFile(temp, text, 'utf8')
+    await renameRetrying(temp, file, renameFile)
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined)
+    throw error
+  }
 }
 
 /**
@@ -1004,7 +1038,7 @@ export function renameRunRecords(teamFolder: string, renamed: Map<string, string
         changed = true
       }
     }
-    if (changed) await writeFile(runsFile(teamFolder), `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, 'utf8')
+    if (changed) await writeRuns(teamFolder, runs)
   })
 }
 
