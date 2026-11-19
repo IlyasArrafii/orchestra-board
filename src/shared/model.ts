@@ -1155,12 +1155,15 @@ export type TriageVerdict = {
 export const triageWaitText = (sent: { lead: string; round: number }) =>
   `It waits for you: the board sends a card back for its lead's triage by itself once, and it did so for ${sent.lead}'s triage of round ${sent.round}. Send it back with the lead's reasons, or merge it as it is.`
 
+/** A lead's triage task that neither reported nor stopped: it works, or waits in Orca for its start. A spec never started is not running. */
+export const triageRunning = (triage: Pick<BoardItem, 'status' | 'workerEnded'>): boolean => Boolean(triage.status) && triage.status !== 'completed' && !countsAsFailed(triage)
+
 export function triageVerdict(item: BoardItem, triages: BoardItem[] | undefined, lead: string): TriageVerdict | null {
   const triage = currentTriage(item, triages)
   if (!triage) return null
   const changed = triage.rounds?.at(-1)?.worktreeChanged ?? null
   if (triage.status !== 'completed') {
-    const running = Boolean(triage.status) && !countsAsFailed(triage)
+    const running = triageRunning(triage)
     return { running, stopped: !running, blocks: [], note: null, changed, sentBefore: null }
   }
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1

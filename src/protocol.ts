@@ -847,7 +847,7 @@ declare module 'orca' {
      * A Done card marked Merged: closes its open sessions, and removes its worktree and branch once the branch has
      * landed (the same steps as the Merged verdict). The message says what was done and what was kept.
      */
-    'task.cleanup': { input: { key: string }; output: { message: string } }
+    'task.cleanup': { input: { key: string }; output: { message: string; waits?: boolean } }
     /** What Remove card would stop, close and delete, for its confirmation; it changes nothing. */
     /** `replacedBy`: the key of the card that replaces it, whose links the plan shows (Replaced by). */
     'task.removePlan': { input: { key: string; replacedBy?: string | null }; output: { plan: RemovalPlan } }

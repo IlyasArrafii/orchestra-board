@@ -130,6 +130,18 @@ export class PickWait extends CardWait {
   }
 }
 
+/**
+ * Done cards whose cleanup waits for a lead's run still working in the card's worktree (its triage, or its run on an
+ * answer): the board runs the cleanup once, by itself, when the last such run ends. The cleanup itself takes a card off
+ * the list (its own run, or a person's Clean up); a read never does, since one that predates the card's verdict shows it
+ * not Done yet. A card whose spec is gone stops waiting.
+ */
+export class CleanupWait extends CardWait {
+  constructor(storage: Storage, log: (message: string) => void) {
+    super(storage, log, { key: 'cleanupWait', what: "a lead's run to end before the cleanup", waits: () => true })
+  }
+}
+
 function parse(stored: unknown): Record<string, string[]> {
   if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {}
   const result: Record<string, string[]> = {}

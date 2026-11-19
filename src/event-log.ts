@@ -403,19 +403,7 @@ function sansTitle(body: string, title: string): string {
  */
 export function mergeDrafts(before: MergeView | null, next: MergeView, card: MergeCard, stamp: string): LogDraft[] {
   const drafts: LogDraft[] = []
-  const base = (type: EventType, what: string, text: string, extra: Partial<LogDraft> = {}): LogDraft => ({
-    id: `merge:${card.key}:${stamp}:${what}`,
-    type,
-    card: card.key,
-    title: card.title,
-    spec: card.spec,
-    round: card.round,
-    column: null,
-    label: null,
-    agents: card.worker ? { worker: card.worker } : {},
-    text,
-    ...extra
-  })
+  const base = mergeBase(card, stamp)
   const phase = before?.phase ?? 'ready'
   if (next.phase === 'checking' && phase !== 'checking') drafts.push(base('merge-started', 'start', `Approve & merge started${next.base ? ` into ${next.base}` : ''}`))
   for (const [index, step] of next.steps.entries()) {
@@ -461,9 +449,27 @@ export function mergeDrafts(before: MergeView | null, next: MergeView, card: Mer
   if (next.merge && !before?.merge) {
     drafts.push(base('merged', 'merged', `merged into ${next.base ?? 'the base'} at ${next.merge.hash.slice(0, 7)}`, { commit: next.merge.hash, column: 'Done', label: 'Merged' }))
   }
-  if (next.cleanup && next.cleanup !== before?.cleanup) drafts.push(base('cleanup', 'cleanup', `cleanup: ${oneLine(next.cleanup)}`, { left: next.cleanupLeft }))
+  if (next.cleanup && next.cleanup !== before?.cleanup) drafts.push(cleanupDraft(card, next.cleanup, next.cleanupLeft, stamp))
   return drafts
 }
+
+/** A line of the Merge section's, or a cleanup's, for one card: its id carries the time of the change, so each is its own. */
+const mergeBase = (card: MergeCard, stamp: string) => (type: EventType, what: string, text: string, extra: Partial<LogDraft> = {}): LogDraft => ({
+  id: `merge:${card.key}:${stamp}:${what}`,
+  type,
+  card: card.key,
+  title: card.title,
+  spec: card.spec,
+  round: card.round,
+  column: null,
+  label: null,
+  agents: card.worker ? { worker: card.worker } : {},
+  text,
+  ...extra
+})
+
+/** What a cleanup said, with `left`: it kept something. The cleanup the board runs by itself (once a lead's run ended) writes it too. */
+export const cleanupDraft = (card: MergeCard, text: string, left: boolean, stamp: string): LogDraft => mergeBase(card, stamp)('cleanup', 'cleanup', `cleanup: ${oneLine(text)}`, { left })
 
 /** A text on one line, cut at `max` characters. */
 export const clipLine = (text: string, max: number): string => {

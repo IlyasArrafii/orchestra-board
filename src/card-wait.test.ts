@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { CheckoutWait, PickWait, startable, StartQueue } from './card-wait'
+import { CheckoutWait, CleanupWait, PickWait, startable, StartQueue } from './card-wait'
 import type { BoardItem } from './protocol'
 
 /** The plugin's storage as Orca keeps it: what one worker writes, the next one (after a reload) reads. */
@@ -126,4 +126,23 @@ test('a card the person queued keeps its worker (none for a card with an assigne
     assert.equal(await reloaded.delete(folder, 'spec:bagas-manual'), true, 'taken out of the queue')
     assert.equal(await reloaded.delete(folder, 'spec:bagas-manual'), false)
     assert.equal(startable(card('spec:x', { ...backlog, startManual: true } as Partial<BoardItem>)), true, 'a manual card is one Start starts')
+  }))
+
+test("a Done card whose cleanup waits for a lead's run keeps waiting across a reload and a board read that predates its verdict, and stops once its spec is gone", () =>
+  withFolder(async (folder) => {
+    const storage = memoryStorage()
+    const wait = new CleanupWait(storage, () => undefined)
+    for (const name of ['agent-a-closed', 'agent-a-merged', 'agent-a-gone']) await wait.add(folder, `spec:${name}`)
+    await wait.add(folder, 'spec:agent-a-closed')
+    spec(folder, 'agent-a-closed')
+    spec(folder, 'agent-a-merged')
+    assert.deepEqual(Object.keys(storage.data), ['cleanupWait'], 'a list of its own in the storage')
+    const reloaded = new CleanupWait(storage, () => undefined)
+    // A read that shows the card Under Review (taken just before its verdict) is not the end of the wait; a card the read does not list waits while its spec is there.
+    await reloaded.settle(folder, new Map([['spec:agent-a-closed', card('spec:agent-a-closed', { column: 'Under Review' })]]))
+    assert.deepEqual(await reloaded.keys(folder), ['spec:agent-a-closed', 'spec:agent-a-merged'])
+    await reloaded.delete(folder, 'spec:agent-a-closed')
+    assert.deepEqual(await new CleanupWait(storage, () => undefined).keys(folder), ['spec:agent-a-merged'])
+    await reloaded.delete(folder, 'spec:agent-a-merged')
+    assert.deepEqual(storage.data.cleanupWait, {}, 'a cleanup that ran leaves nothing behind')
   }))
