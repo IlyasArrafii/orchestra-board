@@ -1835,9 +1835,11 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * Steers the card's running worker (steerRefusal says when it applies): appends a `Steer` line under `## Review`,
    * then sends the update on the worker's current dispatch from the board's terminal, which wakes a paused worker.
    * A note Orca refuses takes the line back (and the file of a long update), so the spec never records an update the
-   * worker did not get; one Orca did not answer for in time keeps them, as it may have gone. `signer`: the agent who asked (orchestra-board steer), else the person. Under the card's lock.
+   * worker did not get; one Orca did not answer for in time keeps them, as it may have gone, and answers with
+   * `unconfirmed: true` (the update is recorded, so the board has changed, but nothing says the worker got it).
+   * `signer`: the agent who asked (orchestra-board steer), else the person. Under the card's lock.
    */
-  async function steerCard(folder: string, lock: CardLock, item: BoardItem, update: string, signer: Agent | null): Promise<{ message: string }> {
+  async function steerCard(folder: string, lock: CardLock, item: BoardItem, update: string, signer: Agent | null): Promise<{ message: string; unconfirmed?: true }> {
     const text = update.replace(/\r\n?/g, '\n').trim()
     if (!text) throw codedError('invalid_params', 'Write the update to send first.')
     const marks = attention.current(folder)
@@ -1866,12 +1868,14 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       await sendDispatchNote(childEnv(process.env), { runId: home.runId, terminal: home.terminal }, dispatchId, steerNote(who, text, kept))
     } catch (error) {
       // Orca may have delivered a note it did not answer for in time: the line stays, so the spec never lacks an
-      // update the worker may apply, and the board says to check the worker's session before sending it again.
+      // update the worker may apply, and the board says to check the worker's session before sending it again. It
+      // answers rather than fails, with a typed flag the details read (a failure reaches them as a message only): the
+      // card changed, so the board refreshes, and the box closes since a second Send would record the update twice.
       if (error instanceof OrcaError && error.timedOut) {
-        throw codedError(
-          'action_failed',
-          `Orca did not answer in time, so the board cannot tell whether ${workerName} got the update on "${item.title}". It stays recorded in the spec as a Steer line${kept ? `, kept whole in ${kept}` : ''}: check ${workerName}'s session before you send it again.`
-        )
+        return {
+          unconfirmed: true,
+          message: `Orca did not answer in time, so the board cannot tell whether ${workerName} got the update on "${item.title}". It stays recorded in the spec as a Steer line${kept ? `, kept whole in ${kept}` : ''}: check ${workerName}'s session before you send it again.`
+        }
       }
       const undone = await writeFile(file, before, 'utf8').then(
         () => true,
@@ -5445,8 +5449,9 @@ ${section}` }
         // The agent who asks signs the line: any agent of the team, a lead too, whether or not it has a CLI.
         const signer = request.agent ? namedAgent(request.agent, config.agents, config.renamed) : null
         if (request.agent && !signer) return { ok: false, message: `"${request.agent}" is no agent of the team. The agents are: ${config.agents.map((entry) => `${entry.name} (${entry.id})`).join(', ') || 'none'}.` }
-        const { message } = await cardCall(card, 'steer', (item, lock, folder) => steerCard(folder, lock, item, request.update ?? '', signer))
-        return { ok: true, message: `"${card.title}": ${message}` }
+        const { message, unconfirmed } = await cardCall(card, 'steer', (item, lock, folder) => steerCard(folder, lock, item, request.update ?? '', signer))
+        // An update Orca did not confirm is never reported as delivered: the agent reads that the board cannot tell.
+        return unconfirmed ? { ok: false, message } : { ok: true, message: `"${card.title}": ${message}` }
       }
       let agent: Agent | null = null
       if (request.agent) {

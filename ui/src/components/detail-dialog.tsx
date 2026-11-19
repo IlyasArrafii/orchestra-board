@@ -218,7 +218,10 @@ function SteerRow({ item, agents, disabled, onChanged }: { item: BoardItem; agen
     setSending(true)
     try {
       const result = await request('task.steer', { key: item.key, update })
-      toast.success(result.message)
+      // Unconfirmed: the update is recorded and may have gone, so the box closes (a second Send would record and send it
+      // again) and the warning says to look at the worker's session. A refusal throws instead and keeps the box open.
+      if (result.unconfirmed) toast.warning(result.message, { duration: 12_000 })
+      else toast.success(result.message)
       setUpdate('')
       setOpen(false)
       onChanged()

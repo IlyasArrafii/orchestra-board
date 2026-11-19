@@ -873,9 +873,11 @@ declare module 'orca' {
     'task.continue': { input: { key: string }; output: { message: string } }
     /**
      * Sends the card's running worker (working, or paused) an update to its task on its current dispatch, and records
-     * it as a `Steer` line under `## Review`. No round starts; a card where it does not apply is refused with the way instead.
+     * it as a `Steer` line under `## Review`. No round starts; a card where it does not apply is refused with the way instead,
+     * and a note Orca refuses fails with the line taken back. `unconfirmed`: Orca did not answer in time, so the line stays
+     * and `message` says to check the worker's session: the update may have gone, and the caller must not send it blindly again.
      */
-    'task.steer': { input: { key: string; update: string }; output: { message: string } }
+    'task.steer': { input: { key: string; update: string }; output: { message: string; unconfirmed?: true } }
     /** How the board's watch on its Run's mail is doing. */
     'watch.status': { output: WatchStatus }
     /** The card's whole change as a diff; `reason` says why there is none (no branch, no commits, the branch is gone). */
