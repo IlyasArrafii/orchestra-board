@@ -443,11 +443,12 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
           busy={busy}
           onCleanUp={() =>
             act('cleanup', async () => {
-              await request('task.cleanup', { key: card.key })
+              const cleaned = await request('task.cleanup', { key: card.key })
               const next = await request('task.mergeStatus', { key: card.key })
               merge.onCleaned()
-              // The Cleanup step shows what it did; the sentence, with its dispatch IDs, is in the plugin's log.
-              return { view: next.view ?? view, message: 'Clean up ran: the Cleanup step shows what it did.' }
+              // The Cleanup step shows what it did; the sentence, with its dispatch IDs, is in the plugin's log. A cleanup
+              // that waits for the lead's run did nothing yet: its sentence says so.
+              return { view: next.view ?? view, message: cleaned.waits ? cleaned.message : 'Clean up ran: the Cleanup step shows what it did.' }
             })
           }
         />

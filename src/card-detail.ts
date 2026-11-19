@@ -3,8 +3,8 @@
 // full reports). Node only.
 import { access, open, readFile, rename, rm } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
-import type { Agent, BoardItem, FollowUpWhy, MergeView, RoundCommit, RoundPick, SavedReportInfo, TaskRound, TriageListed } from './protocol'
-import { briefField, briefSection, cardNamed, followUpCards, followUps, followUpWhy, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, parseTriage, personaName, triageCounts, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
+import type { Agent, BoardItem, FollowUpWhy, MergeView, QuestionRecord, RoundCommit, RoundPick, SavedReportInfo, TaskRound, TriageListed } from './protocol'
+import { briefField, briefSection, cardNamed, followUpCards, followUps, followUpWhy, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, parseTriage, personaName, triageCounts, triageRunning, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
 import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
 import { consultAnswerFile, writeWhole, type CardConsult, type CardReport, type RecordedRun, type RemovedCard } from './task-actions'
 
@@ -163,6 +163,33 @@ export function cardTaskIds(item: BoardItem, all: BoardItem[], runs: RecordedRun
   const ids = [...cards.flatMap((card) => [card.taskId, ...card.olderTaskIds]), ...runs.filter((run) => keys.has(run.key)).map((run) => run.taskId)]
   return [...new Set(ids.filter((id): id is string => Boolean(id)))]
 }
+
+/**
+ * A lead's run in the card's worktree that the card's cleanup waits for: its triage of a round, or its run on the
+ * person's answer to a question. Both write what the person wants kept (tasks, wontfix records, questions), so closing
+ * their session or removing the worktree would cut them off.
+ */
+export type CleanupHold = { kind: 'triage'; lead: string; round: number } | { kind: 'answer'; lead: string; question: number }
+
+/**
+ * The runs the card's cleanup waits for now: each of its triages that runs (triageRunning), and each run on an answer
+ * that is not settled yet (`answering`: the card's questions whose answer run runs, from the question record).
+ */
+export function cleanupHolds(item: BoardItem, all: BoardItem[], answering: QuestionRecord[], renamed: RenameMap = {}): CleanupHold[] {
+  const triages = triageTasksOf(item, all, renamed).filter(triageRunning).map((triage): CleanupHold => ({ kind: 'triage', lead: triage.persona, round: triage.triageRound ?? 1 }))
+  const answers = answering.flatMap((question): CleanupHold[] => (question.run ? [{ kind: 'answer', lead: question.run.lead, question: question.n }] : []))
+  return [...triages, ...answers]
+}
+
+/** What the cleanup says while it waits: the runs it waits for, and that it runs by itself once their leads report. */
+export function cleanupWaitText(holds: CleanupHold[], name: (id: string) => string): string {
+  const what = holds.map((hold) => (hold.kind === 'triage' ? `${name(hold.lead)}'s triage of round ${hold.round} is still running` : `${name(hold.lead)} is still acting on your answer to question ${hold.question}`))
+  const leads = [...new Set(holds.map((hold) => name(hold.lead)))]
+  return `The cleanup waits: ${joinAnd(what)}. It runs by itself once ${joinAnd(leads)} report${leads.length === 1 ? 's' : ''}.`
+}
+
+/** "a", "a and b", "a, b and c". */
+const joinAnd = (parts: string[]): string => (parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : (parts[0] ?? ''))
 
 /**
  * One Orca task of a card, for Remove card: what it is, the card or linked task it belongs to (`key`), its agent's

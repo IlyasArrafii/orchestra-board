@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { BoardItem, MergeStep, MergeView } from './protocol'
 import type { BoardEvent } from './notify'
-import { cardDraft, cardsState, eventDraft, EventLog, mergeDrafts, resolverAsks, setEventLogLimit, type LogDraft, type LogLine } from './event-log'
+import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeDrafts, resolverAsks, setEventLogLimit, type LogDraft, type LogLine } from './event-log'
 
 function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
   return {
@@ -382,4 +382,16 @@ test("a triage's line lists each task it wrote once, and its questions with thei
     { thing: 'Retry policy', text: 'Retry three times or never?', recommends: 'three times', outcome: 'ready-for-human' },
     { thing: 'Quota', text: 'What is the quota?', recommends: null, outcome: 'needs-info' }
   ])
+})
+
+test('the cleanup the board runs by itself is one cleanup line, the same as the one the Merge section writes', () => {
+  const card = { key: 'spec:agent-a-ship-it', title: 'Ship it', spec: 'tasks/agent-a-ship-it.md', round: 1, worker: 'agent-a' }
+  const draft = cleanupDraft(card, 'Closed 3 sessions of the task.', false, '2026-11-19T10:00:00.000Z')
+  assert.deepEqual([draft.type, draft.text, draft.left, draft.card, draft.title, draft.agents], ['cleanup', 'cleanup: Closed 3 sessions of the task.', false, 'spec:agent-a-ship-it', 'Ship it', { worker: 'agent-a' }])
+  const view: MergeView = {
+    key: card.key, phase: 'merged', base: 'main', branch: 'orchestra/agent-a-ship-it', commit: null, totals: null, steps: [], conflicts: [], message: null, merge: { hash: '0123456789abcdef', at: '' },
+    cleanup: 'Closed 3 sessions of the task.', cleanupLeft: false, resolver: null, updatedAt: ''
+  }
+  const written = mergeDrafts({ ...view, cleanup: "The cleanup waits: Agent C's triage of round 1 is still running.", cleanupLeft: true }, view, card, '2026-11-19T10:00:00.000Z')
+  assert.deepEqual(written, [draft], 'only the cleanup changed: no second merged line')
 })
