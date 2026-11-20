@@ -332,15 +332,20 @@ test("watch prints a triage's blocking items and tasks, and each question with i
 
 test("watch --needs-you prints the question lines and the answers, and no column change or merge step; a merged card's question lines still show", () =>
   withTeam(async (t, started) => {
-    const needs = watch(t.dir, ['--needs-you'])
+    // --needs-you prints no standing line to wait for, so the board's silence warning is the sign that the watch has
+    // taken the log's end. A board that gave no sign for a while makes the watch print it on its first turn.
+    const quiet = 'The board has given no sign of life for 2 seconds: it may not be running in Orca, and no event comes until it is back.'
+    t.alive(new Date(Date.now() - 10_000))
+    const needs = watch(t.dir, ['--needs-you'], { ORCHESTRA_WATCH_QUIET_SECONDS: '2' })
     started.push(needs)
-    await sleep(300)
-    assert.deepEqual(needs.lines, [], 'no standing lines')
+    await waitFor(() => has(needs, quiet), "the board's silence warning, the sign the watch has taken the log's end")
+    assert.deepEqual(shown(needs), [quiet], 'no standing lines')
     t.append(event('spec:ship', 'Ship it', 'Done · Merged', { type: 'moved', column: 'Done', label: 'Merged' }), ...triageEvents())
     const last = 'Ship it · Agent C wrote a task from your answer: Retry a 5xx three times'
     await waitFor(() => has(needs, last), 'the last line')
     await sleep(200)
-    assert.deepEqual(shown(needs), [...ASK_LINES, 'Ship it · you answered question 1: three times', last])
+    // The silence warning, printed only so the test knows the watch is ready, comes first and is left out here.
+    assert.deepEqual(shown(needs).slice(1), [...ASK_LINES, 'Ship it · you answered question 1: three times', last])
   }))
 
 test("questions prints the open questions, --all the closed ones too, and <task> one card's; answer refuses an empty answer, a missing number and both --dismiss and --done", () =>
