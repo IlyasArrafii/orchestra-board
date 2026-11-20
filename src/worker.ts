@@ -1639,7 +1639,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * worker Orca says exited is stopped, under its card's lock, and its card shows "Worker stopped" with Retry. One
    * whose terminal handle is stale while Orca cannot verify it is only marked "Worker not answering", with "Stop and
    * retry" for the person: after an Orca restart a live worker can look like that. A structured session has no
-   * terminal to show, and is never stopped.
+   * terminal to show, and is never stopped. Each acts only while the dispatch it judged is still the task's latest
+   * (isLatestRun), so a worker the person just started again is left alone.
    */
   let checkingWorkers = false
   /** Tasks whose stop failed: said once, then only logged. */
@@ -1660,7 +1661,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         if (removing.keys.has(cardOf(seen).key)) continue
         const marked = seen.taskId ? marks[seen.taskId]?.kind : undefined
         if (seen.column !== 'In Progress' || seen.status !== 'dispatched' || !seen.taskId || marked === 'stopped') continue
-        const run = runs.filter((entry) => entry.taskId === seen.taskId && entry.dispatchId && entry.runId === home.runId).pop()
+        const run = latestRun(runs, seen.taskId, home.runId)
         if (!run) continue
         let health: DispatchHealth
         try {
@@ -1702,6 +1703,18 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     return Boolean(now && now.column === 'In Progress' && now.status === 'dispatched')
   }
 
+  /** The dispatch the board started last for the task in its Run: the one the task's worker runs under now. */
+  const latestRun = (runs: RecordedRun[], taskId: string, runId: string) => runs.filter((entry) => entry.taskId === taskId && entry.dispatchId && entry.runId === runId).pop()
+
+  /**
+   * True while `run` is still the task's latest dispatch. A check judges a dispatch before it has the card's lock, and a
+   * Retry or Stop and retry on the card, which records the new dispatch under that lock, can run in between. The task
+   * stays dispatched then, so only this tells the check that the worker it judged is gone and a new one runs.
+   */
+  async function isLatestRun(folder: string, run: RecordedRun): Promise<boolean> {
+    return latestRun(await readRuns(folder), run.taskId, run.runId)?.dispatchId === run.dispatchId
+  }
+
   /**
    * Stops the dispatch. When worker-stop fails (stop_unknown: Orca could not prove the agent exited), the stop is
    * done only once Orca says the worker is stopped, failed or abandoned (settleFailedStop), so Retry is accepted.
@@ -1721,8 +1734,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     const taskId = seen.taskId as string
     const consult = run.kind === 'consult'
     const name = await onCard(card.key, 'stop', undefined, async () => {
-      // Read again under the lock: a report that came in meanwhile settles the task, and nothing is stopped.
-      if (!stillDispatched(taskId) || stopped) return null
+      // Read again under the lock: a report that came in meanwhile settles the task, and a Retry that started the
+      // worker again replaced the dispatch judged. Nothing is stopped then.
+      if (!stillDispatched(taskId) || stopped || !(await isLatestRun(folder, run))) return null
       await stopDispatch(run.dispatchId)
       const { name } = await taskWorker(folder, taskId)
       // A consultant gets no Retry mark: its asker is told to go on without the answer, so starting it again is wrong.
@@ -1771,7 +1785,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     const card = cardOf(seen)
     const taskId = seen.taskId as string
     const name = await onCard(card.key, 'silent', undefined, async () => {
-      if (!stillDispatched(taskId) || stopped) return null
+      if (!stillDispatched(taskId) || stopped || !(await isLatestRun(folder, run))) return null
       const { name } = await taskWorker(folder, taskId)
       await attention.set(folder, {
         kind: 'silent',

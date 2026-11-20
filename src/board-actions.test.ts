@@ -3724,6 +3724,21 @@ async function cardIn(worker: Awaited<ReturnType<typeof mountWorker>>, key: stri
   return result.snapshot.items.find((item) => item.key === key)
 }
 
+/**
+ * The board's card for `key`, read again (a forced load) until `ok` holds: its mark comes from the board's own work
+ * (the dead check on its timer, a Retry's cleanup), which may not have reached the card yet. `what` names what is
+ * waited for, so a timeout says it.
+ */
+async function cardWhen(worker: Awaited<ReturnType<typeof mountWorker>>, key: string, what: string, ok: (card: BoardItem | undefined) => boolean, ms = WAIT_MS): Promise<BoardItem | undefined> {
+  const end = Date.now() + ms
+  for (;;) {
+    const card = await cardIn(worker, key)
+    if (ok(card)) return card
+    if (Date.now() > end) throw new Error(`Timed out after ${ms / 1000} seconds waiting for ${what}: the card shows "${card?.label}" with ${JSON.stringify(card?.attention ?? null)}`)
+    await sleep(100)
+  }
+}
+
 test('a dispatch Orca says exited, with no report, is stopped and shown as Worker stopped with Retry; a stale handle Orca cannot verify is only marked, a live agent session and a reported task are never stopped', () =>
   withBoard(
     { 'bagas-build-it.md': BUILD, 'bagas-deploy-it.md': DEPLOY, 'bagas-write-docs.md': DOCS, 'bagas-fix-it.md': FIX },
@@ -3752,11 +3767,11 @@ test('a dispatch Orca says exited, with no report, is stopped and shown as Worke
       assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker not answering:'))), 'Worker not answering: Bagas on "Fix it". Its details have Stop and retry.')
       assert.deepEqual(fake.stops, ['ctx_task_1'])
       boardSees(bin, fake.tasks)
-      const stopped = await cardIn(worker, 'spec:bagas-build-it')
+      const stopped = await cardWhen(worker, 'spec:bagas-build-it', 'Build it to show the stopped worker', (card) => card?.attention?.kind === 'stopped')
       assert.equal(stopped?.label, 'Worker stopped: Bagas left no report')
       assert.equal(stopped?.attention?.kind, 'stopped')
       assert.equal((await cardIn(worker, 'spec:bagas-deploy-it'))?.label, 'Working')
-      const silent = await cardIn(worker, 'spec:bagas-fix-it')
+      const silent = await cardWhen(worker, 'spec:bagas-fix-it', 'Fix it to show the worker that does not answer', (card) => card?.attention?.kind === 'silent')
       assert.equal(silent?.label, 'Worker not answering: Bagas')
       assert.equal(silent?.attention?.kind, 'silent')
       assert.equal(silent?.state, 'working')
@@ -3782,7 +3797,7 @@ test('a dispatch Orca says exited, with no report, is stopped and shown as Worke
       assert.equal(last?.taskId, 'task_1')
       assert.match(last?.dispatchId ?? '', /^ctx_retry_/)
       boardSees(bin, fake.tasks)
-      const again = await cardIn(worker, 'spec:bagas-build-it')
+      const again = await cardWhen(worker, 'spec:bagas-build-it', 'Build it to lose its mark after Retry', (card) => !card?.attention)
       assert.equal(again?.state, 'working')
       assert.equal(again?.attention ?? null, null)
       await assert.rejects(() => worker.request('task.retry', { key: 'spec:bagas-build-it' }), /has no stopped worker to start again/)
@@ -3796,7 +3811,8 @@ test('a dispatch Orca says exited, with no report, is stopped and shown as Worke
       assert.equal(argOf(fixRetry, '--task'), 'task_4')
       assert.equal(argOf(fixRetry, '--retry-of'), 'ctx_task_4')
       boardSees(bin, fake.tasks)
-      assert.equal((await cardIn(worker, 'spec:bagas-fix-it'))?.attention ?? null, null)
+      const fixed = await cardWhen(worker, 'spec:bagas-fix-it', 'Fix it to lose its mark after Stop and retry', (card) => !card?.attention)
+      assert.equal(fixed?.attention ?? null, null)
     },
     {
       timing: { deadCheckMs: 1000 },
@@ -3834,7 +3850,8 @@ test('a stop Orca cannot confirm (stop_unknown, a gone terminal) is settled with
       assert.equal(fake.shows.ctx_task_4.state, 'ready', 'the silent worker is not stopped')
 
       boardSees(bin, fake.tasks)
-      assert.equal((await cardIn(worker, 'spec:bagas-build-it'))?.attention?.kind, 'stopped')
+      const stoppedBuild = await cardWhen(worker, 'spec:bagas-build-it', 'Build it to show the stopped worker', (card) => card?.attention?.kind === 'stopped')
+      assert.equal(stoppedBuild?.attention?.kind, 'stopped')
       assert.equal((await cardIn(worker, 'spec:bagas-deploy-it'))?.attention ?? null, null, 'not stopped, so no Retry')
       await sleep(2500)
       assert.equal(notices(worker).filter((message) => message.includes('"Deploy it"')).length, 1)
@@ -3853,12 +3870,130 @@ test('a stop Orca cannot confirm (stop_unknown, a gone terminal) is settled with
       assert.deepEqual(fake.abandons, ['ctx_task_1', 'ctx_task_4'])
       assert.equal(argOf(fake.starts[fake.starts.length - 1], '--retry-of'), 'ctx_task_4')
       boardSees(bin, fake.tasks)
-      assert.equal((await cardIn(worker, 'spec:bagas-fix-it'))?.attention ?? null, null)
+      const fixed = await cardWhen(worker, 'spec:bagas-fix-it', 'Fix it to lose its mark after Stop and retry', (card) => !card?.attention)
+      assert.equal(fixed?.attention ?? null, null)
     },
     {
       timing: { deadCheckMs: 1000 },
       agents: [{ id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', agent: 'claude', model: 'claude-opus-5-5', effort: 'high', active: true }],
       runs: [boardRun('task_1', 'spec:bagas-build-it'), boardRun('task_2', 'spec:bagas-deploy-it'), boardRun('task_4', 'spec:bagas-fix-it')]
+    }
+  ))
+
+test("a check of the board's workers that judged a dispatch before a Retry or a Stop and retry leaves the worker started again unmarked and not stopped", () =>
+  withBoard(
+    { 'bagas-build-it.md': BUILD, 'bagas-fix-it.md': FIX },
+    async ({ dir, bin, fake, worker, host }) => {
+      // Build it: exited, so the board stops it, and Retry starts it again. Fix it: a stale handle Orca cannot verify,
+      // so it is marked "not answering", and Stop and retry starts it again.
+      fake.tasks.push(
+        { id: 'task_1', spec: BUILD, status: 'dispatched', task_title: 'Bagas: Build it', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_4', spec: FIX, status: 'dispatched', task_title: 'Bagas: Fix it', created_at: '2026-11-09 08:00:00' }
+      )
+      const exited = { runId: 'run_board', taskId: 'task_1', terminal: 'term_gone', liveness: 'exited', state: 'ready' }
+      const unverifiable = { runId: 'run_board', taskId: 'task_4', terminal: 'term_stale', liveness: 'unverifiable', state: 'ready' }
+      /** How often the board asked Orca about each dispatch (worker-show reads the entry). */
+      const asked: Record<string, number> = {}
+      fake.shows = new Proxy<FakeOrca['shows']>(
+        { ctx_task_1: exited, ctx_task_4: unverifiable },
+        {
+          get: (shows, key) => {
+            if (typeof key === 'string') asked[key] = (asked[key] ?? 0) + 1
+            return Reflect.get(shows, key)
+          }
+        }
+      )
+      fake.terminalErrors = { term_gone: 'terminal_handle_stale', term_stale: 'terminal_handle_stale' }
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      await waitFor(() => notices(worker).find((message) => message.startsWith('Worker stopped:')))
+      await waitFor(() => notices(worker).find((message) => message.startsWith('Worker not answering:')))
+      assert.deepEqual(fake.stops, ['ctx_task_1'])
+      // The check that said both may still be saving what it told, and a save held below would stop every later check.
+      // An answer about Fix it, which every check asks about, comes from a check that starts after that one ended.
+      const firstCheck = asked.ctx_task_4
+      await waitFor(() => (asked.ctx_task_4 > firstCheck ? true : undefined))
+
+      // The board's saves wait while `held` is set, as on a slow disk (the test reads no storage).
+      let held: Promise<void> | null = null
+      const saved: string[] = []
+      host.respond('storage.set', async (params: unknown) => {
+        if (held) {
+          saved.push(String((params as { key?: unknown }).key))
+          await held
+        }
+        return { ok: true }
+      })
+      const release = deferred()
+      const start = deferred()
+      try {
+        // Retry on Build it, held between dropping the card's mark and recording the new dispatch: the board's marks no
+        // longer hold the card, and its latest dispatch is still the old one. A check that starts then judges the old
+        // dispatch exited and waits for the card's lock, which the Retry holds.
+        held = release.promise
+        const exitedReads = asked.ctx_task_1
+        const retry = worker.request('task.retry', { key: 'spec:bagas-build-it' }) as Promise<{ message: string }>
+        let failed: unknown
+        retry.catch((error: unknown) => {
+          failed = error
+        })
+        await waitFor(() => {
+          if (failed) throw failed
+          return saved.includes('attention') ? true : undefined
+        })
+        // The Retry reads Orca's answer about the old dispatch once (--retry-of). A check skips a stopped worker, so
+        // while the mark held, none asked about it: the second answer is the check that waits for the lock.
+        await waitFor(() => (asked.ctx_task_1 >= exitedReads + 2 ? true : undefined))
+        release.resolve()
+        held = null
+        assert.equal((await retry).message, 'Bagas started again on "Build it" (Orca task task_1).')
+        // Two more answers about Fix it, which every check asks about, mean a check that started after the one that
+        // waited for the lock: that one is over, whatever it did.
+        const fixAnswers = asked.ctx_task_4
+        await waitFor(() => (asked.ctx_task_4 >= fixAnswers + 2 ? true : undefined))
+        assert.deepEqual(fake.stops, ['ctx_task_1'], 'the worker started again is not stopped')
+        boardSees(bin, fake.tasks)
+        const again = await cardIn(worker, 'spec:bagas-build-it')
+        assert.equal(again?.state, 'working')
+        assert.equal(again?.attention ?? null, null)
+
+        // Stop and retry on Fix it, held in Orca's start of the worker: the card is locked and its old dispatch stopped.
+        // Orca shows that dispatch alive for a moment, so the board drops the "not answering" mark, then cannot verify it
+        // again: the next check finds no mark, judges the old dispatch not answering and waits for the card's lock.
+        const startsBefore = fake.starts.length
+        fake.holds['orchestration worker-start'] = start.promise
+        const stopRetry = worker.request('task.retry', { key: 'spec:bagas-fix-it' }) as Promise<{ message: string }>
+        stopRetry.catch((error: unknown) => {
+          failed = error
+        })
+        await waitFor(() => {
+          if (failed) throw failed
+          return fake.starts.length > startsBefore ? true : undefined
+        })
+        fake.shows.ctx_task_4 = { ...unverifiable, liveness: 'live' }
+        await cardWhen(worker, 'spec:bagas-fix-it', 'Fix it to lose its mark while Orca shows its worker live', (card) => !card?.attention)
+        fake.shows.ctx_task_4 = unverifiable
+        // The check that dropped the mark does not ask about Fix it again, so the next answer is a check that starts with
+        // no mark to read: it finds the old dispatch not answering and waits for the card's lock.
+        const notAnsweringBefore = asked.ctx_task_4
+        await waitFor(() => (asked.ctx_task_4 > notAnsweringBefore ? true : undefined))
+        start.resolve()
+        assert.equal((await stopRetry).message, 'Bagas was stopped and started again on "Fix it" (Orca task task_4).')
+        // As above, with the new dispatch of Build it, which every check asks about now.
+        const buildDispatch = (await readRuns(dir)).filter((run) => run.taskId === 'task_1').pop()?.dispatchId ?? ''
+        const buildAnswers = asked[buildDispatch] ?? 0
+        await waitFor(() => ((asked[buildDispatch] ?? 0) >= buildAnswers + 2 ? true : undefined))
+        assert.deepEqual(fake.stops, ['ctx_task_1', 'ctx_task_4'], 'only the Stop and retry stopped a dispatch of Fix it')
+        boardSees(bin, fake.tasks)
+        assert.equal((await cardIn(worker, 'spec:bagas-fix-it'))?.attention ?? null, null)
+      } finally {
+        release.resolve()
+        start.resolve()
+      }
+    },
+    {
+      timing: { deadCheckMs: 200 },
+      runs: [boardRun('task_1', 'spec:bagas-build-it'), boardRun('task_4', 'spec:bagas-fix-it')]
     }
   ))
 
