@@ -8233,6 +8233,9 @@ test('a refused answer start waits through ordinary board passes and retries on 
     async (ctx) => {
       const { dir, fake, worker } = ctx
       await triageAsked(ctx)
+      // Let any pending forced refresh run before serving the answer.
+      await observeAnswerPass(ctx, 4)
+      await observeAnswerPass(ctx, 5)
       fake.failStart = ANSWER_START_ERROR
       writeRequest(dir, 'answer.json', { action: 'answer', task: 'Ship it', question: 1, answer: 'Three times.' })
       const failures = () => notices(worker).filter((message) => message.includes('did not start') && message.includes('on your answer'))
@@ -8279,6 +8282,8 @@ test('a refused answer dismissed while waiting is not launched on refresh', () =
     async (ctx) => {
       const { dir, fake, worker } = ctx
       await triageAsked(ctx)
+      await observeAnswerPass(ctx, 3)
+      await observeAnswerPass(ctx, 4)
       fake.failStart = ANSWER_START_ERROR
       writeRequest(dir, 'answer.json', { action: 'answer', task: 'Ship it', question: 1, answer: 'Three times.' })
       await waitFor(() => notices(worker).includes(ANSWER_START_NOTICE) || undefined)
@@ -8294,6 +8299,89 @@ test('a refused answer dismissed while waiting is not launched on refresh', () =
       assert.equal(answerStarts(fake).length, 1)
       assert.equal(storedQuestions(dir)[0].status, 'dismissed')
       assert.equal(storedQuestions(dir)[0].run, null)
+    },
+    { ...QUESTIONS_TEAM, inbox: {} }
+  ))
+
+async function refuseAnswerStart(ctx: Ctx): Promise<void> {
+  const { dir, fake, worker } = ctx
+  await triageAsked(ctx)
+  await observeAnswerPass(ctx, 1)
+  await observeAnswerPass(ctx, 2)
+  fake.failStart = ANSWER_START_ERROR
+  writeRequest(dir, 'answer.json', { action: 'answer', task: 'Ship it', question: 1, answer: 'Three times.' })
+  await waitFor(() => notices(worker).includes(ANSWER_START_NOTICE) || undefined)
+  assert.deepEqual(answerStarts(fake).map(specArg), ['agent-c-answer-ship-it-q1.md'])
+}
+
+test('a refused answer waits for an inactive lead and starts as soon as the lead is reactivated in Settings', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      await refuseAnswerStart(ctx)
+      const team = (await worker.request('team.load')) as TeamState
+      const lead = team.config.agents.find((agent) => agent.id === team.config.board.lead)
+      assert.ok(lead)
+      const saveLead = (active: boolean) => worker.request('team.saveAgent', { agent: { ...lead, active }, prompt: `# ${lead.name}`, create: false })
+
+      await saveLead(false)
+      await waitFor(() => storedQuestions(dir)[0].status === 'waits-for-lead' || undefined)
+      assert.ok((await questionHistory(worker)).some((step) => step.title === 'Question 1 for you' && step.aside === 'answered · waits for the lead'))
+      assert.equal(answerStarts(fake).length, 1)
+
+      fake.failStart = undefined
+      await saveLead(true)
+      const taskId = await waitFor(() => storedQuestions(dir)[0].run?.taskId)
+      assert.equal(answerStarts(fake).length, 2)
+      assert.deepEqual(answerTasks(fake).map((task) => task.id), [taskId])
+      const { item } = (await worker.request('board.item', { key: TASK_A_KEY })) as { item: BoardItem }
+      const question = item.questions?.[0]
+      assert.equal(question?.run?.lead, lead.id)
+      assert.equal(question?.run?.taskId, taskId)
+      assert.ok(question && answerRunning(question))
+    },
+    { ...QUESTIONS_TEAM, inbox: {} }
+  ))
+
+test('choosing another lead retries a refused answer once and keeps the existing refusal notice', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { fake, worker } = ctx
+      await refuseAnswerStart(ctx)
+      const team = (await worker.request('team.load')) as TeamState
+      await worker.request('team.saveBoard', { board: { ...team.config.board, lead: AGENT_B.id } })
+      await waitFor(() => worker.logs.includes(ANSWER_START_ERROR) || undefined)
+      assert.deepEqual(answerStarts(fake).map(specArg), ['agent-c-answer-ship-it-q1.md', 'agent-b-answer-ship-it-q1.md'])
+      assert.equal(answerTasks(fake).length, 0)
+
+      await observeAnswerPass(ctx, 3)
+      await observeAnswerPass(ctx, 4)
+      assert.equal(answerStarts(fake).length, 2)
+      assert.deepEqual(notices(worker).filter((message) => message.includes('on your answer') && message.includes('did not start')), [ANSWER_START_NOTICE])
+    },
+    { ...QUESTIONS_TEAM, inbox: {} }
+  ))
+
+test('a refused answer keeps waiting after saving another agent or keeping the same lead in Decisions', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { fake, worker } = ctx
+      await refuseAnswerStart(ctx)
+      const team = (await worker.request('team.load')) as TeamState
+      const other = team.config.agents.find((agent) => agent.id === AGENT_B.id)
+      assert.ok(other)
+      await worker.request('team.saveAgent', { agent: { ...other, active: false }, prompt: `# ${other.name}`, create: false })
+      await observeAnswerPass(ctx, 3)
+      await observeAnswerPass(ctx, 4)
+      assert.equal(answerStarts(fake).length, 1)
+
+      await worker.request('team.saveBoard', { board: { ...team.config.board, leadTriage: false } })
+      await observeAnswerPass(ctx, 5)
+      await observeAnswerPass(ctx, 6)
+      assert.equal(answerStarts(fake).length, 1)
     },
     { ...QUESTIONS_TEAM, inbox: {} }
   ))
