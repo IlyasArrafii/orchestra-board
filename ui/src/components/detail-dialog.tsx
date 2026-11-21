@@ -397,7 +397,8 @@ export function DetailDialog({
   const autoReviewer = !isReview && item.specFile ? boardReviewerPick(item, snapshot.items, snapshot.board, agents, decision, snapshot.renamed) : null
   // The board starts a reported round's review only while it still waits for one: a running or finished review, or a
   // round reported as failed, leaves today's suggestion.
-  const autoStarts = Boolean(autoReviewer) && !snapshot.reviewFailed.includes(item.key) && (item.column !== 'Under Review' || needsReviewer(item))
+  // The board starts no review of a Done card: a Done card that never had one is not waiting for anything.
+  const autoStarts = Boolean(autoReviewer) && item.column !== 'Done' && !snapshot.reviewFailed.includes(item.key) && (item.column !== 'Under Review' || needsReviewer(item))
   // The review the board starts prefills the reviewer it starts, with how it was picked; otherwise the suggestion
   // (the lead's **Reviewer:** line, else Jev, else the best fit). Either way, the review starts with whoever you pick.
   const prefilled = autoStarts ? autoReviewer : suggestedReviewerPick(item, agents, decision, snapshot.renamed)
@@ -444,6 +445,14 @@ export function DetailDialog({
   const lockedReason = editable.ok ? null : editable.reason
   // The rework of the last review round, which the board does not review again: it waits for you (Settings → Review rounds).
   const hold = isReview ? null : roundsUsedHold(item, snapshot.board.reviewRounds)
+  // A Done card with no review of its current round: one never reviewed reads "Not reviewed"; one whose earlier
+  // rounds were reviewed names the last round, which the review did not reach.
+  const doneNotReviewed =
+    item.column === 'Done' && !item.reviewer
+      ? reviewRoundsText(item, snapshot.board.reviewRounds).length > 0
+        ? `Round ${item.olderTaskIds.length + 1} not reviewed`
+        : 'Not reviewed'
+      : null
   // The Merge section at the end of the Report tab: on a final card (its review approves), and on a Merged one.
   const merge = {
     shown: !isReview && (item.state === 'merged' || mergeBlocker(item, reviewCard, snapshot.board.reviewRounds) === null),
@@ -947,6 +956,9 @@ export function DetailDialog({
                         {verdict ? <VerdictBadge verdict={verdict} short /> : <span className="shrink-0 text-muted-foreground">· {reviewerState(item.reviewer)}</span>}
                         <span className="shrink-0 font-mono text-[11px] text-muted-foreground">R{item.reviewer.round}</span>
                       </button>
+                    ) : doneNotReviewed ? (
+                      // The board starts no review of a Done card, so its row names no reviewer and no review still to come.
+                      <span className="text-xs text-muted-foreground">{doneNotReviewed}</span>
                     ) : prefilled ? (
                       // Before a review: the prefilled reviewer, where it comes from, and whether the board starts it by itself.
                       (() => {
