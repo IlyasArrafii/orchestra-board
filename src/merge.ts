@@ -5,9 +5,9 @@ import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
-import type { ItemAttention, MergeCheckConfig, MergeStep, MergeTotals, MergeView } from './protocol'
+import type { CheckoutFile, ItemAttention, MergeCheckConfig, MergeCheckout, MergeStep, MergeTotals, MergeView } from './protocol'
 import { RESOLVE_NOTE_LIMIT } from './shared/model'
-import { porcelainPaths, type GitCall } from './task-actions'
+import { porcelainPaths, type GitCall, type UncommittedEntry } from './task-actions'
 
 /** The folder name every temporary worktree of the checks starts with: the sweep at start removes only these. */
 export const CHECK_PREFIX = 'orchestra-check-'
@@ -88,15 +88,55 @@ export const step = (kind: MergeStep['kind'], name: string, command: string | nu
 
 const settle = (target: MergeStep, passed: boolean, detail: string): MergeStep => Object.assign(target, { state: passed ? 'passed' : 'failed', detail })
 
+/** The branch a checkout is on; null for a detached HEAD or a branch git cannot read. */
+export async function checkoutBranch(git: GitCall, root: string): Promise<string | null> {
+  return (await git(['symbolic-ref', '--quiet', '--short', 'HEAD'], root).catch(() => '')).trim() || null
+}
+
+/** How many files a failed checkout step names; the rest are counted as "and N more". */
+const CHECKOUT_FILES_SHOWN = 10
+
+/** A failed team's-checkout check: one sentence for the logs and the message, and the block the Merge section shows. */
+export type CheckoutProblem = { detail: string; checkout: MergeCheckout }
+
+/** Whether the file is there and empty; one git removed between status and this read counts as not empty. */
+async function isEmptyFile(path: string): Promise<boolean> {
+  try {
+    const info = await lstat(path)
+    return info.isFile() && info.size === 0
+  } catch {
+    return false
+  }
+}
+
+/**
+ * What a team's-checkout check says when it fails: the files in the way with their kinds (up to ten, the rest
+ * counted; an empty untracked file says so) and, when the checkout is on another branch, which. Null when the
+ * checkout is on `base` and clean. `branch` is null for a detached HEAD. Only the files kept are read from disk.
+ */
+export async function checkoutProblem(root: string, base: string, branch: string | null, entries: UncommittedEntry[]): Promise<CheckoutProblem | null> {
+  const shown = entries.slice(0, CHECKOUT_FILES_SHOWN)
+  const files: CheckoutFile[] = []
+  for (const entry of shown) {
+    files.push({ path: entry.path, kind: entry.kind, empty: entry.kind === 'untracked' && (await isEmptyFile(join(root, entry.path))) })
+  }
+  const problems = [
+    entries.length ? `${entries.length} uncommitted ${entries.length === 1 ? 'file' : 'files'}` : '',
+    branch === base ? '' : `it is on ${branch ?? 'a detached HEAD'}, not ${base}`
+  ].filter(Boolean)
+  if (!problems.length) return null
+  return { detail: `${problems.join('; ')}.`, checkout: { root, base, branch, files, more: entries.length - shown.length } }
+}
+
 /**
  * The landing shape, checked without an agent: the branch holds commits of its own (more than one land as one), the
  * latest message reads `<type>: <summary>`, the task's worktree has no uncommitted change, and the team's checkout is
  * clean and on the base branch. `worktree` is the task's worktree (null when it has none); `checkout` reads the
- * checkout's uncommitted files (the board's own left out) and its branch.
+ * checkout's uncommitted files (the board's own left out, each with its kind) and its branch.
  */
 export async function shapeSteps(
   git: GitCall,
-  input: { commit: TaskCommit; base: string; worktree: string | null; checkout: { root: string; uncommitted: () => Promise<string[]> } }
+  input: { commit: TaskCommit; base: string; worktree: string | null; checkout: { root: string; uncommitted: () => Promise<UncommittedEntry[]> } }
 ): Promise<MergeStep[]> {
   const { commit, base } = input
   const own = step('shape', 'One commit of its own', null, true)
@@ -118,19 +158,17 @@ export async function shapeSteps(
       settle(worktree, false, `git could not read the task's worktree: ${errorText(error)}`)
     }
   }
-  const checkout = step('shape', `Team's checkout is clean and on ${base}`)
+  const checkoutStep = step('shape', `Team's checkout is clean and on ${base}`)
   try {
-    const current = (await git(['symbolic-ref', '--quiet', '--short', 'HEAD'], input.checkout.root).catch(() => '')).trim()
-    const files = await input.checkout.uncommitted()
-    const problems = [
-      current === base ? '' : `it is on ${current || 'a detached HEAD'}, not ${base}`,
-      files.length ? `it has uncommitted changes (${named(files)})` : ''
-    ].filter(Boolean)
-    settle(checkout, !problems.length, problems.length ? `${input.checkout.root}: ${problems.join('; ')}.` : `On ${base}, nothing uncommitted.`)
+    const current = await checkoutBranch(git, input.checkout.root)
+    const entries = await input.checkout.uncommitted()
+    const problem = await checkoutProblem(input.checkout.root, base, current, entries)
+    settle(checkoutStep, !problem, problem?.detail ?? `On ${base}, nothing uncommitted.`)
+    if (problem) checkoutStep.checkout = problem.checkout
   } catch (error) {
-    settle(checkout, false, `git could not read the team's checkout: ${errorText(error)}`)
+    settle(checkoutStep, false, errorText(error))
   }
-  return [own, message, worktree, checkout]
+  return [own, message, worktree, checkoutStep]
 }
 
 const named = (files: string[]) => `${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''}`
@@ -519,8 +557,8 @@ export async function landBranch(
   input: { repoRoot: string; scratchDir: string; branch: string; base: string; commit: TaskCommit; message: string }
 ): Promise<{ merge: string; landed: string }> {
   const { repoRoot, branch, base, commit } = input
-  const current = (await git(['symbolic-ref', '--quiet', '--short', 'HEAD'], repoRoot).catch(() => '')).trim()
-  if (current !== base) throw new Error(`The team's checkout is on ${current || 'a detached HEAD'}, not ${base}, so nothing was merged.`)
+  const current = await checkoutBranch(git, repoRoot)
+  if (current !== base) throw new Error(`The team's checkout is on ${current ?? 'a detached HEAD'}, not ${base}, so nothing was merged.`)
   const head = (await git(['rev-parse', 'HEAD'], repoRoot)).trim()
   if (head !== commit.baseTip) throw new Error(`${base} moved while the checks ran (now ${head.slice(0, 7)}), so nothing was merged. Approve & merge checks the new ${base}.`)
   const tip = (await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], repoRoot).catch(() => '')).trim()

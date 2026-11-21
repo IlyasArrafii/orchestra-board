@@ -548,6 +548,30 @@ export type BoardPolicy = {
 export type MergeCheckConfig = { name: string; command: string }
 
 /**
+ * A file in the team's checkout that blocks Approve & merge: its path, how it differs from the branch's commit, and
+ * whether it is an empty untracked file (a stray one a shell redirect left behind is what this names).
+ */
+export type CheckoutFile = {
+  path: string
+  kind: 'untracked' | 'added' | 'modified' | 'deleted' | 'renamed' | 'conflicted'
+  empty: boolean
+}
+
+/**
+ * The team's checkout as a failed step found it: the folder the section's copy button copies, the base branch it
+ * should be on, the branch it is on, and the files in the way.
+ */
+export type MergeCheckout = {
+  root: string
+  base: string
+  /** The branch the checkout is on; null for a detached HEAD. */
+  branch: string | null
+  /** At most ten files in the way, each with its kind; `more` counts the rest. */
+  files: CheckoutFile[]
+  more: number
+}
+
+/**
  * One step of Approve & merge, in the order it runs: the landing-shape checks (`shape`, no agent), the trial merge of
  * the branch into a temporary worktree of the base (`trial`), the project's checks there (`check`), then the merge
  * into the team's checkout (`land`). `merge` is how a card merged before the trial and the merge were told apart saved
@@ -563,6 +587,11 @@ export type MergeStep = {
   output: string
   /** A failed check's failing tests (the test runner's block, cut down), shown above `output`; absent on older saves. */
   failing?: string
+  /**
+   * The team's checkout, when it is what failed this step: its branch, the files in the way and the folder to copy.
+   * Absent on older saves, and on every step the checkout did not fail: `detail` then says it in one line.
+   */
+  checkout?: MergeCheckout
   ms: number | null
   /** Whether the task's worker can fix this step when it fails (a check, or the task's own shape), so Send back is offered. */
   worker: boolean

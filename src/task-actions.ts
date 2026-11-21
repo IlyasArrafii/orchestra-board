@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { landingMerge, safeBranch, type GitRunner } from './git-history'
 import { launchFlags, type LaunchSettings } from './launch'
-import type { Agent, BoardItem, FollowUpWhy, CleanupLeft, CleanupPart, CleanupResult, Priority, TeamConfig } from './protocol'
+import type { Agent, BoardItem, CheckoutFile, FollowUpWhy, CleanupLeft, CleanupPart, CleanupResult, Priority, TeamConfig } from './protocol'
 import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import type { WorkspaceEntry } from './setup'
 import { briefSection, whyText, currentAgentId, isTaskCard, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwner, type ConsultLink, type LeftOver, type LeftOverSource, type TriageEntry, type RenameMap, type ReviewVerdict } from './shared/model'
@@ -512,20 +512,59 @@ function boardPathspecs(repoRoot: string, teamFolder: string): string[] {
   return [...(inside ? [`:(exclude,literal)${team}`] : []), ':(exclude,literal).claude/skills/orchestra-board']
 }
 
+/** One file `git status` reports: its path (a rename's or copy's new one), and how it differs. */
+export type UncommittedEntry = { path: string; kind: CheckoutFile['kind'] }
+
+/** The XY codes of a conflict: both changed, one side added or deleted, or both deleted. */
+const CONFLICT_CODES: Record<string, true> = { DD: true, AU: true, UD: true, UA: true, DU: true, AA: true, UU: true }
+
 /**
- * The paths in `git status --porcelain -z` output: one entry per file, and a rename or copy's source path, which
- * follows its entry, left out.
+ * How a `git status --porcelain` entry differs: a conflict first, then an untracked file, a rename or copy (its new
+ * path), a deletion, a staged new file, and anything else a modification.
  */
-export function porcelainPaths(output: string): string[] {
+function entryKind(status: string): CheckoutFile['kind'] {
+  if (CONFLICT_CODES[status]) return 'conflicted'
+  if (status === '??') return 'untracked'
+  if (/[RC]/.test(status)) return 'renamed'
+  if (status.includes('D')) return 'deleted'
+  if (status.includes('A')) return 'added'
+  return 'modified'
+}
+
+/**
+ * The files in `git status --porcelain -z` output, each with its kind: one entry per file, and a rename or copy's
+ * source path, which follows its entry, left out.
+ */
+export function porcelainEntries(output: string): UncommittedEntry[] {
   const entries = output.split('\0')
-  const paths: string[] = []
+  const found: UncommittedEntry[] = []
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index]
     if (entry.length < 4) continue
-    paths.push(entry.slice(3))
-    if (/[RC]/.test(entry.slice(0, 2))) index += 1
+    const status = entry.slice(0, 2)
+    found.push({ path: entry.slice(3), kind: entryKind(status) })
+    if (/[RC]/.test(status)) index += 1
   }
-  return paths
+  return found
+}
+
+/** The paths in `git status --porcelain -z` output (see porcelainEntries). */
+export function porcelainPaths(output: string): string[] {
+  return porcelainEntries(output).map((entry) => entry.path)
+}
+
+/** `git status --porcelain -z` for the team's checkout, the board's own files left out; rejects with git's reason. */
+function checkoutStatus(repoRoot: string, teamFolder: string, timeoutMs: number): Promise<string> {
+  const args = ['--no-optional-locks', '-C', repoRoot, 'status', '--porcelain', '-z', '--untracked-files=all', '--', '.', ...boardPathspecs(repoRoot, teamFolder)]
+  return new Promise((resolve, reject) => {
+    execFile('git', args, { cwd: tmpdir(), timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) {
+        const why = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'git was not found' : String(stderr).trim() || error.message
+        return reject(new Error(why))
+      }
+      resolve(String(stdout))
+    })
+  })
 }
 
 /**
@@ -534,15 +573,18 @@ export function porcelainPaths(output: string): string[] {
  * optional locks, so the check never holds index.lock while the person commits in the checkout.
  */
 export function uncommittedFiles(repoRoot: string, teamFolder: string, timeoutMs = 30_000): Promise<string[]> {
-  const args = ['--no-optional-locks', '-C', repoRoot, 'status', '--porcelain', '-z', '--untracked-files=all', '--', '.', ...boardPathspecs(repoRoot, teamFolder)]
-  return new Promise((resolve, reject) => {
-    execFile('git', args, { cwd: tmpdir(), timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error) {
-        const why = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'git was not found' : String(stderr).trim() || error.message
-        return reject(new Error(`The board could not check the team's checkout (${repoRoot}) with git, so it made no branch for this task: ${why}`))
-      }
-      resolve(porcelainPaths(String(stdout)))
-    })
+  return checkoutStatus(repoRoot, teamFolder, timeoutMs).then(porcelainPaths, (error: Error) => {
+    throw new Error(`The board could not check the team's checkout (${repoRoot}) with git, so it made no branch for this task: ${error.message}`)
+  })
+}
+
+/**
+ * The team's checkout's files with uncommitted changes, each with its kind, as Approve & merge names them. Reads as
+ * uncommittedFiles does, and fails with its own words: this is the merge's check, not a start's.
+ */
+export function uncommittedEntries(repoRoot: string, teamFolder: string, timeoutMs = 30_000): Promise<UncommittedEntry[]> {
+  return checkoutStatus(repoRoot, teamFolder, timeoutMs).then(porcelainEntries, (error: Error) => {
+    throw new Error(`The board could not read the team's checkout (${repoRoot}) with git: ${error.message}`)
   })
 }
 
