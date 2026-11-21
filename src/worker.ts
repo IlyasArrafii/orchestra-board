@@ -251,6 +251,7 @@ export default function activate(orca: OrcaWorkerApi): void {
    */
   let cacheFolder: string | null = null
   let fullItems = new Map<string, BoardItem>()
+  const cardReads = new WeakMap<BoardItem, number>()
   let teamState: TeamState | null = null
   let signature = ''
   let pending: ReturnType<typeof setTimeout> | null = null
@@ -531,8 +532,11 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     const folder = await teamFolder()
     let result: BoardResult
     try {
+      // A job that settles during the read may have changed a card the reader already saw.
+      const stamp = cards.settles
       // No team folder yet: an empty board, which points to Settings.
       const [script, state] = folder ? await Promise.all([reader.read(folder), readTeamState(folder)]) : [emptySnapshot(null), NO_TEAM]
+      for (const item of script.items) cardReads.set(item, stamp)
       fullItems = new Map(script.items.map((item) => [item.key, item]))
       // A rename the read shows is over; one it does not show yet (the read raced the assign) stays.
       for (const next of [...renamedSinceRead.keys()]) if (fullItems.has(next)) renamedSinceRead.delete(next)
@@ -2723,12 +2727,12 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   /** The card as the board last saw it; actions refuse cards that are gone or changed state. */
-  async function currentItem(key: string): Promise<BoardItem> {
+  async function currentItem(key: string, seen?: BoardItem): Promise<BoardItem> {
     const result = await load(true)
     // A board that did not load says nothing about the card, so this is not a change someone made.
     if (!result.ok) throw codedError('action_failed', 'The board could not be read, so nothing changed. The plugin log has the error.')
     const item = fullItems.get(key)
-    if (!item) throw changedError(codedError('invalid_params', `The card ${key} is no longer on the board.`))
+    if (!item) throw seen ? staleCardError(seen) : changedError(codedError('invalid_params', `The card ${key} is no longer on the board.`))
     return item
   }
 
@@ -2750,17 +2754,19 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   const AUTOMATIC = 'auto'
 
   /**
-   * Runs `job` under the card's lock with the card as it is now: `seen` when nothing ran on the card in between,
-   * else the card read again under its current name (an earlier job may have started or renamed it).
+   * Runs `job` under the card's lock. Reuses `seen` when its read is known and no job on the card settled since
+   * that read began. A wait or rename also makes the job read the card again under its current name.
    */
   function onCard<T>(key: string, label: string, seen: BoardItem | undefined, job: (item: BoardItem, lock: CardLock) => Promise<T>): Promise<T> {
     return cards.run(key, label, async (lock) => {
       // A rename moves spec files under every card: a job waits for it, then reads its card as the rename left it.
       const duringRename = renaming
       if (duringRename) await duringRename
-      if (seen && !lock.waited && !duringRename && seen.key === lock.key) return job(seen, lock)
+      const sameCard = !lock.waited && !duringRename && seen?.key === lock.key ? seen : undefined
+      const stamp = sameCard && cardReads.get(sameCard)
+      if (sameCard && stamp !== undefined && !cards.settledAfter(lock.key, stamp)) return job(sameCard, lock)
       // currentItem reads the board again after now: a read already running may predate the job ahead of this one.
-      return job(await currentItem(lock.key), lock)
+      return job(await currentItem(lock.key, sameCard), lock)
     })
   }
 
@@ -2785,16 +2791,17 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     return Object.assign(error, { changed: true })
   }
 
-  /**
-   * The card's spec text. A spec that is gone means the card the caller read is stale: a job that ran and settled
-   * before this one (so the lock did not see it) started or renamed it, and the board has not shown that yet.
-   */
+  function staleCardError(item: BoardItem): Error {
+    return changedError(startedError(`"${item.title}" changed while this request waited (started or renamed). Refresh the board.`))
+  }
+
+  /** The card's spec text. A spec that is gone means the card the caller read is stale. */
   async function readCardSpec(folder: string, lock: CardLock, item: BoardItem): Promise<string> {
     try {
       return await readFile(specPathOf(folder, lock.key).file, 'utf8')
     } catch (error) {
       if ((error as { code?: unknown }).code !== 'ENOENT') throw error
-      throw changedError(startedError(`"${item.title}" changed while this request waited (started or renamed). Refresh the board.`))
+      throw staleCardError(item)
     }
   }
 

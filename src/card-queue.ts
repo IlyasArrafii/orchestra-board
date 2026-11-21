@@ -25,6 +25,17 @@ type Card = { key: string; names: string[]; tail: Promise<void>; jobs: Job[] }
 
 export class CardQueue {
   private readonly cards = new Map<string, Card>()
+  // A read may still hold a card after its last job settled and its lock was dropped.
+  private readonly lastSettled = new Map<string, number>()
+  private settleCount = 0
+
+  get settles(): number {
+    return this.settleCount
+  }
+
+  settledAfter(key: string, stamp: number): boolean {
+    return (this.lastSettled.get(key) ?? 0) > stamp
+  }
 
   /** True while a job with this label is queued or running on the card (by any of its names). */
   busy(key: string, label: string): boolean {
@@ -75,6 +86,8 @@ export class CardQueue {
 
   /** Drops the job; an idle card forgets its names, so a later card may reuse a freed spec name. */
   private settle(card: Card, entry: Job): void {
+    const stamp = ++this.settleCount
+    for (const name of card.names) this.lastSettled.set(name, stamp)
     card.jobs.splice(card.jobs.indexOf(entry), 1)
     if (card.jobs.length) return
     for (const name of card.names) {

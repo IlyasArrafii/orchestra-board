@@ -10,7 +10,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, removeCardSteps, setOrcaRunner, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
-import { BoardReader, pathOrca, setBoardOrca } from './board-read'
+import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca } from './board-read'
 import { setWaitSpawner, setWatchTiming, type AttentionEntry, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
 import type { Agent, BoardItem, BoardResult, CleanupResult, Decision, MergeView, NextPick, QuestionRecord, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
@@ -5659,6 +5659,72 @@ test('without a lead, or with the triage off, an approving review with follow-up
   await noTriage({ lead: null }, TWO_FOLLOW_UPS)
   await noTriage({ lead: 'agent-c', leadTriage: false }, TWO_FOLLOW_UPS, 'Fine.\n\n- [standards] low · src/x.ts:1 · a name')
 })
+
+function approveDuringSendBackPass(via: 'review' | 'triage'): Promise<void> {
+  const specs: Record<string, string> = {}
+  const tasks: OrcaTaskRow[] = []
+  function reportedSpec(name: string, spec: string, subject: string, body: string): void {
+    specs[`${name}.md`] = spec
+    tasks.push(finish({ id: `task_${tasks.length + 1}`, spec, status: 'completed', created_at: '2026-11-09 08:00:00' }, subject, body))
+  }
+  for (const [slug, title] of [['alpha', 'Alpha'], ['beta', 'Beta']]) {
+    reportedSpec(`agent-a-${slug}`, `# Agent A\n\n---\n\n# Task: ${title}\n\n**Priority:** P1\n\nBuild it.\n`, 'Implemented', 'The work is done.')
+    reportedSpec(
+      `agent-b-review-${slug}`,
+      `# Agent B\n\n---\n\n# Task: Review ${title}\n\n**Reviews:** tasks/agent-a-${slug}.md (round 1)\n\nReview it.\n`,
+      via === 'review' ? 'Request changes' : 'Approve',
+      via === 'review' ? 'Handle the empty input.' : NO_FOLLOW_UPS
+    )
+    if (via === 'triage') {
+      reportedSpec(
+        `agent-c-triage-${slug}`,
+        `# Agent C\n\n---\n\n# Task: Triage ${title}\n\n**Triages:** tasks/agent-a-${slug}.md (round 1)\n\nTriage it.\n`,
+        'Triaged',
+        '- [blocks] Handle the empty input'
+      )
+    }
+  }
+
+  return withBoard(
+    specs,
+    async ({ dir, bin, fake, worker }) => {
+      const release = deferred()
+      const boardOrca = pathOrca()
+      let lastReadAt = Date.now()
+      setBoardOrca((args) => {
+        if (args[1] === 'run-list') lastReadAt = Date.now()
+        return boardOrca(args)
+      })
+      const lastReviewLine = () => reviewLinesOf(readFileSync(join(dir, 'tasks', 'agent-a-beta.md'), 'utf8')).at(-1) ?? ''
+      const noticePrefix = via === 'review' ? 'Review sent back by itself:' : "Sent back for what the lead's triage says blocks the merge"
+      try {
+        // The pass has both cards when its first send-back reaches Orca. Let the approval finish before it can continue.
+        fake.holds['orchestration worker-start'] = release.promise
+        boardSees(bin, fake.tasks)
+        const start = await refreshUntil(worker, () => fake.starts[0], 'the first send-back to reach Orca')
+        assert.equal(specArg(start), 'agent-a-alpha.md')
+        await worker.request('task.move', { key: 'spec:agent-a-beta', to: 'Done', verdict: 'Approved' })
+        const approval = lastReviewLine()
+        assert.match(approval, /^Approved — /)
+        release.resolve()
+
+        // The send-back notice is posted after the loop has handled both cards.
+        await waitFor(() => notices(worker).find((message) => message.startsWith(noticePrefix)))
+        assert.equal(lastReviewLine(), approval)
+        assert.deepEqual(fake.starts.map(specArg), ['agent-a-alpha.md'])
+        // Give the file watcher and the follow-on passes time to finish reading without asking for any more reads.
+        await waitFor(() => Date.now() - lastReadAt >= 2_000 || undefined)
+        assert.deepEqual(fake.starts.map(specArg), ['agent-a-alpha.md'])
+      } finally {
+        release.resolve()
+      }
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: { reviews: 'ask', reviewRounds: 1, lead: 'agent-c' }, tasks }
+  )
+}
+
+test('an approval made during the review send-back pass is kept and its rework does not start', () => approveDuringSendBackPass('review'))
+test('an approval made during the triage send-back pass is kept and its rework does not start', () => approveDuringSendBackPass('triage'))
 
 test("a blocking item goes back to the worker with the lead's reasons, using no review round, and the fix's review starts by itself and names the items", () =>
   withBoard(
