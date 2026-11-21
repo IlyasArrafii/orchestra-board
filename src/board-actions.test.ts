@@ -8409,7 +8409,13 @@ test("a card merged by Approve & merge while the lead's triage works keeps its w
       assert.ok(existsSync(wt) && hasBranch(repo, 'orchestra/agent-a-ship-it'), 'the worktree and the branch stay')
       assert.deepEqual(workerState(fake), { task_1: 'retained', task_2: 'retained', task_3: 'retained' }, "the triage's session is not cut off")
       assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [TASK_A_KEY] }, 'the wait is kept with the card')
-      assert.deepEqual(cleanupLog(dir), [`cleanup: ${AGENT_C_TRIAGE_WAITS}`])
+      const waitLine = `cleanup: ${AGENT_C_TRIAGE_WAITS}`
+      // The merged view can arrive before its cleanup line is written to disk.
+      const waitingLines = await refreshUntil(worker, () => {
+        const lines = cleanupLog(dir)
+        return lines.includes(waitLine) ? lines : undefined
+      }, 'the cleanup wait line in the event log')
+      assert.deepEqual(waitingLines, [waitLine])
       await settle(worker, 2)
       assert.deepEqual(cleanupCalls(fake), [], 'a refresh while the triage works changes nothing')
       assert.equal(storedQuestions(dir).length, 0)
@@ -8425,9 +8431,14 @@ test("a card merged by Approve & merge while the lead's triage works keeps its w
       const stored = ((await worker.request('task.mergeStatus', { key: TASK_A_KEY })) as { view: MergeView }).view
       assert.deepEqual([stored.cleanup, stored.cleanupLeft], [after.cleanup, false], "the Merge section keeps the cleanup's outcome")
       assert.deepEqual(Object.keys(host.data().storage.cleanupWait ?? {}), [], 'the wait is over')
-      const lines = cleanupLog(dir)
+      const closedLine = /^cleanup: Closed 3 sessions of the task\. Removed the worktree and deleted the branch/
+      const lines = await refreshUntil(worker, () => {
+        const entries = cleanupLog(dir)
+        return entries.includes(waitLine) && entries.some((entry) => closedLine.test(entry)) ? entries : undefined
+      }, 'the cleanup wait and automatic cleanup lines in the event log')
       assert.equal(lines.length, 2, 'the wait, then the cleanup that ran by itself')
-      assert.match(lines[1], /^cleanup: Closed 3 sessions of the task\. Removed the worktree and deleted the branch/)
+      assert.equal(lines[0], waitLine)
+      assert.match(lines[1], closedLine)
 
       // The triage's report is read as finished: its History entry lists its tasks, its questions are the card's open ones.
       const steps = await questionHistory(worker)
@@ -8435,7 +8446,11 @@ test("a card merged by Approve & merge while the lead's triage works keeps its w
       assert.ok(steps.some((step) => step.title.startsWith('Agent C triaged') && step.detail.includes('Retry the upload on a timeout')))
       assert.deepEqual(storedQuestions(dir).map((question) => [question.n, question.status, question.closed]), [[1, 'open', null], [2, 'open', null]])
       assert.equal((await taskACard(worker))?.openQuestions, 2)
-      assert.equal(questionLines(dir).length, 2)
+      const loggedQuestions = await refreshUntil(worker, () => {
+        const count = questionLines(dir).length
+        return count >= 2 ? count : undefined
+      }, 'the two triage question lines in the event log')
+      assert.equal(loggedQuestions, 2)
 
       // Once cleaned up, nothing more happens: a click and a later pass find nothing left.
       await settle(worker, 2)
