@@ -16,6 +16,7 @@ import { setClock, setPauseTiming } from './notify'
 import type { Agent, BoardItem, BoardResult, CleanupResult, Decision, MergeView, NextPick, QuestionRecord, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { CLI_SCRIPT, cliScriptText, readyText } from './board-cli'
+import { answerRunning } from './questions'
 import { cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
@@ -8211,6 +8212,90 @@ test('each refusal of an answer names its reason; --dismiss closes a question wi
       await answerRun(ctx, 1)
     },
     QUESTIONS_TEAM
+  ))
+
+const ANSWER_START_ERROR = 'Orca could not open a terminal.'
+const ANSWER_START_NOTICE = `The lead's run on your answer to question 1 of "Ship it" did not start: ${ANSWER_START_ERROR}`
+
+/** An inbox import follows startAnswers in the same pass. Let the watcher trigger it without a forced refresh. */
+async function observeAnswerPass({ dir, worker }: Ctx, n: number): Promise<void> {
+  const title = `Manual task ${n}`
+  const spec = join(dir, 'inbox', `manual-${n}.md`)
+  writeFileSync(spec, `# Task: ${title}\n\n**Priority:** P2\n**Start:** manual\n\nWait for Start.\n`)
+  const old = new Date(0)
+  utimesSync(spec, old, old)
+  await waitFor(() => notices(worker).some((message) => message === `New tasks from inbox/. Waiting for your Start: "${title}".`) || undefined)
+}
+
+test('a refused answer start waits through ordinary board passes and retries on refresh without repeating the notice', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      await triageAsked(ctx)
+      fake.failStart = ANSWER_START_ERROR
+      writeRequest(dir, 'answer.json', { action: 'answer', task: 'Ship it', question: 1, answer: 'Three times.' })
+      const failures = () => notices(worker).filter((message) => message.includes('did not start') && message.includes('on your answer'))
+      await waitFor(() => failures()[0])
+      assert.equal(answerStarts(fake).length, 1)
+      assert.deepEqual(failures(), [ANSWER_START_NOTICE])
+
+      // Mark the pass that refused the start (or a later one), then observe two more passes.
+      await observeAnswerPass(ctx, 1)
+      writeRequest(dir, 'later.json', { action: 'answer', task: 'Ship it', question: 2, answer: 'Check the quota.' })
+      await waitFor(() => storedQuestions(dir)[1].answer)
+      await observeAnswerPass(ctx, 2)
+      await observeAnswerPass(ctx, 3)
+      assert.equal(answerStarts(fake).length, 1, 'the oldest answer still waits and holds the next answer back')
+      const readQuestion = async () => {
+        const { item } = (await worker.request('board.item', { key: TASK_A_KEY })) as { item: BoardItem }
+        return item.questions?.[0]
+      }
+      const waiting = await readQuestion()
+      assert.equal(waiting?.status, 'answered')
+      assert.equal(waiting?.answer?.text, 'Three times.')
+      assert.equal(waiting?.run, null)
+
+      await worker.request('board.load', { force: true })
+      await waitFor(() => worker.logs.includes(ANSWER_START_ERROR) || undefined)
+      assert.equal(answerStarts(fake).length, 2)
+      assert.deepEqual(failures(), [ANSWER_START_NOTICE])
+
+      fake.failStart = undefined
+      await worker.request('board.load', { force: true })
+      await waitFor(() => storedQuestions(dir)[0].run?.taskId)
+      assert.equal(answerStarts(fake).length, 3)
+      assert.equal(answerTasks(fake).length, 1)
+      const running = await readQuestion()
+      assert.equal(running?.run?.taskId, answerTasks(fake)[0].id)
+      assert.ok(running && answerRunning(running))
+    },
+    { ...QUESTIONS_TEAM, inbox: {} }
+  ))
+
+test('a refused answer dismissed while waiting is not launched on refresh', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      await triageAsked(ctx)
+      fake.failStart = ANSWER_START_ERROR
+      writeRequest(dir, 'answer.json', { action: 'answer', task: 'Ship it', question: 1, answer: 'Three times.' })
+      await waitFor(() => notices(worker).includes(ANSWER_START_NOTICE) || undefined)
+      assert.equal(answerStarts(fake).length, 1)
+
+      writeRequest(dir, 'dismiss.json', { action: 'answer', task: 'Ship it', question: 1, dismiss: true })
+      await waitFor(() => notices(worker).some((message) => message.startsWith('orchestra-board answer "Ship it" 1 --dismiss: Dismissed')) || undefined)
+      fake.failStart = undefined
+      await worker.request('board.load', { force: true })
+      // The first import may be in a pass already in progress when the refresh was requested.
+      await observeAnswerPass(ctx, 1)
+      await observeAnswerPass(ctx, 2)
+      assert.equal(answerStarts(fake).length, 1)
+      assert.equal(storedQuestions(dir)[0].status, 'dismissed')
+      assert.equal(storedQuestions(dir)[0].run, null)
+    },
+    { ...QUESTIONS_TEAM, inbox: {} }
   ))
 
 test('the lead acts on answers one at a time per card: wontfix, an action for the person due after another task, and nothing to do each write their acted line; --done closes the action', () =>

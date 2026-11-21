@@ -604,7 +604,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * trying them again on any refresh would retry a failing launch every few seconds.
    */
   const pickTried = new Set<string>()
-  /** Set by the timer and a person's refresh: the next pass tries the cards in pickTried again. */
+  /** Set by the timer and a person's refresh: the next pass retries failed automatic starts. */
   let retryTried = false
   function retryLoad(): Promise<BoardResult> {
     retryTried = true
@@ -646,6 +646,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           sendBackTried.clear()
           triageTried.clear()
           triageSendTried.clear()
+          answerTried.clear()
         }
         const folder = await teamFolder()
         if (!folder || stopped) return
@@ -4068,6 +4069,8 @@ ${section}` }
   let openQuestionCounts = new Map<string, number>()
   /** The last reason a card's answer run did not start, so a start that keeps failing is said once. */
   const answerErrors = new Map<string, string>()
+  /** Answers whose run failed to start (`<card>#<n>`). They wait for the timer or a person's refresh. */
+  const answerTried = new Set<string>()
   /** Answer runs this worker is starting now (`<card>#<n>`), so no pass starts one twice. */
   const answersStarting = new Set<string>()
   /** A run that the record shows started but no read shows after this long ended without acting. */
@@ -4214,12 +4217,15 @@ ${section}` }
       const card = fullItems.get(question.card)
       if (!card?.specFile) continue
       const tag = `${question.card}#${question.n}`
+        // Keep the oldest answer at the head of the card's queue while it waits for a retry.
+        if (answerTried.has(tag)) continue
       answersStarting.add(tag)
       try {
         const done = await onCard(card.key, 'answer', card, (item, lock) => startAnswer(folder, config, lock, item, question.n, lead.lead))
         answerErrors.delete(question.card)
         if (done) started.push(`${done.name} acts on your answer to question ${question.n} of "${card.title}"`)
       } catch (error) {
+          if (!(error instanceof OrcaError && error.timedOut)) answerTried.add(tag)
         const text = errorMessage(error)
         if (stopped || answerErrors.get(question.card) === text) orca.log(text)
         else {
@@ -4288,7 +4294,7 @@ ${section}` }
       })
       return { name: started.name, taskId: started.taskId }
     } catch (error) {
-      // A launch Orca refused started nothing: the answer waits for the next pass. One that may have started keeps its run.
+      // A launch Orca refused leaves the answer due until the timer or a person's refresh. A timeout keeps its run.
       if (!(error instanceof OrcaError && error.timedOut)) {
         await rm(spec.specPath, { force: true })
         await questionsStore.change(folder, (state) => {
