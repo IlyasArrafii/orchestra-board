@@ -348,6 +348,40 @@ test("watch --needs-you prints the question lines and the answers, and no column
     assert.deepEqual(shown(needs).slice(1), [...ASK_LINES, 'Ship it · you answered question 1: three times', last])
   }))
 
+test('watch --needs-you prints the marked lines and the needs-you lines in the log order, each as plain watch prints it, and no unmarked line', () =>
+  withTeam(async (t, started) => {
+    const quiet = 'The board has given no sign of life for 2 seconds: it may not be running in Orca, and no event comes until it is back.'
+    t.alive(new Date(Date.now() - 10_000))
+    const needs = watch(t.dir, ['--needs-you'], { ORCHESTRA_WATCH_QUIET_SECONDS: '2' })
+    const plain = watch(t.dir, ['Ship it'])
+    started.push(needs, plain)
+    await waitFor(() => has(needs, quiet) && plain.lines.length >= 1, "the board's silence warning and the standing line")
+    t.append(
+      event('spec:ship', 'Ship it', 'Under Review · Reported', { type: 'moved', column: 'Under Review', label: 'Reported' }),
+      event('spec:ship', 'Ship it', 'Agent A finished round 1; the review starts'),
+      event('spec:ship', 'Ship it', 'Agent A finished; waits for a reviewer'),
+      event('spec:ship', 'Ship it', 'Agent A finished; pick a reviewer.', { type: 'waits', waitsForYou: true }),
+      event('spec:ship', 'Ship it', 'Agent A finished round 2; review rounds used (1 of 1), it waits for you', { type: 'reported', waitsForYou: true }),
+      event('spec:ship', 'Ship it', 'The tests: running', { type: 'merge-step' }),
+      event('spec:ship', 'Ship it', 'The tests: failed (exit 1)', { type: 'merge-step', state: 'failed', waitsForYou: true }),
+      event('spec:ship', 'Ship it', 'Agent B needs you: Which base?', { type: 'needs-you' })
+    )
+    const last = 'Ship it · Agent B needs you: Which base?'
+    await waitFor(() => has(needs, last) && has(plain, last), 'the last line in each watch')
+    await sleep(200)
+    const waited = shown(needs).slice(1)
+    assert.deepEqual(waited, [
+      'Ship it · Agent A finished; pick a reviewer.',
+      'Ship it · Agent A finished round 2; review rounds used (1 of 1), it waits for you',
+      'Ship it · The tests: failed (exit 1)',
+      last
+    ])
+    // Each is the line plain watch prints; the unmarked column change, report and running step are left out.
+    for (const line of waited) assert.ok(has(plain, line), `plain watch prints: ${line}`)
+    assert.ok(!waited.some((line) => /Under Review|the review starts|The tests: running/.test(line)))
+    assert.equal(waited.filter((line) => line === 'Ship it · Agent A finished; pick a reviewer.').length, 1, 'a reviewer to pick prints once')
+  }))
+
 test("questions prints the open questions, --all the closed ones too, and <task> one card's; answer refuses an empty answer, a missing number and both --dismiss and --done", () =>
   withTeam(async (t) => {
     const md = [

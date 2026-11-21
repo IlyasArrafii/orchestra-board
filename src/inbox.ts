@@ -220,7 +220,7 @@ Show this list, as it is:
     orchestra-board watch [<task> ...]           follow the board's events as they come, in the background
         --agent <name or id>, --links            an agent's events; also the cards that follow up or depend on <task>
         --until done, --since <minutes>, --json  end when the cards are Done; earlier events first; JSON lines
-        --needs-you                              only what needs the person: the lead's questions, actions, answers
+        --needs-you                              only what waits for the person: questions, actions, and every marked wait (see below)
     orchestra-board questions [<task>]           the lead's open questions and the actions for the person (--all: every one)
     orchestra-board answer <task> <n> "<answer>" send the person's answer to the lead's question n (--dismiss, --done)
 ${runtime ? "    orchestra-board dev                          move the board's runtime folder to each merge, in the background\n" : ''}    orchestra-board task <title>                 write a task for the board, as CREATING-TASKS.md says
@@ -317,7 +317,7 @@ A line shows when it matches any filter given. It first prints one line per watc
 
 - \`--until done\` ends the watch by itself: with tasks, once each is Done; with no task, once no card is In Progress or Under Review; with \`--agent\`, once that agent has no open work.
 - \`--since <minutes>\` prints the events of those last minutes first, for what happened before the watch started.
-- \`--needs-you\` prints only what needs the person: the lead's questions, the actions for the person and the other needs-you lines, and the answered and acted lines that follow them.
+- \`--needs-you\` prints only what waits for the person: the lead's questions and the actions for the person, the other needs-you lines, and every line the board marks \`waitsForYou\` (a reviewer or an assignee to pick, a card that did not start, a held rework, a review that asked for changes with the rounds used, a round reported as failed, a failed worker, review or triage, a failed merge step or "nothing was merged", a conflict, a resolver that stopped or could not resolve), with the answered and acted lines that follow the questions.
 - \`--json\` prints the log's lines as they are, one JSON object per line (time, type, card, title, spec, round, column, label, agents, text and the fields of its type); the first lines are \`{"type":"state",…}\`.
 - A task that matches no card exits 1 and says so; check the name with \`${cli} tasks\`.
 - When the board has given no sign of life for 5 minutes, the watch prints one line saying so (the board may not be running in Orca, so no event comes), and one more when it is back. Silence is not "nothing happened".

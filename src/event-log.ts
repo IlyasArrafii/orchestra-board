@@ -78,6 +78,10 @@ export type LogDraft = {
   label: string | null
   agents: EventAgents
   text: string
+  /** The event waits for the person (`watch --needs-you` prints its line): a held rework, a review left with changes,
+   * a wait for a reviewer or an assignee, a failed task, review or triage, a failed merge step, a conflict, or a
+   * resolver that could not finish. No other line carries it. */
+  waitsForYou?: true
   [field: string]: unknown
 }
 
@@ -246,7 +250,12 @@ function attentionDraft(card: BoardItem, attention: ItemAttention, of: string, n
   const reviewer = card.reviewer?.persona
   const byReviewer = !lead && reviewer && (ieq(attention.agent, reviewer) || ieq(attention.agent, name(reviewer)))
   const agents = { ...(worker ? { worker } : {}), ...(byReviewer ? { reviewer } : {}), ...(lead ? { lead } : {}) }
-  return cardDraft(card, ATTENTION_TYPE[attention.kind], `attention:${of}:${markOf(attention)}`, attentionText(attention, name), { agents, reason: attention.reason ?? attention.kind })
+  return cardDraft(card, ATTENTION_TYPE[attention.kind], `attention:${of}:${markOf(attention)}`, attentionText(attention, name), {
+    agents,
+    reason: attention.reason ?? attention.kind,
+    // A stopped worker is a failed line, not a needs-you one: the mark is what --needs-you prints it by.
+    ...(attention.kind === 'stopped' ? { waitsForYou: true as const } : {})
+  })
 }
 
 /** The event a read finds for a review or a triage that started: keyed by its Orca task, written once. */
@@ -356,11 +365,12 @@ export function eventDraft(event: BoardEvent, cardOf: (item: BoardItem) => Board
   const text = sansTitle(event.body, card.title)
   const worker = workerOf(card)
   const base = (type: EventType, extra: Partial<LogDraft> = {}) => cardDraft(card, type, event.key, text, extra)
+  const mark: Partial<LogDraft> = event.waitsForYou ? { waitsForYou: true } : {}
   switch (prefix) {
     case 'report':
-      return base('reported', { subject: item.report?.subject ?? null, failed: false })
+      return base('reported', { subject: item.report?.subject ?? null, failed: false, ...mark })
     case 'review':
-      return base('reviewed', { round: item.reviewRound ?? roundOf(card), agents: { ...(worker ? { worker } : {}), reviewer: item.persona }, verdict: reviewVerdict(item.report?.subject) })
+      return base('reviewed', { round: item.reviewRound ?? roundOf(card), agents: { ...(worker ? { worker } : {}), reviewer: item.persona }, verdict: reviewVerdict(item.report?.subject), ...mark })
     case 'triage': {
       const { items: triaged } = parseTriage(latestReportOf(item)?.body)
       return base('triaged', {
@@ -374,12 +384,14 @@ export function eventDraft(event: BoardEvent, cardOf: (item: BoardItem) => Board
       })
     }
     case 'failed':
-      if (item.reviews) return base('failed', { role: 'review', agents: { ...(worker ? { worker } : {}), reviewer: item.persona } })
-      if (item.triages) return base('failed', { role: 'triage', agents: { ...(worker ? { worker } : {}), lead: item.persona } })
-      if (reportedFailed(item)) return base('reported', { subject: item.report?.subject ?? null, failed: true })
-      return base('failed', { role: 'work' })
+      // A failed or stopped worker, review or triage waits for the person, and so does a round reported as failed.
+      if (item.reviews) return base('failed', { role: 'review', agents: { ...(worker ? { worker } : {}), reviewer: item.persona }, waitsForYou: true })
+      if (item.triages) return base('failed', { role: 'triage', agents: { ...(worker ? { worker } : {}), lead: item.persona }, waitsForYou: true })
+      if (reportedFailed(item)) return base('reported', { subject: item.report?.subject ?? null, failed: true, waitsForYou: true })
+      return base('failed', { role: 'work', waitsForYou: true })
     case 'wait':
-      return base('waits', { why: text })
+      // A reviewer, an assignee or a start to pick: the wait line itself carries the mark, never its report.
+      return base('waits', { why: text, waitsForYou: true })
     default:
       return null
   }
@@ -411,14 +423,15 @@ export function mergeDrafts(before: MergeView | null, next: MergeView, card: Mer
     const same = was && was.name === step.name
     if (step.state === 'running' && !(same && was.state === 'running')) drafts.push(base('merge-step', `step:${index}:running`, `${step.name}: running`, { step: step.name, state: 'running' }))
     if (step.state === 'failed' && !(same && was.state === 'failed')) {
-      drafts.push(base('merge-step', `step:${index}:failed`, `${step.name}: failed${step.detail ? ` (${oneLine(step.detail)})` : ''}`, { step: step.name, state: 'failed' }))
+      // A conflict renames the trial step and fails it in the same update as the conflict line: one wait, one mark.
+      drafts.push(base('merge-step', `step:${index}:failed`, `${step.name}: failed${step.detail ? ` (${oneLine(step.detail)})` : ''}`, { step: step.name, state: 'failed', ...(next.phase === 'conflict' ? {} : { waitsForYou: true }) }))
     }
   }
   if (next.phase === 'failed' && phase !== 'failed' && next.message && !next.steps.some((step) => step.state === 'failed')) {
-    drafts.push(base('merge-step', 'refused', `nothing was merged: ${oneLine(next.message)}`, { step: null, state: 'failed' }))
+    drafts.push(base('merge-step', 'refused', `nothing was merged: ${oneLine(next.message)}`, { step: null, state: 'failed', waitsForYou: true }))
   }
   if (next.phase === 'conflict' && phase !== 'conflict' && phase !== 'resolving') {
-    drafts.push(base('merge-conflict', 'conflict', `conflicts with ${next.base ?? 'the base'}: ${next.conflicts.join(', ') || 'files not listed'}`, { files: [...next.conflicts] }))
+    drafts.push(base('merge-conflict', 'conflict', `conflicts with ${next.base ?? 'the base'}: ${next.conflicts.join(', ') || 'files not listed'}`, { files: [...next.conflicts], waitsForYou: true }))
   }
   const resolver = next.resolver
   const wasResolver = before?.resolver ?? null
@@ -441,9 +454,9 @@ export function mergeDrafts(before: MergeView | null, next: MergeView, card: Mer
     const agents = { ...(card.worker ? { worker: card.worker } : {}), resolver: resolver.agent }
     if (resolver.report) {
       const ok = next.phase === 'resolved'
-      drafts.push(base('resolver-reported', `resolver:${resolver.taskId}:report`, `${resolver.name} ${ok ? 'resolved the conflicts' : 'could not resolve the conflicts'}: ${oneLine(resolver.report)}`, { agents, ok }))
+      drafts.push(base('resolver-reported', `resolver:${resolver.taskId}:report`, `${resolver.name} ${ok ? 'resolved the conflicts' : 'could not resolve the conflicts'}: ${oneLine(resolver.report)}`, { agents, ok, ...(ok ? {} : { waitsForYou: true }) }))
     } else {
-      drafts.push(base('resolver-gone', `resolver:${resolver.taskId}:gone`, `${resolver.name} stopped without reporting`, { agents }))
+      drafts.push(base('resolver-gone', `resolver:${resolver.taskId}:gone`, `${resolver.name} stopped without reporting`, { agents, waitsForYou: true }))
     }
   }
   if (next.merge && !before?.merge) {
@@ -584,6 +597,38 @@ export class EventLog {
           keys: was && was.column !== 'Done' ? [...was.keys] : []
         }
       }
+      const written = (draft: LogDraft) => {
+        const key = views.has(draft.card) ? draft.card : null
+        return logged.has(draft.id) || (key ? next[key].keys.includes(draft.id) : memory.other.includes(draft.id))
+      }
+      // The stop mark's log line, if an earlier read wrote it: the line written first keeps the mark.
+      const attentionWritten = (cardKey: string) => {
+        const card = views.get(cardKey)
+        const was = memory.cards[cardKey] ?? memory.cards[renamedFrom.get(cardKey) ?? ''] ?? null
+        const mark = card ? markOf(card.attention) : null
+        return Boolean(mark && (was?.keys ?? []).some((id) => id.startsWith('attention:') && id.endsWith(`:${mark}`) && logged.has(id)))
+      }
+      // A stopped worker can be read twice: its attention mark and its task's failure, both of type failed. One wait,
+      // one line: the line written first keeps the mark; when both are new, the task's failure does.
+      const stoppedMarks = new Map<string, { attention?: LogDraft; failed?: LogDraft }>()
+      for (const draft of drafts) {
+        if (draft.type !== 'failed') continue
+        const entry = stoppedMarks.get(draft.card) ?? {}
+        if (draft.role) entry.failed = draft
+        else if (draft.reason === 'stopped') entry.attention = draft
+        stoppedMarks.set(draft.card, entry)
+      }
+      const unmarked = new Set<string>()
+      for (const { attention, failed } of stoppedMarks.values()) {
+        if (!attention || !failed) continue
+        if (written(attention) && !written(failed)) unmarked.add(failed.id)
+        else unmarked.add(attention.id)
+      }
+      for (const draft of drafts) {
+        if (draft.type !== 'failed' || !draft.role || written(draft) || stoppedMarks.get(draft.card)?.attention) continue
+        // The attention line came on an earlier read: the stop is told already, so its failed line is no second wait.
+        if (attentionWritten(draft.card)) unmarked.add(draft.id)
+      }
       const cardKeyOf = (draft: LogDraft) => (views.has(draft.card) ? draft.card : null)
       const quiet = (draft: LogDraft) => {
         const key = cardKeyOf(draft)
@@ -598,12 +643,16 @@ export class EventLog {
         if (said.has(draft.id)) continue
         said.add(draft.id)
         const key = cardKeyOf(draft)
-        const known = logged.has(draft.id) || (key ? next[key].keys.includes(draft.id) : memory.other.includes(draft.id))
+        const known = written(draft)
         if (key) next[key].keys = [...next[key].keys.filter((id) => id !== draft.id), draft.id].slice(-CARD_KEYS_LIMIT)
         else if (!known) memory.other = [...memory.other, draft.id].slice(-OTHER_KEYS_LIMIT)
         if (known || (draft.type !== 'removed' && quiet(draft))) continue
         if (!memory.seeded && draft.type === 'removed') continue
-        out.push(draft)
+        if (unmarked.has(draft.id)) {
+          const line = { ...draft }
+          delete line.waitsForYou
+          out.push(line)
+        } else out.push(draft)
       }
       // A card Done now keeps no keys: no read derives its events again.
       for (const view of Object.values(next)) if (view.column === 'Done') view.keys = []

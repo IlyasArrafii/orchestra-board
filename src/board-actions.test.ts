@@ -16,7 +16,7 @@ import { setClock, setPauseTiming } from './notify'
 import type { Agent, BoardItem, BoardResult, CleanupResult, MergeView, QuestionRecord, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { CLI_SCRIPT, cliScriptText, readyText } from './board-cli'
-import { cardsNeedingYou, firstTicks, historySteps, linkedCards, linkGroups, nextStep, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold } from './shared/model'
+import { cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
 
@@ -1049,6 +1049,7 @@ test("with Review rounds 1, a review that asks for changes goes back once and th
       boardSees(bin, fake.tasks)
       await settle(worker)
       assert.equal(fake.starts.length, 2, 'the review and the rework, nothing more')
+      // Finished work and reviews is off below: the held report shows because it waits for you too.
       const said = 'Ship it: Agent A finished round 2; review rounds used (1 of 1), it waits for you'
       await waitFor(() => shownBodies(host).find((body) => body === said))
       assert.ok(notices(worker).includes(said), 'the toast says it too')
@@ -1080,6 +1081,41 @@ test("with Review rounds 1, a review that asks for changes goes back once and th
       assert.equal((spec().match(/^Changes requested — .+ \(Agent B via Orchestra Board\)/gm) ?? []).length, 1)
       assert.equal(sendBackNotices(worker).length, 1)
       assert.equal((await taskACard(worker))?.column, 'Under Review')
+      // Its review asks for changes with the rounds used: the card waits for you, and both bars count it.
+      const waiting = 'Ship it: Agent B requests changes; review rounds used (1 of 1), it waits for you'
+      await waitFor(() => shownBodies(host).find((body) => body === waiting))
+      const after = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.ok(after.ok)
+      const why = 'review asks for changes, review rounds used: send back or decide'
+      assert.ok(cardsNeedingYou(after.snapshot).some((entry) => entry.item.key === TASK_A_KEY && entry.why === why), 'the status bar counts it')
+      assert.deepEqual(cardsReviewChanges(after.snapshot).map((entry) => entry.item.key), [TASK_A_KEY], 'the decisions bar reads the same card')
+      await waitFor(() => {
+        const bar = (host.callsOf('statusBar.update') as Array<{ text: string; tooltip: string }>).at(-1)
+        return bar?.text === 'Orchestra · 1 need you' && /review asks for changes, review rounds used: send back or decide/.test(bar.tooltip) ? true : undefined
+      })
+    },
+    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviewRounds: 1 }, runs: [ROUND_1_RUN], settings: { notifyResults: false } }
+  ))
+
+test('a send-back whose worker start failed is retried, not counted as a review left with changes', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => fake.tasks.length === 2 || undefined)
+      await startRecorded(dir, fake.tasks[1].id)
+      // The review asks for changes, and Orca cannot start the rework: the hand-back is written and only its start is left.
+      fake.failStart = 'Orca could not open a terminal.'
+      finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.')
+      boardSees(bin, fake.tasks)
+      await waitFor(() => (/^Changes requested —/m.test(spec()) ? true : undefined))
+      const result = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.ok(result.ok)
+      assert.deepEqual(result.snapshot.pendingSendBacks, [TASK_A_KEY], 'the snapshot names the pending hand-back')
+      assert.deepEqual(cardsReviewChanges(result.snapshot), [], 'the decisions bar does not count it')
+      assert.ok(!cardsNeedingYou(result.snapshot).some((entry) => entry.item.key === TASK_A_KEY), 'the status bar does not count it')
     },
     { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
   ))
@@ -3768,6 +3804,7 @@ test('a question gets its reply and a notice; an escalation a notice and a mark 
   }))
 
 const BUILD = `${HEAD}# Task: Build it\n\n**Priority:** P1\n\nBuild it.\n`
+const BUILD_A = '# Agent A\nYou build.\n\n---\n\n# Task: Build it\n\n**Priority:** P1\n\nBuild it.\n'
 const DEPLOY = `${HEAD}# Task: Deploy it\n\n**Priority:** P2\n\nDeploy it.\n`
 const DOCS = `${HEAD}# Task: Write docs\n\n**Priority:** P3\n\nDocs.\n`
 const boardRun = (taskId: string, key: string): RecordedRun => ({
@@ -4819,7 +4856,30 @@ test('a report, a verdict, a card that waits for you and a Done card each give o
     { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS], inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n' } }
   ))
 
-test('a kind switched off in Settings shows no desktop notification while its toast stays; another kind still notifies', () =>
+test('with Finished work and reviews off, the report that waits for a reviewer shows one desktop notification because Waits for you is on', () =>
+  withBoard(
+    { 'agent-a-build-it.md': BUILD_A },
+    async ({ dir, bin, fake, worker, host }) => {
+      const build: OrcaTaskRow = { id: 'task_1', spec: BUILD_A, status: 'dispatched', task_title: 'Agent A: Build it', created_at: '2026-11-09 08:00:00' }
+      fake.tasks.push(build)
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      await seeded(host, dir)
+      build.status = 'completed'
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      const said = 'Build it: Agent A finished round 1; waits for a reviewer'
+      await waitFor(() => shown(host).find((entry) => entry.body === said))
+      assert.equal(shown(host).find((entry) => entry.body === said)?.title, 'Work finished')
+      await sleep(800)
+      await worker.request('board.load', { force: true })
+      await sleep(800)
+      assert.equal(shownBodies(host).filter((body) => body === said).length, 1, 'told once')
+    },
+    { agents: [AGENT_A], settings: { notifyResults: false } }
+  ))
+
+test('the kinds switched off in Settings show no desktop notification while their toast stays; another kind still notifies', () =>
   withBoard(
     { 'bagas-build-it.md': BUILD },
     async ({ dir, bin, fake, worker, host }) => {
@@ -4836,7 +4896,7 @@ test('a kind switched off in Settings shows no desktop notification while its to
       sendMail(bin, { type: 'escalation', subject: 'Blocked: the schema is missing', payload: { taskId: 'task_9' } })
       await waitFor(() => shownBodies(host).find((body) => body === 'A worker needs you: Blocked: the schema is missing'))
     },
-    { settings: { notifyResults: false } }
+    { settings: { notifyResults: false, notifyWaits: false } }
   ))
 
 const IDLE_BODY = [

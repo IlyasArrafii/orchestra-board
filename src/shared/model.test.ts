@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange, watchStatusLine } from './model'
+import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange, watchStatusLine } from './model'
 import { parseMarkdown } from './markdown'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
@@ -1139,11 +1139,81 @@ test('a held card waits for you, and is not one that waits for a reviewer', () =
     agents: [{ id: 'a', name: 'Agent A' }, { id: 'b', name: 'Agent B' }] as never,
     decisions: {},
     renamed: {},
-    reviewFailed: []
+    reviewFailed: [], pendingSendBacks: []
   })
   assert.deepEqual(cardsNeedingReviewer(snapshot(1)), [])
   assert.deepEqual(cardsNeedingYou(snapshot(1)).map((entry) => entry.why), ['review rounds used: review once more, merge or send back'])
   assert.ok(!cardsNeedingYou(snapshot(2)).some((entry) => entry.why.startsWith('review rounds used')), 'a round is left: the card is not held')
+})
+
+/** A card whose round `round` reported and its review completed with `verdict`, with its own keys so several can share one snapshot. */
+const changesCard = (name: string, round: number, lines: string[], verdict: string) => {
+  const key = `spec:${name}`
+  const reviewKey = `spec:b-review-${name}-r${round}`
+  const card = reviewed(round, lines, { key, specFile: `tasks/${name}.md`, reviewer: { key: reviewKey, persona: 'b', round, status: 'completed' } })
+  return { card, review: { ...reviewOf(round, verdict), key: reviewKey, reviews: card.specFile } }
+}
+
+test('a review that asks for changes with the rounds used waits for you, listed with why by the status bar and the decisions bar', () => {
+  // The person's Send back started round 3 after the board's one round: its review asks for changes again.
+  const afterSendBack = changesCard('a-after', 3, [...boardRound(1), ...personRound(2)], 'Request changes: still hangs')
+  // The held rework, after one more Review the person started: that review asks for changes.
+  const heldReviewed = changesCard('a-held', 2, boardRound(1), 'Request changes: still hangs')
+  const items = [afterSendBack.card, afterSendBack.review, heldReviewed.card, heldReviewed.review]
+  const snapshot = (rounds: number, patch: Record<string, unknown> = {}) => ({
+    items,
+    board: { picker: 'lead' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'ask' as const, consults: 'board' as const, leadTriage: false, reviewRounds: rounds, maxWorkers: 3, checks: [], resolver: null, ...patch },
+    agents: LEAD_TEAM,
+    decisions: {},
+    renamed: {},
+    reviewFailed: [], pendingSendBacks: []
+  })
+  assert.deepEqual(cardsNeedingYou(snapshot(1)).map((entry) => [entry.item.key, entry.why]), [
+    [afterSendBack.card.key, 'review asks for changes, review rounds used: send back or decide'],
+    [heldReviewed.card.key, 'review asks for changes, review rounds used: send back or decide']
+  ])
+  assert.deepEqual(cardsReviewChanges(snapshot(1)).map((entry) => entry.item.key), [afterSendBack.card.key, heldReviewed.card.key], 'the decisions bar reads the same two cards')
+  // A hand-back whose worker start failed is written already and retried by the board: the bars do not count it.
+  const pending = { ...snapshot(1), pendingSendBacks: [afterSendBack.card.key] }
+  assert.deepEqual(cardsReviewChanges(pending).map((entry) => entry.item.key), [heldReviewed.card.key])
+  assert.ok(!cardsNeedingYou(pending).some((entry) => entry.item.key === afterSendBack.card.key))
+  // With a round left the board sends the review back, so neither waits for you.
+  assert.deepEqual(cardsReviewChanges(snapshot(2)), [])
+  assert.ok(!cardsNeedingYou(snapshot(2)).some((entry) => entry.item.key === afterSendBack.card.key || entry.item.key === heldReviewed.card.key))
+  // An approve never waits for a send-back, whatever the rounds.
+  const approved = changesCard('a-approved', 3, [...boardRound(1), ...personRound(2)], 'Approve: clean')
+  const approving = { ...snapshot(1), items: [approved.card, approved.review] }
+  assert.deepEqual(cardsReviewChanges(approving), [])
+  assert.ok(!cardsNeedingYou(approving).some((entry) => entry.item.key === approved.card.key))
+  // The lead's triage takes an approve with changes first: the card follows the triage, not this wait.
+  const approvedChanges = changesCard('a-triage', 3, [...boardRound(1), ...personRound(2)], 'Approve with changes: a nit')
+  const triaged = { ...snapshot(1), items: [approvedChanges.card, approvedChanges.review] }
+  assert.deepEqual(cardsReviewChanges(triaged).map((entry) => entry.why), ['review approves with changes, review rounds used: send back or decide'], 'without the triage on, an approve with changes is listed')
+  assert.deepEqual(cardsReviewChanges({ ...triaged, board: { ...triaged.board, lead: 'c', leadTriage: true } }), [], 'the triage takes it')
+})
+
+test("a card with the lead's open questions waits for you, in any column and Done too, once; a card that also needs a reviewer names both", () => {
+  const team = LEAD_TEAM
+  const done = item({ key: 'spec:a-done', column: 'Done', state: 'merged', label: 'Merged', persona: 'a', specFile: 'tasks/a-done.md', taskId: 'task_1', openQuestions: 2 })
+  const answered = reviewed(1, [], { key: 'spec:a-answered', specFile: 'tasks/a-answered.md', openQuestions: 0 })
+  const asking = item({ key: 'spec:a-ask', column: 'Backlog', state: 'not-started', label: 'Not started', persona: '-', specFile: 'tasks/a-ask.md', openQuestions: 1 })
+  const reviewAsk = reported(1, [], { key: 'spec:a-review', specFile: 'tasks/a-review.md', openQuestions: 2 })
+  const snapshot = {
+    items: [done, answered, asking, reviewAsk],
+    board: { picker: 'lead' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'ask' as const, consults: 'board' as const, leadTriage: false, reviewRounds: 1, maxWorkers: 3, checks: [], resolver: null },
+    agents: team,
+    decisions: {},
+    renamed: {},
+    reviewFailed: [], pendingSendBacks: []
+  }
+  assert.deepEqual(cardsNeedingYou(snapshot).map((entry) => [entry.item.key, entry.why]), [
+    [done.key, 'the lead asks 2 questions'],
+    [asking.key, 'pick an assignee; the lead asks 1 question'],
+    [reviewAsk.key, 'pick a reviewer; the lead asks 2 questions']
+  ])
+  // Answered or dismissed questions leave the card alone; a card with none is not listed.
+  const closed = { ...snapshot, items: [done, answered].map((entry) => ({ ...entry, openQuestions: entry.key === done.key ? 0 : undefined })) }
+  assert.deepEqual(cardsNeedingYou(closed), [])
 })
 
 test('follow-ups are read from a report under a loosely matched heading, and "None" is no item', () => {
@@ -1717,7 +1787,7 @@ test('Next step says who the card waits for and the action that moves it on, in 
   assert.equal(failureMerge.text, 'Reviewer approved round 1. Merge it at the end of the Report tab.')
   assert.equal(step(failureReviewed, { review: review('Request changes: fix the check') }).case, 'sends-back', 'automatic review rounds count it as reported')
   assert.equal(step({ ...failureReviewed, review: usedUp.review, taskId: 't2', olderTaskIds: ['t1'], reviewer: usedUp.reviewer }, { review: review('Request changes: fix the check') }).case, 'changes')
-  assert.equal(cardsNeedingYou({ items: [card(flagged)], board: { ...auto, lead: null, leadTriage: false, resolver: null } as never, agents: team, decisions: {}, renamed: {}, reviewFailed: [] })[0]?.why, 'its worker reported the round as failed')
+  assert.equal(cardsNeedingYou({ items: [card(flagged)], board: { ...auto, lead: null, leadTriage: false, resolver: null } as never, agents: team, decisions: {}, renamed: {}, reviewFailed: [], pendingSendBacks: [] })[0]?.why, 'its worker reported the round as failed')
 
   const cleanup = step({ column: 'Done', state: 'merged', review: { verdict: 'Merged', lines: [] } }, { cleanup: { sessions: 2, worktree: 'w', branch: null } })
   assert.equal(cleanup.case, 'cleanup')
@@ -1900,8 +1970,8 @@ const leadTriage = (round: number, body = BLOCKS) =>
 const reviewOf = (round: number, subject: string) =>
   item({ key: `spec:b-review-x-r${round}`, persona: 'b', reviews: 'tasks/a-x.md', reviewRound: round, taskId: `review_${round}`, status: 'completed', report: { outcome: 'succeeded', subject, body: 'The findings.', filesModified: [] } })
 /** The card with round `round` reported and reviewed by Agent B, with these `## Review` lines. */
-const reviewed = (round: number, lines: string[]) =>
-  reported(round, lines, { state: 'reviewed', reviewer: { key: `spec:b-review-x-r${round}`, persona: 'b', round, status: 'completed' } })
+const reviewed = (round: number, lines: string[], patch: Partial<BoardItem> = {}) =>
+  reported(round, lines, { state: 'reviewed', reviewer: { key: `spec:b-review-x-r${round}`, persona: 'b', round, status: 'completed' }, ...patch })
 
 test("with Review rounds 1, round 1's review approves and the triage blocks: the board sends it back by itself and the rounds used stay 0 of 1", () => {
   const card = reviewed(1, [])
@@ -2035,7 +2105,8 @@ const askSnapshot = (items: BoardItem[], reviewRounds: number, reviewFailed: str
   agents: LEAD_TEAM,
   decisions: {},
   renamed: {},
-  reviewFailed
+  reviewFailed,
+  pendingSendBacks: []
 })
 
 test("with Start reviews ask, a rework of a review the board sent back by itself does not wait for a reviewer pick, unless the board's start failed", () => {

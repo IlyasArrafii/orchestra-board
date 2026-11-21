@@ -328,6 +328,107 @@ test('the Merge section: a failed step, a refusal with no step and a resolver go
   assert.deepEqual([question.type, question.agents, question.text], ['needs-you', { worker: 'agent-a', resolver: 'agent-a' }, 'Agent A needs you while resolving the conflicts: Keep which side of src/a.ts?'])
 })
 
+test('the log marks the lines that wait for you, and no others', () => {
+  const card = ship({
+    column: 'Under Review',
+    state: 'reviewed',
+    taskId: 'task_2',
+    olderTaskIds: ['task_1'],
+    status: 'completed',
+    reviewer: { key: 'spec:agent-b-review-ship-it-r2', persona: 'agent-b', round: 2, status: 'completed' }
+  })
+  const reviewItem = review({ key: 'spec:agent-b-review-ship-it-r2', reviewRound: 2, status: 'completed', report: { outcome: 'succeeded', subject: 'Request changes: fix it', body: '', filesModified: [] } })
+  const cardOf = (entry: BoardItem) => (entry.reviews ? card : entry)
+  const markOf = (event: BoardEvent) => eventDraft(event, cardOf)?.waitsForYou
+
+  // A held report, a review left with changes, and a reviewer wait carry the mark.
+  assert.equal(markOf({ ...told('report:task_2', 'Ship it: Agent A finished round 2; review rounds used (1 of 1), it waits for you', card), waitsForYou: true }), true)
+  assert.equal(markOf({ ...told('review:task_r2', 'Ship it: Agent B requests changes; review rounds used (1 of 1), it waits for you', reviewItem), waitsForYou: true }), true)
+  assert.equal(markOf(told('wait:review:task_2', 'Ship it: Agent A finished; pick a reviewer.', card)), true)
+  // A failed worker, a failed step, a refusal, a conflict and a resolver that could not finish wait for you too.
+  const failed = ship({ column: 'Under Review', taskId: 'task_3', status: 'failed', report: null })
+  assert.equal(markOf(told('failed:task_3', 'Ship it: Agent A failed without a report in round 1.', failed)), true)
+  const checking = view({ phase: 'checking', steps: [step('The tests', 'running')] })
+  const failure = view({ phase: 'failed', steps: [step('The tests', 'failed', 'exit 1')] })
+  assert.deepEqual(
+    mergeDrafts(checking, failure, SHIP_CARD, 's').map((draft) => [draft.type, draft.waitsForYou]),
+    [['merge-step', true]]
+  )
+  assert.deepEqual(
+    mergeDrafts(checking, view({ phase: 'failed', message: 'The checkout is dirty.' }), SHIP_CARD, 's').map((draft) => [draft.type, draft.waitsForYou]),
+    [['merge-step', true]]
+  )
+  assert.deepEqual(
+    mergeDrafts(view({ phase: 'checking' }), view({ phase: 'conflict', steps: [step('Conflicts with main', 'failed')], conflicts: ['src/a.ts'] }), SHIP_CARD, 's').map((draft) => [draft.type, draft.waitsForYou]),
+    [['merge-step', undefined], ['merge-conflict', true]],
+    'the conflict renames and fails the trial step: the conflict line is the one marked wait'
+  )
+  const resolver = { agent: 'agent-a', name: 'Agent A', taskId: 'task_9', startedAt: '', report: null }
+  const gone = mergeDrafts(view({ phase: 'resolving', resolver }), view({ phase: 'conflict', resolver, conflicts: ['a.ts'] }), SHIP_CARD, 's')
+  assert.deepEqual(gone.map((draft) => [draft.type, draft.waitsForYou]), [['resolver-gone', true]])
+  const couldNot = mergeDrafts(view({ phase: 'resolving', resolver }), view({ phase: 'conflict', resolver: { ...resolver, report: 'Both sides need it.' }, conflicts: ['a.ts'] }), SHIP_CARD, 's')
+  assert.deepEqual(couldNot.map((draft) => [draft.type, draft.waitsForYou]), [['resolver-reported', true]])
+  const resolved = mergeDrafts(view({ phase: 'resolving', resolver }), view({ phase: 'resolved', resolver: { ...resolver, report: 'Both sides kept.' } }), SHIP_CARD, 's')
+  assert.deepEqual(resolved.map((draft) => [draft.type, draft.waitsForYou]), [['resolver-reported', undefined]])
+
+  // No mark: a report whose review starts, a verdict within the rounds, the report that says it waits for a reviewer,
+  // and a running step.
+  assert.equal(markOf(told('report:task_2', 'Ship it: Agent A finished round 2; the review starts', card)), undefined)
+  assert.equal(markOf(told('review:task_r2', 'Ship it: Agent B requests changes', reviewItem)), undefined)
+  assert.equal(markOf(told('report:task_2', 'Ship it: Agent A finished round 2; waits for a reviewer', card)), undefined)
+  assert.deepEqual(
+    mergeDrafts(null, checking, SHIP_CARD, 's').map((draft) => [draft.type, draft.waitsForYou]),
+    [['merge-started', undefined], ['merge-step', undefined]]
+  )
+})
+
+test('a stopped worker writes one marked wait: its failed task line, not its attention line too', async () => {
+  const folder = tempFolder()
+  try {
+    const log = new EventLog(() => undefined)
+    const observe = observer(log, folder)
+    await observe([ship({ column: 'In Progress', label: 'Running', taskId: 'task_1', status: 'dispatched' })])
+    const stopped = ship({
+      column: 'In Progress',
+      label: 'Worker stopped',
+      taskId: 'task_1',
+      status: 'failed',
+      report: null,
+      attention: { kind: 'stopped', agent: 'Agent A', text: "Agent A's process exited without a report.", at: '2026-11-21T08:00:00Z' }
+    })
+    await observe([stopped], [told('failed:task_1', 'Ship it: Agent A failed without a report in round 1.', stopped)])
+    const written = lines(folder)
+    assert.equal(written.filter((line) => line.waitsForYou === true).length, 1, 'one wait, one line')
+    assert.equal(written.find((line) => line.waitsForYou)?.role, 'work', "the task's failed line keeps the mark")
+    assert.equal(written.filter((line) => line.id.startsWith('attention:')).length, 1, 'the stop is still written')
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test('a stop whose mark is written before its task fails keeps one marked line across reads', async () => {
+  const folder = tempFolder()
+  try {
+    const log = new EventLog(() => undefined)
+    const observe = observer(log, folder)
+    const running = ship({ column: 'In Progress', label: 'Running', taskId: 'task_1', status: 'dispatched' })
+    await observe([running])
+    const mark = { kind: 'stopped' as const, agent: 'Agent A', text: "Agent A's process exited without a report.", at: '2026-11-21T08:00:00Z' }
+    // First read: the mark, with Orca still showing the task as dispatched.
+    await observe([ship({ column: 'In Progress', label: 'Worker stopped', taskId: 'task_1', status: 'dispatched', attention: mark })])
+    // Second read: Orca shows the task failed, and the attention line is not drafted again.
+    const failed = ship({ column: 'Under Review', label: 'Failed: needs a look', taskId: 'task_1', status: 'failed', report: null, attention: mark })
+    await observe([failed], [told('failed:task_1', 'Ship it: Agent A failed without a report in round 1.', failed)])
+    const written = lines(folder)
+    const marked = written.filter((line) => line.waitsForYou === true)
+    assert.equal(marked.length, 1, 'one wait, one line')
+    assert.ok(marked[0].id.startsWith('attention:'), 'the stop mark was written first and keeps the mark')
+    assert.equal(written.find((line) => line.id === 'failed:task_1')?.waitsForYou, undefined, "the task's failed line is the second line")
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
 test("a task Retry starts again that fails again is written again, once, also after a reload", async () => {
   const folder = tempFolder()
   try {

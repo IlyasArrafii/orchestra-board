@@ -81,10 +81,10 @@ import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
 import { AttentionStore, settleFailedStop, dispatchHealth, workerEnded, hiddenMark, readKilledCheck, RunWatcher, terminalClosed, watchTiming, withAttention, type AttentionEntry, type DispatchHealth } from './run-watch'
 import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeCard, mergeDrafts, resolverAsks, type LogDraft } from './event-log'
-import { boardEvents, classifyEscalation, clock, CONTINUE_NOTE, pauseTiming, reviewerWaits, roundNumber, SentLog, waitKey, type BoardEvent } from './notify'
+import { boardEvents, classifyEscalation, clock, CONTINUE_NOTE, notifyKinds, pauseTiming, reviewerWaits, roundNumber, SentLog, showsNotification, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
-import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type NotifyKind, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
+import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
 import { cardNamed, isAction, latestReportOf, parseTriage, parseUtc, questionOpen } from './shared/model'
 import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
@@ -436,12 +436,25 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  /** The reviewer of a card's current review, as `automaticSendBack` takes it: its ID and the name the board shows. */
+  function reviewAuthor(item: BoardItem, agents: Agent[]): { id: string; name: string } {
+    const id = item.reviewer?.persona ?? ''
+    return { id, name: agents.find((agent) => agent.id === id)?.name ?? id }
+  }
+
   /**
    * The team check runs here, so on each refresh and after each team change (republish): cards that name an agent
    * the board cannot start, a dependency not on the board, or an agent with no prompt. It only reads.
    */
   function snapshotFrom(base: Pick<BoardSnapshot, 'generatedAt' | 'teamFolder' | 'columns'>, state: TeamState, folder: string | null): BoardSnapshot {
     const items = [...fullItems.values()]
+    // A hand-back its worker's start could not make is retried by the board: the card is not a review left with changes.
+    const pendingSendBacks = items
+      .filter((item) => {
+        const review = item.reviewer ? fullItems.get(item.reviewer.key) : null
+        return Boolean(review && automaticSendBack(item, review, state.config.board.reviewRounds, reviewAuthor(item, state.config.agents))?.pending)
+      })
+      .map((item) => item.key)
     return {
       ...base,
       items: withQuestionCounts(withSlots(withResolverMarks(withAttention(items, attention.current(folder)), folder))).map(lightItem),
@@ -451,7 +464,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       renamed: state.config.renamed,
       problems: teamProblems(items, state.config.agents, state.config.renamed, state.prompts.agents),
       decisions: engine.current(),
-      reviewFailed: [...reviewErrors.keys()].filter((key) => fullItems.has(key))
+      reviewFailed: [...reviewErrors.keys()].filter((key) => fullItems.has(key)),
+      pendingSendBacks
     }
   }
 
@@ -3667,11 +3681,7 @@ ${section}` }
   async function sendBackReviews(folder: string): Promise<void> {
     const config = await readConfig(folder)
     const rounds = config.board.reviewRounds
-    const reviewerOf = (item: BoardItem) => {
-      const id = item.reviewer?.persona ?? ''
-      return { id, name: config.agents.find((agent) => agent.id === id)?.name ?? id }
-    }
-    const plan = (item: BoardItem) => automaticSendBack(item, item.reviewer ? fullItems.get(item.reviewer.key) : null, rounds, reviewerOf(item))
+    const plan = (item: BoardItem) => automaticSendBack(item, item.reviewer ? fullItems.get(item.reviewer.key) : null, rounds, reviewAuthor(item, config.agents))
     const sent: string[] = []
     // A send back of the person's whose start failed (PERSON_AUTHOR): the board finishes it, and says it was theirs.
     const finished: string[] = []
@@ -4716,10 +4726,13 @@ ${section}` }
     orca.panels.post('board.notice', { message, tone })
   }
 
-  /** Whether Settings → Board lets the board show this kind of desktop notification (each is on unless switched off). */
-  async function notifies(kind: NotifyKind): Promise<boolean> {
-    const on = async (key: string) => (await orca.settings.get(key).catch(() => undefined)) !== false
-    return (await on(NOTIFY_SETTINGS.all)) && on(NOTIFY_SETTINGS[kind])
+  /** Whether Settings → Board lets the board show this event's desktop notification (its kinds are on unless switched off). */
+  async function notifies(event: BoardEvent): Promise<boolean> {
+    const values = new Map<string, boolean>()
+    for (const key of [NOTIFY_SETTINGS.all, ...notifyKinds(event).map((kind) => NOTIFY_SETTINGS[kind])]) {
+      if (!values.has(key)) values.set(key, (await orca.settings.get(key).catch(() => undefined)) !== false)
+    }
+    return showsNotification(event, (key) => values.get(key) ?? true)
   }
 
   /**
@@ -4731,7 +4744,7 @@ ${section}` }
     await sent.add(folder, [event.key, ...(event.also ?? [])])
     if (toast) notice(event.body, event.tone)
     else orca.log(event.body)
-    if (stopped || !(await notifies(event.kind))) return
+    if (stopped || !(await notifies(event))) return
     try {
       await orca.host.call('notifications.show', { title: event.title, body: event.body })
     } catch (error) {
@@ -4777,6 +4790,7 @@ ${section}` }
           return Boolean(triagePlan(card, card.reviewer ? fullItems.get(card.reviewer.key) : null, config.board, config.agents, reviewer, { earlier }))
         },
         roundsUsed: (item) => roundsUsedHold(item, config.board.reviewRounds),
+        reviewRounds: config.board.reviewRounds,
         // Its review runs or the board starts it in this pass: a reviewer of this round, a start cut off, or a clear pick.
         reviewStarts: (item) =>
           Boolean(item.reviewer && item.reviewer.round === roundNumber(item)) ||
