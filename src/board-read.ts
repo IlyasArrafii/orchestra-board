@@ -299,6 +299,12 @@ function reviewText(text: string): string | null {
   return heading ? text.slice(heading.index + heading[0].length) : null
 }
 
+/** The `## Review` lines a spec text keeps, as a card reads them: blank lines gone, trailing spaces trimmed. */
+export function reviewLinesOf(raw: string): string[] {
+  const review = reviewText(lf(raw))
+  return review === null ? [] : review.split('\n').map(trimEnd).filter((line) => trim(line) !== '')
+}
+
 /** The last verdict line under "## Review" decides; "Rework" opens a new round (no verdict). */
 function verdictOf(text: string): string | null {
   const review = reviewText(text)
@@ -342,7 +348,7 @@ function readSpec(fileName: string, raw: string, modified: Date, team: Team): Sp
   const triaged = reviewed || consulted ? null : linkOf(beforeReview, TRIAGES_LINE)
   const answered = reviewed || consulted || triaged ? null : linkOf(beforeReview, ANSWERS_LINE)
   // A line keeps its indent: an indented line continues the note above it and is never a verdict.
-  const reviewLines = review === null ? [] : review.split('\n').map(trimEnd).filter((line) => trim(line) !== '')
+  const reviewLines = reviewLinesOf(text)
   const separator = SEPARATOR.exec(beforeReview)
   const briefPart = separator ? beforeReview.slice(separator.index + separator[0].length) : beforeReview
   const dependsOn = [...briefPart.matchAll(DEPENDS_ON)]

@@ -672,6 +672,8 @@ const noteText = (note: string) =>
  * (Send back with the review). Else null. The note names the round, so an earlier round's lines never match.
  * The person's lines match only with the note as Send back prefills it: a note the person edited is not retried as
  * the person's: a later pass sees the review as not sent back yet (and with rounds left, sends it back by itself).
+ * Only the board's hand-backs are checked with it (automaticSendBack, and reworkCard for a plan from an older read);
+ * the person's own Send back writes its lines each time they press it, whatever note they used before.
  */
 export function sendBackPending(lines: string[], note: string, by: string): 'board' | 'person' | null {
   // A steer sent meanwhile is no part of the hand-back.

@@ -556,15 +556,15 @@ async function waitFor<T>(read: () => T | undefined | Promise<T | undefined>, ms
 }
 
 /**
- * Refreshes the board until `read` has a value. An inbox card whose pick a pass tried waits for a pass that a later
- * refresh starts (in Orca, the board's timer).
+ * Refreshes the board until `read` has a value, at most `ms`; the `what` names the condition in a timeout. An inbox
+ * card whose pick a pass tried waits for a pass that a later refresh starts (in Orca, the board's timer).
  */
-async function refreshUntil<T>(worker: Awaited<ReturnType<typeof mountWorker>>, read: () => T | undefined | Promise<T | undefined>, ms = WAIT_MS): Promise<T> {
+async function refreshUntil<T>(worker: Awaited<ReturnType<typeof mountWorker>>, read: () => T | undefined | Promise<T | undefined>, what = 'the board', ms = WAIT_MS): Promise<T> {
   const end = Date.now() + ms
   for (;;) {
     const value = await read()
     if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for the worker after ${ms / 1000} seconds`)
+    if (Date.now() > end) throw new Error(`Timed out after ${ms / 1000} seconds waiting for ${what}`)
     await worker.request('board.load', { force: true })
     await new Promise((resolve) => setTimeout(resolve, 500))
   }
@@ -1281,6 +1281,48 @@ test('an automatic round whose start Orca could not make is tried again with no 
       const base = fakeOrca(fake)
       let down = true
       setOrcaRunner(async (args, env, ms) => {
+        if (down && args[1] === 'worker-start' && args.some((arg) => arg.endsWith('agent-a-ship-it.md'))) throw new Error('Orca is not reachable.')
+        return base(args, env, ms)
+      })
+      await worker.request('board.load', { force: true })
+      await worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
+      finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.')
+      boardSees(bin, fake.tasks)
+      // Refreshes until a pass has seen the review and tried its start. Orca stays unreachable meanwhile, so a pass
+      // this wait starts tries the hand-back again; only the start fails, and the pair goes in once.
+      await refreshUntil(worker, () => notices(worker).find((message) => message.includes('did not go back to its worker')), 'the failed start to be told')
+      assert.equal(fake.starts.length, 1, 'only the review: the start failed')
+      assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 1)
+
+      // A later refresh starts Agent A only: the lines are there already, and they do not use up the one round.
+      down = false
+      await refreshUntil(worker, () => fake.tasks.length === 3 || undefined, 'the rework to start')
+      await refreshUntil(worker, async () => (await readRuns(dir)).find((run) => run.taskId === fake.tasks[2]?.id), 'the board to record the rework start')
+      assert.equal(specArg(fake.starts[1]), 'agent-a-ship-it.md')
+      assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 1)
+      assert.equal((spec().match(/^Rework — /gm) ?? []).length, 1)
+      await refreshUntil(worker, () => sendBackNotices(worker)[0], 'the board to tell that the review was sent back')
+    },
+    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+  ))
+
+test('two passes over one review whose start Orca could not make write one pair of lines and start the worker once', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      const base = fakeOrca(fake)
+      let down = true
+      let holdTaskList = false
+      let held = false
+      const release = deferred()
+      setOrcaRunner(async (args, env, ms) => {
+        if (holdTaskList && args[1] === 'task-list') {
+          held = true
+          await release.promise
+        }
         if (down && args[1] === 'worker-start' && args.some((arg) => arg.endsWith('agent-a-ship-it.md'))) {
           down = false
           throw new Error('Orca is not reachable.')
@@ -1291,21 +1333,58 @@ test('an automatic round whose start Orca could not make is tried again with no 
       await worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
       finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.')
       boardSees(bin, fake.tasks)
-      // One pass that sees the review, without waiting for the board's timer: a second would start Agent A already.
-      await worker.request('board.load', { force: true })
-      await waitFor(() => notices(worker).find((message) => message.includes('did not go back to its worker')))
-      assert.equal(fake.starts.length, 1, 'only the review: the start failed')
-      assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 1)
 
-      // A later refresh starts Agent A only: the lines are there already, and they do not use up the one round.
-      await refreshUntil(worker, () => fake.tasks.length === 3 || undefined)
-      await startRecorded(dir, fake.tasks[2].id)
-      assert.equal(specArg(fake.starts[1]), 'agent-a-ship-it.md')
+      // The pass that sees the review stops in Orca's task list, before it writes the hand-back. A refresh then reads
+      // the board without those lines and asks the pass for one more turn: both turns plan from that same read.
+      holdTaskList = true
+      await worker.request('board.load', { force: true })
+      try {
+        await waitFor(() => (held ? true : undefined))
+        await worker.request('board.load', { force: true })
+      } finally {
+        holdTaskList = false
+        release.resolve()
+      }
+
+      // The first turn writes the pair and its start fails; the second starts the worker with the pair in once. The
+      // second turn is already queued by the pass itself (a refresh asked for it), so a passive wait sees it without
+      // reading the board again: a refresh would replace the read both turns plan from, which is what this checks.
+      await waitFor(() => (fake.tasks.length === 3 ? true : undefined))
+      await refreshUntil(worker, async () => (await readRuns(dir)).find((run) => run.taskId === fake.tasks[2]?.id), 'the board to record the rework start')
+      assert.equal(fake.starts.filter((args) => args.some((arg) => arg.endsWith('agent-a-ship-it.md'))).length, 1, 'the worker started once')
+      assert.equal(fake.starts.length, 2, 'the review and that one start')
       assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 1)
       assert.equal((spec().match(/^Rework — /gm) ?? []).length, 1)
-      await waitFor(() => sendBackNotices(worker)[0])
     },
     { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+  ))
+
+test('two Send backs with the same note on consecutive rounds write a pair of lines each', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+      const note = 'Address the review findings.'
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      await worker.request('task.move', { key: TASK_A_KEY, to: 'In Progress', note })
+      await refreshUntil(worker, () => fake.tasks.length === 2 || undefined, 'round 2 to start')
+      await refreshUntil(worker, async () => (await readRuns(dir)).find((run) => run.taskId === fake.tasks[1]?.id), 'the board to record the first send back')
+
+      // Round 2 reports: the card is Under Review again, and the person sends it back with the same note.
+      finish(fake.tasks[1], 'Done: the findings are addressed', 'Both items are fixed.')
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, async () => ((await taskACard(worker))?.column === 'Under Review' ? true : undefined), 'round 2 to be under review')
+      await worker.request('task.move', { key: TASK_A_KEY, to: 'In Progress', note })
+      await refreshUntil(worker, () => fake.tasks.length === 3 || undefined, 'round 3 to start')
+      await refreshUntil(worker, async () => (await readRuns(dir)).find((run) => run.taskId === fake.tasks[2]?.id), 'the board to record the second send back')
+
+      assert.equal(fake.starts.length, 2, 'a start per Send back')
+      assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 2)
+      assert.equal((spec().match(/^Rework — /gm) ?? []).length, 2)
+    },
+    { agents: [AGENT_A], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask' }, runs: [ROUND_1_RUN] }
   ))
 
 test("the person's Send back with the review whose start Orca could not make is started on a later pass, with no second pair of lines and no round used", () =>

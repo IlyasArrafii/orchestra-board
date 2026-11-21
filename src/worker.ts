@@ -68,7 +68,7 @@ import { readConflicts } from './conflicts'
 import { diffRange, insideFolder, readDiff, readDiffFile, readLines, safeTreePath, sameRange, type DiffRange } from './diff'
 import { runGit } from './git-history'
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, statusBarView } from './board-source'
-import { BoardReader, readBoard, SharedReads } from './board-read'
+import { BoardReader, readBoard, reviewLinesOf, SharedReads } from './board-read'
 import { awaitingPick, awaitingWorker, CheckoutWait, CleanupWait, PickWait, ReadySince, ReviewWait, reviewWaits, roundOf, startable, StartQueue, unstarted, type PendingReview, type QueuedStart } from './card-wait'
 import { busyCards, CHECKOUT_LABEL, readyList, SLOT_LABEL, slotMarks, slotPlan, startsNow, type SlotPlan } from './worker-slots'
 import { DecisionEngine } from './decisions'
@@ -87,7 +87,7 @@ import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
 import { cardNamed, isAction, latestReportOf, parseTriage, parseUtc, questionOpen } from './shared/model'
-import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
+import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -2940,7 +2940,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * Sends a card under review back to its worker: a Changes requested line with the note (the person's, or by
    * `by` for an automatic round, who signs its Rework line too), the Rework line, then the worker, in its open
    * session when it has one. `pending`: a hand-back (an automatic round, or the person's Send back) whose lines are
-   * written already and whose start did not happen; only the start is left, so no second pair of lines goes in.
+   * written already and whose start did not happen; only the start is left, so no second pair of lines goes in. A
+   * board hand-back planned from a read older than another pass's write is checked against the spec too, so its pair
+   * goes in once; the person's own Send back has a free note, which may repeat on a later round, so it always writes
+   * its lines. `pendingBy` says whose lines were already there, for the notice and the History entry.
    */
   async function reworkCard(
     folder: string,
@@ -2948,14 +2951,20 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     item: BoardItem,
     note: string,
     automatic?: { by: string; pending: boolean; via: 'review' | 'triage' }
-  ): Promise<{ name: string; taskId: string; reused: boolean }> {
+  ): Promise<{ name: string; taskId: string; reused: boolean; pendingBy: 'board' | 'person' | null }> {
     if (item.persona === '-') throw codedError('invalid_params', 'This card has no agent to send the changes to.')
     const config = await readConfig(folder)
     const nameOf = (id: string) => config.agents.find((agent) => agent.id === id)?.name ?? id
     const name = nameOf(item.persona)
-    const person = !automatic || automatic.by === PERSON_AUTHOR
+    // The spec says whether this board hand-back's pair is already there (a pass planned it from an older read). The
+    // person's own Send back is not checked: their free note may be the same on another round.
+    let pendingBy: 'board' | 'person' | null = null
+    if (automatic) {
+      pendingBy = automatic.pending ? (automatic.by === PERSON_AUTHOR ? 'person' : 'board') : sendBackPending(reviewLinesOf(await readCardSpec(folder, lock, item)), note, automatic.by)
+    }
+    const person = pendingBy ? pendingBy === 'person' : !automatic || automatic.by === PERSON_AUTHOR
     const prepare = async () => {
-      if (automatic?.pending) return
+      if (pendingBy) return
       const now = new Date()
       await appendReview(folder, lock.key, 'Changes requested', note, now, automatic?.by)
       await appendReview(folder, lock.key, 'Rework', reworkLine(name), now, automatic?.by)
@@ -2971,7 +2980,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     await events.write(folder, [
       cardDraft({ ...item, key: lock.key }, 'sent-back', `sent-back:${started.taskId}`, text, { round, column: 'In Progress', label: null, agents, by, via, reviewRound: via !== 'triage' })
     ])
-    return started
+    return { ...started, pendingBy }
   }
 
   /** What a rework says it did: the same session goes on, or the worker starts again. */
@@ -3694,7 +3703,10 @@ ${section}` }
         const started = await onCard(seen.key, 'start', seen, async (item, lock) => {
           // The card as it is now: a person's verdict or Changes requested got there first, and nothing more goes back.
           const now = plan(item)
-          return now ? { ...(await reworkCard(folder, lock, item, now.note, { by: now.by, pending: now.pending, via: 'review' })), person: now.by === PERSON_AUTHOR } : null
+          if (!now) return null
+          const result = await reworkCard(folder, lock, item, now.note, { by: now.by, pending: now.pending, via: 'review' })
+          // A plan from an older read can meet the person's pending pair of the same note: the start is theirs.
+          return { ...result, person: result.pendingBy ? result.pendingBy === 'person' : now.by === PERSON_AUTHOR }
         })
         if (started) (started.person ? finished : sent).push(`"${seen.title}": ${reworkMessage(started)}`)
       } catch (error) {
