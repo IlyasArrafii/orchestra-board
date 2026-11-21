@@ -20,6 +20,7 @@ import {
   linkedSpecFile,
   markNeedsYou,
   mergeBlocker,
+  needsReviewer,
   nextStep,
   jevNobodyFits,
   jevActsAlone,
@@ -392,16 +393,20 @@ export function DetailDialog({
   const reportAvailable = cardReportAvailable(item, reviewCard)
   const reviewers = workers.filter((entry) => entry.id !== item.persona)
   const jevReviewer = decision?.reviewer && decision.reviewer.agent !== item.persona && !jevNobodyFits(decision.reviewer) ? decision.reviewer.agent : null
-  // The suggestion (the lead's **Reviewer:** line, else Jev, else the best fit) only prefills; the review starts with whoever you pick.
-  const suggestedPick = suggestedReviewerPick(item, agents, decision, snapshot.renamed)
-  const suggestedBy = suggestedPick?.agent ?? null
-  const suggestedFrom = suggestedPick ? suggestionFrom(suggestedPick.how) : null
+  // The reviewer the board starts by itself when the work is reported, when the team's rules name a clear one.
+  const autoReviewer = !isReview && item.specFile ? boardReviewerPick(item, snapshot.items, snapshot.board, agents, decision, snapshot.renamed) : null
+  // The board starts a reported round's review only while it still waits for one: a running or finished review, or a
+  // round reported as failed, leaves today's suggestion.
+  const autoStarts = Boolean(autoReviewer) && !snapshot.reviewFailed.includes(item.key) && (item.column !== 'Under Review' || needsReviewer(item))
+  // The review the board starts prefills the reviewer it starts, with how it was picked; otherwise the suggestion
+  // (the lead's **Reviewer:** line, else Jev, else the best fit). Either way, the review starts with whoever you pick.
+  const prefilled = autoStarts ? autoReviewer : suggestedReviewerPick(item, agents, decision, snapshot.renamed)
+  const prefilledBy = prefilled?.agent ?? null
+  const prefilledFrom = prefilled ? suggestionFrom(prefilled.how) : null
   const canReview = !isReview && Boolean(item.specFile) && item.column === 'Under Review'
   // Jev's Noul saying nobody can review leaves the choice to you: nothing is prefilled.
   const nobodyReviews = jevNobodyFits(decision?.reviewer)
-  const chosenReviewer = reviewerChoice ?? suggestedBy ?? (nobodyReviews ? undefined : reviewers[0]?.id)
-  // The reviewer the board starts by itself when the work is reported, when the team's rules name a clear one.
-  const autoReviewer = !isReview && item.specFile ? boardReviewerPick(item, snapshot.items, snapshot.board, agents, decision, snapshot.renamed) : null
+  const chosenReviewer = reviewerChoice ?? prefilledBy ?? (nobodyReviews ? undefined : reviewers[0]?.id)
   // The lead's triage of this round: running, ready to merge, or what blocks it (with Send back's note).
   const triageNow = (() => {
     const triage = currentTriage(item, detail?.triageTasks)
@@ -516,10 +521,10 @@ export function DetailDialog({
     const jevMark = (id: string) => (id === jevReviewer && decision?.reviewer ? <JevMark note={jevReviewerNote} /> : null)
     const chosenName = chosenReviewer ? personaName(chosenReviewer, agents) : null
     const pickerTip = [
-      suggestedBy ? `Suggested: ${personaName(suggestedBy, agents)} (${suggestedFrom})` : nobodyReviews && decision?.reviewer ? `${jevWhyNot(decision.reviewer, 'reviewer')}: pick who should review it` : 'Pick who reviews it',
+      prefilledBy ? `${autoStarts ? 'The board starts' : 'Suggested'}: ${personaName(prefilledBy, agents)} (${prefilledFrom})` : nobodyReviews && decision?.reviewer ? `${jevWhyNot(decision.reviewer, 'reviewer')}: pick who should review it` : 'Pick who reviews it',
       // The closed picker's ✦ takes no hover of its own (Radix's SelectValue ignores the pointer): its note is here,
       // unless the suggestion already is Jev's and says it.
-      jevReviewer && (jevReviewer !== suggestedBy || suggestedPick?.how.by !== 'jev') ? jevReviewerNote : ''
+      jevReviewer && (jevReviewer !== prefilledBy || prefilled?.how.by !== 'jev') ? jevReviewerNote : ''
     ]
       .filter(Boolean)
       .join('. ')
@@ -548,7 +553,7 @@ export function DetailDialog({
               <SelectItem key={entry.id} value={entry.id}>
                 <AgentAvatar persona={entry.id} agents={agents} className="size-4 text-[9px]" /> {entry.name}
                 {jevMark(entry.id)}
-                {entry.id === suggestedBy && suggestedPick?.how.by !== 'jev' && <span className="text-muted-foreground">· {suggestedFrom}</span>}
+                {entry.id === prefilledBy && prefilled?.how.by !== 'jev' && <span className="text-muted-foreground">· {prefilledFrom}</span>}
               </SelectItem>
             ))}
           </SelectContent>
@@ -942,23 +947,22 @@ export function DetailDialog({
                         {verdict ? <VerdictBadge verdict={verdict} short /> : <span className="shrink-0 text-muted-foreground">· {reviewerState(item.reviewer)}</span>}
                         <span className="shrink-0 font-mono text-[11px] text-muted-foreground">R{item.reviewer.round}</span>
                       </button>
-                    ) : (autoReviewer ?? suggestedPick) ? (
+                    ) : prefilled ? (
                       // Before a review: the prefilled reviewer, where it comes from, and whether the board starts it by itself.
                       (() => {
-                        const shown = (autoReviewer ?? suggestedPick) as NonNullable<typeof suggestedPick>
+                        const shown = prefilled
                         const from = suggestionFrom(shown.how)
                         // Jev's suggestion is its ✦ mark, with Jev's note on hover; another keeps its words.
                         const byJev = shown.how.by === 'jev'
-                        const starts = Boolean(autoReviewer) && !snapshot.reviewFailed.includes(item.key)
-                        const when = starts ? 'the board starts them' : item.column === 'Under Review' ? 'waits for you' : 'the board asks you'
-                        const full = `${personaName(shown.agent, agents)}: ${from}; ${starts ? 'the board starts them by itself' : 'the board waits for you to start a review'}${item.column === 'Under Review' ? '' : ' when the work is reported'}`
+                        const when = autoStarts ? 'the board starts them' : item.column === 'Under Review' ? 'waits for you' : 'the board asks you'
+                        const full = `${personaName(shown.agent, agents)}: ${from}; ${autoStarts ? 'the board starts them by itself' : 'the board waits for you to start a review'}${item.column === 'Under Review' ? '' : ' when the work is reported'}`
                         return (
                           <span className="block min-w-0 text-xs" title={full}>
                             <span className="flex min-w-0 items-center gap-1.5">
                               <AgentAvatar persona={shown.agent} agents={agents} className="size-4 text-[9px]" />
                               <span className="min-w-12 truncate">{personaName(shown.agent, agents)}</span>
                               {byJev && <JevMark note={decision?.reviewer?.agent === shown.agent ? jevReviewerNote : from} />}
-                              <span className={cn('shrink-0', starts ? 'text-muted-foreground' : 'text-foreground')}>· {when}</span>
+                              <span className={cn('shrink-0', autoStarts ? 'text-muted-foreground' : 'text-foreground')}>· {when}</span>
                             </span>
                             {/* Where the suggestion comes from: on its own line unless the picker is in the row (its list and tooltip say it); Jev's is its mark. */}
                             {!canReview && !byJev && <span className="mt-0.5 block truncate pl-[22px] text-muted-foreground">{from}</span>}
