@@ -13,7 +13,7 @@ import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, ST
 import { pathOrca, setBoardOrca } from './board-read'
 import { setWaitSpawner, setWatchTiming, type AttentionEntry, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
-import type { Agent, BoardItem, BoardResult, CleanupResult, MergeView, QuestionRecord, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
+import type { Agent, BoardItem, BoardResult, CleanupResult, Decision, MergeView, NextPick, QuestionRecord, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { CLI_SCRIPT, cliScriptText, readyText } from './board-cli'
 import { cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold } from './shared/model'
@@ -7076,7 +7076,7 @@ test('an inbox card refused for uncommitted work, held back once the checkout is
 const manualSpec = (title: string, priority = 'P2', more = '') => slotSpec(title, priority, `**Start:** manual\n${more}`)
 const pick = (key: string, agent: string | null = null) => ({ key, agent })
 const readyOf = async (worker: Awaited<ReturnType<typeof mountWorker>>) => (await worker.request('board.ready')) as ReadyList
-const startNextOf = async (worker: Awaited<ReturnType<typeof mountWorker>>, cards: Array<{ key: string; agent: string | null }>) => (await worker.request('board.startNext', { cards })) as StartNextResult
+const startNextOf = async (worker: Awaited<ReturnType<typeof mountWorker>>, cards: NextPick[]) => (await worker.request('board.startNext', { cards })) as StartNextResult
 const startStep = (item: BoardItem) => nextStep({ item, board: { picker: 'me', reviews: 'auto', reviewRounds: 1 }, agents: [], decision: undefined })
 
 /** The spec files changed last a minute apart, oldest first, so Start next lists cards of one priority in that order; a refresh reads them. */
@@ -7364,6 +7364,153 @@ test('a ticked card refused for uncommitted work waits for a clean checkout out 
       }
     },
     { board: { branch: 'new', maxWorkers: 2 }, git: true, uncommitted: { 'src/timing.ts': 'export {}\n' } }
+  ))
+
+test("Start next keeps Jev's suggested worker: the card starts with it, History reads Jev's pick, and the picker is not asked again", async () => {
+  const jev = clearJev('bagas')
+  try {
+    await withBoard(
+      { 'unassigned-jev-pick.md': slotSpec('Jev pick', 'P2') },
+      async ({ dir, fake, worker }) => {
+        await worker.request('board.load', { force: true })
+        const assessed = (await worker.request('jev.assess', { key: 'spec:unassigned-jev-pick' })) as { decision: Decision | null; error: string | null }
+        const decision = assessed.decision
+        assert.ok(decision, `Jev assessed the card: ${assessed.error ?? 'no decision'}`)
+        await worker.request('board.load', { force: true })
+        const card = (await readyOf(worker)).cards.find((entry) => entry.key === 'spec:unassigned-jev-pick')
+        assert.deepEqual([card?.agent, card?.suggested], ['bagas', true], "Jev's pick is the row's suggestion")
+        const asked = jev.asked()
+        const result = await startNextOf(worker, [{ key: 'spec:unassigned-jev-pick', agent: 'bagas', kept: true }])
+        assert.equal(result.message, 'Started "Jev pick" by Bagas.')
+        assert.equal(jev.asked(), asked, 'the picker is not asked again at the press')
+        assert.deepEqual(historyOf(dir, 'bagas-jev-pick')?.rounds[0]?.picked?.how, {
+          by: 'jev',
+          probability: decision.suggested.probability,
+          anyFits: decision.suggested.anyFits
+        })
+        assert.deepEqual(fake.starts.map(specArg), ['bagas-jev-pick.md'])
+      },
+      { board: { picker: 'jev' }, settings: { jevAuto: false }, secrets: { jevToken: 'test-token' } }
+    )
+  } finally {
+    jev.restore()
+  }
+})
+
+test('Start next records the Assignee line for a kept suggestion and chosen by you for a worker changed in its row', () =>
+  withBoard(
+    { 'unassigned-named.md': slotSpec('Named', 'P2', '**Assignee:** Bagas\n'), 'unassigned-swapped.md': slotSpec('Swapped', 'P2', '**Assignee:** Bagas\n') },
+    async ({ dir, fake, worker }) => {
+      await agedSpecs(worker, dir, ['unassigned-named.md', 'unassigned-swapped.md'])
+      assert.deepEqual(
+        (await readyOf(worker)).cards.map((card) => [card.title, card.agent, card.suggested]),
+        [
+          ['Named', 'bagas', true],
+          ['Swapped', 'bagas', true]
+        ]
+      )
+      const result = await startNextOf(worker, [
+        { key: 'spec:unassigned-named', agent: 'bagas', kept: true },
+        { key: 'spec:unassigned-swapped', agent: 'tris', kept: false }
+      ])
+      assert.equal(result.message, 'Started "Named" by Bagas, "Swapped" by Tris.')
+      assert.deepEqual(historyOf(dir, 'bagas-named')?.rounds[0]?.picked?.how, { by: 'line', line: 'Assignee' })
+      assert.deepEqual(historyOf(dir, 'tris-swapped')?.rounds[0]?.picked?.how, { by: 'person' })
+      assert.deepEqual(fake.starts.map(specArg).sort(), ['bagas-named.md', 'tris-swapped.md'])
+    },
+    { agents: [TRIS] }
+  ))
+
+test('start --next starts a card with no assignee by its suggestion and History records the Assignee line', () =>
+  withBoard(
+    { 'unassigned-pick.md': slotSpec('Pick', 'P2', '**Assignee:** Bagas\n') },
+    async ({ dir, fake, worker }) => {
+      await agedSpecs(worker, dir, ['unassigned-pick.md'])
+      writeRequest(dir, 'next.json', { action: 'next', count: null })
+      assert.deepEqual(await requestOutcome(worker, dir, 'next.json'), { ok: true, message: 'Started "Pick" by Bagas.' })
+      assert.deepEqual(fake.starts.map(specArg), ['bagas-pick.md'])
+      assert.deepEqual(historyOf(dir, 'bagas-pick')?.rounds[0]?.picked?.how, { by: 'line', line: 'Assignee' })
+    }
+  ))
+
+test('a kept suggestion queued beyond the free slots keeps its pick across a reload and records it when it starts', () =>
+  withBoard(
+    { 'bagas-busy.md': slotSpec('Busy'), 'unassigned-named.md': slotSpec('Named', 'P2', '**Assignee:** Bagas\n') },
+    async ({ dir, bin, fake, worker, host }) => {
+      await worker.request('task.move', { key: 'spec:bagas-busy', to: 'In Progress' })
+      await agedSpecs(worker, dir, ['unassigned-named.md'])
+      assert.equal(slotLine(await readyOf(worker)), '1 of 1 workers busy: 0 free')
+      const result = await startNextOf(worker, [{ key: 'spec:unassigned-named', agent: 'bagas', kept: true }])
+      assert.equal(result.message, 'Queued "Named" (1st in line).')
+      const stored = (host.data().storage.startQueue as Record<string, Record<string, { agent: string | null; how?: unknown }>>)[dir]
+      assert.deepEqual(stored['spec:unassigned-named'], { agent: 'bagas', how: { by: 'line', line: 'Assignee' } }, 'the queue keeps how the worker was suggested')
+
+      await worker.request('board.load', { force: true })
+      await worker.deactivate()
+      const reloaded = await mountWorker(workerModule, { host })
+      try {
+        assert.equal((await queuedCards(reloaded))[0]?.slot?.byYou?.agent, 'bagas', 'still queued, with its worker, after a reload')
+        reported(fake, bin, 'Busy')
+        await refreshUntil(reloaded, () => freedUp(reloaded, 'Named'))
+        assert.deepEqual(historyOf(dir, 'bagas-named')?.rounds[0]?.picked?.how, { by: 'line', line: 'Assignee' })
+      } finally {
+        await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
+    },
+    { board: { maxWorkers: 1 } }
+  ))
+
+test('Start next reuses the pick a queued card kept, and records chosen by you for a queued worker changed in its row', () =>
+  withBoard(
+    {
+      'bagas-busy-a.md': slotSpec('Busy A'),
+      'bagas-busy-b.md': slotSpec('Busy B'),
+      'unassigned-named.md': slotSpec('Named', 'P2', '**Assignee:** Bagas\n'),
+      'unassigned-swapped.md': slotSpec('Swapped', 'P2', '**Assignee:** Bagas\n')
+    },
+    async ({ dir, bin, fake, worker }) => {
+      await worker.request('task.move', { key: 'spec:bagas-busy-a', to: 'In Progress' })
+      await worker.request('task.move', { key: 'spec:bagas-busy-b', to: 'In Progress' })
+      // The read shows both tasks working: the two slots are taken, so the next tick queues.
+      boardSees(bin, fake.tasks)
+      await agedSpecs(worker, dir, ['unassigned-named.md', 'unassigned-swapped.md'])
+      assert.equal(slotLine(await readyOf(worker)), '2 of 2 workers busy: 0 free')
+      const queued = await startNextOf(worker, [
+        { key: 'spec:unassigned-named', agent: 'bagas', kept: true },
+        { key: 'spec:unassigned-swapped', agent: 'tris', kept: false }
+      ])
+      assert.equal(queued.message, 'Queued "Named" (1st in line), "Swapped" (2nd in line).')
+      await settle(worker)
+
+      // Both busy tasks finish, and the two queued rows are ticked again as the dialog sends them (no worker given).
+      reported(fake, bin, 'Busy A', 'Busy B')
+      const result = await startNextOf(worker, [
+        { key: 'spec:unassigned-named', agent: null },
+        { key: 'spec:unassigned-swapped', agent: null }
+      ])
+      assert.equal(result.message, 'Started "Named" by Bagas, "Swapped" by Tris.')
+      assert.deepEqual(historyOf(dir, 'bagas-named')?.rounds[0]?.picked?.how, { by: 'line', line: 'Assignee' }, 'the queued suggestion pick is kept')
+      assert.deepEqual(historyOf(dir, 'tris-swapped')?.rounds[0]?.picked?.how, { by: 'person' }, "a worker changed in its row is the person's")
+    },
+    { board: { maxWorkers: 2 }, agents: [TRIS] }
+  ))
+
+test('a suggestion that changes before the press starts the worker the row showed, and History reads chosen by you', () =>
+  withBoard(
+    { 'unassigned-switch.md': slotSpec('Switch', 'P2', '**Assignee:** Tris\n') },
+    async ({ dir, fake, worker }) => {
+      await agedSpecs(worker, dir, ['unassigned-switch.md'])
+      assert.deepEqual((await readyOf(worker)).cards.map((card) => [card.agent, card.suggested]), [['tris', true]], 'the row showed Tris')
+      writeFileSync(join(dir, 'tasks', 'unassigned-switch.md'), slotSpec('Switch', 'P2', '**Assignee:** Bagas\n'))
+      await worker.request('board.load', { force: true })
+      assert.deepEqual((await readyOf(worker)).cards.map((card) => card.agent), ['bagas'], 'a newer suggestion names Bagas')
+      const result = await startNextOf(worker, [{ key: 'spec:unassigned-switch', agent: 'tris', kept: true }])
+      assert.equal(result.message, 'Started "Switch" by Tris.')
+      assert.deepEqual(fake.starts.map(specArg), ['tris-switch.md'])
+      assert.deepEqual(historyOf(dir, 'tris-switch')?.rounds[0]?.picked?.how, { by: 'person' })
+    },
+    { agents: [TRIS] }
   ))
 
 /** The board's event log (state/events.ndjson), line by line. */

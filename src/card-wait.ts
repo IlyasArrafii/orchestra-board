@@ -392,9 +392,10 @@ export const startable = (item: BoardItem) => Boolean(item.specFile) && !item.ta
 
 /**
  * A card the person queued for a worker slot (Start next…, `orchestra-board start --next`): the worker they chose for a
- * card with no assignee; null for a card with one, so an assign made while it waits decides who starts it.
+ * card with no assignee; null for a card with one, so an assign made while it waits decides who starts it. `how`: the
+ * suggestion's pick when the worker they kept was the row's suggestion, kept in the card's history when it starts.
  */
-export type QueuedStart = { agent: string | null }
+export type QueuedStart = { agent: string | null; how?: PickHow }
 
 /**
  * The cards the person queued, by team folder and card key, kept across reloads: ticking a card beyond the free worker
@@ -476,6 +477,19 @@ export class StartQueue {
   }
 }
 
+/** A pick the queue kept, or undefined when the stored value is not one the board writes. */
+function parsePickHow(value: unknown): PickHow | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const how = value as Record<string, unknown>
+  if (how.by === 'person' || how.by === 'assignee') return { by: how.by }
+  if (how.by === 'line') return how.line === 'Assignee' || how.line === 'Reviewer' ? { by: 'line', line: how.line } : undefined
+  if (how.by === 'jev' && typeof how.probability === 'number' && Number.isFinite(how.probability) && typeof how.anyFits === 'number' && Number.isFinite(how.anyFits)) {
+    return { by: 'jev', probability: how.probability, anyFits: how.anyFits }
+  }
+  if (how.by === 'fallback' && typeof how.why === 'string' && how.why) return { by: 'fallback', why: how.why }
+  return undefined
+}
+
 function parseQueued(stored: unknown): Record<string, Record<string, QueuedStart>> {
   if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {}
   const result: Record<string, Record<string, QueuedStart>> = {}
@@ -485,7 +499,10 @@ function parseQueued(stored: unknown): Record<string, Record<string, QueuedStart
     for (const [key, value] of Object.entries(entries as Record<string, unknown>)) {
       if (!value || typeof value !== 'object') continue
       const agent = (value as Partial<QueuedStart>).agent
-      if (agent === null || (typeof agent === 'string' && agent)) valid[key] = { agent }
+      if (agent === null || (typeof agent === 'string' && agent)) {
+        const how = parsePickHow((value as Partial<QueuedStart>).how)
+        valid[key] = how ? { agent, how } : { agent }
+      }
     }
     if (Object.keys(valid).length) result[folder] = valid
   }
