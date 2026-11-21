@@ -499,8 +499,9 @@ export const STEER_HEAD = 'Steer'
 
 /**
  * Why a card's worker cannot be steered now, with the right way instead; null when it can. Steer is for a task card
- * whose worker runs: In Progress and working, or paused (an idle turn or a usage limit). A worker the board stopped,
- * or one that is not answering, is retried first.
+ * whose worker is still on it: In Progress and working, paused (an idle turn or a usage limit), or Blocked with no
+ * decision gate (its dispatch is still on the task, for example after it escalated). A worker the board stopped, or
+ * one that is not answering, is retried first; a decision gate is answered through the gate.
  */
 export function steerRefusal(item: Pick<BoardItem, 'title' | 'column' | 'state' | 'label' | 'taskId' | 'attention' | 'specFile' | 'reviews' | 'consults' | 'triages'>): string | null {
   const title = `"${item.title}"`
@@ -511,7 +512,7 @@ export function steerRefusal(item: Pick<BoardItem, 'title' | 'column' | 'state' 
   if (item.column === 'Backlog') return `${title} waits in Orca's queue and its worker has not started: steer it once it works.`
   const mark = item.attention
   if (mark && (mark.kind === 'stopped' || mark.kind === 'silent')) return `${title}'s worker is not running (${item.label}): retry it first, then steer it.`
-  if (item.state === 'working' || mark?.kind === 'paused') return null
+  if (item.state === 'working' || item.state === 'blocked-no-gate' || mark?.kind === 'paused') return null
   if (item.state === 'blocked') return `${title}'s worker waits on a decision gate (${item.label}): resolve the gate first, then steer it, or put the update in the gate's answer.`
   return `${title}'s worker is not running (${item.label}), so there is nothing to steer.`
 }

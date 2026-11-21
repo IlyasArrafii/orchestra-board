@@ -1854,12 +1854,23 @@ test('a steer whose first line is long is cut in its History title, and opens wh
   assert.equal(step.detail, long)
 })
 
-test('Steer applies to a task card whose worker runs, working or paused; elsewhere it says why and what to do instead', () => {
+test('Steer applies to a task card whose worker is still on it, working, paused or Blocked with no gate; elsewhere it says why and what to do instead', () => {
   const running = item({ key: 'spec:agent-a-ship-it', title: 'Ship it', column: 'In Progress', state: 'working', label: 'Working', specFile: 'tasks/agent-a-ship-it.md', taskId: 'task_1' })
   assert.equal(steerRefusal(running), null)
   const paused = { kind: 'paused' as const, agent: 'Agent A', text: 'Agent A ended its turn without reporting.', at: '2026-11-09T09:00:00Z', reason: 'idle' as const }
   assert.equal(steerRefusal({ ...running, state: 'blocked', label: 'Blocked', attention: paused }), null, 'a paused worker wakes with the update')
   assert.equal(steerRefusal({ ...running, attention: { ...paused, kind: 'escalation' } }), null, 'a worker that escalated waits in its session')
+  const blocked = { ...running, state: 'blocked-no-gate' as const, label: 'Blocked' }
+  assert.equal(steerRefusal(blocked), null, "a Blocked card with no gate has its dispatch still on the task, so it is steered")
+  assert.equal(steerRefusal({ ...blocked, attention: { ...paused, kind: 'escalation', text: 'Agent A asks which flag to keep.' } }), null, 'a worker that escalated reads Blocked with no gate, and the update is how it is answered')
+  assert.equal(
+    steerRefusal({ ...blocked, label: 'Worker stopped: Agent A left no report', attention: { ...paused, kind: 'stopped' } }),
+    '"Ship it"\'s worker is not running (Worker stopped: Agent A left no report): retry it first, then steer it.'
+  )
+  assert.equal(
+    steerRefusal({ ...blocked, label: 'Worker not answering: Agent A', attention: { ...paused, kind: 'silent' } }),
+    '"Ship it"\'s worker is not running (Worker not answering: Agent A): retry it first, then steer it.'
+  )
   assert.equal(steerRefusal({ ...running, column: 'Backlog', state: 'not-started', label: 'Not started', taskId: null }), '"Ship it" has not started: edit its spec instead.')
   assert.equal(steerRefusal({ ...running, column: 'Backlog', state: 'queued-ready', label: 'Queued: ready to start' }), '"Ship it" waits in Orca\'s queue and its worker has not started: steer it once it works.')
   assert.equal(steerRefusal({ ...running, column: 'Under Review', state: 'not-reviewed' }), '"Ship it" is under review: its worker has reported. Send it back with a note instead.')
