@@ -66,7 +66,12 @@ export function StartNextDialog({ open, snapshot, onClose, onOpen, onChanged }: 
     if (!chosen.length || busy) return
     setBusy(true)
     try {
-      const result = await request('board.startNext', { cards: chosen.map((card) => ({ key: card.key, agent: picks[card.key] ?? (card.suggested ? card.agent : null) })) })
+      const result = await request('board.startNext', {
+        cards: chosen.map((card) => {
+          const worker = picks[card.key] ?? (card.suggested ? card.agent : null)
+          return { key: card.key, agent: worker, kept: Boolean(card.suggested && worker && worker === card.agent) }
+        })
+      })
       ;(result.notStarted.length ? toast.warning : toast.success)(result.message, { duration: 12_000 })
       onChanged()
       onClose()

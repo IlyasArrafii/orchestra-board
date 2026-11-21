@@ -87,7 +87,7 @@ import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
 import { cardNamed, isAction, latestReportOf, parseTriage, parseUtc, questionOpen } from './shared/model'
-import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
+import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -4535,7 +4535,12 @@ ${section}` }
    * Start next…'s list (readyList): every card Start would start now (none that holds a slot, starts or is being
    * removed), in the worker queue's order, then the cards that wait for unfinished cards.
    */
-  async function readyNow(folder: string, config: TeamConfig, picture?: Awaited<ReturnType<typeof slotPicture>>): Promise<ReadyList> {
+  async function readyNow(
+    folder: string,
+    config: TeamConfig,
+    picture?: Awaited<ReturnType<typeof slotPicture>>,
+    decisions: Record<string, Decision> = engine.current()
+  ): Promise<ReadyList> {
     const { plan, busy, queued, marks } = picture ?? (await slotPicture(folder, config))
     const items = [...fullItems.values()]
     const free = (item: BoardItem) => isTaskCard(item) && !busy.has(item.key) && !removing.keys.has(item.key) && !cards.busy(item.key, 'start')
@@ -4550,7 +4555,7 @@ ${section}` }
       busy: plan.busy,
       max: plan.max,
       agents: config.agents,
-      decisions: engine.current()
+      decisions
     })
   }
 
@@ -5288,22 +5293,24 @@ ${section}` }
 
   /**
    * The person's start of a card, under its lock: its worker (`chosen`, else its assignee, else the team's picker),
-   * then startCard. A card the person queued (Start next…) leaves their queue once it starts.
+   * then startCard. `kept`: how the row's suggestion was picked, when `chosen` is that suggestion left as it was; the
+   * picker is still not asked. A card the person queued (Start next…) leaves their queue once it starts.
    */
-  async function personStart(folder: string, lock: CardLock, item: BoardItem, chosen?: string): Promise<{ name: string; taskId: string; reused: boolean }> {
+  async function personStart(folder: string, lock: CardLock, item: BoardItem, chosen?: string, kept?: PickHow): Promise<{ name: string; taskId: string; reused: boolean }> {
     const config = await readConfig(folder)
     const { agent: agentId, how } = await pickAssignee(item, config, chosen)
-    const started = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId, how), 'person')
+    const started = await startCard(folder, lock, item, agentId, 'start', () => assignCard(folder, config, lock, item, agentId, kept ?? how), 'person')
     await startQueue.delete(folder, ...lock.names)
     return started
   }
 
   /**
    * A card the person queued, ready from now: it takes its place in line after every card ready before it. `agentId`:
-   * the worker chosen for a card with no assignee; null for a card with one.
+   * the worker chosen for a card with no assignee; null for a card with one. `kept`: how the row's suggestion was
+   * picked, when that worker is the suggestion left as it was.
    */
-  async function queueStart(folder: string, key: string, agentId: string | null): Promise<void> {
-    await startQueue.add(folder, key, { agent: agentId })
+  async function queueStart(folder: string, key: string, agentId: string | null, kept?: PickHow): Promise<void> {
+    await startQueue.add(folder, key, kept ? { agent: agentId, how: kept } : { agent: agentId })
     await readySince.add(folder, key)
   }
 
@@ -5333,8 +5340,10 @@ ${section}` }
           // Taken out of the queue, started or changed meanwhile, or a slot is no longer its own: a later pass.
           if (!entry || !startable(item) || !(await slotFree(folder, config, lock))) return null
           try {
-            // A card with an assignee starts with whoever that is now: an assign made while it waited stands.
-            return (await personStart(folder, lock, item, item.persona === '-' ? (entry.agent ?? undefined) : undefined)).name
+            // A card with an assignee starts with whoever that is now: an assign made while it waited stands. A worker
+            // kept from the row's suggestion keeps how it was suggested for the card's history.
+            const chosen = item.persona === '-' ? (entry.agent ?? undefined) : undefined
+            return (await personStart(folder, lock, item, chosen, chosen ? entry.how : undefined)).name
           } catch (error) {
             if (!(error as PickFailure).uncommitted) await startQueue.delete(folder, ...lock.names)
             throw error
@@ -5357,7 +5366,7 @@ ${section}` }
    * refused for the checkout's uncommitted work joins the person's queue under the card's name after the assign, and
    * waits there for a clean checkout (`checkout`).
    */
-  async function startPicked(key: string, agentId: string | null): Promise<{ name: string } | { checkout: true }> {
+  async function startPicked(key: string, agentId: string | null, kept?: PickHow): Promise<{ name: string } | { checkout: true }> {
     const seen = fullItems.get(key)
     if (!seen) throw changedError(codedError('invalid_params', `The card ${key} is no longer on the board.`))
     if (cards.busy(key, 'start')) throw startedError(`"${seen.title}" is already starting.`)
@@ -5366,11 +5375,12 @@ ${section}` }
       if (plan.action === 'refuse') throw codedError('invalid_params', plan.reason)
       // A card with an assignee starts with it, as Start on it does; the chosen worker is only for a card with none.
       const chosen = item.persona === '-' ? agentId : null
+      const how = chosen ? kept : undefined
       try {
-        return { name: (await personStart(folder, lock, item, chosen ?? undefined)).name }
+        return { name: (await personStart(folder, lock, item, chosen ?? undefined, how)).name }
       } catch (error) {
         if (!(error as PickFailure).uncommitted) throw error
-        await queueStart(folder, lock.key, chosen)
+        await queueStart(folder, lock.key, chosen, how)
         return { checkout: true as const }
       }
     })
@@ -5380,35 +5390,49 @@ ${section}` }
    * Start next…'s button and `orchestra-board start --next`: of the ticked cards, in the list's order, the first start at
    * once up to the free worker slots, together (one start never waits for another, and one that fails stops none of
    * the others); the rest join the worker queue as cards the person queued. A card that cannot start now any more (it
-   * started, closed or waits meanwhile) or has no worker is named under Not started.
+   * started, closed or waits meanwhile) or has no worker is named under Not started. A kept worker that is still the
+   * card's suggestion starts with it and keeps the suggestion's pick; a worker that is no longer the suggestion is the
+   * person's own pick, as one changed in the row is.
    */
   async function startNext(picks: NextPick[]): Promise<StartNextResult> {
     const folder = await requireFolder()
     const board = await freshLoad()
     if (!board.ok) throw codedError('action_failed', 'The board could not be read, so nothing changed. The plugin log has the error.')
     const config = await readConfig(folder)
-    const list = await readyNow(folder, config)
+    const decisions = engine.current()
+    const list = await readyNow(folder, config, undefined, decisions)
+    const queued = await startQueue.entries(folder)
     const chosen = new Map(picks.map((pick) => [pick.key, pick.agent]))
+    const kept = new Map(picks.map((pick) => [pick.key, pick.kept === true]))
     const result: StartNextResult = { message: '', started: [], queued: [], checkout: [], notStarted: [] }
     for (const pick of picks) {
       if (!list.cards.some((card) => card.key === pick.key)) result.notStarted.push({ title: fullItems.get(pick.key)?.title ?? pick.key, why: 'it cannot start now: it started, closed or waits for a task' })
     }
     // `agent`: the worker chosen for a card with no assignee; null for a card with one, which starts with its assignee.
-    const ticked: Array<{ key: string; title: string; agent: string | null }> = []
+    // `how`: the suggestion's pick when the row's suggested worker was kept and is still the suggestion at the press.
+    const ticked: Array<{ key: string; title: string; agent: string | null; how?: PickHow }> = []
     for (const card of list.cards) {
       if (!chosen.has(card.key)) continue
-      if (fullItems.get(card.key)?.persona !== '-') {
+      const item = fullItems.get(card.key)
+      if (!item || item.persona !== '-') {
         ticked.push({ key: card.key, title: card.title, agent: null })
         continue
       }
       const ref = chosen.get(card.key) || card.agent
       const agent = ref ? resolveAgentRef(ref, config.agents, config.renamed) : null
-      if (agent) ticked.push({ key: card.key, title: card.title, agent: agent.id })
-      else result.notStarted.push({ title: card.title, why: ref ? `${ref} is not an active agent with a CLI` : 'pick a worker first' })
+      if (!agent) {
+        result.notStarted.push({ title: card.title, why: ref ? `${ref} is not an active agent with a CLI` : 'pick a worker first' })
+        continue
+      }
+      const suggestion = card.suggested && card.agent === agent.id ? suggestedAssigneePick(item, config.agents, decisions[card.key], config.renamed) : null
+      // A card already queued keeps the pick its queue entry holds for the same worker, as starting from the queue does.
+      const stored = queued[card.key]
+      const fromQueue = stored?.agent === agent.id ? stored.how : undefined
+      ticked.push({ key: card.key, title: card.title, agent: agent.id, how: fromQueue ?? (kept.get(card.key) && suggestion?.agent === agent.id ? suggestion.how : undefined) })
     }
     const now = ticked.slice(0, list.free)
     const later = ticked.slice(list.free)
-    const outcomes = await Promise.allSettled(now.map((card) => startPicked(card.key, card.agent)))
+    const outcomes = await Promise.allSettled(now.map((card) => startPicked(card.key, card.agent, card.how)))
     outcomes.forEach((outcome, index) => {
       const card = now[index]
       if (outcome.status === 'rejected') result.notStarted.push({ title: card.title, why: errorMessage(outcome.reason).replace(/\.$/, '') })
@@ -5416,7 +5440,7 @@ ${section}` }
       else result.started.push({ title: card.title, agent: outcome.value.name })
     })
     // Queued after the starts, in the list's order: each takes its place behind the cards ready before it.
-    for (const card of later) await queueStart(folder, card.key, card.agent)
+    for (const card of later) await queueStart(folder, card.key, card.agent, card.how)
     const marks = later.length ? (await slotPicture(folder, config)).marks : new Map<string, WorkerSlot>()
     for (const card of later) result.queued.push({ title: card.title, place: marks.get(card.key)?.place ?? 0 })
     result.message = await startNextMessage(folder, result)
@@ -5457,7 +5481,7 @@ ${section}` }
   orca.panels.handle('board.startNext', async (input) => {
     try {
       const picks = Array.isArray(input?.cards) ? input.cards : []
-      return await startNext(picks.map((pick) => ({ key: String(pick?.key ?? ''), agent: pick?.agent ? String(pick.agent) : null })))
+      return await startNext(picks.map((pick) => ({ key: String(pick?.key ?? ''), agent: pick?.agent ? String(pick.agent) : null, kept: pick?.kept === true })))
     } catch (error) {
       throw asHostError(error)
     }
@@ -5603,8 +5627,9 @@ ${section}` }
 
   /**
    * `orchestra-board start --next [n]`: Start next… with the first `n` cards of its list ticked (default: the free
-   * slots). A card with no worker and no suggestion on the way is skipped and named ("pick a worker first"). Done (exit
-   * 0) unless nothing started or was queued and something failed.
+   * slots). The list's worker is the suggestion for every card with no assignee, and every card counts as kept: the
+   * person started the suggestion the list showed. A card with no worker and no suggestion on the way is skipped and
+   * named ("pick a worker first"). Done (exit 0) unless nothing started or was queued and something failed.
    */
   async function nextRequest(folder: string, count: number | null): Promise<RequestOutcome> {
     const list = await readyNow(folder, await readConfig(folder))
@@ -5615,7 +5640,7 @@ ${section}` }
     let ticked = 0
     for (const card of list.cards) {
       if (ticked >= wanted) break
-      picks.push({ key: card.key, agent: null })
+      picks.push({ key: card.key, agent: null, kept: true })
       if (card.agent) ticked += 1
     }
     const result = await startNext(picks)

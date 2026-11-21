@@ -362,8 +362,8 @@ export type WorkerSlot = {
  * One card of Start next…, the cards that may start now in the worker queue's order (src/worker-slots.ts, readyList).
  * `place`: 1 is the first. `priority`: as the queue ranks it, `as` the card it takes it from (null: its own). `waiting`:
  * how many unfinished cards wait for it. `agent`: its worker, or with `suggested` the worker suggested for a card that
- * has none yet (its Assignee line, else Jev's pick); null when nothing is suggested. `manual`: it waits for the
- * person's Start (`**Start:** manual`, a triage's follow-up). `slot`: what it shows while it waits in the queue.
+ * has none yet (its Assignee line, else Jev's pick, else the best fit); null when nothing is suggested. `manual`:
+ * it waits for the person's Start (`**Start:** manual`, a triage's follow-up). `slot`: what it shows while it waits.
  */
 export type ReadyCard = {
   key: string
@@ -385,8 +385,12 @@ export type ReadyWaiting = { key: string; title: string; priority: Priority; age
 /** Start next…: the slots (`busy` of `max` taken, `free` open), the cards that may start now in order, and those that wait. */
 export type ReadyList = { busy: number; max: number; free: number; cards: ReadyCard[]; waiting: ReadyWaiting[] }
 
-/** A ticked card of Start next…: its key and the worker chosen in its row (null: the row's own worker). */
-export type NextPick = { key: string; agent: string | null }
+/**
+ * A ticked card of Start next…: its key and the worker chosen in its row (null: the row's own worker). `kept`: the
+ * worker is the suggestion the row showed, left as it was (its Assignee line, Jev's pick or the best fit); a worker
+ * the person changed in the row, or one that no longer is the suggestion at the press, is their own pick instead.
+ */
+export type NextPick = { key: string; agent: string | null; kept?: boolean }
 
 /**
  * What Start next… did: the cards it started (with their worker), queued (with their place in line), that wait for a
