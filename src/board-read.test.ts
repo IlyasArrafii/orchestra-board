@@ -10,7 +10,8 @@ import { assert, test } from 'orca/testing'
 import { BoardReader, cliOrca, orcaOnPath, pathOrca, printedFolder, readBoard, SharedReads, sortLikePowerShell, type OrcaCall, type OrcaFileRun } from './board-read'
 import { orcaCandidates } from './task-actions'
 import { childEnv, type ScriptSnapshot } from './board-source'
-import type { BoardItem } from './protocol'
+import type { Agent, BoardItem } from './protocol'
+import { mergeBlocker, nextStep } from './shared/model'
 
 /** Every state the reader gives a card ('unknown' is an Orca status it does not know). */
 const ALL_STATES = [
@@ -273,6 +274,96 @@ test('the Node reader builds the board board.ps1 built: every column and state, 
     )
     assert.equal(card('task:task_inline').persona, 'bagas')
     assert.ok(!snapshot.items.some((item) => item.key === 'task:task_resolver' || item.key === 'task:task_legacy'))
+  })
+)
+
+test('a card follows the review of its round started last, whatever its reviewer ID sorts', () =>
+  withFolder(async ({ team }) => {
+    writeFileSync(
+      join(team, 'team.json'),
+      JSON.stringify({
+        version: 1,
+        agents: [
+          { id: 'worker', name: 'Worker' },
+          { id: 'reviewer-a', name: 'Reviewer A' },
+          { id: 'reviewer-b', name: 'Reviewer B' }
+        ]
+      })
+    )
+    // A review round the card already used, so Next step offers Send back rather than sending it back by itself.
+    const usedRound = [
+      'Changes requested — 2026-11-09 10:30 UTC (Reviewer A via Orchestra Board). Reviewer A\'s review of round 1:',
+      '  Request changes: fix it',
+      "Rework — 2026-11-09 10:30 UTC (Reviewer A via Orchestra Board). Worker continues with the changes above: amend the task's commit, add no commit."
+    ]
+    const card = (name: string, review?: string[]) => ({
+      file: `worker-${name.toLowerCase()}.md`,
+      agent: 'Worker',
+      title: `Card ${name}`,
+      lines: ['**Priority:** P2', `**Branch:** orchestra/worker-${name.toLowerCase()}`],
+      ...(review ? { review } : {}),
+      tasks: [completed(`task_card_${name.toLowerCase()}`, 'Done', { created: '2026-11-09 08:00:00' })]
+    })
+    const review = (letter: 'a' | 'b', name: string, createdAt: string | null = null, subject = 'Approve: good') => ({
+      file: `reviewer-${letter}-review-${name.toLowerCase()}.md`,
+      agent: `Reviewer ${letter.toUpperCase()}`,
+      title: `Review — Card ${name}`,
+      lines: ['**Priority:** P2', `**Reviews:** tasks/worker-${name.toLowerCase()}.md (round 1)`],
+      ...(createdAt ? { tasks: [completed(`task_review_${letter}_${name.toLowerCase()}`, subject, { created: createdAt })] } : {})
+    })
+    const byRun = seed(team, [
+      card('A'),
+      review('b', 'A', '2026-11-09 09:00:00'),
+      review('a', 'A', '2026-11-09 10:00:00'),
+      card('B', usedRound),
+      review('b', 'B', '2026-11-09 09:00:00'),
+      review('a', 'B', '2026-11-09 10:00:00', 'Request changes: fix it'),
+      card('C'),
+      review('a', 'C', '2026-11-09 09:00:00'),
+      review('b', 'C', '2026-11-09 10:00:00'),
+      card('D'),
+      review('b', 'D', '2026-11-09 09:00:00'),
+      review('a', 'D'),
+      card('E'),
+      review('a', 'E', '2026-11-09 09:00:00'),
+      review('b', 'E')
+    ])
+    const snapshot = await readBoard(team, async (args) =>
+      args[1] === 'run-list' ? { runs: [{ id: 'run_1', objective: 'Board' }] } : { tasks: Object.values(byRun).flat() }
+    )
+    const find = (key: string) => snapshot.items.find((item) => item.key === key) as BoardItem
+    const chosen = (name: string) => {
+      const entry = find(`spec:worker-${name.toLowerCase()}`)
+      const review = entry.reviewer ? find(entry.reviewer.key) : null
+      return { entry, review }
+    }
+    const agents: Agent[] = ['worker', 'reviewer-a', 'reviewer-b'].map((id) => ({ id, name: id === 'worker' ? 'Worker' : `Reviewer ${id.at(-1)?.toUpperCase()}`, role: 'Engineer', team: 'core', agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' }))
+    const board = { picker: 'me' as const, reviews: 'auto' as const, reviewRounds: 1 }
+
+    // The later-started review approves, though its reviewer ID sorts earlier: the card follows it and merges.
+    const a = chosen('A')
+    assert.deepEqual([a.entry.reviewer?.persona, a.entry.label, a.review?.createdAt], ['reviewer-a', 'Reviewed by Reviewer A', '2026-11-09T10:00:00Z'])
+    assert.equal(mergeBlocker(a.entry, a.review, 1), null, 'Approve & merge is offered on the later review')
+
+    // The later-started review asks for changes after an earlier approval: the card follows it, and Next step sends back.
+    const b = chosen('B')
+    assert.deepEqual([b.entry.reviewer?.persona, b.entry.label, b.review?.report?.subject], ['reviewer-a', 'Reviewed by Reviewer A', 'Request changes: fix it'])
+    assert.equal(mergeBlocker(b.entry, b.review, 1), 'The review of round 1 asks for changes.')
+    const step = nextStep({ item: b.entry, board, agents, decision: undefined, review: b.review })
+    assert.equal(step?.case, 'changes')
+    assert.deepEqual(step?.actions[0], { kind: 'send-back' })
+    assert.match(step?.text ?? '', /^Reviewer A: Request changes\./)
+
+    // The later-started review's ID also sorts later: time still decides, for the same later review.
+    const c = chosen('C')
+    assert.deepEqual([c.entry.reviewer?.persona, c.entry.label, c.review?.createdAt], ['reviewer-b', 'Reviewed by Reviewer B', '2026-11-09T10:00:00Z'])
+    assert.equal(mergeBlocker(c.entry, c.review, 1), null)
+
+    // A started review wins over one not started, whichever reviewer ID sorts first.
+    assert.deepEqual([chosen('D').entry.reviewer?.persona, chosen('D').entry.label], ['reviewer-b', 'Reviewed by Reviewer B'])
+    assert.equal(find('spec:reviewer-a-review-d').taskId, null)
+    assert.deepEqual([chosen('E').entry.reviewer?.persona, chosen('E').entry.label], ['reviewer-a', 'Reviewed by Reviewer A'])
+    assert.equal(find('spec:reviewer-b-review-e').taskId, null)
   })
 )
 

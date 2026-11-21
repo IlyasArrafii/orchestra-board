@@ -681,13 +681,25 @@ export function sendBackPending(lines: string[], note: string, by: string): 'boa
 }
 
 /**
+ * How two reviews of one round compare by when they were started: a started review after one not started, then the
+ * later Orca task (`createdAt`), 0 when they tie or either time is unknown. The spec name breaks such a tie.
+ */
+export function reviewStartOrder(a: Pick<BoardItem, 'taskId' | 'createdAt'>, b: Pick<BoardItem, 'taskId' | 'createdAt'>): number {
+  const started = Number(Boolean(a.taskId)) - Number(Boolean(b.taskId))
+  if (started) return started
+  if (!a.taskId || !b.taskId || !a.createdAt || !b.createdAt) return 0
+  return a.createdAt === b.createdAt ? 0 : a.createdAt < b.createdAt ? -1 : 1
+}
+
+/**
  * The agent who reviewed a round of a card: its review card of that round, a started one before one not started,
- * then the later spec name (as the reader links a card's review).
+ * then the review started last (its Orca task created last), the later spec name breaking a tie (as the reader links
+ * a card's review).
  */
 export function roundReviewerId(item: BoardItem, items: Iterable<BoardItem>, round: number): string | null {
   if (!item.specFile) return null
   const reviews = [...items].filter((entry) => entry.reviews === item.specFile && entry.reviewRound === round && entry.persona !== '-')
-  reviews.sort((a, b) => Number(Boolean(a.taskId)) - Number(Boolean(b.taskId)) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+  reviews.sort((a, b) => reviewStartOrder(a, b) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
   return reviews.pop()?.persona ?? null
 }
 

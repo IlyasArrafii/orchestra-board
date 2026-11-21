@@ -15,7 +15,7 @@ import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import type { BoardItem, BoardReport, Column, ItemState, Priority, TaskRound } from './protocol'
 import { childEnv, COLUMNS, emptySnapshot, isTeamFolder, normalizeSnapshot, type ScriptSnapshot } from './board-source'
 import { orcaCandidates, readRemovedCards, type RemovedCard } from './task-actions'
-import { cardNamed } from './shared/model'
+import { cardNamed, reviewStartOrder } from './shared/model'
 
 /** One orca CLI call (`--json` is added by the runner); resolves with the answer's `result`, rejects on a failed call. */
 export type OrcaCall = (args: string[]) => Promise<unknown>
@@ -736,20 +736,23 @@ function findSpecItem(items: BoardItem[], file: string, team: Team, exceptKey: s
 const roundNow = (item: BoardItem) => (truthy(item.taskId) ? item.olderTaskIds.length + 1 : 1)
 const nameOf = (persona: string, team: Team) => team.agentNames.get(persona) || persona
 
+/** The later of two reviews of one round: a started one over one not started, then the later Orca start, the later spec name breaking a tie. */
+function laterReview(a: BoardItem, b: BoardItem): BoardItem {
+  const order = reviewStartOrder(a, b) || compare(a.key, b.key)
+  return order >= 0 ? a : b
+}
+
 function linkReviews(items: BoardItem[], team: Team): void {
+  const chosen = new Map<string, { original: BoardItem; review: BoardItem; round: number }>()
   for (const review of items.filter((item) => truthy(item.reviews))) {
     const original = findSpecItem(items, review.reviews as string, team)
     if (!original) continue
     const round = roundNow(original)
     if (review.reviewRound !== round) continue
-    // A started review wins over one not started; among the same kind, the later spec name.
-    const previous = original.reviewer
-    if (previous) {
-      const previousStarted = truthy(previous.status)
-      const started = truthy(review.taskId)
-      if (previousStarted && !started) continue
-      if (previousStarted === started && compare(previous.key, review.key) > 0) continue
-    }
+    const previous = chosen.get(original.key)
+    if (!previous || laterReview(previous.review, review) === review) chosen.set(original.key, { original, review, round })
+  }
+  for (const { original, review, round } of chosen.values()) {
     original.reviewer = { key: review.key, persona: review.persona, round, status: review.status, workerEnded: review.workerEnded }
     // A round its worker reported as failed shows its review once a person started one (reportedFailed, model.ts).
     const reviewedFailure = ieq(original.state, 'failed') && truthy(original.report) && truthy(review.taskId)

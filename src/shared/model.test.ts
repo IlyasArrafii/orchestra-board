@@ -945,14 +945,20 @@ test('a hand-back whose lines are written and whose start did not happen is pend
   assert.equal(sendBackPending(person.map((line) => line.replace('two findings', 'one finding')), note, by), null, 'the person wrote another note')
 })
 
-test("the reviewer of a card's round is its review card's agent id", () => {
+test("the reviewer of a card's round is its review card's agent id, the one started last", () => {
   const card = item({ key: 'spec:a-x', specFile: 'tasks/a-x.md', persona: 'a' })
-  const review = (key: string, persona: string, round: number, taskId: string | null) => item({ key, persona, reviews: 'tasks/a-x.md', reviewRound: round, taskId })
+  const review = (key: string, persona: string, round: number, taskId: string | null, createdAt: string | null = null) =>
+    item({ key, persona, reviews: 'tasks/a-x.md', reviewRound: round, taskId, createdAt })
   const items = [card, review('spec:b-review-x', 'b', 1, 'task_r1'), review('spec:c-review-x-r2', 'c', 2, null), review('spec:d-review-x-r2', 'd', 2, 'task_r2'), review('spec:e-review-y', 'e', 1, 'task_y')]
   items[4].reviews = 'tasks/a-y.md'
   assert.equal(roundReviewerId(card, items, 1), 'b')
   assert.equal(roundReviewerId(card, items, 2), 'd', 'a started review before one not started')
   assert.equal(roundReviewerId(card, items, 3), null)
+  // Two started reviews of one round: the one whose Orca task was created last, whatever the spec name.
+  const started = (key: string, persona: string, createdAt: string | null) => review(key, persona, 1, `task_${persona}`, createdAt)
+  assert.equal(roundReviewerId(card, [started('spec:a-review-x', 'a', '2026-11-09T09:00:00Z'), started('spec:b-review-x', 'b', '2026-11-09T10:00:00Z')], 1), 'b', 'the later start also sorts later')
+  assert.equal(roundReviewerId(card, [started('spec:z-review-x', 'z', '2026-11-09T09:00:00Z'), started('spec:a-review-x', 'a', '2026-11-09T10:00:00Z')], 1), 'a', 'the later start sorts earlier')
+  assert.equal(roundReviewerId(card, [started('spec:a-review-x', 'a', null), started('spec:b-review-x', 'b', '2026-11-09T10:00:00Z')], 1), 'b', 'an unknown time is a tie: the later spec name')
 })
 
 test('a review goes back by itself only on request changes or approve with changes, while rounds are left', () => {
