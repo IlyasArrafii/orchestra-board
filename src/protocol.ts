@@ -709,6 +709,11 @@ export type BoardSnapshot = {
   decisions: Record<string, Decision>
   /** Keys of the cards whose automatic review did not start: they wait for you in the decisions bar. */
   reviewFailed: string[]
+  /**
+   * Keys of the cards whose current review hand-back is written already and waits only for the worker's start
+   * (`automaticSendBack` pending): the board retries it, so the card is no review left with changes. Empty when none.
+   */
+  pendingSendBacks: string[]
 }
 
 /**

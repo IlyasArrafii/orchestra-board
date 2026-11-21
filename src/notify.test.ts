@@ -2,7 +2,7 @@
 // reads Orca's escalations that only pause a worker (an idle turn, a usage limit).
 import { assert, test } from 'orca/testing'
 import type { BoardItem } from './protocol'
-import { boardEvents, classifyEscalation, lastOutputLine, readReset, reviewerWaits, SentLog, waitKey } from './notify'
+import { boardEvents, classifyEscalation, lastOutputLine, notifyKinds, readReset, reviewerWaits, SentLog, showsNotification, waitKey } from './notify'
 
 const IDLE_BODY = [
   'Worker structworker_1 ended its turn without sending worker_done for task "Ana: Build it" (task_1).',
@@ -180,6 +180,72 @@ test('a report says whether the review starts or waits for a reviewer; a review 
     reviewerWaits([reported], (id) => names[id] ?? id).map((event) => [event.key, event.kind, event.body]),
     [['wait:review:task_1', 'waits', 'Build it: Ana finished; pick a reviewer.']]
   )
+})
+
+test('a review that asks for changes with the rounds used says the card waits for you, and shows with either of its two kinds', () => {
+  const names: Record<string, string> = { a: 'Ana', b: 'Ben' }
+  const lines = [
+    "Changes requested — 2026-11-09 10:00 UTC (Ben via Orchestra Board). Ben's review of round 1:",
+    '  Request changes: fix it',
+    'Rework — 2026-11-09 10:00 UTC (Ben via Orchestra Board). Ana continues with the changes above: amend the task\'s commit, add no commit.'
+  ]
+  const parent = card({
+    key: 'spec:a-build-it',
+    title: 'Build it',
+    specFile: 'tasks/a-build-it.md',
+    taskId: 'task_2',
+    olderTaskIds: ['task_0'],
+    status: 'completed',
+    state: 'reviewed',
+    review: { verdict: null, lines },
+    reviewer: { key: 'spec:b-review-build-it-r2', persona: 'b', round: 2, status: 'completed' }
+  })
+  const review = card({
+    key: 'spec:b-review-build-it-r2',
+    title: 'Review — Build it',
+    persona: 'b',
+    specFile: 'tasks/b-review-build-it-r2.md',
+    reviews: 'tasks/a-build-it.md',
+    reviewRound: 2,
+    taskId: 'task_r2',
+    status: 'completed',
+    report: { outcome: 'succeeded', subject: 'Request changes: fix it', body: '', filesModified: [] }
+  })
+  const ctx = { name: (id: string) => names[id] ?? id, reviewStarts: () => true, waitsForReviewer: () => false, cardOf: (item: BoardItem) => (item.reviews ? parent : item), reviewRounds: 1 }
+  const [event] = boardEvents([review], ctx)
+  assert.equal(event.body, 'Build it: Ben requests changes; review rounds used (1 of 1), it waits for you')
+  assert.deepEqual(notifyKinds(event), ['results', 'waits'])
+  assert.equal(event.waitsForYou, true)
+  // A round is left: the board sends it back, and the notice reads as before.
+  const [within] = boardEvents([review], { ...ctx, reviewRounds: 2 })
+  assert.equal(within.body, 'Build it: Ben requests changes')
+  assert.deepEqual(notifyKinds(within), ['results'])
+  assert.equal(within.waitsForYou, undefined)
+  // An approve with changes a triage follows is no wait either.
+  const [triaged] = boardEvents([card({ ...review, report: { outcome: 'succeeded', subject: 'Approve with changes: a nit', body: '', filesModified: [] } })], { ...ctx, triageFollows: () => true })
+  assert.equal(triaged.body, 'Build it: Ben approves with changes; the lead triages what it leaves over')
+  assert.deepEqual(notifyKinds(triaged), ['results'])
+
+  // The held report and the "waits for a reviewer" report are both finished work and waits for you.
+  const [held] = boardEvents([card({ reviewer: null, review: null, olderTaskIds: ['task_0'] })], { ...ctx, roundsUsed: () => ({ round: 2, reviewed: 1, reviewer: 'Ben', rounds: 1 }) })
+  assert.equal(held.body, 'Build it: Ana finished round 2; review rounds used (1 of 1), it waits for you')
+  assert.deepEqual(notifyKinds(held), ['results', 'waits'])
+  assert.equal(held.waitsForYou, true)
+  const [waits] = boardEvents([card({ reviewer: null, review: null })], { ...ctx, reviewStarts: () => false, waitsForReviewer: () => true })
+  assert.equal(waits.body, 'Build it: Ana finished round 1; waits for a reviewer')
+  assert.deepEqual(notifyKinds(waits), ['results', 'waits'])
+  assert.deepEqual(waits.also, [waitKey('review', 'task_1')])
+  assert.equal(waits.waitsForYou, undefined, 'the wait line carries the log mark, not the report')
+
+  // Either kind on shows the three waits; both off shows none; the all switch silences them all.
+  const on = (off: string[] = [], all = true) => (key: string) => all && !off.includes(key)
+  for (const notice of [held, waits, event]) {
+    assert.equal(showsNotification(notice, on(['notifyResults'])), true, 'Waits for you alone shows it')
+    assert.equal(showsNotification(notice, on()), true, 'both on')
+    assert.equal(showsNotification(notice, on(['notifyResults', 'notifyWaits'])), false, 'both off')
+    assert.equal(showsNotification(notice, on([], false)), false, 'the all switch is off')
+  }
+  assert.equal(showsNotification(within, on(['notifyResults'])), false, 'a verdict within the rounds keeps its one kind')
 })
 
 function memoryStorage(): { data: Record<string, unknown>; get(key: string): Promise<unknown>; set(key: string, value: never): Promise<void> } {

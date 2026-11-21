@@ -1,16 +1,39 @@
 // What the board tells the person by itself: Orca desktop notifications (with the board's toast), one per card and
 // event, and the escalations that only pause a worker (an idle turn, a usage limit). The worker (worker.ts) decides
 // when; this module keeps the rules, the sent keys and the clock. Node only.
-import type { BoardItem, NotifyKind } from './protocol'
+import { NOTIFY_SETTINGS, type BoardItem, type NotifyKind } from './protocol'
 import type { InboxMessage } from './task-actions'
-import { latestReportOf, parseTriage, reportedFailed, reportedFailedText, reviewVerdict, triageSummary, type ReviewVerdict, type RoundsHold } from './shared/model'
+import { latestReportOf, parseTriage, reportedFailed, reportedFailedText, reviewChangesWait, reviewVerdict, triageSummary, type ReviewVerdict, type RoundsHold } from './shared/model'
 
 /**
  * One thing the person hears about. `key` names the Orca task (or the card) and the event, so it is told once;
  * `also` marks other keys told by this one (a report that says it waits for a reviewer is that wait's notice too).
+ * `alsoKinds`: the other switches that show this notice, as a card that waits for the person is both finished work and
+ * a wait. `waitsForYou`: the event waits for the person, so its log line carries the mark (`watch --needs-you`).
  * `item`: the task the event is about (a card, its review or its triage), for the board's event log.
  */
-export type BoardEvent = { key: string; kind: NotifyKind; title: string; body: string; tone: 'success' | 'warning'; also?: string[]; item?: BoardItem }
+export type BoardEvent = {
+  key: string
+  kind: NotifyKind
+  title: string
+  body: string
+  tone: 'success' | 'warning'
+  also?: string[]
+  alsoKinds?: NotifyKind[]
+  waitsForYou?: true
+  item?: BoardItem
+}
+
+/** The switches that show an event: its kind, and the other kinds a notice that waits for the person also counts as. */
+export function notifyKinds(event: Pick<BoardEvent, 'kind' | 'alsoKinds'>): NotifyKind[] {
+  return [event.kind, ...(event.alsoKinds ?? [])]
+}
+
+/** Whether an event's desktop notification shows under these settings: the all switch, then any of its kinds. */
+export function showsNotification(event: Pick<BoardEvent, 'kind' | 'alsoKinds'>, on: (key: string) => boolean): boolean {
+  if (!on(NOTIFY_SETTINGS.all)) return false
+  return notifyKinds(event).some((kind) => on(NOTIFY_SETTINGS[kind]))
+}
 
 /** The clock the board's pauses read; tests move it with setClock. */
 export const clock = { now: (): number => Date.now() }
@@ -137,6 +160,8 @@ export function boardEvents(
     triageFollows?: (card: BoardItem) => boolean
     /** The hold of a rework whose review rounds are used up (roundsUsedHold): the board does not review it again. */
     roundsUsed?: (item: BoardItem) => RoundsHold | null
+    /** Settings → Decisions → Review rounds: a review that asks for changes with the rounds used waits for you. */
+    reviewRounds?: number
   }
 ): BoardEvent[] {
   const events: BoardEvent[] = []
@@ -172,12 +197,24 @@ export function boardEvents(
       } else if (item.status === 'completed') {
         const verdict = reviewVerdict(item.report?.subject)
         const triaged = card && (verdict === 'approve' || verdict === 'approve-with-changes') && ctx.triageFollows?.(card)
-        const said = triaged
-          ? `${verdict === 'approve' ? 'approves' : 'approves with changes'}; the lead triages what it leaves over`
-          : verdict
-            ? VERDICT_TEXT[verdict]
-            : `finished the review${item.report?.subject ? `: ${item.report.subject}` : ''}`
-        events.push({ key: `review:${item.taskId}`, kind: 'results', title: 'Review finished', body: `${title}: ${ctx.name(item.persona)} ${said}`, tone: verdict === 'request-changes' ? 'warning' : 'success', item })
+        // A review that asks for changes with the rounds used waits for the person: the board sends nothing back.
+        const wait = card ? reviewChangesWait(card, item, { reviewRounds: ctx.reviewRounds ?? 1 }, { id: item.persona, name: ctx.name(item.persona) }, Boolean(triaged)) : null
+        const said = wait
+          ? `${VERDICT_TEXT[wait.verdict]}; review rounds used (${wait.rounds} of ${wait.rounds}), it waits for you`
+          : triaged
+            ? `${verdict === 'approve' ? 'approves' : 'approves with changes'}; the lead triages what it leaves over`
+            : verdict
+              ? VERDICT_TEXT[verdict]
+              : `finished the review${item.report?.subject ? `: ${item.report.subject}` : ''}`
+        events.push({
+          key: `review:${item.taskId}`,
+          kind: 'results',
+          title: 'Review finished',
+          body: `${title}: ${ctx.name(item.persona)} ${said}`,
+          tone: wait || verdict === 'request-changes' ? 'warning' : 'success',
+          ...(wait ? { alsoKinds: ['waits' as const], waitsForYou: true as const } : {}),
+          item
+        })
       }
       continue
     }
@@ -202,6 +239,10 @@ export function boardEvents(
       body: `${item.title}: ${ctx.name(item.persona)} finished round ${roundNumber(item)}; ${next}`,
       tone: 'success',
       also: waits ? [waitKey('review', item.taskId)] : [],
+      // A held rework and a report that waits for a reviewer wait for the person too. Only the held report carries
+      // the log mark: the reviewer wait's own line is the one the watch prints for that wait.
+      ...(held || waits ? { alsoKinds: ['waits' as const] } : {}),
+      ...(held ? { waitsForYou: true as const } : {}),
       item
     })
   }

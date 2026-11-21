@@ -32,8 +32,10 @@ const USAGE = `Usage: orchestra-board <command>
                                           task, once no card is In Progress or Under Review; with --agent, once that
                                           agent has no open work
       --since <minutes>                   first print the events of those last minutes
-      --needs-you                         only what needs you: the lead's questions, the actions for you and the
-                                          other needs-you events, and the answered and acted lines that follow them
+      --needs-you                         only what waits for you: the lead's questions and actions, a card that waits
+                                          for you (a reviewer or assignee to pick, a card that did not start, a held
+                                          rework, a review left with changes, a round reported as failed, a failed
+                                          worker, review or merge problem), and the answered and acted lines
       --json                              print the event log's lines (JSON) as they are
   questions [<task>]                      the lead's open questions and the open actions for you, each with the command
                                           that answers it; with a task, that card's only
@@ -639,8 +641,9 @@ const linkKeys = (entry) => [entry.followUpOf?.key, ...(entry.dependsOn ?? []).m
 /** The lines about the lead's questions: they outlive their card, so a card's Done hides none of them. */
 const QUESTION_TYPES = new Set(['answered', 'acted'])
 const aboutQuestions = (event) => QUESTION_TYPES.has(event.type) || (event.type === 'needs-you' && (event.reason === 'question' || event.reason === 'action'))
-/** What --needs-you shows: every needs-you line, and the answered and acted lines that follow them. */
-const needsYouLine = (event) => event.type === 'needs-you' || QUESTION_TYPES.has(event.type)
+/** What --needs-you shows: every needs-you line, every line the board marked as waiting for the person, and the
+ * answered and acted lines that follow them. */
+const needsYouLine = (event) => event.type === 'needs-you' || QUESTION_TYPES.has(event.type) || event.waitsForYou === true
 
 const flat = (text) => String(text ?? '').replace(/\s+/g, ' ').trim()
 

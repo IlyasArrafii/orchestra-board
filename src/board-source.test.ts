@@ -38,7 +38,7 @@ test('counts and the status bar view', () => {
     { key: 'r3', column: 'Done', specFile: 'tasks/r3.md', reviews: 'tasks/gone.md' }
   ] as BoardItem[]
   assert.deepEqual(countColumns(reviewed), { Backlog: 0, 'In Progress': 0, 'Under Review': 1, Done: 1 })
-  const ok: BoardResult = { ok: true, loadedAt: 1, snapshot: { generatedAt: '', teamFolder: '', columns: [], items: list, agents: [], teams: [], board: BOARD, renamed: {}, problems: [], decisions: {}, reviewFailed: [] } }
+  const ok: BoardResult = { ok: true, loadedAt: 1, snapshot: { generatedAt: '', teamFolder: '', columns: [], items: list, agents: [], teams: [], board: BOARD, renamed: {}, problems: [], decisions: {}, reviewFailed: [], pendingSendBacks: [] } }
   assert.deepEqual(statusBarView(ok).text, 'Orchestra 1 · 0 · 2')
   assert.equal(statusBarView(ok).tone, 'warning')
   const busy: BoardResult = { ...ok, snapshot: { ...ok.snapshot, items: items(['In Progress']) } }
@@ -48,7 +48,7 @@ test('counts and the status bar view', () => {
 })
 
 test('before a team exists the status bar asks for setup instead of an error', () => {
-  const base = { ...emptySnapshot(null, new Date(0)), agents: [], teams: [], board: BOARD, renamed: {}, problems: [], decisions: {}, reviewFailed: [] }
+  const base = { ...emptySnapshot(null, new Date(0)), agents: [], teams: [], board: BOARD, renamed: {}, problems: [], decisions: {}, reviewFailed: [], pendingSendBacks: [] }
   assert.equal(base.generatedAt, '1970-01-01T00:00:00.000Z')
   assert.deepEqual(base.items, [])
   const noFolder: BoardResult = { ok: true, loadedAt: 1, snapshot: base }
@@ -62,7 +62,7 @@ test('before a team exists the status bar asks for setup instead of an error', (
 })
 
 test('while cards wait for the person the status bar says how many, in the warning tone, with the cards in its tooltip; a paused worker does not count', () => {
-  const base = { generatedAt: '', teamFolder: 'C:/team', columns: [], agents: [], teams: [], board: { ...BOARD, reviews: 'ask' as const }, renamed: {}, problems: [], decisions: {}, reviewFailed: [] }
+  const base = { generatedAt: '', teamFolder: 'C:/team', columns: [], agents: [], teams: [], board: { ...BOARD, reviews: 'ask' as const }, renamed: {}, problems: [], decisions: {}, reviewFailed: [], pendingSendBacks: [] }
   const card = (patch: Partial<BoardItem>) => ({ column: 'In Progress', state: 'working', status: 'dispatched', persona: 'a', specFile: null, reviews: null, consults: null, taskId: null, olderTaskIds: [], reviewer: null, ...patch }) as BoardItem
   const escalated = card({ key: 'k1', title: 'Build it', attention: { kind: 'escalation', agent: 'Ana', text: 'Blocked: the schema is missing', at: '' } })
   const reported = card({ key: 'k2', title: 'Ship it', column: 'Under Review', state: 'not-reviewed', status: 'completed', specFile: 'tasks/a-ship-it.md', taskId: 'task_2' })
@@ -82,6 +82,35 @@ test('while cards wait for the person the status bar says how many, in the warni
   const calm: BoardResult = { ok: true, loadedAt: 1, snapshot: { ...base, items: [paused, working] } }
   assert.equal(statusBarView(calm).text, 'Orchestra 0 · 2 · 0')
   assert.equal(statusBarView(calm).tone, 'accent')
+})
+
+test("the status bar counts a review left with changes after the rounds, and the lead's questions, with why", () => {
+  const lines = [
+    'Changes requested — 2026-11-09 10:00 UTC (Ben via Orchestra Board). Ben\'s review of round 1:',
+    '  Request changes: fix it',
+    'Rework — 2026-11-09 10:00 UTC (Ben via Orchestra Board). Ana continues with the changes above: amend the task\'s commit, add no commit.'
+  ]
+  const base = { priority: '-', name: '', time: '', deps: [], dependsOn: [], waitingFor: [], branch: null, proposedAssignee: null, proposedReviewer: null, report: null, review: null, reviews: null,
+    reviewRound: null, runId: null, runObjective: null, specModified: null, createdAt: null, completedAt: null, label: '', olderTaskIds: [], taskId: null, reviewer: null }
+  const card = { ...base, key: 'spec:a-ship', title: 'Ship it', column: 'Under Review', state: 'reviewed', persona: 'a', specFile: 'tasks/a-ship.md', taskId: 'task_2', olderTaskIds: ['task_1'], status: 'completed',
+    review: { verdict: null, lines }, reviewer: { key: 'spec:b-review-ship-r2', persona: 'b', round: 2, status: 'completed' } } as BoardItem
+  const review = { ...base, key: 'spec:b-review-ship-r2', title: 'Review — Ship it', column: 'Done', state: 'review-done', persona: 'b', specFile: 'tasks/b-review-ship-r2.md', reviews: 'tasks/a-ship.md',
+    reviewRound: 2, taskId: 'task_r2', status: 'completed', report: { outcome: 'succeeded', subject: 'Request changes: fix it', body: '', filesModified: [] } } as BoardItem
+  const done = { ...base, key: 'spec:a-done', title: 'Done work', column: 'Done', state: 'merged', persona: 'a', specFile: 'tasks/a-done.md', taskId: 'task_3', status: 'completed', openQuestions: 1 } as BoardItem
+  const result: BoardResult = {
+    ok: true,
+    loadedAt: 1,
+    snapshot: { generatedAt: '', teamFolder: 'C:/team', columns: [], items: [card, review, done], agents: [], teams: [], board: { ...BOARD, reviewRounds: 1, reviews: 'ask' }, renamed: {}, problems: [], decisions: {}, reviewFailed: [], pendingSendBacks: [] }
+  }
+  const view = statusBarView(result)
+  assert.equal(view.text, 'Orchestra · 2 need you')
+  const linesShown = view.tooltip.split('\n')
+  assert.equal(linesShown[0], 'Orchestra Board: 2 cards need you')
+  assert.equal(linesShown[1], '• Ship it: review asks for changes, review rounds used: send back or decide')
+  assert.equal(linesShown[2], '• Done work: the lead asks 1 question')
+  // With a round left the board sends the review back: only the question waits.
+  const within: BoardResult = { ...result, snapshot: { ...result.snapshot, board: { ...result.snapshot.board, reviewRounds: 2 } } }
+  assert.deepEqual(statusBarView(within).tooltip.split('\n').slice(0, 2), ['Orchestra Board: a card needs you', '• Done work: the lead asks 1 question'])
 })
 
 test('board.load leaves out the brief and the report body', () => {

@@ -692,6 +692,19 @@ export function roundReviewerId(item: BoardItem, items: Iterable<BoardItem>, rou
 }
 
 /**
+ * The round a card's current review stands for, when the card is a reported task in Under Review with no verdict of
+ * the person's and `review` is its completed review; null otherwise. automaticSendBack, triagePlan and
+ * reviewChangesWait share it, so the three never read a card differently.
+ */
+function reportedReviewRound(item: BoardItem, review: BoardItem | null | undefined): { round: number; review: BoardItem } | null {
+  if (item.column !== 'Under Review' || !isTaskCard(item) || item.persona === '-') return null
+  if (!roundReported(item) || item.review?.verdict) return null
+  const round = item.taskId ? item.olderTaskIds.length + 1 : 1
+  if (!review || !item.reviewer || item.reviewer.key !== review.key || item.reviewer.round !== round || review.status !== 'completed') return null
+  return { round, review }
+}
+
+/**
  * Whether the board sends the card's current review back to its worker by itself (Settings → Decisions → Review
  * rounds), and with which note and author. Only a task card in Under Review whose worker reported (roundReported), with no
  * verdict of the person's, whose review of this round completed with request changes or approve with changes, and
@@ -708,16 +721,14 @@ export function automaticSendBack(
   reviewRounds: number,
   reviewer: { id: string; name: string }
 ): { note: string; by: string; pending: boolean } | null {
-  if (item.column !== 'Under Review' || !isTaskCard(item) || item.persona === '-') return null
-  if (!roundReported(item) || item.review?.verdict) return null
-  const round = item.taskId ? item.olderTaskIds.length + 1 : 1
-  if (!review || !item.reviewer || item.reviewer.key !== review.key || item.reviewer.round !== round || review.status !== 'completed') return null
+  const current = reportedReviewRound(item, review)
+  if (!current) return null
   const lines = item.review?.lines ?? []
-  const note = reviewHandbackNote({ reviewer: reviewer.name, round, subject: review.report?.subject, body: review.report?.body })
+  const note = reviewHandbackNote({ reviewer: reviewer.name, round: current.round, subject: current.review.report?.subject, body: current.review.report?.body })
   const by = boardAuthor(reviewer)
   const pending = sendBackPending(lines, note, by)
   if (pending === 'person') return { note, by: PERSON_AUTHOR, pending: true }
-  const verdict = reviewVerdict(review.report?.subject)
+  const verdict = reviewVerdict(current.review.report?.subject)
   if (verdict !== 'request-changes' && verdict !== 'approve-with-changes') return null
   if (automaticRounds(lines) - (pending ? 1 : 0) >= reviewRoundsOf(reviewRounds)) return null
   return { note, by, pending: pending === 'board' }
@@ -905,18 +916,17 @@ export function triagePlan(
 ): { lead: Agent; round: number; items: TriageEntry[] } | null {
   const lead = triageLead(board, agents)
   if (!lead) return null
-  if (item.column !== 'Under Review' || !isTaskCard(item) || item.persona === '-') return null
-  if (!roundReported(item) || item.review?.verdict) return null
-  const round = item.taskId ? item.olderTaskIds.length + 1 : 1
-  if (!review || !item.reviewer || item.reviewer.key !== review.key || item.reviewer.round !== round || review.status !== 'completed') return null
-  const subject = latestReportOf(review)?.subject
+  const found = reportedReviewRound(item, review)
+  if (!found) return null
+  const { round, review: currentReview } = found
+  const subject = latestReportOf(currentReview)?.subject
   const verdict = reviewVerdict(subject)
   if (verdict !== 'approve' && verdict !== 'approve-with-changes') return null
-  if (automaticSendBack(item, review, board.reviewRounds, reviewer)) return null
+  if (automaticSendBack(item, currentReview, board.reviewRounds, reviewer)) return null
   const body = latestReportOf(item)?.body
   const current = leftOvers({
     report: followUps(body).length || !sources.fullReport ? body : sources.fullReport,
-    review: { subject, body: latestReportOf(review)?.body },
+    review: { subject, body: latestReportOf(currentReview)?.body },
     ranOut: verdict === 'approve-with-changes'
   })
   const earlier = (sources.earlier ?? []).filter((entry) => entry.round < round).sort((a, b) => a.round - b.round)
@@ -2012,6 +2022,54 @@ export function cardsRoundsUsed(snapshot: Pick<BoardSnapshot, 'items' | 'board'>
   return snapshot.items.filter((item) => roundsUsedHold(item, snapshot.board.reviewRounds))
 }
 
+/**
+ * Whether a review of the card's current round asks for changes and the board leaves it to the person because its
+ * review rounds are used. Null for any other card: an approve, an unclear verdict, a review still running, a person's
+ * verdict, a review the board sends back by itself (automaticSendBack, rounds left), and an approve with changes a
+ * lead's triage takes (triageFollows: the card follows the triage's rules, not this wait). `rounds` is the setting.
+ */
+export function reviewChangesWait(
+  item: BoardItem,
+  review: BoardItem | null | undefined,
+  board: Pick<BoardPolicy, 'reviewRounds'>,
+  reviewer: { id: string; name: string },
+  triageFollows = false
+): { verdict: 'request-changes' | 'approve-with-changes'; rounds: number } | null {
+  const current = reportedReviewRound(item, review)
+  if (!current) return null
+  const verdict = reviewVerdict(current.review.report?.subject)
+  if (verdict !== 'request-changes' && verdict !== 'approve-with-changes') return null
+  // The board sends it back while its rounds are left; a hand-back it retries (the board's own or the person's) is no wait.
+  if (automaticSendBack(item, current.review, board.reviewRounds, reviewer)) return null
+  if (verdict === 'approve-with-changes' && triageFollows) return null
+  return { verdict, rounds: reviewRoundsOf(board.reviewRounds) }
+}
+
+/**
+ * The cards whose latest review asks for changes while the board's review rounds are used up, each with why: the
+ * board's own send-back rule (automaticSendBack) leaves them to the person. A lead's triage takes an approve with
+ * changes first, so such a card is listed by the triage's rules instead. The decisions bar and the status bar both
+ * read this, so their counts never disagree.
+ */
+export function cardsReviewChanges(snapshot: Pick<BoardSnapshot, 'items' | 'board' | 'agents' | 'pendingSendBacks'>): Array<{ item: BoardItem; why: string }> {
+  const triageFollows = Boolean(triageLead(snapshot.board, snapshot.agents))
+  const pending = new Set(snapshot.pendingSendBacks)
+  const found: Array<{ item: BoardItem; why: string }> = []
+  for (const item of taskItems(snapshot.items)) {
+    // A hand-back whose start failed is written already: the board retries it, so it is no wait.
+    if (pending.has(item.key)) continue
+    const said = item.reviewer
+    const review = said ? snapshot.items.find((entry) => entry.key === said.key) : null
+    const wait = said ? reviewChangesWait(item, review, snapshot.board, { id: said.persona, name: personaName(said.persona, snapshot.agents) }, triageFollows) : null
+    if (!wait) continue
+    found.push({
+      item,
+      why: wait.verdict === 'approve-with-changes' ? 'review approves with changes, review rounds used: send back or decide' : 'review asks for changes, review rounds used: send back or decide'
+    })
+  }
+  return found
+}
+
 /** A mark that asks for the person: every kind but a pause (an idle turn or a usage limit the board waits out). */
 export function markNeedsYou(attention: BoardItem['attention']): boolean {
   return Boolean(attention && attention.kind !== 'paused')
@@ -2020,30 +2078,35 @@ export function markNeedsYou(attention: BoardItem['attention']): boolean {
 /**
  * The cards that wait for the person, each with why, as the status bar counts them: a worker that needs you (an
  * escalation, a stopped or silent worker), a failed task, a reported card whose reviewer you pick, a reworked card
- * whose review rounds are used up, and a task with no assignee. Reviews count on their card.
+ * whose review rounds are used up, a card whose review asks for changes while the rounds are used, a task with no
+ * assignee, and a card with the lead's open questions or actions for you (any column, Done included). Reviews count
+ * on their card. A card that waits for more than one reason is listed once: its first reason stays, and the lead's
+ * questions are named after it.
  */
-export function cardsNeedingYou(snapshot: Pick<BoardSnapshot, 'items' | 'board' | 'agents' | 'decisions' | 'renamed' | 'reviewFailed'>): Array<{ item: BoardItem; why: string }> {
+export function cardsNeedingYou(snapshot: Pick<BoardSnapshot, 'items' | 'board' | 'agents' | 'decisions' | 'renamed' | 'reviewFailed' | 'pendingSendBacks'>): Array<{ item: BoardItem; why: string }> {
   const cards = taskItems(snapshot.items, snapshot.renamed)
   const reviewer = new Set(cardsNeedingReviewer(snapshot).map((item) => item.key))
   const roundsUsed = new Set(cardsRoundsUsed({ items: cards, board: snapshot.board }).map((item) => item.key))
+  const changes = new Map(cardsReviewChanges(snapshot).map((entry) => [entry.item.key, entry.why]))
   const unassigned = new Set(unassignedCards(cards).map((item) => item.key))
+  const baseWhy = (item: BoardItem): string | null => {
+    if (markNeedsYou(item.attention)) return `${item.attention?.agent}: ${item.attention?.text}`
+    if (item.state === 'failed') return reportedFailed(item) ? 'its worker reported the round as failed' : 'its worker failed'
+    if (reviewer.has(item.key)) return 'pick a reviewer'
+    const change = changes.get(item.key)
+    if (change) return change
+    if (roundsUsed.has(item.key)) return 'review rounds used: review once more, merge or send back'
+    if (unassigned.has(item.key)) return 'pick an assignee'
+    return null
+  }
   const found: Array<{ item: BoardItem; why: string }> = []
   for (const item of cards) {
-    if (item.column === 'Done') continue
-    const why = markNeedsYou(item.attention)
-      ? `${item.attention?.agent}: ${item.attention?.text}`
-      : item.state === 'failed'
-        ? reportedFailed(item)
-          ? 'its worker reported the round as failed'
-          : 'its worker failed'
-        : reviewer.has(item.key)
-          ? 'pick a reviewer'
-          : roundsUsed.has(item.key)
-            ? 'review rounds used: review once more, merge or send back'
-            : unassigned.has(item.key)
-              ? 'pick an assignee'
-              : null
-    if (why) found.push({ item, why })
+    const asked = item.openQuestions ?? 0
+    if (item.column === 'Done' && !asked) continue
+    const why = baseWhy(item)
+    if (!why && !asked) continue
+    const questions = `the lead asks ${asked} ${asked === 1 ? 'question' : 'questions'}`
+    found.push({ item, why: why ? (asked ? `${why}; ${questions}` : why) : questions })
   }
   return found
 }

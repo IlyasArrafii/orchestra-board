@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { AlertTriangle, Loader2, MessageCircleQuestionMark } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, BoardSnapshot, CardIssue, CardProblem } from '@protocol'
-import { cardsNeedingReviewer, cardsRoundsUsed, cardsWithQuestions, dependencyCard, personaName, suggestedAssignee, suggestedReviewer, unassignedCards } from '@shared/model'
+import { cardsNeedingReviewer, cardsReviewChanges, cardsRoundsUsed, cardsWithQuestions, dependencyCard, personaName, suggestedAssignee, suggestedReviewer, unassignedCards } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { messageOf, request } from '@/lib/orca'
@@ -27,7 +27,8 @@ export function problemSummary(problems: CardProblem[]): string[] {
 
 /**
  * The board's open questions to you: work that reported and needs a reviewer the board does not start itself, a
- * rework whose review rounds are used up (one more review, or open the card to merge or send it back), tasks
+ * rework whose review rounds are used up (one more review, or open the card to merge or send it back), a review that
+ * asks for changes when the rounds are used (Open shows its card, where Send back and the verdicts are), tasks
  * with no assignee, cards the team check flagged, and the lead's questions for you (Open shows the first card that
  * has one; its History has the command that answers it). Here the team's picker (Jev, the lead, or nobody) only
  * suggests; you confirm, so nothing starts without you here, and the check never edits a spec by itself.
@@ -37,13 +38,14 @@ export function DecisionsBar({ snapshot, onChanged, onOpen }: { snapshot: BoardS
   const unassigned = unassignedCards(snapshot.items)
   const reviews = cardsNeedingReviewer(snapshot)
   const roundsUsed = cardsRoundsUsed(snapshot)
+  const changes = cardsReviewChanges(snapshot)
   const problems = snapshot.problems
   const asked = cardsWithQuestions(snapshot.items)
   const questions = asked.reduce((sum, item) => sum + (item.openQuestions ?? 0), 0)
-  if (!unassigned.length && !reviews.length && !roundsUsed.length && !problems.length && !questions && !open) return null
+  if (!unassigned.length && !reviews.length && !roundsUsed.length && !changes.length && !problems.length && !questions && !open) return null
   return (
     <>
-      {(unassigned.length > 0 || reviews.length > 0 || roundsUsed.length > 0 || problems.length > 0 || questions > 0) && (
+      {(unassigned.length > 0 || reviews.length > 0 || roundsUsed.length > 0 || changes.length > 0 || problems.length > 0 || questions > 0) && (
         <div className="mx-4 mt-2 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-md border px-3 py-2 text-[13px]" role="status">
           {questions > 0 && (
             <span className="flex flex-wrap items-center gap-2">
@@ -78,6 +80,15 @@ export function DecisionsBar({ snapshot, onChanged, onOpen }: { snapshot: BoardS
               {plural(roundsUsed.length, 'card was reworked and not reviewed again', 'cards were reworked and not reviewed again')}
               <Button size="xs" variant="outline" onClick={() => setOpen('rounds')}>
                 Decide
+              </Button>
+            </span>
+          )}
+          {changes.length > 0 && (
+            <span className="flex flex-wrap items-center gap-2">
+              <ColumnDot column="Under Review" />
+              {changes.length === 1 ? "1 card's review asks for changes; review rounds used" : `${changes.length} cards' reviews ask for changes; review rounds used`}
+              <Button size="xs" variant="outline" onClick={() => onOpen(changes[0].item.key)}>
+                Open
               </Button>
             </span>
           )}
