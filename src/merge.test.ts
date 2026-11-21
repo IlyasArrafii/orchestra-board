@@ -8,6 +8,7 @@ import { assert, test } from 'orca/testing'
 import { readCardHistory, saveCardHistory, writeLanding } from './card-detail'
 import {
   CHECK_PREFIX,
+  checkoutProblem,
   closeCheckWorktree,
   conventionalSubject,
   discoverChecks,
@@ -30,7 +31,7 @@ import {
 } from './merge'
 import type { BoardItem, MergeView } from './protocol'
 import { approveWithChanges, RESOLVE_NOTE_LIMIT, mergeBlocker, recordedMerge, reportedFailedText, roundsHoldMergeText, roundsUsedHold } from './shared/model'
-import { gitCall } from './task-actions'
+import { gitCall, uncommittedEntries } from './task-actions'
 import { normalizeBoard, validateBoard } from './team-store'
 
 const IDENTITY = ['-c', 'user.name=Test', '-c', 'user.email=test@example.com']
@@ -89,8 +90,9 @@ test('the task commit is read against its base: tip, fork, its own commits, the 
 test('the landing shape passes on a clean task and checkout, and says which check fails otherwise', async () => {
   const { repo, wt, cleanup } = repoWithTask(1)
   try {
-    const shape = async (base = 'main') =>
-      shapeSteps(gitCall, { commit: await readTaskCommit(gitCall, repo, BRANCH, 'main'), base, worktree: wt, checkout: { root: repo, uncommitted: async () => [] } })
+    const team = join(repo, '.orca-team')
+    const shape = async () =>
+      shapeSteps(gitCall, { commit: await readTaskCommit(gitCall, repo, BRANCH, 'main'), base: 'main', worktree: wt, checkout: { root: repo, uncommitted: () => uncommittedEntries(repo, team) } })
     assert.deepEqual((await shape()).map((entry) => entry.state), ['passed', 'passed', 'passed', 'passed'])
     assert.deepEqual((await shape()).map((entry) => entry.worker), [true, true, true, false], "Send back only for the task's own shape, not the team's checkout")
 
@@ -107,11 +109,28 @@ test('the landing shape passes on a clean task and checkout, and says which chec
     assert.equal(message[1].state, 'failed')
     assert.match(message[1].detail, /"Ship it" does not start with a type/)
 
-    // The team's checkout on another branch, and with uncommitted files.
+    // The team's checkout on another branch, with a modified, a deleted and a renamed file.
+    writeFileSync(join(repo, 'odd.txt'), 'one\n')
+    git(repo, 'add', 'odd.txt')
+    git(repo, 'commit', '-q', '-m', 'add odd')
+    writeFileSync(join(repo, 'odd.txt'), 'two\n')
+    rmSync(join(repo, 'notes.md'))
+    git(repo, 'mv', '.gitignore', 'ignore.txt')
     git(repo, 'checkout', '-q', '-b', 'other')
-    const elsewhere = await shapeSteps(gitCall, { commit: await readTaskCommit(gitCall, repo, BRANCH, 'main'), base: 'main', worktree: wt, checkout: { root: repo, uncommitted: async () => ['a.txt'] } })
+    const elsewhere = await shape()
     assert.equal(elsewhere[3].state, 'failed')
-    assert.match(elsewhere[3].detail, /it is on other, not main; it has uncommitted changes \(a\.txt\)/)
+    assert.equal(elsewhere[3].detail, '3 uncommitted files; it is on other, not main.')
+    assert.deepEqual(elsewhere[3].checkout, {
+      root: repo,
+      base: 'main',
+      branch: 'other',
+      files: [
+        { path: 'ignore.txt', kind: 'renamed', empty: false },
+        { path: 'notes.md', kind: 'deleted', empty: false },
+        { path: 'odd.txt', kind: 'modified', empty: false }
+      ],
+      more: 0
+    })
   } finally {
     cleanup()
   }
@@ -123,6 +142,81 @@ test('a branch with no commits of its own fails the shape', async () => {
     git(repo, 'merge', '-q', '--ff-only', BRANCH)
     const steps = await shapeSteps(gitCall, { commit: await readTaskCommit(gitCall, repo, BRANCH, 'main'), base: 'main', worktree: wt, checkout: { root: repo, uncommitted: async () => [] } })
     assert.equal(steps[0].state, 'failed')
+  } finally {
+    cleanup()
+  }
+})
+
+test('a failed checkout check names each file with its kind, an empty untracked one, and ten at most', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orchestra-checkout-'))
+  try {
+    writeFileSync(join(root, 'Board'), '')
+    const problem = await checkoutProblem(root, 'main', 'main', [
+      { path: 'Board', kind: 'untracked' },
+      { path: 'src/a.ts', kind: 'modified' },
+      { path: 'gone.ts', kind: 'deleted' },
+      { path: 'new name.ts', kind: 'renamed' },
+      { path: 'conflict.ts', kind: 'conflicted' },
+      { path: 'added.ts', kind: 'added' }
+    ])
+    assert.equal(problem?.detail, '6 uncommitted files.')
+    assert.deepEqual(problem?.checkout.files, [
+      { path: 'Board', kind: 'untracked', empty: true },
+      { path: 'src/a.ts', kind: 'modified', empty: false },
+      { path: 'gone.ts', kind: 'deleted', empty: false },
+      { path: 'new name.ts', kind: 'renamed', empty: false },
+      { path: 'conflict.ts', kind: 'conflicted', empty: false },
+      { path: 'added.ts', kind: 'added', empty: false }
+    ])
+    assert.equal(problem?.checkout.more, 0)
+
+    // A file git removed between status and the read counts as not empty, and never throws.
+    const gone = await checkoutProblem(root, 'main', 'main', [{ path: 'vanished.txt', kind: 'untracked' }])
+    assert.equal(gone?.checkout.files[0].empty, false)
+
+    const many = Array.from({ length: 11 }, (_, index) => ({ path: `file-${index}.txt`, kind: 'modified' as const }))
+    const capped = await checkoutProblem(root, 'main', 'main', many)
+    assert.equal(capped?.checkout.files.length, 10)
+    assert.equal(capped?.checkout.more, 1)
+    assert.equal(capped?.detail, '11 uncommitted files.')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a checkout on another branch, or a detached HEAD, says which apart from the files', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orchestra-checkout-'))
+  try {
+    const detached = await checkoutProblem(root, 'main', null, [])
+    assert.equal(detached?.detail, 'it is on a detached HEAD, not main.')
+    assert.deepEqual(detached?.checkout, { root, base: 'main', branch: null, files: [], more: 0 })
+    const other = await checkoutProblem(root, 'main', 'other', [])
+    assert.equal(other?.detail, 'it is on other, not main.')
+    assert.deepEqual(other?.checkout.files, [])
+    assert.equal(await checkoutProblem(root, 'main', 'main', []), null)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a file left in a conflict is named as conflicted', async () => {
+  const { repo, wt, cleanup } = repoWithTask(1)
+  try {
+    // Both branches change the same line, so merging them leaves it conflicted in the checkout.
+    git(repo, 'checkout', '-q', '-b', 'side')
+    writeFileSync(join(repo, 'README.md'), '# Repo, side\n')
+    git(repo, 'commit', '-q', '-am', 'feat: side change')
+    git(repo, 'checkout', '-q', 'main')
+    writeFileSync(join(repo, 'README.md'), '# Repo, main\n')
+    git(repo, 'commit', '-q', '-am', 'feat: main change')
+    assert.throws(() => git(repo, 'merge', '-q', 'side'))
+    const shape = await shapeSteps(gitCall, {
+      commit: await readTaskCommit(gitCall, repo, BRANCH, 'main'),
+      base: 'main',
+      worktree: wt,
+      checkout: { root: repo, uncommitted: () => uncommittedEntries(repo, join(repo, '.orca-team')) }
+    })
+    assert.deepEqual(shape[3].checkout?.files, [{ path: 'README.md', kind: 'conflicted', empty: false }])
   } finally {
     cleanup()
   }

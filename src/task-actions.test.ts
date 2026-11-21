@@ -36,6 +36,7 @@ import {
   orcaCandidates,
   outsideMerge,
   otherSessionsIn,
+  porcelainEntries,
   porcelainPaths,
   readBoardHome,
   readRuns,
@@ -63,6 +64,7 @@ import {
   type TerminalRow,
   type WorkerRow,
   type WorktreeRow,
+  uncommittedEntries,
   uncommittedFiles,
   launchSession,
   OrcaError,
@@ -873,11 +875,42 @@ test("uncommitted work counts file by file, apart from the board's own files", (
     await assert.rejects(() => refuseUncommitted(repo, team), /uncommitted changes in 8 files \(README\.md, a\.txt, b\.txt, c\.txt, d\.txt and 3 more\),/)
   }))
 
+test('git status entries name each kind of change, and a rename or copy its new path', () => {
+  assert.deepEqual(porcelainEntries(''), [])
+  assert.deepEqual(
+    porcelainEntries(
+      ' M README.md\0?? Board\0A  added.ts\0AM edited-after-add.ts\0 D gone.ts\0R  src/new name.ts\0src/old.ts\0C  copy.ts\0from.ts\0UU conflict.ts\0DD both-gone.ts\0'
+    ),
+    [
+      { path: 'README.md', kind: 'modified' },
+      { path: 'Board', kind: 'untracked' },
+      { path: 'added.ts', kind: 'added' },
+      { path: 'edited-after-add.ts', kind: 'added' },
+      { path: 'gone.ts', kind: 'deleted' },
+      { path: 'src/new name.ts', kind: 'renamed' },
+      { path: 'copy.ts', kind: 'renamed' },
+      { path: 'conflict.ts', kind: 'conflicted' },
+      { path: 'both-gone.ts', kind: 'conflicted' }
+    ]
+  )
+})
+
 test('git status paths: a rename names its new path, and a path with spaces is kept whole', () => {
   assert.deepEqual(porcelainPaths(''), [])
   assert.deepEqual(porcelainPaths(' M README.md\0R  src/new name.ts\0src/old.ts\0?? notes.txt\0'), ['README.md', 'src/new name.ts', 'notes.txt'])
   assert.deepEqual(porcelainPaths('C  copy.ts\0from.ts\0 D gone.ts\0'), ['copy.ts', 'gone.ts'])
 })
+
+test('the merge check reads each file with its kind, apart from the board files', () =>
+  withRepo(async (repo, team) => {
+    assert.deepEqual(await uncommittedEntries(repo, team), [])
+    writeFileSync(join(repo, 'Board'), '')
+    writeFileSync(join(repo, 'README.md'), '# Repo, changed\n')
+    assert.deepEqual(await uncommittedEntries(repo, team), [
+      { path: 'README.md', kind: 'modified' },
+      { path: 'Board', kind: 'untracked' }
+    ])
+  }))
 
 test('the check takes no lock in the checkout: it never rewrites the index while the person may be committing', () =>
   withRepo(async (repo, team) => {
@@ -895,6 +928,7 @@ test('a folder that is not a git checkout refuses the start and says why', () =>
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-nogit-'))
   return assert
     .rejects(() => uncommittedFiles(dir, join(dir, '.orca-team')), /could not check the team's checkout .* with git/)
+    .then(() => assert.rejects(() => uncommittedEntries(dir, join(dir, '.orca-team')), /could not read the team's checkout .* with git/))
     .finally(() => rmSync(dir, { recursive: true, force: true }))
 })
 

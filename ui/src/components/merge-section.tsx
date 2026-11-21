@@ -9,6 +9,7 @@ import type { BoardItem, CleanupPart, MergeStep, MergeView } from '@protocol'
 import { cleanupLines, mergeGroups, shortCommand, type MergeGroup } from '@shared/merge-steps'
 import { failureExcerpt, formatDuration, triageWaitText, type TriageVerdict } from '@shared/model'
 import { ConflictDialog } from '@/components/conflicts-view'
+import { CopyButton } from '@/components/copy-button'
 import { Button } from '@/components/ui/button'
 import { messageOf, request } from '@/lib/orca'
 import { cn } from '@/lib/utils'
@@ -75,6 +76,43 @@ function Totals({ view }: { view: MergeView }) {
   )
 }
 
+/** The team's checkout a failed step found: its wrong branch, the files in the way, what to do, and the folder to copy. */
+function CheckoutBlock({ checkout }: { checkout: NonNullable<MergeStep['checkout']> }) {
+  return (
+    <div className="mt-0.5 space-y-1 pl-5.5 text-[11px]">
+      {checkout.branch !== checkout.base && (
+        <p className="text-destructive [overflow-wrap:anywhere]">
+          It is on {checkout.branch ?? 'a detached HEAD'}, not {checkout.base}: switch the checkout to {checkout.base}.
+        </p>
+      )}
+      {checkout.files.length > 0 && (
+        <>
+          <ul className="space-y-0.5" aria-label="Files in the team's checkout">
+            {checkout.files.map((file) => (
+              <li key={file.path} className="min-w-0">
+                <code className="font-mono [overflow-wrap:anywhere]">{file.path}</code>
+                <span className="text-muted-foreground">
+                  {' · '}
+                  {file.kind}
+                  {file.empty && ' · empty file'}
+                </span>
+              </li>
+            ))}
+          </ul>
+          {checkout.more > 0 && <p className="text-destructive">and {checkout.more} more</p>}
+          <p className="text-destructive">The board never changes your checkout. Commit, move or delete these files, then press Approve &amp; merge again.</p>
+        </>
+      )}
+      <div className="flex min-w-0 items-center gap-1">
+        <code className="min-w-0 truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]" title={checkout.root}>
+          {checkout.root}
+        </code>
+        <CopyButton text={checkout.root} label="Copy the checkout's path" />
+      </div>
+    </div>
+  )
+}
+
 function StepRow({ entry, marked, conflicts, onOpenConflict }: { entry: MergeStep; marked: boolean; conflicts: string[]; onOpenConflict?: (path: string) => void }) {
   const Icon = STEP_ICON[entry.state]
   const ref = useRef<HTMLLIElement>(null)
@@ -94,7 +132,8 @@ function StepRow({ entry, marked, conflicts, onOpenConflict }: { entry: MergeSte
         )}
         {entry.ms !== null && entry.state !== 'running' && <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">{formatDuration(entry.ms)}</span>}
       </div>
-      {entry.detail && <p className={cn('pl-5.5 text-[11px] [overflow-wrap:anywhere]', entry.state === 'failed' ? 'text-destructive' : 'text-muted-foreground')}>{entry.detail}</p>}
+      {entry.detail && !entry.checkout && <p className={cn('pl-5.5 text-[11px] [overflow-wrap:anywhere]', entry.state === 'failed' ? 'text-destructive' : 'text-muted-foreground')}>{entry.detail}</p>}
+      {entry.checkout && <CheckoutBlock checkout={entry.checkout} />}
       {entry.state === 'failed' && conflicts.length > 0 && (
         <ul className="mt-0.5 space-y-0.5 pl-5.5" aria-label="Conflicting files">
           {conflicts.map((file) => (

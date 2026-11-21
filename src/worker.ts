@@ -40,6 +40,8 @@ import {
 import { buildCardReport } from './card-report'
 import {
   CHECK_TIMEOUT_MS,
+  checkoutBranch,
+  checkoutProblem,
   closeCheckWorktree,
   discoverChecks,
   failingDetail,
@@ -169,6 +171,7 @@ import {
   lastRun,
   reworkLine,
   taskBase,
+  uncommittedEntries,
   uncommittedFiles,
   workRulesSection,
   worktreeLine,
@@ -2268,7 +2271,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     Object.assign(view, { base, commit: { hash: commit.tip, subject: commit.subject, body: commit.body, count: commit.count }, totals: commit.totals })
     show()
     const worktree = findTaskWorktree(rows, repoRoot, branch)?.path ?? null
-    view.steps = await shapeSteps(gitCall, { commit, base, worktree, checkout: { root: repoRoot, uncommitted: () => uncommittedFiles(repoRoot, folder) } })
+    view.steps = await shapeSteps(gitCall, { commit, base, worktree, checkout: { root: repoRoot, uncommitted: () => uncommittedEntries(repoRoot, folder) } })
     show()
     const failed = view.steps.filter((entry) => entry.state === 'failed')
     if (failed.length) return refuse(`Nothing was merged: ${failed.map((entry) => `${entry.name.toLowerCase()} failed (${entry.detail.replace(/\.$/, '')})`).join('; ')}.`)
@@ -2344,8 +2347,12 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     const done = await onCard(seen.key, 'merge', undefined, async (item, lock) => {
       const blocker = mergeBlockerOf(item)
       if (blocker || item.branch !== branch) throw new Error(`"${item.title}" changed while the checks ran. ${blocker ?? ''}`.trim())
-      const dirty = await uncommittedFiles(repoRoot, folder)
-      if (dirty.length) throw new Error(`the team's checkout has uncommitted changes now (${dirty.slice(0, 5).join(', ')}).`)
+      const problem = await checkoutProblem(repoRoot, base, await checkoutBranch(gitCall, repoRoot), await uncommittedEntries(repoRoot, folder))
+      if (problem) {
+        // The land step is in `view.steps` by reference: the catch that ends the run publishes this with it.
+        Object.assign(land, { state: 'failed', detail: problem.detail, checkout: problem.checkout })
+        throw new Error(`the team's checkout is not ready now: ${problem.detail}`)
+      }
       const message = mergeMessage(branch, mergeReason(item))
       // Making the branch one commit drops the earlier rounds' commits from it: each round's are saved first.
       if (commit.count > 1) await saveCardHistory(folder, item, { repoRoot, branch })

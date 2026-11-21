@@ -2330,7 +2330,14 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       const dirty = await mergeEnd(worker, before)
       assert.equal(dirty.phase, 'failed')
       assert.deepEqual(dirty.steps.map((entry) => entry.state), ['passed', 'passed', 'passed', 'failed'])
-      assert.match(dirty.message ?? '', /team's checkout is clean and on main failed \(.*it has uncommitted changes \(scratch\.txt\)\)/)
+      assert.match(dirty.message ?? '', /team's checkout is clean and on main failed \(1 uncommitted file\)/)
+      assert.deepEqual(dirty.steps[3].checkout, {
+        root: repo,
+        base: 'main',
+        branch: 'main',
+        files: [{ path: 'scratch.txt', kind: 'untracked', empty: false }],
+        more: 0
+      })
       await unmerged()
       rmSync(join(repo, 'scratch.txt'))
 
@@ -2340,6 +2347,7 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       await worker.request('task.merge', { key: SHIP_KEY })
       const elsewhere = await mergeEnd(worker, again)
       assert.match(elsewhere.message ?? '', /it is on other, not main/)
+      assert.deepEqual(elsewhere.steps[3].checkout, { root: repo, base: 'main', branch: 'other', files: [], more: 0 })
       git(repo, 'checkout', '-q', 'main')
       await unmerged()
 
@@ -2359,6 +2367,64 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       board: { checks: [{ name: 'Worker typecheck', command: `node -e "console.error('src/worker.ts(1,1): error TS2304'); process.exit(2)"` }] }
     }
   ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test('a file that appears while the checks run stops the merge with the same list, and the next click lands once it is gone', () => {
+  let wt = ''
+  const scripts = mkdtempSync(join(tmpdir(), 'orchestra-stray-'))
+  const script = join(scripts, 'drop.cjs')
+  writeFileSync(
+    script,
+    [
+      "const fs = require('fs')",
+      "const path = require('path')",
+      "const marker = path.join(__dirname, 'dropped')",
+      'if (!fs.existsSync(marker)) {',
+      "  fs.writeFileSync(path.join(process.env.ORCHESTRA_CHECKOUT, 'Board'), '')",
+      "  fs.writeFileSync(marker, '')",
+      '}',
+      ''
+    ].join('\n')
+  )
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipCommits(repo, fake, 1)
+      const tasks = approvedShip()
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      await worker.request('board.load', { force: true })
+
+      await worker.request('task.merge', { key: SHIP_KEY })
+      const stopped = await mergeEnd(worker)
+      assert.equal(stopped.phase, 'failed')
+      const land = stopped.steps.find((entry) => entry.kind === 'land')
+      assert.equal(land?.state, 'failed')
+      assert.deepEqual(land?.checkout, {
+        root: repo,
+        base: 'main',
+        branch: 'main',
+        files: [{ path: 'Board', kind: 'untracked', empty: true }],
+        more: 0
+      })
+      assert.match(stopped.message ?? '', /the team's checkout is not ready now: 1 uncommitted file\.$/)
+      assert.equal(String(git(repo, 'log', '--merges', '--format=%s', 'main')), '', 'nothing was merged')
+      assert.ok(existsSync(join(repo, 'Board')), "the check's file is left as it is")
+      await checksCleanedUp(repo)
+
+      // The person removes it: the next click checks the shape again, the check drops nothing more, and it lands.
+      rmSync(join(repo, 'Board'))
+      const before = mergePosts(worker).length
+      await worker.request('task.merge', { key: SHIP_KEY })
+      const merged = await mergeEnd(worker, before)
+      assert.equal(merged.phase, 'merged', merged.message ?? '')
+    },
+    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { checks: [{ name: 'Drop a stray file', command: `node "${script}"` }] } }
+  ).finally(() => {
+    rmSync(wt, { recursive: true, force: true })
+    rmSync(scripts, { recursive: true, force: true })
+  })
 })
 
 /** The end of `orca plugin test .` with one failing test, as the node test runner prints it on Windows. */
