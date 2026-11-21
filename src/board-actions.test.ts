@@ -9,14 +9,14 @@ import { test as nodeTest } from 'node:test'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
-import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, removeCardSteps, setOrcaRunner, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
-import { pathOrca, setBoardOrca } from './board-read'
+import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, removeCardSteps, setOrcaRunner, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
+import { BoardReader, pathOrca, setBoardOrca } from './board-read'
 import { setWaitSpawner, setWatchTiming, type AttentionEntry, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
 import type { Agent, BoardItem, BoardResult, CleanupResult, Decision, MergeView, NextPick, QuestionRecord, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { CLI_SCRIPT, cliScriptText, readyText } from './board-cli'
-import { cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold } from './shared/model'
+import { cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
 
@@ -1359,6 +1359,40 @@ test('two passes over one review whose start Orca could not make write one pair 
     { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
   ))
 
+test("the person's same-note Send back after a failed start keeps one pair for that round", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+      const note = 'Add a test for the retry.'
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      await worker.request('task.move', { key: TASK_A_KEY, to: 'In Progress', note: 'Handle the timeout.' })
+      await startRecorded(dir, fake.tasks[1].id)
+      finish(fake.tasks[1])
+      boardSees(bin, fake.tasks)
+
+      fake.failStart = 'Orca is not reachable.'
+      await assert.rejects(() => worker.request('task.move', { key: TASK_A_KEY, to: 'In Progress', note }), /not reachable/)
+      assert.equal(fake.made.length, 1, 'only round 2 started')
+      assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 2, 'one pair per Send back so far')
+      const failedAt = [...spec().matchAll(/^Rework — (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) UTC/gm)].at(-1)?.[1]
+      assert.ok(failedAt)
+      // Put round 2's launch in the same recorded minute as the failed hand-back, even across a clock-minute boundary.
+      fake.tasks[1].created_at = `${failedAt}:01`
+      boardSees(bin, fake.tasks)
+
+      fake.failStart = undefined
+      await worker.request('task.move', { key: TASK_A_KEY, to: 'In Progress', note })
+      await startRecorded(dir, fake.tasks[2].id)
+      assert.equal(fake.made.length, 2, 'only one worker started for the repeated Send back')
+      assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 2, 'only one Changes requested per round')
+      assert.equal((spec().match(/^Rework — /gm) ?? []).length, 2, 'only one Rework per round')
+      assert.equal((spec().match(/Add a test for the retry\./g) ?? []).length, 1)
+    },
+    { agents: [AGENT_A], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask' }, runs: [ROUND_1_RUN] }
+  ))
+
 test('two Send backs with the same note on consecutive rounds write a pair of lines each', () =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
@@ -1427,6 +1461,73 @@ test("the person's Send back with the review whose start Orca could not make is 
       assert.equal((spec().match(/^Rework — /gm) ?? []).length, 1)
       assert.match(await waitFor(() => notices(worker).find((message) => message.startsWith('Your send back started now'))), /"Ship it": Agent A/)
       assert.deepEqual(sendBackNotices(worker), [])
+    },
+    { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+  ))
+
+/** The board sees the finished review or triage from a read made before the person's failed Send back wrote its pair. */
+async function startsPersonsSendBackFromOlderRead(
+  { dir, bin, fake, worker }: { dir: string; bin: string; fake: FakeOrca; worker: Awaited<ReturnType<typeof mountWorker>> },
+  handbackTaskId: string,
+  note: string,
+  boardNotice: string
+): Promise<void> {
+  const file = join(dir, 'tasks', 'agent-a-ship-it.md')
+  const spec = () => readFileSync(file, 'utf8')
+  const read = BoardReader.prototype.read
+  let olderRead: Awaited<ReturnType<BoardReader['read']>> | undefined
+  const held = nodeTest.mock.method(BoardReader.prototype, 'read', async function (this: BoardReader, folder: string) {
+    if (olderRead) return olderRead
+    const snapshot = await read.call(this, folder)
+    if (snapshot.items.some((item) => item.taskId === handbackTaskId && item.status === 'completed')) {
+      const now = new Date()
+      const asked = withReviewLine(spec(), 'Changes requested', note, now)
+      writeFileSync(file, withReviewLine(asked.text, 'Rework', 'Continue with the changes above.', now).text)
+      // Keep serving the read from before the write if a file-watch refresh runs before the board's start.
+      olderRead = snapshot
+    }
+    return snapshot
+  })
+  try {
+    boardSees(bin, fake.tasks)
+    await worker.request('board.load', { force: true })
+    const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('Your send back started now') || message.startsWith(boardNotice)))
+    assert.ok(olderRead)
+    assert.ok(!olderRead.items.find((item) => item.key === TASK_A_KEY)?.review?.lines.length, 'the read had no hand-back pair')
+    assert.match(notice, /^Your send back started now: "Ship it": Agent A/)
+    assert.ok(!notices(worker).some((message) => message.startsWith(boardNotice)))
+  } finally {
+    held.mock.restore()
+  }
+  const started = fake.tasks.at(-1)
+  assert.ok(started)
+  const event = logLines(dir).find((line) => line.id === `sent-back:${started.id}`)
+  assert.equal(event?.by, 'person', 'the sent-back event credits the person')
+  assert.equal(logLines(dir).find((line) => line.id === `round:${started.id}`)?.by, 'person')
+  boardSees(bin, fake.tasks)
+  await worker.request('board.load', { force: true })
+  const detail = ((await worker.request('board.item', { key: TASK_A_KEY })) as { item: BoardItem }).item
+  const handback = historySteps(detail).filter((step) => step.title === 'Changes requested' || step.title === 'Rework')
+  assert.deepEqual(handback.map((step) => [step.title, step.by]), [['Changes requested', PERSON_AUTHOR], ['Rework', PERSON_AUTHOR]])
+  assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 1)
+  assert.equal((spec().match(/^Rework — /gm) ?? []).length, 1)
+}
+
+test("a review send-back planned from an older read credits the person when their pair is already written", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      await worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
+      const review = fake.tasks[1]
+      await startRecorded(dir, review.id)
+      const subject = 'Request changes: the header wraps'
+      const body = '1. Wrap the header.'
+      finish(review, subject, body)
+      const note = reviewHandbackNote({ reviewer: AGENT_B.name, round: 1, subject, body })
+      await startsPersonsSendBackFromOlderRead(ctx, review.id, note, 'Review sent back by itself')
     },
     { agents: [AGENT_A, AGENT_B], board: { picker: 'lead', lead: 'agent-a', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
   ))
@@ -5595,6 +5696,22 @@ test("a blocking item goes back to the worker with the lead's reasons, using no 
     { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
   ))
 
+test("a triage send-back planned from an older read credits the person when their pair is already written", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      await approvedRound(ctx, TWO_FOLLOW_UPS)
+      const triage = await refreshUntil(worker, () => fake.tasks[2], 'the triage to start')
+      await startRecorded(dir, triage.id)
+      const body = '- [blocks] Retry on timeout — bug: the upload hangs'
+      finish(triage, 'Triaged: 1 blocker', body)
+      const note = triageHandbackNote({ lead: AGENT_C.name, round: 1, blocks: parseTriage(body).items })
+      await startsPersonsSendBackFromOlderRead(ctx, triage.id, note, "Sent back for what the lead's triage says blocks the merge")
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+  ))
+
 test('a follow-up from the inbox (Start: manual) stays in Backlog even when Jev is sure, assigned as its Assignee line says; only Start starts it', async () => {
   const jev = clearJev('bagas')
   try {
@@ -7593,7 +7710,7 @@ test('a suggestion that changes before the press starts the worker the row showe
   ))
 
 /** The board's event log (state/events.ndjson), line by line. */
-const logLines = (dir: string): Array<{ id: string; type: string; card: string; title: string; round: number | null; agents: Record<string, string>; text: string }> =>
+const logLines = (dir: string): Array<{ id: string; type: string; card: string; title: string; round: number | null; agents: Record<string, string>; text: string; by?: string }> =>
   existsSync(join(dir, 'state', 'events.ndjson'))
     ? readFileSync(join(dir, 'state', 'events.ndjson'), 'utf8')
         .split('\n')

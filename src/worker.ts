@@ -86,7 +86,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { cardNamed, isAction, latestReportOf, parseTriage, parseUtc, questionOpen } from './shared/model'
+import { cardNamed, isAction, latestReportOf, parseTriage, parseUtc, personSendBackPending, questionOpen } from './shared/model'
 import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
@@ -2902,7 +2902,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     item: BoardItem,
     agentId: string,
     kind: 'start' | 'rework',
-    prepare: () => Promise<void>,
+    prepare: (tasks: readonly OrcaTaskRow[]) => Promise<void>,
     by: 'board' | 'person' = 'board'
   ): Promise<{ name: string; taskId: string; reused: boolean }> {
     lock.relabel('start')
@@ -2915,7 +2915,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     }
     await refuseIfStarted(folder, lock, item, kind, tasks)
     refuseIfStopped(item.title)
-    await prepare()
+    await prepare(tasks)
     const note = kind === 'rework' ? await reworkRules(folder, lock.key, agentId, tasks) : undefined
     // The new Orca task is the card's next round.
     const round = item.taskId ? roundOf(item) + 1 : 1
@@ -2938,12 +2938,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
 
   /**
    * Sends a card under review back to its worker: a Changes requested line with the note (the person's, or by
-   * `by` for an automatic round, who signs its Rework line too), the Rework line, then the worker, in its open
-   * session when it has one. `pending`: a hand-back (an automatic round, or the person's Send back) whose lines are
-   * written already and whose start did not happen; only the start is left, so no second pair of lines goes in. A
-   * board hand-back planned from a read older than another pass's write is checked against the spec too, so its pair
-   * goes in once; the person's own Send back has a free note, which may repeat on a later round, so it always writes
-   * its lines. `pendingBy` says whose lines were already there, for the notice and the History entry.
+   * the board's author for an automatic review or triage), the Rework line, then the worker in its open session
+   * when it has one. For a board hand-back, the plan or the current spec can show an existing pair for the named
+   * round. For the person's Send back, the last pair must be theirs, match the note and have been written after
+   * the current round started. Only the start is left in either case. The result says if it was the person's start.
    */
   async function reworkCard(
     folder: string,
@@ -2951,28 +2949,35 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     item: BoardItem,
     note: string,
     automatic?: { by: string; pending: boolean; via: 'review' | 'triage' }
-  ): Promise<{ name: string; taskId: string; reused: boolean; pendingBy: 'board' | 'person' | null }> {
+  ): Promise<{ name: string; taskId: string; reused: boolean; person: boolean }> {
     if (item.persona === '-') throw codedError('invalid_params', 'This card has no agent to send the changes to.')
     const config = await readConfig(folder)
     const nameOf = (id: string) => config.agents.find((agent) => agent.id === id)?.name ?? id
     const name = nameOf(item.persona)
-    // The spec says whether this board hand-back's pair is already there (a pass planned it from an older read). The
-    // person's own Send back is not checked: their free note may be the same on another round.
+    const author = automatic?.by ?? PERSON_AUTHOR
+    // A board pass can plan from a read made before the person or another pass wrote this pair.
     let pendingBy: 'board' | 'person' | null = null
     if (automatic) {
-      pendingBy = automatic.pending ? (automatic.by === PERSON_AUTHOR ? 'person' : 'board') : sendBackPending(reviewLinesOf(await readCardSpec(folder, lock, item)), note, automatic.by)
+      pendingBy = automatic.pending ? (author === PERSON_AUTHOR ? 'person' : 'board') : sendBackPending(reviewLinesOf(await readCardSpec(folder, lock, item)), note, author)
     }
-    const person = pendingBy ? pendingBy === 'person' : !automatic || automatic.by === PERSON_AUTHOR
-    const prepare = async () => {
+    const person = pendingBy ? pendingBy === 'person' : author === PERSON_AUTHOR
+    const prepare = async (tasks: readonly OrcaTaskRow[]) => {
       if (pendingBy) return
+      if (!automatic) {
+        const launch = tasks.find((task) => task.id === item.taskId)
+        if (launch?.spec?.trim()) {
+          const lines = reviewLinesOf(await readCardSpec(folder, lock, item))
+          if (personSendBackPending(lines, note, reviewLinesOf(launch.spec), orcaTime(launch.created_at))) return
+        }
+      }
       const now = new Date()
-      await appendReview(folder, lock.key, 'Changes requested', note, now, automatic?.by)
-      await appendReview(folder, lock.key, 'Rework', reworkLine(name), now, automatic?.by)
+      await appendReview(folder, lock.key, 'Changes requested', note, now, author)
+      await appendReview(folder, lock.key, 'Rework', reworkLine(name), now, author)
     }
     const started = await startCard(folder, lock, item, item.persona, 'rework', prepare, person ? 'person' : 'board')
     // The lead's triage sends a card back once, using no review round; every other send-back is a round of review.
     const via = automatic?.via ?? 'review'
-    const by = person ? 'person' : (automatic?.by as string)
+    const by = person ? 'person' : author
     const who = person ? 'you' : `${nameOf(by)}'s ${via}`
     const round = roundOf(item) + 1
     const agents = { worker: item.persona, ...(person ? {} : via === 'triage' ? { lead: by } : { reviewer: by }) }
@@ -2980,7 +2985,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     await events.write(folder, [
       cardDraft({ ...item, key: lock.key }, 'sent-back', `sent-back:${started.taskId}`, text, { round, column: 'In Progress', label: null, agents, by, via, reviewRound: via !== 'triage' })
     ])
-    return { ...started, pendingBy }
+    return { ...started, person }
   }
 
   /** What a rework says it did: the same session goes on, or the worker starts again. */
@@ -3692,7 +3697,6 @@ ${section}` }
     const rounds = config.board.reviewRounds
     const plan = (item: BoardItem) => automaticSendBack(item, item.reviewer ? fullItems.get(item.reviewer.key) : null, rounds, reviewAuthor(item, config.agents))
     const sent: string[] = []
-    // A send back of the person's whose start failed (PERSON_AUTHOR): the board finishes it, and says it was theirs.
     const finished: string[] = []
     for (const seen of [...fullItems.values()]) {
       if (stopped) break
@@ -3701,12 +3705,8 @@ ${section}` }
       sendBackTried.add(tried)
       try {
         const started = await onCard(seen.key, 'start', seen, async (item, lock) => {
-          // The card as it is now: a person's verdict or Changes requested got there first, and nothing more goes back.
           const now = plan(item)
-          if (!now) return null
-          const result = await reworkCard(folder, lock, item, now.note, { by: now.by, pending: now.pending, via: 'review' })
-          // A plan from an older read can meet the person's pending pair of the same note: the start is theirs.
-          return { ...result, person: result.pendingBy ? result.pendingBy === 'person' : now.by === PERSON_AUTHOR }
+          return now ? reworkCard(folder, lock, item, now.note, { by: now.by, pending: now.pending, via: 'review' }) : null
         })
         if (started) (started.person ? finished : sent).push(`"${seen.title}": ${reworkMessage(started)}`)
       } catch (error) {
@@ -4019,6 +4019,7 @@ ${section}` }
       return sendBack ? { ...sendBack, triage } : null
     }
     const sent: string[] = []
+    const finished: string[] = []
     for (const seen of all()) {
       if (stopped) break
       const tried = `${seen.key}#${roundOf(seen)}`
@@ -4035,7 +4036,7 @@ ${section}` }
           const now = plan(item)
           return now ? reworkCard(folder, lock, item, now.note, { by: now.by, pending: now.pending, via: 'triage' }) : null
         })
-        if (started) sent.push(`"${seen.title}": ${reworkMessage(started)}`)
+        if (started) (started.person ? finished : sent).push(`"${seen.title}": ${reworkMessage(started)}`)
       } catch (error) {
         if (stopped || (error as { changed?: boolean }).changed) {
           orca.log(errorMessage(error))
@@ -4044,10 +4045,9 @@ ${section}` }
         notice(`The lead's triage of "${seen.title}" did not go back to its worker: ${errorMessage(error)}`, 'warning')
       }
     }
-    if (sent.length) {
-      notice(`Sent back for what the lead's triage says blocks the merge, once for the card and using no review round; the fix is reviewed: ${sent.join('; ')}`, 'success')
-      void load(true)
-    }
+    if (sent.length) notice(`Sent back for what the lead's triage says blocks the merge, once for the card and using no review round; the fix is reviewed: ${sent.join('; ')}`, 'success')
+    if (finished.length) notice(`Your send back started now: ${finished.join('; ')}`, 'success')
+    if (sent.length || finished.length) void load(true)
   }
 
   // ── The lead's questions to the person (questions.ts) ──────────────────────────────────────────────────────────

@@ -665,22 +665,41 @@ const noteText = (note: string) =>
     .filter(Boolean)
     .join('\n')
 
+/** The last hand-back pair when its Changes requested has this note. */
+function matchingSendBack(entries: ReviewEntry[], note: string): { asked: ReviewEntry; rework: ReviewEntry } | null {
+  // A steer sent meanwhile is no part of the hand-back.
+  const [asked, rework] = entries.filter((entry) => entry.head !== STEER_HEAD && entry.head !== REPLACES_HEAD && entry.head !== NOW_WAITS_HEAD).slice(-2)
+  if (asked?.head !== 'Changes requested' || rework?.head !== 'Rework' || noteText(asked.note) !== noteText(note)) return null
+  return { asked, rework }
+}
+
 /**
  * Whose hand-back the card's last `## Review` entries are, when they are this very one (Changes requested with
  * `note`, then its Rework) and the worker's start did not happen (Orca was unreachable), so only the start is left:
- * 'board' when the board wrote them by `by` (an automatic round), 'person' when the person sent the same review back
- * (Send back with the review). Else null. The note names the round, so an earlier round's lines never match.
- * The person's lines match only with the note as Send back prefills it: a note the person edited is not retried as
- * the person's: a later pass sees the review as not sent back yet (and with rounds left, sends it back by itself).
- * Only the board's hand-backs are checked with it (automaticSendBack, and reworkCard for a plan from an older read);
- * the person's own Send back writes its lines each time they press it, whatever note they used before.
+ * 'board' when the board wrote them by `by`, 'person' when the person sent back the same review or triage. Else null.
+ * automaticSendBack, triageSendBack, and reworkCard (for a board review or triage planned from an older read) rely
+ * on the board's notes naming the round, so only that round's unedited prefilled note matches.
  */
 export function sendBackPending(lines: string[], note: string, by: string): 'board' | 'person' | null {
-  // A steer sent meanwhile is no part of the hand-back.
-  const entries = reviewEntries(lines).filter((entry) => entry.head !== STEER_HEAD && entry.head !== REPLACES_HEAD && entry.head !== NOW_WAITS_HEAD)
-  const [asked, rework] = entries.slice(-2)
-  if (entries.length < 2 || asked.head !== 'Changes requested' || rework.head !== 'Rework' || noteText(asked.note) !== noteText(note)) return null
-  return asked.by === by ? 'board' : asked.by === PERSON_AUTHOR ? 'person' : null
+  const pair = matchingSendBack(reviewEntries(lines), note)
+  if (!pair) return null
+  return pair.asked.by === by ? 'board' : pair.asked.by === PERSON_AUTHOR ? 'person' : null
+}
+
+/**
+ * Whether the person's matching pair was written after the worker started the current round. Review times have
+ * minute precision. The launch copy tells whether the worker already received a pair written in that same minute,
+ * even when the note is identical or the card's brief has since been edited.
+ */
+export function personSendBackPending(lines: string[], note: string, launchLines: string[], startedAt: number | null): boolean {
+  const entries = reviewEntries(lines)
+  const pair = matchingSendBack(entries, note)
+  if (pair?.asked.by !== PERSON_AUTHOR || pair.rework.by !== PERSON_AUTHOR || startedAt === null) return false
+  const { asked, rework } = pair
+  const startMinute = Math.floor(startedAt / 60_000) * 60_000
+  if (asked.when === null || rework.when === null || asked.when < startMinute || rework.when < startMinute) return false
+  const isRequest = (entry: ReviewEntry) => entry.head === 'Changes requested'
+  return entries.filter(isRequest).length > reviewEntries(launchLines).filter(isRequest).length
 }
 
 /**
