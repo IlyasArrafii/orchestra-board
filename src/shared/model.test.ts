@@ -1990,6 +1990,45 @@ const reviewOf = (round: number, subject: string) =>
 const reviewed = (round: number, lines: string[], patch: Partial<BoardItem> = {}) =>
   reported(round, lines, { state: 'reviewed', reviewer: { key: `spec:b-review-x-r${round}`, persona: 'b', round, status: 'completed' }, ...patch })
 
+test("Next step says the board starts the worker when a review's send-back is already written", () => {
+  const input = { board: { picker: 'me' as const, reviews: 'ask' as const, reviewRounds: 1 }, agents: LEAD_TEAM, decision: undefined }
+  const pendingStep = {
+    case: 'sends-back',
+    waiter: 'board',
+    text: 'The send-back to Agent A is written; the board starts Agent A on it by itself.',
+    actions: []
+  }
+  const subject = 'Request changes: fix it'
+  const lightReview = (round: number, subject: string) => ({
+    ...reviewOf(round, subject),
+    report: { outcome: 'succeeded', subject, body: '', filesModified: [] }
+  })
+  const sendBack = (round: number, subject: string, by: string) => {
+    const note = reviewHandbackNote({ reviewer: 'Agent B', round, subject, body: 'The findings.' })
+    return [
+      `Changes requested — 2026-11-09 10:00 UTC (${by}). ${note.replaceAll('\n\n', '\n  ')}`,
+      `Rework — 2026-11-09 10:00 UTC (${by}). Agent A continues with the changes above: amend the task's commit, add no commit.`
+    ]
+  }
+
+  const lastAuto = reviewed(1, sendBack(1, subject, boardAuthor({ id: 'b', name: 'Agent B' })))
+  const withoutFlag = nextStep({ ...input, item: lastAuto, review: lightReview(1, subject) })
+  assert.equal(withoutFlag?.case, 'changes')
+  assert.equal(withoutFlag?.actions[0]?.kind, 'send-back')
+  assert.deepEqual(nextStep({ ...input, item: lastAuto, review: lightReview(1, subject), sendBackPending: true }), { ...pendingStep, round: 1 })
+
+  for (const verdict of ['Approve: clean', subject]) {
+    const person = reviewed(2, [...boardRound(1), ...sendBack(2, verdict, PERSON_AUTHOR)])
+    assert.deepEqual(nextStep({ ...input, item: person, review: lightReview(2, verdict), sendBackPending: true }), { ...pendingStep, round: 2 }, verdict)
+  }
+
+  const fresh = nextStep({ ...input, item: reviewed(1, []), review: lightReview(1, subject) })
+  assert.equal(fresh?.text, 'Agent B: Request changes. The board sends the review back to Agent A by itself.')
+
+  const stale = reviewed(2, boardRound(1), { reviewer: lastAuto.reviewer })
+  assert.notEqual(nextStep({ ...input, item: stale, review: lightReview(1, subject), sendBackPending: true })?.case, 'sends-back')
+})
+
 test("with Review rounds 1, round 1's review approves and the triage blocks: the board sends it back by itself and the rounds used stay 0 of 1", () => {
   const card = reviewed(1, [])
   assert.equal(triagePlan(card, reviewOf(1, 'Approve: clean'), { lead: 'c', leadTriage: true, reviewRounds: 1 }, LEAD_TEAM, { id: 'b', name: 'Agent B' }, { fullReport: '## Follow-ups\n- Retry on timeout' })?.round, 1)

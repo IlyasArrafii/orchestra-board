@@ -2320,6 +2320,8 @@ export type NextStepInput = {
   review?: BoardItem | null
   /** The board tried to start the review and it failed (the snapshot's reviewFailed): it waits for you. */
   reviewFailed?: boolean
+  /** The review's send-back is written and the board still has to start the worker (the snapshot's pendingSendBacks). */
+  sendBackPending?: boolean
   /**
    * Jev can answer (a TypeSafe key is set: JevStatus.configured). Without one the board never gets a decision, so a
    * card whose review waits on Jev's pick waits for you.
@@ -2475,6 +2477,10 @@ export function nextStep(input: NextStepInput): NextStep | null {
   const reviewer = name(current.persona)
   if (countsAsFailed(current)) return { case: 'review-stopped', waiter: 'you', text: `${reviewer}'s review stopped.`, actions: [{ kind: 'review' }], round }
   if (current.status !== 'completed') return { case: 'reviewing', waiter: 'agent', agent: current.persona, text: `${reviewer} is reviewing round ${round}.`, actions: [], round }
+
+  if (item.column === 'Under Review' && input.sendBackPending) {
+    return { case: 'sends-back', waiter: 'board', text: `The send-back to ${worker} is written; the board starts ${worker} on it by itself.`, actions: [], round }
+  }
 
   const verdict = reviewVerdict(review?.report?.subject)
   if (verdict === 'request-changes' || verdict === 'approve-with-changes') {

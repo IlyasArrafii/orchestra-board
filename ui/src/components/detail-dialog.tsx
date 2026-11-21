@@ -415,7 +415,11 @@ export function DetailDialog({
     const verdict = triage ? triageVerdict(item, detail?.triageTasks, lead) : null
     return verdict ? { lead, ...verdict } : null
   })()
-  const step = nextStep({ item, board: snapshot.board, agents, decision, renamed: snapshot.renamed, items: snapshot.items, review: reviewCard, reviewFailed: snapshot.reviewFailed.includes(item.key), jevConfigured, cleanup, triage: triageNow })
+  const step = nextStep({
+    item, board: snapshot.board, agents, decision, renamed: snapshot.renamed, items: snapshot.items, review: reviewCard,
+    reviewFailed: snapshot.reviewFailed.includes(item.key), sendBackPending: snapshot.pendingSendBacks.includes(item.key),
+    jevConfigured, cleanup, triage: triageNow
+  })
   // The round's review, read once: its verdict for the Reviewer row.
   const verdict = item.reviewer?.status === 'completed' ? reviewVerdict(reviewCard?.report?.subject) : null
   // A finished review goes back to the implementer (Next step's Send back) as the note of a Changes requested round.
