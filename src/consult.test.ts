@@ -166,8 +166,9 @@ test("the board picks a consult's teammate: Jev's clear pick, else the suggestio
   const jev = (agent: string, probability: number, anyFits: number) => ({ agent, probability, anyFits })
   const pick = (patch: Partial<Parameters<typeof pickConsultant>[0]>) => pickConsultant({ candidates, jev: null, suggestion: null, reviewer: null, decision: undefined, ...patch })
   assert.deepEqual(pick({ jev: jev('cody', 0.82, 0.9), suggestion: 'tris', reviewer: 'ana' }), { agent: 'cody', how: 'jev', probability: 0.82, anyFits: 0.9 })
-  assert.deepEqual(pick({ jev: jev('cody', 0.5, 0.7) }), { agent: 'cody', how: 'jev', probability: 0.5, anyFits: 0.7 }, "the reviewer's bar: a consult only reads")
-  assert.deepEqual(pick({ jev: jev('cody', 0.49, 0.9), suggestion: 'tris', reviewer: 'ana' }), { agent: 'tris', how: 'suggested' }, 'under the bar')
+  assert.deepEqual(pick({ jev: jev('cody', 0.5, 0.7) }), { agent: 'cody', how: 'jev', probability: 0.5, anyFits: 0.7 }, "the consult's bar: it answers one decision, with no second try")
+  assert.deepEqual(pick({ jev: jev('cody', 0.49, 0.9), suggestion: 'tris', reviewer: 'ana' }), { agent: 'tris', how: 'suggested' }, 'under the consult bar')
+  assert.deepEqual(pick({ jev: jev('cody', 0.45, 0.9), suggestion: 'tris' }), { agent: 'tris', how: 'suggested' }, 'a consult pick under 50% does not answer')
   assert.deepEqual(pick({ jev: jev('cody', 0.9, 0.5), suggestion: 'tris' }), { agent: 'tris', how: 'suggested' }, 'Jev is unsure anyone fits')
   assert.deepEqual(pick({ jev: jev('bagas', 0.9, 0.9), suggestion: 'tris' }), { agent: 'tris', how: 'suggested' }, 'never the asker or anyone outside the candidates')
   assert.deepEqual(pick({ suggestion: 'bagas', reviewer: 'ana' }), { agent: 'ana', how: 'reviewer' }, 'a suggestion that is not a candidate')
@@ -198,8 +199,9 @@ test("History says how each pick was made: Jev's two numbers, a spec line, you, 
   const withJev = (probability: number, anyFits: number) => ({ ...decision({ tris: 2.5 }), reviewer: { agent: 'tris', probability, anyFits } })
   assert.deepEqual(automaticReviewerPick(card, board, agents, withJev(0.7, 0.8)), { agent: 'tris', how: { by: 'line', line: 'Reviewer' } })
   assert.deepEqual(automaticReviewerPick(unnamed, board, agents, withJev(0.7, 0.8)), { agent: 'tris', how: { by: 'jev', probability: 0.7, anyFits: 0.8 } })
-  // Jev's reviewer under the bar, or unsure anyone fits, is not Jev's pick even when the best fit is the same agent.
-  assert.deepEqual(automaticReviewerPick(unnamed, board, agents, withJev(0.45, 0.8)), { agent: 'tris', how: { by: 'fallback', why: 'the best fit (Good fit)' } })
+  // A clear Noul starts Jev's reviewer at any probability; an unsure one is not Jev's pick even when the best fit is
+  // the same agent.
+  assert.deepEqual(automaticReviewerPick(unnamed, board, agents, withJev(0.45, 0.8)), { agent: 'tris', how: { by: 'jev', probability: 0.45, anyFits: 0.8 } })
   assert.deepEqual(automaticReviewerPick(unnamed, board, agents, withJev(0.7, 0.5)), { agent: 'tris', how: { by: 'fallback', why: 'the best fit (Good fit)' } })
   assert.equal(automaticReviewerPick(unnamed, board, agents, withJev(0.7, 0.2)), null, 'nobody fits')
   // The side panel's suggestion (Review in the details) takes Jev's reviewer at any probability, and says so.
@@ -226,7 +228,9 @@ test("the card's reviewer for a consult: its Reviewer line, else Jev's clear rev
   assert.equal(cardReviewer({ ...card, proposedReviewer: 'bagas' }, agents, undefined), null)
   const jevReviewer = (probability: number) => ({ ...decision({}), reviewer: { agent: 'tris', probability, anyFits: 0.9 } })
   assert.equal(cardReviewer({ ...card, proposedReviewer: null }, agents, jevReviewer(0.6)), 'tris')
-  assert.equal(cardReviewer({ ...card, proposedReviewer: null }, agents, jevReviewer(0.4)), null)
+  assert.equal(cardReviewer({ ...card, proposedReviewer: null }, agents, jevReviewer(0.49)), 'tris', 'a review only reads: no probability bar')
+  const unsureReviewer = { ...decision({}), reviewer: { agent: 'tris', probability: 0.49, anyFits: 0.5 } }
+  assert.equal(cardReviewer({ ...card, proposedReviewer: null }, agents, unsureReviewer), null, 'Jev unsure anyone can review')
 })
 
 test('Jev is asked which teammate fits the question: a Choice among the candidates with a companion Noul, the reviewer in its state', () => {

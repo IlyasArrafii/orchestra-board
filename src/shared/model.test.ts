@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_REVIEWER_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange, watchStatusLine } from './model'
+import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, detectChange, watchStatusLine } from './model'
 import { parseMarkdown } from './markdown'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
@@ -524,8 +524,8 @@ test('the reviewer the board starts by itself is clear and never the implementer
   assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Rizki' }, auto, team, undefined), 'rizki', "the spec's Reviewer line first")
   assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'bagas' }, auto, team, decision('rizki', {})), null, 'a Reviewer line naming the implementer starts nothing')
   assert.equal(automaticReviewer(reported, auto, team, decision('dewi', { rizki: 3 })), 'dewi', "Jev's reviewer")
-  assert.equal(automaticReviewer(reported, auto, team, unsure(0.5, 0.7)), 'dewi', "Jev's reviewer at the reviewer's bar and a clear Noul")
-  assert.equal(automaticReviewer(reported, auto, team, unsure(0.49, 0.9)), 'rizki', "Jev's reviewer under the bar: the best clear fit")
+  assert.equal(automaticReviewer(reported, auto, team, unsure(0.5, 0.7)), 'dewi', "Jev's reviewer with a clear Noul")
+  assert.equal(automaticReviewer(reported, auto, team, unsure(0.49, 0.9)), 'dewi', "Jev's reviewer at any probability: Jev is clear that some agent can review")
   assert.equal(automaticReviewer(reported, auto, team, unsure(0.9, 0.69)), 'rizki', 'Jev unsure whether anyone fits: the best clear fit')
   assert.equal(automaticReviewer(reported, auto, team, unsure(0.9, 0.3)), null, 'Jev says nobody fits: no fallback, you are asked')
   assert.equal(automaticReviewer(reported, auto, team, decision('bagas', { bagas: 3, rizki: 2 })), 'rizki', 'the implementer is skipped for the best other clear fit')
@@ -538,12 +538,12 @@ test('the reviewer the board starts by itself is clear and never the implementer
 })
 
 
-test("the board acts on Jev's pick by its probability behind a clear Noul, never by a Choice's confidence", () => {
+test("the board acts on Jev's assignee pick by its probability, and on its reviewer pick on a clear Noul, never by a Choice's confidence", () => {
   const pick = (probability: number, anyFits: number) => ({ agent: 'b', probability, anyFits })
   assert.equal(JEV_ASSIGNEE_BAR, 0.6)
-  assert.equal(JEV_REVIEWER_BAR, 0.5)
-  assert.deepEqual(jevVerdict(pick(0.66, 0.9), 'reviewer'), { act: true }, 'a reviewer at 66% among three options with a clear Noul starts')
-  assert.deepEqual(jevVerdict(pick(0.45, 0.9), 'reviewer'), { act: false, reason: 'under-bar' })
+  assert.equal(JEV_CONSULT_BAR, 0.5)
+  assert.deepEqual(jevVerdict(pick(0.66, 0.9), 'reviewer'), { act: true }, 'a reviewer with a clear Noul starts')
+  assert.deepEqual(jevVerdict(pick(0.49, 0.9), 'reviewer'), { act: true }, 'a reviewer at 49% starts: a review only reads')
   assert.deepEqual(jevVerdict(pick(0.9, 0.5), 'reviewer'), { act: false, reason: 'unsure-fits' })
   assert.deepEqual(jevVerdict(pick(0.9, 0.2), 'reviewer'), { act: false, reason: 'nobody-fits' })
   assert.deepEqual(jevVerdict(pick(0.55, 0.9), 'assignee'), { act: false, reason: 'under-bar' })
@@ -552,10 +552,12 @@ test("the board acts on Jev's pick by its probability behind a clear Noul, never
   assert.deepEqual(jevVerdict(pick(0.9, 0.31), 'assignee'), { act: false, reason: 'unsure-fits' })
   assert.deepEqual(jevVerdict(pick(0.9, 0.3), 'assignee'), { act: false, reason: 'nobody-fits' })
   assert.equal(jevWhyNot(pick(0.66, 0.9), 'reviewer'), null)
+  assert.equal(jevWhyNot(pick(0.49, 0.9), 'reviewer'), null, 'a reviewer pick has no probability bar')
   assert.match(jevWhyNot(pick(0.9, 0.2), 'reviewer') ?? '', /^No agent fits/)
+  assert.match(jevWhyNot(pick(0.9, 0.5), 'reviewer') ?? '', /unsure whether any agent fits \(50%\)/, 'the wait text never names a bar for a reviewer')
   assert.match(jevWhyNot(pick(0.9, 0.5), 'assignee') ?? '', /unsure whether any agent fits \(50%\)/)
-  assert.match(jevWhyNot(pick(0.45, 0.9), 'reviewer') ?? '', /at 45%, under the 50% bar/)
-  assert.ok(!/confidence/i.test(jevWhyNot(pick(0.45, 0.9), 'reviewer') ?? ''))
+  assert.match(jevWhyNot(pick(0.55, 0.9), 'assignee') ?? '', /at 55%, under the 60% bar/)
+  assert.ok(!/confidence/i.test(jevWhyNot(pick(0.55, 0.9), 'assignee') ?? ''))
 })
 
 test("the same reviewer pick decides the same way in a team of two, three and six", () => {
@@ -574,7 +576,7 @@ test("the same reviewer pick decides the same way in a team of two, three and si
   for (const size of [3, 6]) {
     const team = Array.from({ length: size }, (_, n) => worker(`w${n}`))
     assert.equal(automaticReviewer(reported, auto, team, decision(0.66, 0.9)), 'w1', `a team of ${size}: 66% with a clear Noul starts`)
-    assert.equal(automaticReviewer(reported, auto, team, decision(0.45, 0.9)), null, `a team of ${size}: 45% waits`)
+    assert.equal(automaticReviewer(reported, auto, team, decision(0.45, 0.9)), 'w1', `a team of ${size}: 45% with a clear Noul starts too`)
     assert.equal(automaticReviewer(reported, auto, team, decision(0.9, 0.5)), null, `a team of ${size}: an unsure Noul waits`)
     assert.equal(automaticReviewer(reported, auto, team, decision(0.9, 0.2)), null, `a team of ${size}: nobody fits`)
   }
@@ -1597,9 +1599,14 @@ test('Next step says who the card waits for and the action that moves it on, in 
   assert.equal(failedStart.case, 'pick-reviewer', 'a start that failed waits for you')
   assert.equal(failedStart.why, 'the board could not start the review')
 
-  const unsure = step(reported, { decision: jev({ probability: 0.4, anyFits: 0.9 }) })
+  const startsLow = step(reported, { decision: jev({ probability: 0.49, anyFits: 0.9 }, { other: 3 }) })
+  assert.equal(startsLow.case, 'review-starts', "Jev's reviewer starts at any probability when Jev is clear some agent can review")
+  assert.equal(startsLow.text, "The board starts Reviewer's review.")
+  assert.deepEqual(startsLow.suggested, { agent: 'reviewer', from: "Jev's pick, 49%" }, 'the Next step names the reviewer the board starts, not the best fit')
+
+  const unsure = step(reported, { decision: jev({ probability: 0.4, anyFits: 0.5 }) })
   assert.equal(unsure.case, 'pick-reviewer')
-  assert.equal(unsure.why, "Jev's pick is at 40%, under the 50% bar, and no other agent is a Good or Strong fit")
+  assert.equal(unsure.why, "Jev is unsure whether any agent fits (50%), and no other agent is a Good or Strong fit")
   assert.deepEqual(unsure.suggested, { agent: 'reviewer', from: "Jev's pick, 40%" })
   assert.deepEqual(kinds(unsure), ['review'])
   assert.equal(step(reported, { board: { ...auto, reviews: 'ask' }, decision: jev({ probability: 0.9, anyFits: 0.9 }) }).why, 'the settings ask you (Decisions → Start reviews)')
@@ -2055,6 +2062,27 @@ test('with Start reviews ask, a round 1 and the rework of the person\'s Send bac
   const held = reported(2, boardRound(1))
   assert.ok(roundsUsedHold(held, 1))
   assert.deepEqual(cardsNeedingReviewer(askSnapshot([held, reviewOf(1, 'Request changes: fix it')], 1)), [])
+})
+
+test("the board starts Jev's reviewer whenever Jev is clear that some agent can review, whatever the pick's probability", () => {
+  const auto = { picker: 'jev' as const, reviews: 'auto' as const, reviewRounds: 2 }
+  const fit = (score: number) => ({ level: score >= 1.5 ? ('Good fit' as const) : ('Poor fit' as const), score, confidence: 0.8 })
+  const jev = (probability: number, anyFits: number, fits: Record<string, number> = {}) => ({
+    model: 'm',
+    assessedAt: 0,
+    suggested: { agent: 'a', probability: 0.9, anyFits: 0.9, probabilities: {} },
+    fits: Object.fromEntries(Object.entries(fits).map(([id, score]) => [id, fit(score)])),
+    fit: null,
+    reviewer: { agent: 'c', probability, anyFits },
+    priority: { suggested: 'P2' as const, score: 0.5, confidence: 0.5 }
+  })
+  const card = reported(1, [])
+  assert.deepEqual(boardReviewerPick(card, [], auto, LEAD_TEAM, jev(0.49, 0.9)), { agent: 'c', how: { by: 'jev', probability: 0.49, anyFits: 0.9 } }, "Jev's reviewer at 49% under a clear Noul")
+  assert.deepEqual(boardReviewerPick(card, [], auto, LEAD_TEAM, jev(0.9, 0.5, { b: 3 })), { agent: 'b', how: { by: 'fallback', why: 'the best fit (Good fit)' } }, 'a Noul between 0.3 and 0.7: the best other clear fit')
+  assert.equal(boardReviewerPick(card, [], auto, LEAD_TEAM, jev(0.9, 0.2, { b: 3 })), null, 'a Noul of 0.3 or less: nobody, whatever the fit')
+  assert.deepEqual(boardReviewerPick({ ...card, proposedReviewer: 'b' }, [], auto, LEAD_TEAM, jev(0.49, 0.9)), { agent: 'b', how: { by: 'line', line: 'Reviewer' } }, "the spec's Reviewer line first")
+  const sent = reported(2, boardRound(1), { reviewer: null })
+  assert.deepEqual(boardReviewerPick(sent, [reviewOf(1, 'Request changes: fix it')], auto, LEAD_TEAM, jev(0.49, 0.9)), { agent: 'b', how: { by: 'fallback', why: 'reviewed the round it sent back' } }, 'the reviewer of the round the board sent back first')
 })
 
 test('Worker messages shows a terminal the watch replaced after the last message as news, not as an error', () => {
