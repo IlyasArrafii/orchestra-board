@@ -10,6 +10,7 @@ import { landingMerge, safeBranch, type GitRunner } from './git-history'
 import { launchFlags, type LaunchSettings } from './launch'
 import type { Agent, BoardItem, CheckoutFile, FollowUpWhy, CleanupLeft, CleanupPart, CleanupResult, Priority, TeamConfig } from './protocol'
 import { DEFAULT_BRIEF, templateBody } from './shared/brief'
+import { withSentenceStop } from './shared/sentence'
 import type { WorkspaceEntry } from './setup'
 import { briefSection, whyText, currentAgentId, isTaskCard, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwner, type ConsultLink, type LeftOver, type LeftOverSource, type TriageEntry, type RenameMap, type ReviewVerdict } from './shared/model'
 import { GUIDE_FILE, INBOX_DIR } from './inbox'
@@ -2444,7 +2445,7 @@ async function removalError(orca: OrcaCall, own: WorktreeRow, failed: boolean): 
 /** The worktree's folder is held open by another program: Orca's reason, and Clean up again once it is closed. */
 function heldOpen(branch: string, reason: string, tip: string): Removal {
   const close = 'Clean up can be pressed again once that program is closed'
-  const said = /[.!?]$/.test(reason) ? reason : `${reason}.`
+  const said = withSentenceStop(reason)
   const text =
     `The worktree of ${branch} was not removed: its folder is held open by another program. Orca says: ${said} ` +
     `${close}; it finishes the removal then. The branch ${branch} waits for its worktree; it is at ${tip}.`
