@@ -2179,6 +2179,49 @@ test("with Start reviews ask, a rework of a review the board sent back by itself
   assert.deepEqual(cardsNeedingYou(askSnapshot(items, 2, [card.key])).map((entry) => entry.why), ['pick a reviewer'])
 })
 
+test('a failed or stopped extra review restores the hold, its actions, and its place among cards waiting for you', () => {
+  const held = reported(2, boardRound(1), { branch: 'orchestra/a-x' })
+  const reviewer = { key: 'spec:b-review-x-r2', persona: 'b', round: 2 }
+  for (const reviewState of [{ status: 'failed' }, { status: 'blocked', workerEnded: true }]) {
+    const card = { ...held, state: 'reviewing' as const, reviewer: { ...reviewer, ...reviewState } }
+    const snapshot = askSnapshot([card], 1)
+    assert.deepEqual(roundsUsedHold(card, 1), roundsUsedHold(held, 1), reviewState.status)
+    assert.equal(mergeBlocker(card, null, 1), null)
+    assert.deepEqual(cardsNeedingYou(snapshot).map(({ item, why }) => [item.key, why]), [[card.key, 'review rounds used: review once more, merge or send back']])
+    const step = nextStep({ item: card, board: snapshot.board, agents: snapshot.agents, decision: undefined })
+    assert.equal(step?.case, 'rounds-used')
+    assert.deepEqual(step?.actions.map(({ kind }) => kind), ['review', 'merge', 'send-back'])
+    assert.equal(roundsUsedHold(card, 2), null, 'a review round remains')
+    assert.equal(mergeBlocker(card, null, 2), 'The review of round 2 has not finished.')
+  }
+})
+
+test('an extra review that runs or completes lifts the hold and governs merging', () => {
+  const held = reported(2, boardRound(1), { branch: 'orchestra/a-x' })
+  const reviewer = { key: 'spec:b-review-x-r2', persona: 'b', round: 2 }
+  for (const status of ['dispatched', 'blocked']) {
+    const running = { ...held, state: 'reviewing' as const, reviewer: { ...reviewer, status } }
+    assert.equal(roundsUsedHold(running, 1), null)
+    assert.equal(mergeBlocker(running, null, 1), 'The review of round 2 has not finished.')
+  }
+  const completed = { ...held, state: 'reviewed' as const, reviewer: { ...reviewer, status: 'completed' } }
+  assert.equal(roundsUsedHold(completed, 1), null)
+  assert.equal(mergeBlocker(completed, reviewOf(2, 'Request changes: fix it'), 1), 'The review of round 2 asks for changes.')
+  assert.equal(mergeBlocker(completed, reviewOf(2, 'Approve: clean'), 1), null)
+})
+
+test("a held rework stays held when the board's extra review start failed", () => {
+  const held = reported(2, boardRound(1), {
+    branch: 'orchestra/a-x',
+    reviewer: { key: 'spec:b-review-x-r2', persona: 'b', round: 2, status: null }
+  })
+  const snapshot = askSnapshot([held], 1, [held.key])
+  assert.ok(roundsUsedHold(held, 1))
+  assert.equal(mergeBlocker(held, null, 1), null)
+  assert.deepEqual(cardsNeedingReviewer(snapshot), [])
+  assert.deepEqual(cardsNeedingYou(snapshot).map(({ why }) => why), ['review rounds used: review once more, merge or send back'])
+})
+
 test("with Start reviews ask, the fix of the lead's blocking send-back does not wait for a reviewer pick, unless the board's start failed", () => {
   const card = reported(2, leadRound(1))
   const items = [card, reviewOf(1, 'Approve: clean')]

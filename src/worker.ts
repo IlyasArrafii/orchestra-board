@@ -3642,7 +3642,8 @@ ${section}` }
    * starts (null) when its reviewer already reviews this round, or has a task of the round made since that start
    * began (it failed since: a failed review starts again only when a person asks). Without either, a round with a
    * review is left alone (null), and `pick` names the reviewer and how it was picked, told the round's spec not started
-   * yet, with its reviewer (null: nothing starts). The review waits in reviewWait from before its spec is written until its reviewer started.
+   * yet, with its reviewer (null: nothing starts). The review waits in reviewWait from before its spec is written
+   * until its reviewer starts. A held card's extra review also clears its wait if the live board sees the start fail.
    */
   async function startReview(
     folder: string,
@@ -3712,59 +3713,67 @@ ${section}` }
     refuseIfStopped(item.title)
     // How the reviewer was picked: you, a review whose start was cut off (as kept with it), else the pick's own how.
     const how: PickHow = chosenId ? { by: 'person' } : pendingId ? (pending?.picked ?? { by: 'fallback', why: 'a review started before' }) : (picked as ReviewerChoice).how
+    const held = roundsUsedHold(item, config.board.reviewRounds)
     await reviewWait.set(folder, lock.key, { round, reviewer: reviewerId, since: new Date().toISOString(), picked: how })
-    let review: { key: string; title: string }
-    let note: { subject: string; body: string } | undefined
-    if (reuse) {
-      const key = reuse.reviewer === reviewerId ? reuse.key : (await assignSpec(folder, config, reuse.key, reviewerId)).key
-      review = { key, title: /^# Task:\s*(.+?)\s*$/m.exec(reuse.text)?.[1] ?? `Review — ${item.title}` }
-      // Orca copies the spec as it is, and its path to the task spec can be out of date: a rename of the implementer
-      // moved the task spec (a rename rewrites only the **Reviews:** line of a spec not started), or the spec predates
-      // absolute paths. Decide by the path the reviewer reads, not by that line.
-      const taskSpec = join(folder, item.specFile)
-      if (!aboveReview(reuse.text).includes(taskSpec)) {
-        note = {
-          subject: 'Where the task spec is',
-          body: `Read the task spec this review names at \`${taskSpec}\` (read-only: it is in the team folder, outside your worktree; do not edit it). The path in your spec is out of date.`
+    let started: Awaited<ReturnType<typeof launch>>
+    try {
+      let review: { key: string; title: string }
+      let note: { subject: string; body: string } | undefined
+      if (reuse) {
+        const key = reuse.reviewer === reviewerId ? reuse.key : (await assignSpec(folder, config, reuse.key, reviewerId)).key
+        review = { key, title: /^# Task:\s*(.+?)\s*$/m.exec(reuse.text)?.[1] ?? `Review — ${item.title}` }
+        // Orca copies the spec as it is, and its path to the task spec can be out of date: a rename of the implementer
+        // moved the task spec (a rename rewrites only the **Reviews:** line of a spec not started), or the spec predates
+        // absolute paths. Decide by the path the reviewer reads, not by that line.
+        const taskSpec = join(folder, item.specFile)
+        if (!aboveReview(reuse.text).includes(taskSpec)) {
+          note = {
+            subject: 'Where the task spec is',
+            body: `Read the task spec this review names at \`${taskSpec}\` (read-only: it is in the team folder, outside your worktree; do not edit it). The path in your spec is out of date.`
+          }
         }
+      } else {
+        const full = fullItems.get(item.key) ?? item
+        review = await createReviewSpec(
+          folder,
+          config,
+          {
+            name: specPathOf(folder, lock.key).name,
+            specFile: item.specFile,
+            title: item.title,
+            priority: item.priority,
+            persona: item.persona,
+            taskId: item.taskId,
+            round,
+            report: full.report ? { subject: full.report.subject, body: full.report.body, filesModified: full.report.filesModified } : null,
+            consults: cardConsults(full, [...fullItems.values()], config.agents, config.renamed),
+            steers: roundSteers(full.review?.lines ?? [], round).map((entry) => ({
+              who: steerAuthor(entry.by, config.agents),
+              date: entry.when !== null ? new Date(entry.when).toISOString().slice(0, 16).replace('T', ' ') : entry.date,
+              note: entry.note
+            })),
+            triageFix: roundTriageFix(full.review?.lines ?? [], round),
+            diff: await reviewDiff(folder, item)
+          },
+          reviewerId
+        )
       }
-    } else {
-      const full = fullItems.get(item.key) ?? item
-      review = await createReviewSpec(
-        folder,
-        config,
-        {
-          name: specPathOf(folder, lock.key).name,
-          specFile: item.specFile,
-          title: item.title,
-          priority: item.priority,
-          persona: item.persona,
-          taskId: item.taskId,
-          round,
-          report: full.report ? { subject: full.report.subject, body: full.report.body, filesModified: full.report.filesModified } : null,
-          consults: cardConsults(full, [...fullItems.values()], config.agents, config.renamed),
-          steers: roundSteers(full.review?.lines ?? [], round).map((entry) => ({
-            who: steerAuthor(entry.by, config.agents),
-            date: entry.when !== null ? new Date(entry.when).toISOString().slice(0, 16).replace('T', ' ') : entry.date,
-            note: entry.note
-          })),
-          triageFix: roundTriageFix(full.review?.lines ?? [], round),
-          diff: await reviewDiff(folder, item)
-        },
-        reviewerId
-      )
+      // The reviewer reads the work where it was done: the task's own branch, or the team's checkout. A reviewer who
+      // reviewed an earlier round of the card and whose session is still open reviews this one there.
+      const earlierReviews = [...fullItems.values()].filter((entry) => entry.reviews === item.specFile && entry.key !== review.key).map((entry) => entry.key)
+      const terminal = await openSession(folder, 'review', earlierReviews, reviewerId)
+      started = await launch(folder, reviewerId, review.key, 'review', review.title, {
+        home,
+        worktree: worktreeSelector(await readSpecBranch(folder, lock.key), dirname(folder)),
+        note,
+        picked: { card: lock.key, task: { kind: 'review', key: review.key, round }, how },
+        ...(terminal ? { terminal } : {})
+      })
+    } catch (error) {
+      // A reload can interrupt the launch, so its wait stays for the next board worker to recover.
+      if (held && !stopped) await reviewWait.delete(folder, lock.key)
+      throw error
     }
-    // The reviewer reads the work where it was done: the task's own branch, or the team's checkout. A reviewer who
-    // reviewed an earlier round of the card and whose session is still open reviews this one there.
-    const earlierReviews = [...fullItems.values()].filter((entry) => entry.reviews === item.specFile && entry.key !== review.key).map((entry) => entry.key)
-    const terminal = await openSession(folder, 'review', earlierReviews, reviewerId)
-    const started = await launch(folder, reviewerId, review.key, 'review', review.title, {
-      home,
-      worktree: worktreeSelector(await readSpecBranch(folder, lock.key), dirname(folder)),
-      note,
-      picked: { card: lock.key, task: { kind: 'review', key: review.key, round }, how },
-      ...(terminal ? { terminal } : {})
-    })
     await reviewWait.delete(folder, lock.key)
     return { ...started, reused: Boolean(reuse) }
   }

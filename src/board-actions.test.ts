@@ -2268,6 +2268,121 @@ const checksCleanedUp = (repo: string) => waitFor(() => checkWorktreesOf(repo).l
 /** A check that passes only when the merged README.md holds `text`; it runs from the temporary worktree's root. */
 const readmeHas = (text: string) => `node -e "process.exit(require('fs').readFileSync('README.md','utf8').includes('${text}')?0:1)"`
 
+function withHeldRework(run: Parameters<typeof withBoard>[1], merge = false): Promise<void> {
+  return withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      if (merge) {
+        const repo = dirname(dir)
+        const worktree = join(bin, 'ship-it')
+        git(repo, 'worktree', 'add', '-q', '-b', SHIP_A_BRANCH, worktree)
+        writeFileSync(join(worktree, 'README.md'), '# Repo, reworked\n')
+        git(worktree, 'commit', '-q', '-am', 'feat: ship it')
+        fake.worktrees.push({ id: `repo1::${worktree}`, repoId: 'repo1', path: worktree, branch: `refs/heads/${SHIP_A_BRANCH}`, baseRef: 'main' })
+      }
+      fake.tasks.push(finish(taskA('task_1')))
+      boardSees(bin, fake.tasks)
+      const review = await refreshUntil(worker, () => fake.tasks[1])
+      await startRecorded(dir, review.id)
+      finish(review, 'Request changes: the header wraps')
+      boardSees(bin, fake.tasks)
+      const rework = await refreshUntil(worker, () => fake.tasks[2])
+      await startRecorded(dir, rework.id)
+      finish(rework)
+      boardSees(bin, fake.tasks)
+      const card = await taskACard(worker)
+      assert.ok(card && roundsUsedHold(card, 1), 'the rework waits for the person')
+      await run(ctx)
+    },
+    {
+      git: merge,
+      agents: [AGENT_A, AGENT_B],
+      board: {
+        picker: 'lead',
+        lead: 'agent-a',
+        reviewRounds: 1,
+        checks: merge ? [{ name: 'The merge has the rework', command: readmeHas('reworked') }] : []
+      },
+      runs: [ROUND_1_RUN]
+    }
+  )
+}
+
+for (const failure of ['launch rejected', 'review failed'] as const) {
+  test(`Approve & merge checks and lands a held rework after an extra review ends with ${failure}`, () =>
+    withHeldRework(async ({ dir, bin, fake, worker, host }) => {
+      const review = () => worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
+      if (failure === 'launch rejected') {
+        fake.failStart = 'Orca could not open a terminal.'
+        await assert.rejects(review, /could not open a terminal/)
+        assert.deepEqual(waitingReviews(host, dir), {})
+        fake.failStart = undefined
+        for (let pass = 0; pass < 2; pass += 1) {
+          await taskACard(worker)
+          await sleep(1500)
+        }
+        assert.equal(fake.starts.length, 3, 'the board leaves the next review to the person')
+        assert.equal(fake.tasks.length, 3, 'the rejected start made no review task')
+      } else {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          await review()
+          boardSees(bin, fake.tasks)
+          assert.equal((await taskACard(worker))?.reviewer?.status, 'dispatched')
+          await assert.rejects(() => worker.request('task.merge', { key: TASK_A_KEY }), /The review of round 2 has not finished/)
+          const extra = fake.tasks.at(-1)
+          assert.ok(extra)
+          extra.status = 'failed'
+          boardSees(bin, fake.tasks)
+          const card = await taskACard(worker)
+          assert.equal(card?.reviewer?.status, 'failed', 'the failed review stays linked')
+          assert.ok(card && roundsUsedHold(card, 1))
+        }
+        assert.deepEqual(fake.starts.slice(2).map(specArg), ['agent-b-review-ship-it-r2.md', 'agent-b-review-ship-it-r2.md'])
+      }
+      const card = await taskACard(worker)
+      assert.ok(card && roundsUsedHold(card, 1))
+      assert.equal(((await worker.request('task.mergeStatus', { key: TASK_A_KEY })) as { view: MergeView }).view.phase, 'ready')
+      await worker.request('task.merge', { key: TASK_A_KEY })
+      const done = await mergeEnd(worker)
+      assert.equal(done.phase, 'merged', done.message ?? undefined)
+      assert.deepEqual(done.steps.filter(({ kind }) => kind === 'check').map(({ name, state }) => [name, state]), [['The merge has the rework', 'passed']])
+      assert.match(readFileSync(join(dirname(dir), 'README.md'), 'utf8'), /reworked/)
+    }, true))
+}
+
+test('a reload during the start of a held rework’s extra review recovers the start once', () =>
+  withHeldRework(async ({ dir, bin, fake, worker, host }) => {
+    const gate = deferred()
+    fake.holds['orchestration worker-start'] = gate.promise
+    const first = assert.rejects(worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' }), /cut off/)
+    try {
+      await waitFor(() => fake.starts.length === 3 || undefined)
+      assert.deepEqual(waitingReviews(host, dir), { [TASK_A_KEY]: { round: 2, reviewer: 'agent-b' } })
+      fake.failStart = 'The request was cut off: the plugin reloaded.'
+      await worker.deactivate()
+    } finally {
+      gate.resolve()
+    }
+    await first
+    assert.deepEqual(waitingReviews(host, dir), { [TASK_A_KEY]: { round: 2, reviewer: 'agent-b' } })
+    delete fake.holds['orchestration worker-start']
+    fake.failStart = undefined
+    const reloaded = await mountWorker(workerModule, { host })
+    try {
+      await waitFor(() => reviewStarted(reloaded).includes('Review started: Agent B reviews "Ship it".') || undefined)
+      boardSees(bin, fake.tasks)
+      const running = await taskACard(reloaded)
+      assert.equal(running?.reviewer?.status, 'dispatched')
+      assert.equal(roundsUsedHold(running, 1), null)
+      assert.deepEqual(waitingReviews(host, dir), {})
+      assert.deepEqual(fake.starts.slice(2).map(specArg), ['agent-b-review-ship-it-r2.md', 'agent-b-review-ship-it-r2.md'])
+      assert.equal(fake.tasks.length, 4, 'Orca created the extra review once')
+    } finally {
+      await reloaded.deactivate()
+    }
+  }))
+
 type MergeRetryBoard = {
   repo: string
   worker: Awaited<ReturnType<typeof mountWorker>>
