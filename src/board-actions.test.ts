@@ -3300,9 +3300,9 @@ test('Closed closes the sessions of the card and keeps its worktree and branch',
   ).finally(() => rmSync(wt, { recursive: true, force: true }))
 })
 
-test('a card merged before the steps had kinds of their own shows its saved steps grouped by kind and its cleanup sentence; the side panel links to its Cleanup step', () => {
+function checkSavedLegacyMergeSteps(status: 'completed' | 'failed') {
   const merged = `${SHIP.trimEnd()}\n\n## Review\nMerged — 2026-11-09 10:00 UTC (merged by Orchestra Board: orchestra/bagas-ship-it is in main at abc1234).\n`
-  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status, task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
   const old = (kind: string, name: string, detail: string, command: string | null = null) => ({ kind, name, command, state: 'passed', detail, output: '', ms: command ? 4000 : null, worker: kind !== 'merge' })
   const sentence = 'Closed 1 session of the task. Orca kept open: ctx_old (busy). Kept the worktree and the branch orchestra/bagas-ship-it: a session of the task may still be open in it.'
   const landing = {
@@ -3338,6 +3338,7 @@ test('a card merged before the steps had kinds of their own shows its saved step
       writeFileSync(join(dir, 'state', 'history', 'bagas-ship-it.json'), JSON.stringify({ version: 1, savedAt: landing.updatedAt, rounds: [], branch: landing.branch, landing }))
       await worker.request('board.load', { force: true })
       const view = ((await worker.request('task.mergeStatus', { key: 'spec:bagas-ship-it' })) as { view: MergeView }).view
+      assert.deepEqual([view.phase, view.merge], ['merged', landing.merge])
       assert.deepEqual(view.steps.map((entry) => entry.name), ['One commit of its own', 'Merge into main', 'test', 'Merge --no-ff into main'], 'the saved names stay')
       assert.deepEqual(
         mergeGroups(view.steps).map((group) => [group.id, group.steps.map((entry) => entry.name), group.passed, group.ms]),
@@ -3355,7 +3356,11 @@ test('a card merged before the steps had kinds of their own shows its saved step
     },
     { git: true, workers: [retained('task_1')] }
   ).finally(() => rmSync(wt, { recursive: true, force: true }))
-})
+}
+
+test('a card merged before the steps had kinds of their own shows its saved steps grouped by kind and its cleanup sentence; the side panel links to its Cleanup step', () => checkSavedLegacyMergeSteps('completed'))
+
+test('a Merged card whose round failed with no report shows its saved legacy Merge steps and links to its Cleanup step', () => checkSavedLegacyMergeSteps('failed'))
 
 test('a Merged card that still holds sessions or its worktree offers Clean up, which runs the same steps; a refresh never cleans up', () => {
   const merged = `${SHIP.trimEnd()}\n\n## Review\nMerged — 2026-11-09 10:00 UTC (user via Orchestra Board).\n`
@@ -3390,6 +3395,49 @@ test('a Merged card that still holds sessions or its worktree offers Clean up, w
       assert.equal(second.message, `No session of the task was open. Removed the worktree and deleted the branch orchestra/bagas-ship-it, was ${tip} (merged into main).`)
       assert.ok(!existsSync(wt) && !hasShipBranch(repo))
       assert.equal(await left(), null)
+    },
+    { git: true, workers: [retained('task_1')] }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test('a round that failed with no report reads Merged after the verdict, refuses removal, and cleans up its landed branch', () => {
+  const task = { id: 'task_1', spec: SHIP, status: 'failed', result: 'worker crashed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  let wt = ''
+  return withBoard(
+    { 'bagas-ship-it.md': SHIP },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipWorktree(repo, fake)
+      fake.tasks.push(task)
+      boardSees(bin, fake.tasks)
+      const card = async () => ((await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }).item
+      await worker.request('board.load', { force: true })
+      const failed = await card()
+      assert.deepEqual([failed.column, failed.state, failed.report], ['Under Review', 'failed', null])
+
+      // The verdict closes the card before the branch lands, so the initial cleanup keeps the worktree and branch.
+      const moved = (await worker.request('task.move', { key: SHIP_KEY, to: 'Done', verdict: 'Merged' })) as { message: string }
+      assert.match(moved.message, /Kept the worktree and the branch/)
+      await worker.request('board.load', { force: true })
+      const merged = await card()
+      assert.deepEqual([merged.column, merged.state, merged.label, merged.report], ['Done', 'merged', 'Merged', null])
+      assert.equal(merged.cleanup?.worktree, wt)
+
+      const commit = String(git(wt, 'rev-parse', 'HEAD')).trim()
+      git(repo, 'merge', '-q', '--no-ff', '--no-edit', 'orchestra/bagas-ship-it')
+      const landing = String(git(repo, 'rev-parse', 'HEAD')).trim()
+      const { plan } = (await worker.request('task.removePlan', { key: SHIP_KEY })) as { plan: RemovalPlan }
+      const reason = `"Ship it" is Merged: its work is in the base branch's history, so it cannot be removed.`
+      assert.equal(plan.refused, reason)
+      assert.equal(await removeError(worker, SHIP_KEY), reason)
+      assert.ok(existsSync(wt) && hasShipBranch(repo))
+
+      const cleaned = (await worker.request('task.cleanup', { key: SHIP_KEY })) as { message: string }
+      assert.match(cleaned.message, /Removed the worktree and deleted the branch orchestra\/bagas-ship-it/)
+      assert.ok(!existsSync(wt) && !hasShipBranch(repo))
+      const history = JSON.parse(readFileSync(join(dir, 'state', 'history', 'bagas-ship-it.json'), 'utf8')) as CardHistory
+      assert.equal(history.merge, landing)
+      assert.deepEqual(history.rounds.find((round) => round.taskId === task.id)?.commits.map(({ hash, subject }) => [hash, subject]), [[commit, 'ship it']])
     },
     { git: true, workers: [retained('task_1')] }
   ).finally(() => rmSync(wt, { recursive: true, force: true }))

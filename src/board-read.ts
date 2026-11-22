@@ -603,10 +603,7 @@ function placement(entry: OrcaTask | null, spec: Spec | null): [Column, ItemStat
   if (ieq(status, 'failed') || workerEnded(entry)) {
     if (isCancelled(task)) return ['Done', 'cancelled']
     const done = spec ? doneVerdict(spec.verdict) : null
-    // A round its worker reported as failed that the person took (Merged, or Approved with a PR open) reads as that
-    // verdict, as a completed round does; one closed, or one with no report, is a failure resolved.
-    if (done && done !== 'closed' && taskResult(task)) return ['Done', done]
-    if (done) return ['Done', 'failed-resolved']
+    if (done) return ['Done', done === 'closed' ? 'failed-resolved' : done]
     return ['Under Review', 'failed']
   }
   if (ieq(status, 'blocked')) return ['In Progress', entry.cause === 'live' ? 'blocked-no-gate' : 'blocked']
