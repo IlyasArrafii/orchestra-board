@@ -89,6 +89,7 @@ import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
 import { cardNamed, isAction, latestReportOf, parseTriage, parseUtc, personSendBackPending, questionOpen } from './shared/model'
+import { withSentenceStop } from './shared/sentence'
 import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
@@ -2312,14 +2313,14 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       // A stop that returns proves the worker is stopped (stopDispatch throws otherwise); without a dispatch, Orca's task list says.
       if (dispatchId) await stopDispatch(dispatchId)
       const runs = !dispatchId && (await resolverState(folder, stored)) === 'runs'
-      const { message, ...tip } = runs
+      const { message, ...resolverChange } = runs
         ? { message: ` Orca may still show ${name} running, so the task's worktree was left untouched.` }
         : await restoreAfterResolver(folder, stored)
       const view: MergeView = {
         ...stored,
         phase: 'conflict',
-        resolver: { ...stored.resolver, ...tip, pausedAt: null, waiting: false },
-        message: `${name} was stopped before it reported.${message} Resolve the conflicts again, or click Approve & merge to check ${stored.base ?? 'the base'} again.`
+        resolver: { ...stored.resolver, ...resolverChange, pausedAt: null, waiting: false },
+        message: `${name} was stopped before it reported.${withSentenceStop(message)} Resolve the conflicts again, or click Approve & merge to check ${stored.base ?? 'the base'} again.`
       }
       publishMerge(folder, view)
       return { message: `${name} stopped resolving the conflicts of "${item.title}".`, view }
@@ -2610,6 +2611,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   /**
    * Aborts an unfinished rebase or merge after a resolver ends, then checks the branch against the commit
    * Approve & merge checked. The message and any unreported tip belong to the saved conflict.
+   * Called under the card's lock for a listed card so Resolve conflicts and Approve & merge wait for the abort and branch read.
    */
   async function restoreAfterResolver(folder: string, view: MergeView): Promise<{ message: string; unreportedTip?: string }> {
     const { branch, commit, resolver } = view
@@ -2629,8 +2631,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         // Read the same branch ref as readTaskCommit, even if the base is unavailable.
         const [tip, subject] = (await gitCall(['log', '-1', '--format=%H%x00%s', `refs/heads/${branch}^{commit}`, '--'], repoRoot)).trim().split('\0')
         if (tip !== commit.hash) {
-          const before = abort || message
-          const prefix = before && !/[.!?]$/.test(before) ? `${before}.` : before
+          const prefix = withSentenceStop(abort || message)
           const label = subject ? `${tip.slice(0, 7)} (${subject})` : tip.slice(0, 7)
           return {
             unreportedTip: tip,
@@ -2662,13 +2663,13 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     const ended = await onResolverCard(view.key, 'resolver gone', async () => {
       const current = await resolvingView(folder, view.key, taskId)
       if (!current?.resolver || (await resolverState(folder, current)) !== 'gone') return null
-      const { message, ...tip } = await restoreAfterResolver(folder, current)
+      const { message, ...resolverChange } = await restoreAfterResolver(folder, current)
       const name = current.resolver.name
       const next: MergeView = {
         ...current,
         phase: 'conflict',
-        resolver: { ...current.resolver, ...tip, pausedAt: null, waiting: false },
-        message: `${name} stopped without reporting.${message} Resolve the conflicts again, or click Approve & merge to check ${current.base ?? 'the base'} again.`
+        resolver: { ...current.resolver, ...resolverChange, pausedAt: null, waiting: false },
+        message: `${name} stopped without reporting.${withSentenceStop(message)} Resolve the conflicts again, or click Approve & merge to check ${current.base ?? 'the base'} again.`
       }
       publishMerge(folder, next)
       return { name, title: fullItems.get(view.key)?.title ?? view.key, message }
@@ -2694,9 +2695,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         publishMerge(folder, { ...view, phase: 'resolved', resolver, steps: [], conflicts: [], message: null })
         return { ok, text: `${resolver.name} resolved the conflicts of "${title}": ${report} Approve & merge checks it again.` }
       }
-      const { message, ...tip } = await restoreAfterResolver(folder, view)
-      const reason = tip.unreportedTip && !/[.!?]$/.test(report) ? `${report}.` : report
-      publishMerge(folder, { ...view, phase: 'conflict', resolver: { ...resolver, ...tip }, message: `${resolver.name} could not resolve the conflicts: ${reason}${message}` })
+      const { message, ...resolverChange } = await restoreAfterResolver(folder, view)
+      const reason = message ? withSentenceStop(report) : report
+      publishMerge(folder, { ...view, phase: 'conflict', resolver: { ...resolver, ...resolverChange }, message: `${resolver.name} could not resolve the conflicts: ${reason}${message}` })
       return { ok, text: `${resolver.name} could not resolve the conflicts of "${title}": ${reason}${message}` }
     })
     if (told) notice(told.text, told.ok ? 'success' : 'warning')

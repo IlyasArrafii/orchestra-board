@@ -2956,10 +2956,13 @@ test("Stop, a failed report and a dead resolver each abort the rebase the resolv
       // A failed report.
       await worker.request('task.resolve', { key: SHIP_KEY })
       halfRebased(wt)
-      sendMail(bin, { type: 'worker_done', subject: 'Cannot tell which README wins', payload: { taskId: 'task_4', dispatchId: 'ctx_task_4', outcome: 'failed' } })
+      const report = 'Cannot tell which file wins'
+      sendMail(bin, { type: 'worker_done', subject: report, payload: { taskId: 'task_4', dispatchId: 'ctx_task_4', outcome: 'failed' } })
       const failed = await waitFor(() => mergePosts(worker).find((view) => view.phase === 'conflict' && view.resolver?.taskId === 'task_4'), 30_000)
-      assert.match(failed.message ?? '', /^Tris could not resolve the conflicts: Cannot tell which README wins /)
-      assert.match(failed.message ?? '', aborted)
+      const restored = "The board aborted a rebase it left in the task's worktree, so the worktree is back at the reviewed commit."
+      assert.equal(failed.message, `${TRIS.name} could not resolve the conflicts: ${report}. ${restored}`)
+      const failedNotice = await waitFor(() => notices(worker).find((message) => message.startsWith(`${TRIS.name} could not resolve the conflicts`)))
+      assert.equal(failedNotice, `${TRIS.name} could not resolve the conflicts of "Ship it": ${report}. ${restored}`)
       atReviewed(wt, reviewed)
 
       // A resolver whose worker Orca says exited without a report.
@@ -3042,6 +3045,43 @@ for (const ending of ['Stop', 'a gone resolver', 'a failed report'] as const) {
     ).finally(() => rmSync(wt, { recursive: true, force: true }))
   })
 }
+
+test('Stop aborts an unfinished rebase after the resolver moved the branch and names the new commit', () => {
+  let wt = ''
+  return withBoard(
+    resolverSpecs,
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = await shipConflict(repo, bin, fake, worker)
+      const { view } = (await worker.request('task.resolve', { key: SHIP_KEY })) as { view: MergeView }
+      assert.ok(view.branch && view.commit)
+      const branchRef = `refs/heads/${view.branch}`
+      halfRebased(wt)
+      writeFileSync(join(wt, 'README.md'), '# Both changes\n')
+      git(wt, 'add', 'README.md')
+      git(wt, '-c', 'core.editor=true', 'rebase', '--continue')
+      const moved = String(git(repo, 'rev-parse', branchRef)).trim()
+      assert.notEqual(moved, view.commit.hash)
+
+      writeFileSync(join(repo, 'README.md'), '# Base moved again\n')
+      git(repo, 'commit', '-qam', 'feat: update the base')
+      halfRebased(wt)
+
+      const { view: stopped } = (await worker.request('task.stopResolve', { key: SHIP_KEY })) as { view: MergeView }
+      assert.equal(stopped.phase, 'conflict')
+      assert.equal(String(git(repo, 'rev-parse', branchRef)).trim(), moved)
+      assert.equal(stopped.resolver?.unreportedTip, moved)
+      assert.equal(String(git(wt, 'status', '--porcelain')), '')
+      assert.ok(!/rebase in progress/.test(String(git(wt, 'status'))), 'no rebase in progress')
+      const aborted = "The board aborted a rebase it left in the task's worktree."
+      const movedTo = `${view.branch} is now at ${moved.slice(0, 7)}`
+      assert.ok(stopped.message)
+      assert.ok(stopped.message.includes(`${aborted} ${movedTo}`), stopped.message)
+      assert.ok(!stopped.message.includes('back at the reviewed commit'))
+    },
+    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id } }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
 
 for (const branchMissing of [false, true]) {
   test(`Stop keeps its existing message when ${branchMissing ? 'the branch tip cannot be read' : 'the branch tip is still the checked commit'}`, () => {
