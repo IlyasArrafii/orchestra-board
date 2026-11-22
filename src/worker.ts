@@ -39,6 +39,7 @@ import {
 } from './card-detail'
 import { buildCardReport } from './card-report'
 import {
+  beforeCheckWorktreeRemoval,
   CHECK_TIMEOUT_MS,
   checkoutBranch,
   checkoutProblem,
@@ -47,6 +48,7 @@ import {
   failingDetail,
   landBranch,
   mergeMessage,
+  mergeTiming,
   MergeViews,
   openCheckWorktree,
   readTaskCommit,
@@ -225,6 +227,8 @@ const pickNow = (agent: string, how: PickHow): RoundPick => ({ agent, how, at: n
 
 /** The team picker's worker for a card, and how it was picked; null with the reason when there is no clear one. */
 type WorkerChoice = { agent: string | null; why: string; how?: PickHow }
+
+type MergeRun = { controller: AbortController; cleaning: boolean; done: Promise<void> }
 
 const disposers: Array<() => void> = []
 
@@ -2115,8 +2119,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
 
   /** Each card's last Approve & merge (src/merge.ts), kept across reloads. */
   const mergeViews = new MergeViews(orca.storage as never, (message) => orca.log(message))
-  /** Approve & merge runs now, by `<team folder>|<card key>`: what stops its running check. */
-  const merging = new Map<string, AbortController>()
+  /** Approve & merge runs now, by `<team folder>|<card key>`, including failed runs removing their worktrees. */
+  const merging = new Map<string, MergeRun>()
   /** The temporary worktrees of checks running now: the sweep leaves them. */
   const checkWorktrees = new Set<string>()
   /** Team folders whose leftover temporary worktrees were swept since the worker started. */
@@ -2124,7 +2128,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   /** git for the merge's slow steps: a worktree checkout or a merge in a large repository. */
   const slowGit = gitCallWithin(10 * 60_000)
   disposers.push(() => {
-    for (const controller of merging.values()) controller.abort()
+    for (const run of merging.values()) run.controller.abort()
   })
 
   /** The landing running now in each repository: one at a time, so a merge never lands on a base its checks did not see. */
@@ -2232,31 +2236,63 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * once the run started; `merge.changed` brings each step. Nothing is merged unless all pass (landCard).
    */
   orca.panels.handle('task.merge', async (input) => {
-    const seen = await currentItem(String(input?.key ?? ''))
-    const folder = await requireFolder()
-    const id = `${folder}|${seen.key}`
-    if (merging.has(id)) throw codedError('invalid_params', `Approve & merge of "${seen.title}" is running already.`)
-    const blocker = mergeBlockerOf(seen)
-    if (blocker) throw codedError('invalid_params', `"${seen.title}" is not ready to merge. ${blocker}`)
-    let stored = await mergeViews.get(folder, seen.key)
-    if (stored?.phase === 'resolving' && stored.resolver) {
-      const state = await resolverState(folder, stored)
-      if (state !== 'gone') throw codedError('invalid_params', `${stored.resolver.name} is resolving the conflicts of "${seen.title}". Approve & merge once they report, or stop them.`)
-      await endGoneResolver(folder, stored)
-      stored = await mergeViews.get(folder, seen.key)
+    const key = String(input?.key ?? '')
+    const deadline = performance.now() + mergeTiming.cleanupWaitMs
+    let retryFolder: string | undefined
+    for (;;) {
+      const seen = await currentItem(key)
+      const folder = await requireFolder()
+      if (retryFolder && folder !== retryFolder) throw codedError('invalid_params', 'The team folder changed while Approve & merge was waiting. Try again.')
+      const id = `${folder}|${seen.key}`
+      const active = merging.get(id)
+      if (active) {
+        if (!active.cleaning) throw codedError('invalid_params', `Approve & merge of "${seen.title}" is running already.`)
+        await waitForMergeCleanup(active.done, deadline)
+        retryFolder = folder
+        continue
+      }
+      const blocker = mergeBlockerOf(seen)
+      if (blocker) throw codedError('invalid_params', `"${seen.title}" is not ready to merge. ${blocker}`)
+      let stored = await mergeViews.get(folder, seen.key)
+      if (stored?.phase === 'resolving' && stored.resolver) {
+        const state = await resolverState(folder, stored)
+        if (state !== 'gone') throw codedError('invalid_params', `${stored.resolver.name} is resolving the conflicts of "${seen.title}". Approve & merge once they report, or stop them.`)
+        await endGoneResolver(folder, stored)
+        stored = await mergeViews.get(folder, seen.key)
+      }
+      if (stopped) throw codedError('action_failed', 'The board stopped before Approve & merge could start.')
+      const run: MergeRun = { controller: new AbortController(), cleaning: false, done: Promise.resolve() }
+      // The readiness checks yield, so another click can take the lock before this one is ready.
+      if (merging.has(id)) continue
+      merging.set(id, run)
+      const view: MergeView = { ...emptyView(seen.key, seen.branch), phase: 'checking', resolver: stored?.resolver ?? null }
+      publishMerge(folder, view)
+      run.done = checkAndLand(folder, seen, view, run)
+        .catch((error: unknown) => {
+          for (const entry of view.steps) if (entry.state === 'running' || entry.state === 'pending') entry.state = entry.state === 'running' ? 'failed' : 'skipped'
+          publishMerge(folder, { ...view, phase: 'failed', message: `Nothing was merged: ${errorMessage(error)}` })
+        })
+        .finally(() => {
+          if (merging.get(id) === run) merging.delete(id)
+        })
+      return { view }
     }
-    const controller = new AbortController()
-    merging.set(id, controller)
-    const view: MergeView = { ...emptyView(seen.key, seen.branch), phase: 'checking', resolver: stored?.resolver ?? null }
-    publishMerge(folder, view)
-    void checkAndLand(folder, seen, view, controller.signal)
-      .catch((error: unknown) => {
-        for (const entry of view.steps) if (entry.state === 'running' || entry.state === 'pending') entry.state = entry.state === 'running' ? 'failed' : 'skipped'
-        publishMerge(folder, { ...view, phase: 'failed', message: `Nothing was merged: ${errorMessage(error)}` })
-      })
-      .finally(() => merging.delete(id))
-    return { view }
   })
+
+  async function waitForMergeCleanup(done: Promise<void>, deadline: number): Promise<void> {
+    const timeout = () => codedError('invalid_params', 'The last run is still removing its temporary worktree. Try again in a moment.')
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) throw timeout()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const expires = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(timeout()), remaining)
+    })
+    try {
+      await Promise.race([done, expires])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
 
   /**
    * Stop the resolver: the person ends a conflict resolver that has not reported (it paused, hangs or died). Its
@@ -2293,7 +2329,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   /** Approve & merge's run (see task.merge): it fills `view` and shows each change. */
-  async function checkAndLand(folder: string, seen: BoardItem, view: MergeView, signal: AbortSignal): Promise<void> {
+  async function checkAndLand(folder: string, seen: BoardItem, view: MergeView, run: MergeRun): Promise<void> {
+    const { signal } = run.controller
     const show = () => publishMerge(folder, view)
     const refuse = (message: string) => {
       Object.assign(view, { phase: 'failed', message })
@@ -2359,6 +2396,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         return refuse(`${check.name} failed (\`${check.command}\`), so nothing was merged.`)
       }
     } finally {
+      run.cleaning = view.phase === 'failed' || view.phase === 'conflict'
+      if (beforeCheckWorktreeRemoval) await beforeCheckWorktreeRemoval(temp.path)
       const left = await closeCheckWorktree(slowGit, repoRoot, temp)
       checkWorktrees.delete(temp.path)
       if (left) orca.log(left)
