@@ -976,7 +976,21 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         // job may involve this agent: an unassigned card the picker gives them, a review that launches them.
         if (cards.busyWhere(() => true)) throw codedError('invalid_params', `The board is starting or changing a task. Rename ${input.agent?.name ?? before} once it is done, since the rename rewrites their spec files.`)
       }
-      const saving = saveAgent(folder, input.agent, String(input.prompt ?? ''), create, create ? new Set() : notStartedSpecs(), (message) => orca.log(message))
+      const saving = saveAgent(folder, input.agent, String(input.prompt ?? ''), create, create ? new Set() : notStartedSpecs(), (message) => orca.log(message), {
+        agent: (from, to) => startQueue.renameAgent(folder, from, to),
+        spec: async (from, to) => {
+          const oldKey = `spec:${from}`
+          const newKey = `spec:${to}`
+          const moved = await Promise.allSettled([
+            startQueue.rename(folder, oldKey, newKey),
+            readySince.rename(folder, oldKey, newKey),
+            checkoutWait.rename(folder, oldKey, newKey),
+            pickWait.rename(folder, oldKey, newKey)
+          ])
+          const failure = moved.find((result) => result.status === 'rejected')
+          if (failure) throw failure.reason
+        }
+      })
       // Set with no await after the busy check: a card job that starts while the rename moves the files waits for it.
       // It never rejects: the rename's error is this request's, and a waiting job just goes on.
       if (renames) {
@@ -2832,7 +2846,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
 
   /** Every action that changes a card waits for the card's lock (see card-queue.ts). */
   const cards = new CardQueue()
-  /** An agent rename while it rewrites and moves spec files (team.saveAgent); card jobs wait for it (onCard). */
+  /** An agent rename while it moves specs and their waiting records. Card jobs and queue pruning wait for it. */
   let renaming: Promise<unknown> | null = null
   /** The label of the board's own jobs on a card (inbox import, a card whose dependencies are Done) until they start it. */
   const AUTOMATIC = 'auto'
@@ -3481,6 +3495,7 @@ ${section}` }
    * on it: the person decides those.
    */
   async function retryPicks(folder: string): Promise<void> {
+    while (renaming) await renaming
     await pickWait.settle(folder, fullItems)
     const keys = await pickWait.keys(folder)
     for (const key of [...pickErrors.keys()]) if (!keys.includes(key)) pickErrors.delete(key)
@@ -4696,7 +4711,10 @@ ${section}` }
    * for a clean checkout; one that Start would no longer start leaves the person's queue.
    */
   async function settleQueue(folder: string): Promise<void> {
+    // A read can see a moved spec while its queue entry is still under the old name.
+    while (renaming) await renaming
     await startQueue.settle(folder, fullItems)
+    while (renaming) await renaming
     const queued = await startQueue.entries(folder)
     const picking = new Set(await pickWait.keys(folder))
     const waiting = new Set(await checkoutWait.keys(folder))
@@ -4757,6 +4775,7 @@ ${section}` }
     const name = (id: string) => config.agents.find((agent) => agent.id === id)?.name ?? id
     // Git runs once a pass, and only for a card that waits; a check that fails counts as not clean.
     const dirty = () => checkoutDirty(folder)
+    while (renaming) await renaming
     await checkoutWait.settle(folder, fullItems)
     const waiting = new Set(await checkoutWait.keys(folder))
     // An inbox card that waits for the picker is retryPicks' to start, also once its dependencies are Done: a launch

@@ -2,7 +2,7 @@
 // The Node reader reads the board through a stand-in `orca` that shows no tasks, as the board does right after a start,
 // before it sees the new Orca task. The worker's own orca calls go to an in-memory Orca (setOrcaRunner).
 import { execFileSync, spawn } from 'node:child_process'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { test as nodeTest } from 'node:test'
@@ -7613,6 +7613,196 @@ const pick = (key: string, agent: string | null = null) => ({ key, agent })
 const readyOf = async (worker: Awaited<ReturnType<typeof mountWorker>>) => (await worker.request('board.ready')) as ReadyList
 const startNextOf = async (worker: Awaited<ReturnType<typeof mountWorker>>, cards: NextPick[]) => (await worker.request('board.startNext', { cards })) as StartNextResult
 const startStep = (item: BoardItem) => nextStep({ item, board: { picker: 'me', reviews: 'auto', reviewRounds: 1 }, agents: [], decision: undefined })
+
+const SLOT_WORKER = { id: 'worker', name: 'Worker', role: 'Developer', agent: 'claude', active: true }
+const SLOT_PEER = { ...SLOT_WORKER, id: 'peer', name: 'Peer' }
+const renameSpec = (title: string, fields = '', priority = 'P2') => `---\n\n# Task: ${title}\n\n**Priority:** ${priority}\n${fields}\nWork.\n`
+
+const saveWorkerName = (worker: Awaited<ReturnType<typeof mountWorker>>, name: string) =>
+  worker.request('team.saveAgent', { agent: { ...SLOT_WORKER, name, team: null, model: null, effort: null, color: '#3b82f6', note: '' }, prompt: '# Worker', create: false })
+
+test('renaming a worker preserves the queue order and a manual card starts when a slot frees after reload', () =>
+  withBoard(
+    { 'peer-busy.md': renameSpec('Busy'), 'worker-first.md': renameSpec('First', '**Start:** manual\n'), 'peer-second.md': renameSpec('Second', '**Start:** manual\n') },
+    async ({ dir, bin, fake, worker, host }) => {
+      await worker.request('task.move', { key: 'spec:peer-busy', to: 'In Progress' })
+      boardSees(bin, fake.tasks)
+      await agedSpecs(worker, dir, ['worker-first.md', 'peer-second.md'])
+      assert.equal((await readyOf(worker)).free, 0)
+      const result = await startNextOf(worker, [pick('spec:worker-first'), pick('spec:peer-second')])
+      assert.equal(result.message, 'Queued "First" (1st in line), "Second" (2nd in line).')
+      const readyStamps = () => (host.data().storage.readySince as Record<string, Record<string, unknown>>)[dir]
+      const stamp = readyStamps()['spec:worker-first']
+      assert.ok(stamp)
+
+      await saveWorkerName(worker, 'New Worker')
+      const cards = (await worker.request('board.load')) as BoardResult
+      assert.ok(cards.ok)
+      const first = cards.snapshot.items.find((item) => item.key === 'spec:new-worker-first')
+      assert.deepEqual([first?.specFile, first?.label, first?.slot?.place], ['tasks/new-worker-first.md', 'Queued for a worker slot', 1])
+      assert.deepEqual(readyStamps()['spec:new-worker-first'], stamp)
+      assert.equal(readyStamps()['spec:worker-first'], undefined)
+      assert.equal(existsSync(join(dir, 'tasks', 'worker-first.md')), false)
+      assert.match(readFileSync(join(dir, 'tasks', 'new-worker-first.md'), 'utf8'), /\*\*Start:\*\* manual/)
+      assert.match(readFileSync(join(dir, 'state', 'ready.md'), 'utf8'), /1\. P2 \| First \| New Worker[^\n]*\n2\. P2 \| Second \| Peer/)
+
+      await worker.deactivate()
+      const reloaded = await mountWorker(workerModule, { host })
+      try {
+        assert.deepEqual((await queuedCards(reloaded)).map((item) => [item.key, item.slot?.place]), [['spec:new-worker-first', 1], ['spec:peer-second', 2]])
+        const busy = taskOf(fake, 'Busy')
+        reported(fake, bin, 'Busy')
+        sendMail(bin, { type: 'worker_done', subject: 'Done', payload: { taskId: busy.id, dispatchId: `ctx_${busy.id}` } })
+        await waitFor(() => notices(reloaded).find((message) => message === 'A worker slot freed up. Started "First" by New Worker.'))
+        assert.deepEqual(fake.starts.map(specArg), ['peer-busy.md', 'new-worker-first.md'])
+      } finally {
+        await reloaded.deactivate()
+      }
+    },
+    { agents: [SLOT_WORKER, SLOT_PEER], board: { maxWorkers: 1 } }
+  ))
+
+test('renaming a worker with no specs updates queued choices and keeps the suggested pick in History', () =>
+  withBoard(
+    {
+      'peer-busy.md': renameSpec('Busy'),
+      'unassigned-chosen.md': renameSpec('Chosen', '**Start:** manual\n', 'P1'),
+      'unassigned-suggested.md': renameSpec('Suggested', '**Start:** manual\n**Assignee:** Worker\n')
+    },
+    async ({ dir, bin, fake, worker, host }) => {
+      await worker.request('task.move', { key: 'spec:peer-busy', to: 'In Progress' })
+      boardSees(bin, fake.tasks)
+      await startNextOf(worker, [pick('spec:unassigned-chosen', 'worker'), { ...pick('spec:unassigned-suggested', 'worker'), kept: true }])
+      assert.deepEqual(host.data().storage.startQueue, {
+        [dir]: { 'spec:unassigned-chosen': { agent: 'worker' }, 'spec:unassigned-suggested': { agent: 'worker', how: { by: 'line', line: 'Assignee' } } }
+      })
+
+      await saveWorkerName(worker, 'New Worker')
+      const ready = await readyOf(worker)
+      assert.deepEqual(ready.cards.map((card) => [card.key, card.agent]), [['spec:unassigned-chosen', 'new-worker'], ['spec:unassigned-suggested', 'new-worker']])
+      const text = readFileSync(join(dir, 'state', 'ready.md'), 'utf8')
+      assert.match(text, /Chosen \| New Worker/)
+      assert.match(text, /Suggested \| New Worker/)
+      const [item] = await queuedCards(worker)
+      const state = (await worker.request('team.load')) as TeamState
+      assert.match(nextStep({ item, board: state.config.board, agents: state.config.agents, decision: undefined })?.text ?? '', /New Worker starts on it by itself/)
+
+      reported(fake, bin, 'Busy')
+      await refreshUntil(worker, () => notices(worker).find((message) => message === 'A worker slot freed up. Started "Chosen" by New Worker.'))
+      reported(fake, bin, 'Chosen')
+      await refreshUntil(worker, () => notices(worker).find((message) => message === 'A worker slot freed up. Started "Suggested" by New Worker.'))
+      assert.deepEqual(fake.starts.map(specArg), ['peer-busy.md', 'new-worker-chosen.md', 'new-worker-suggested.md'])
+      assert.deepEqual(historyOf(dir, 'new-worker-suggested')?.rounds[0]?.picked?.how, { by: 'line', line: 'Assignee' })
+    },
+    { agents: [SLOT_WORKER, SLOT_PEER], board: { maxWorkers: 1 } }
+  ))
+
+test('renaming a worker preserves a picker assignment waiting for a slot and a card waiting for a clean checkout', () =>
+  withBoard(
+    { 'peer-busy.md': renameSpec('Busy', '**Branch:** current\n'), 'worker-manual.md': renameSpec('Manual', '**Start:** manual\n**Branch:** current\n', 'P3') },
+    async ({ dir, bin, fake, worker, host }) => {
+      await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/. Not started: "Needs checkout"')), 10_000)
+      assert.deepEqual(host.data().storage.checkoutWait, { [dir]: ['spec:worker-needs-checkout'] })
+      await worker.request('task.move', { key: 'spec:peer-busy', to: 'In Progress' })
+      boardSees(bin, fake.tasks)
+      dropInbox(dir, { 'slot.md': '# Task: Needs slot\n\n**Priority:** P2\n**Assignee:** Worker\n**Branch:** current\n\nWork.\n' })
+      await refreshUntil(worker, () => notices(worker).find((message) => message.includes('"Needs slot" for Worker.')))
+      assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:worker-needs-slot'] })
+
+      await startNextOf(worker, [pick('spec:worker-manual')])
+      const stored = () => {
+        const { checkoutWait, pickWait, readySince, startQueue } = host.data().storage
+        return JSON.stringify({ checkoutWait, pickWait, readySince, startQueue })
+      }
+      const before = stored()
+      const renamed = (await saveWorkerName(worker, 'WORKER')) as TeamState
+      assert.equal(renamed.config.agents.find((agent) => agent.id === 'worker')?.name, 'WORKER')
+      assert.equal(stored(), before, 'all four records are byte-identical after a name-only change')
+
+      await saveWorkerName(worker, 'New Worker')
+      assert.deepEqual(host.data().storage.checkoutWait, { [dir]: ['spec:new-worker-needs-checkout'] })
+      assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:new-worker-needs-slot'] })
+      assert.deepEqual((await queuedCards(worker)).map((item) => [item.key, item.slot?.place]), [['spec:new-worker-needs-slot', 1], ['spec:new-worker-manual', 2]])
+      await worker.request('task.unqueue', { key: 'spec:new-worker-manual' })
+
+      const busy = taskOf(fake, 'Busy')
+      reported(fake, bin, 'Busy')
+      sendMail(bin, { type: 'worker_done', subject: 'Done', payload: { taskId: busy.id, dispatchId: `ctx_${busy.id}` } })
+      await waitFor(() => notices(worker).find((message) => message === 'A worker slot freed up. Started "Needs slot" by New Worker.'), 10_000)
+      assert.deepEqual(fake.starts.map(specArg), ['peer-busy.md', 'new-worker-needs-slot.md'])
+      assert.deepEqual(host.data().storage.checkoutWait, { [dir]: ['spec:new-worker-needs-checkout'] })
+
+      git(dirname(dir), 'add', '.')
+      git(dirname(dir), 'commit', '-q', '-m', 'clean checkout')
+      reported(fake, bin, 'Needs slot')
+      await refreshUntil(worker, () => fake.made.some((args) => specArg(args) === 'new-worker-needs-checkout.md') || undefined, 'the checkout-waiting card to start')
+      assert.deepEqual(fake.starts.map(specArg), ['peer-busy.md', 'new-worker-needs-slot.md', 'new-worker-needs-checkout.md'])
+    },
+    {
+      agents: [SLOT_WORKER, SLOT_PEER],
+      board: { picker: 'lead', lead: 'peer', branch: 'new', maxWorkers: 1 },
+      git: true,
+      uncommitted: { 'draft.txt': 'work in progress\n' },
+      inbox: { 'checkout.md': '# Task: Needs checkout\n\n**Priority:** P2\n**Assignee:** Worker\n\nWork.\n' }
+    }
+  ))
+
+test('a refresh during a partially failed worker rename keeps both cards queued under their actual spec names', () => {
+  const releaseWrite = deferred()
+  return withBoard(
+    {
+      'peer-busy.md': renameSpec('Busy'),
+      'worker-first.md': renameSpec('First', '**Start:** manual\n**Assignee:** Worker\n'),
+      'worker-second.md': renameSpec('Second', '**Start:** manual\n**Assignee:** Worker\n')
+    },
+    async ({ dir, bin, fake, worker, host }) => {
+      await worker.request('task.move', { key: 'spec:peer-busy', to: 'In Progress' })
+      boardSees(bin, fake.tasks)
+      const names = ['first', 'second']
+      await agedSpecs(worker, dir, names.map((name) => `worker-${name}.md`))
+      await startNextOf(worker, names.map((name) => pick(`spec:worker-${name}`)))
+
+      const path = (name: string) => join(dir, 'tasks', `new-worker-${name}.md`)
+      let moved: string | undefined
+      host.respond('storage.set', async ({ key }: { key: string }) => {
+        if (key === 'startQueue' && !moved) {
+          moved = names.find((name) => existsSync(path(name)))
+          await releaseWrite.promise
+        }
+        return { ok: true }
+      })
+      const saving = saveWorkerName(worker, 'New Worker').then(() => null, (error: unknown) => error)
+      let reading: Promise<unknown> | undefined
+      let remaining: string | undefined
+      try {
+        await waitFor(() => moved)
+        remaining = names.find((name) => name !== moved)
+        assert.ok(remaining)
+        reading = worker.request('board.load', { force: true })
+        const readyFile = join(dir, 'state', 'ready.md')
+        const row = new RegExp(`\\| ${moved} \\| New Worker`, 'i')
+        await waitFor(() => row.test(readFileSync(readyFile, 'utf8')) || undefined)
+        // The read saw the first move. Refuse the next file move after the plan was already accepted.
+        mkdirSync(path(remaining))
+      } finally {
+        releaseWrite.resolve()
+        await reading
+      }
+      assert.match(String(await saving), /rename/)
+      assert.ok(remaining)
+      rmdirSync(path(remaining))
+      const actualKeys = names.map((name) => `spec:${name === moved ? 'new-worker' : 'worker'}-${name}`)
+      assert.deepEqual((await queuedCards(worker)).map((item) => [item.key, item.slot?.place]), actualKeys.map((key, i) => [key, i + 1]))
+
+      reported(fake, bin, 'Busy')
+      await refreshUntil(worker, () => notices(worker).find((message) => message === 'A worker slot freed up. Started "First" by New Worker.'))
+      reported(fake, bin, 'First')
+      await refreshUntil(worker, () => notices(worker).find((message) => message === 'A worker slot freed up. Started "Second" by New Worker.'))
+      assert.deepEqual(fake.starts.map(specArg), ['peer-busy.md', ...names.map((name) => `new-worker-${name === moved ? name : `worker-${name}`}.md`)])
+    },
+    { agents: [SLOT_WORKER, SLOT_PEER], board: { picker: 'lead', lead: 'peer', maxWorkers: 1 } }
+  )
+})
 
 /** The spec files changed last a minute apart, oldest first, so Start next lists cards of one priority in that order; a refresh reads them. */
 async function agedSpecs(worker: Awaited<ReturnType<typeof mountWorker>>, dir: string, names: string[]): Promise<void> {

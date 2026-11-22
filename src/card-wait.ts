@@ -66,7 +66,7 @@ class CardWait {
     await this.prune(folder, (each) => each !== key)
   }
 
-  /** The card's spec was renamed (an assign): it keeps waiting under its new key. */
+  /** The card's spec was renamed by an assign or an agent rename: it keeps waiting under its new key. */
   async rename(folder: string, from: string, to: string): Promise<void> {
     await this.loaded
     const keys = this.byFolder[folder] ?? []
@@ -344,7 +344,7 @@ export class ReadySince {
     return true
   }
 
-  /** The card's spec was renamed (an assign): it keeps its place under its new key. */
+  /** The card's spec was renamed by an assign or an agent rename: it keeps its place under its new key. */
   async rename(folder: string, from: string, to: string): Promise<void> {
     await this.loaded
     const entries = this.byFolder[folder] ?? {}
@@ -440,13 +440,24 @@ export class StartQueue {
     return true
   }
 
-  /** The card's spec was renamed (an assign): it keeps its place under its new key. */
+  /** The card's spec was renamed by an assign or an agent rename: it keeps its entry under its new key. */
   async rename(folder: string, from: string, to: string): Promise<void> {
     await this.loaded
     const entries = this.byFolder[folder] ?? {}
     if (from === to || !entries[from]) return
     const { [from]: entry, ...rest } = entries
     await this.write(folder, { ...rest, [to]: entry })
+  }
+
+  /** A queued choice follows the worker to its new ID, even when the card's spec stays unassigned. */
+  async renameAgent(folder: string, from: readonly string[], to: string): Promise<void> {
+    await this.loaded
+    const entries = this.byFolder[folder] ?? {}
+    const moved = Object.entries(entries).filter(([, entry]) => entry.agent !== null && from.includes(entry.agent))
+    if (!moved.length) return
+    const updated = { ...entries }
+    for (const [key, entry] of moved) updated[key] = { ...entry, agent: to }
+    await this.write(folder, updated)
   }
 
   /**

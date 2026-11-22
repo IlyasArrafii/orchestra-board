@@ -275,6 +275,40 @@ test('the rename map keeps only entries that lead to an agent, and follows a cha
   assert.deepEqual(followRename({ a: 'b' }, 'b', 'a'), { b: 'a' })
 })
 
+test('rename hooks observe only committed agent IDs and successfully moved specs', () =>
+  withFolder(async (dir) => {
+    const worker = agent({ id: 'worker', name: 'Worker' })
+    await saveAgent(dir, worker, '# Worker', true)
+    const tasks = join(dir, 'tasks')
+    writeFileSync(join(tasks, 'worker-first.md'), 'first\n')
+    writeFileSync(join(tasks, 'worker-second.md'), 'second\n')
+    const moves: Array<{ from: string; to: string; text: string }> = []
+    let renamed: Record<string, string> = {}
+    let remaining = ''
+    const logs: string[] = []
+    await assert.rejects(
+      () =>
+        saveAgent(dir, { ...worker, name: 'New Worker' }, '# Worker', false, new Set(), (line) => logs.push(line), {
+          agent: async (from, to) => {
+            renamed = (await readConfig(dir)).renamed
+            assert.deepEqual([from, to], [['worker'], 'new-worker'])
+          },
+          spec: async (from, to) => {
+            moves.push({ from, to, text: readFileSync(join(tasks, `${to}.md`), 'utf8') })
+            remaining = from === 'worker-first' ? 'second' : 'first'
+            mkdirSync(join(tasks, `new-worker-${remaining}.md`))
+            throw new Error('waiting records unavailable')
+          }
+        }),
+      /rename/
+    )
+    assert.deepEqual(renamed, { worker: 'new-worker' })
+    const moved = remaining === 'second' ? 'first' : 'second'
+    assert.deepEqual(moves, [{ from: `worker-${moved}`, to: `new-worker-${moved}`, text: `${moved}\n` }])
+    assert.equal(readFileSync(join(tasks, `worker-${remaining}.md`), 'utf8'), `${remaining}\n`)
+    assert.match(logs[0] ?? '', /waiting records unavailable/)
+  }))
+
 test('only the first heading of a prompt takes the new name, and only when it names the old one', () => {
   assert.equal(renamePromptHeading('# Rizki — Principal Software Engineer\n\nRizki reviews.', 'Rizki', 'Tris'), '# Tris — Principal Software Engineer\n\nRizki reviews.')
   assert.equal(renamePromptHeading('# Rizki\nYou review.', 'Rizki', 'Tris'), '# Tris\nYou review.')
