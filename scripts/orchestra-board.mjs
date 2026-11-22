@@ -73,7 +73,7 @@ dev prints [HH:MM:SS] Dev · <what happened> lines and also runs until stopped, 
 checkout's scripts/dev-runtime.mjs update once a merge's cleanup is logged, and names the fix when the board is not
 back after it, the update fails or the runtime folder is gone. It never repairs on its own.
 assign, start, start --next, review, steer, remove, answer and session --new-tab wait up to --timeout <seconds> (default ${BOARD.waitSeconds}) for the
-board's outcome. Exit code 0: done. 1: the board refused, or the command was wrong. 2: no outcome in time.`
+board's outcome. Exit code 0: done. 1: the board refused, the command was wrong, or Orca did not confirm a steer. 2: no outcome in time.`
 
 class UsageError extends Error {}
 
