@@ -636,6 +636,8 @@ test('the guides say that a start by the board waits for a free worker slot, and
 
   const agentSection = commandsText('team').split('## agent <name> [topic]\n')[1]
   assert.match(agentSection, /A card labeled "Queued for a worker slot" \(with its place in line\) does not need the agent now either: the board starts it by itself, in a worker session of its own, once a worker slot frees up; list it, do not work on it here\./)
+  assert.match(agentSection, /A card labeled "Queued: waits for a clean checkout" does not need the agent now either\. List it and tell the person that uncommitted work in the team's checkout is holding it\./)
+  assert.match(agentSection, /The person can commit that work or choose to run the task in the current checkout\. Once the checkout is clean or the task is set to run in the current checkout, the board starts it by itself in a worker session of its own after a refresh when a worker slot is free\. Leave the checkout as it is and leave the work to that worker session\./)
 
   const picks = sessionBrief({ agent: ana, teamFolder: 'team', hasTeamPrompt: false, picksAgents: true })
   assert.match(picks, /the board starts the worker once a worker slot is free \(Settings → Decisions → Max concurrent workers\), and a queued card starts by itself as slots free up\./)
