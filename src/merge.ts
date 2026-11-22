@@ -15,6 +15,19 @@ export const CHECK_PREFIX = 'orchestra-check-'
 /** How long one check command may run before it is stopped and counts as failed. */
 export const CHECK_TIMEOUT_MS = 20 * 60_000
 
+/** How long a retry can wait for the previous run to remove its temporary worktree. */
+export const mergeTiming = { cleanupWaitMs: 60_000 }
+
+export function setMergeTiming(timing: Partial<typeof mergeTiming> | null): void {
+  mergeTiming.cleanupWaitMs = timing?.cleanupWaitMs ?? 60_000
+}
+
+export let beforeCheckWorktreeRemoval: ((path: string) => Promise<void>) | null = null
+
+export function setCheckWorktreeRemovalGate(gate: typeof beforeCheckWorktreeRemoval): void {
+  beforeCheckWorktreeRemoval = gate
+}
+
 /** How much of a failed command's output the Merge section keeps: its end, where the error is. */
 const OUTPUT_TAIL = 6000
 

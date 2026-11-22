@@ -13,6 +13,7 @@ import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, ST
 import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca } from './board-read'
 import { setWaitSpawner, setWatchTiming, type AttentionEntry, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
+import { setCheckWorktreeRemovalGate, setMergeTiming } from './merge'
 import type { Agent, BoardItem, BoardResult, CleanupResult, Decision, MergeView, NextPick, QuestionRecord, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { CLI_SCRIPT, cliScriptText, readyText } from './board-cli'
@@ -428,6 +429,8 @@ async function withBoard(
   // The watcher's `check --wait` runs the stand-in script as a process of its own, never the real CLI.
   writeFileSync(join(bin, 'orca-wait.cjs'), WAIT_SCRIPT)
   setWatchTiming(options.timing ?? null)
+  setMergeTiming(null)
+  setCheckWorktreeRemovalGate(null)
   setWaitSpawner((args, env) => {
     const child = spawn(process.execPath, [join(bin, 'orca-wait.cjs'), ...args], { env: { ...env, ELECTRON_RUN_AS_NODE: '1', FAKE_ORCA_DIR: bin }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
     // Kept at spawn, before the script writes wait-pids.txt: a check started just before a deactivate counts too.
@@ -510,6 +513,8 @@ async function withBoard(
     setBoardOrca(null)
     setWaitSpawner(null)
     setWatchTiming(null)
+    setMergeTiming(null)
+    setCheckWorktreeRemovalGate(null)
     // The watcher's last check process ends with the worker; wait for it before removing its folder.
     const end = Date.now() + WAIT_MS
     while (waitPids(bin).some(alive) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 100))
@@ -2262,6 +2267,131 @@ const checkWorktreesOf = (repo: string) => String(git(repo, 'worktree', 'list'))
 const checksCleanedUp = (repo: string) => waitFor(() => checkWorktreesOf(repo).length === 0 || undefined)
 /** A check that passes only when the merged README.md holds `text`; it runs from the temporary worktree's root. */
 const readmeHas = (text: string) => `node -e "process.exit(require('fs').readFileSync('README.md','utf8').includes('${text}')?0:1)"`
+
+type MergeRetryBoard = {
+  repo: string
+  worker: Awaited<ReturnType<typeof mountWorker>>
+  approve: () => Promise<{ view: MergeView }>
+}
+
+function withMergeRetryBoard(command: string, run: (board: MergeRetryBoard) => Promise<void>, conflict = false): Promise<void> {
+  let worktree = ''
+  return withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      const repo = dirname(dir)
+      worktree = taskACommit(repo, fake)
+      if (conflict) {
+        writeFileSync(join(repo, 'README.md'), '# Repo, changed on main\n')
+        git(repo, 'commit', '-q', '-am', 'feat: update the readme')
+      }
+      await approvedRound(ctx, NO_FOLLOW_UPS)
+      const approve = async () => (await worker.request('task.merge', { key: TASK_A_KEY })) as { view: MergeView }
+      await run({ repo, worker, approve })
+    },
+    { git: true, agents: [AGENT_A, AGENT_B], workers: [retained('task_1')], board: { checks: [{ name: 'Project check', command }] } }
+  ).finally(async () => {
+    if (worktree) await removeDir(worktree)
+  })
+}
+
+function holdCheckWorktreeRemoval() {
+  const gate = deferred()
+  let heldPath: string | undefined
+  setCheckWorktreeRemovalGate((path) => {
+    heldPath ??= path
+    return gate.promise
+  })
+  return { release: gate.resolve, heldPath: () => waitFor(() => heldPath) }
+}
+
+const mergeRunningAlready = /Approve & merge of "Ship it" is running already\./
+
+for (const phase of ['failed', 'conflict'] as const) {
+  test(`Approve & merge retries after temporary worktree removal following a ${phase} phase`, () =>
+    withMergeRetryBoard('node -e "process.exit(1)"', async ({ repo, worker, approve }) => {
+      const removal = holdCheckWorktreeRemoval()
+      const requests: Promise<{ view: MergeView }>[] = []
+      try {
+        await approve()
+        assert.equal((await mergeEnd(worker)).phase, phase)
+        const heldPath = await removal.heldPath()
+        const status = (await worker.request('task.mergeStatus', { key: TASK_A_KEY })) as { view: MergeView }
+        assert.equal(status.view.phase, phase)
+        const before = mergePosts(worker).length
+        let settled = 0
+        for (let click = 0; click < (phase === 'failed' ? 2 : 1); click += 1) {
+          requests.push(approve().finally(() => { settled += 1 }))
+        }
+        const replies = Promise.allSettled(requests)
+        // A forced read after both requests gives their initial card reads time to finish while removal is held.
+        await worker.request('board.load', { force: true })
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        assert.equal(settled, 0, 'the retry waits for the preceding removal')
+        assert.equal(mergePosts(worker).length, before, 'no new run starts during removal')
+        assert.ok(existsSync(heldPath))
+
+        removal.release()
+        const results = await replies
+        const started = results.filter((result) => result.status === 'fulfilled')
+        assert.deepEqual(started.map((result) => result.value.view.phase), ['checking'])
+        const refused = results.filter((result) => result.status === 'rejected')
+        assert.equal(refused.length, requests.length - 1)
+        for (const result of refused) assert.match(String(result.reason), mergeRunningAlready)
+        assert.equal(existsSync(heldPath), false)
+
+        const retried = await mergeEnd(worker, before)
+        assert.equal(retried.phase, phase)
+        assert.ok(mergePosts(worker).slice(before).some((view) => view.phase === 'checking'))
+        assert.ok(retried.steps.some((step) => step.kind === (phase === 'failed' ? 'check' : 'trial') && step.state === 'failed'))
+      } finally {
+        removal.release()
+        await Promise.allSettled(requests)
+        await checksCleanedUp(repo)
+      }
+    }, phase === 'conflict'))
+}
+
+test('Approve & merge still refuses a second click while a check runs', () => {
+  const releaseFile = '.orca-team/state/release-check'
+  const command = `node -e "setInterval(() => { if (require('node:fs').existsSync(require('node:path').join(process.env.ORCHESTRA_CHECKOUT, '${releaseFile}'))) process.exit(1) }, 50)"`
+  return withMergeRetryBoard(command, async ({ repo, worker, approve }) => {
+    await approve()
+    try {
+      await waitFor(() => mergePosts(worker).find((view) => view.steps.some((step) => step.kind === 'check' && step.state === 'running')))
+      await assert.rejects(approve, mergeRunningAlready)
+    } finally {
+      writeFileSync(join(repo, releaseFile), '')
+      await mergeEnd(worker)
+      await checksCleanedUp(repo)
+    }
+  })
+})
+
+test('Approve & merge refuses a retry at the temporary worktree removal cap and accepts the next click', () =>
+  withMergeRetryBoard('node -e "process.exit(1)"', async ({ repo, worker, approve }) => {
+    setMergeTiming({ cleanupWaitMs: 250 })
+    const removal = holdCheckWorktreeRemoval()
+    try {
+      await approve()
+      assert.equal((await mergeEnd(worker)).phase, 'failed')
+      const heldPath = await removal.heldPath()
+      const before = mergePosts(worker).length
+      await assert.rejects(approve, /last run is still removing its temporary worktree\. Try again in a moment\./)
+      assert.equal(mergePosts(worker).length, before)
+      assert.ok(existsSync(heldPath))
+
+      removal.release()
+      await checksCleanedUp(repo)
+      setMergeTiming(null)
+      assert.equal((await approve()).view.phase, 'checking')
+      assert.equal((await mergeEnd(worker, before)).phase, 'failed')
+    } finally {
+      removal.release()
+      await checksCleanedUp(repo)
+    }
+  }))
 
 test('Approve & merge runs the checks on the merge in a temporary worktree, lands the task as one commit with --no-ff, marks it Merged, cleans up and tells Done once', () => {
   let wt = ''
