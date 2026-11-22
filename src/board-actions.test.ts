@@ -2929,11 +2929,12 @@ function atReviewed(wt: string, reviewed: string): void {
 }
 
 const resolveStatus = async (worker: Awaited<ReturnType<typeof mountWorker>>) => ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
+const resolverSpecs = { [`${SHIP_KEY.slice('spec:'.length)}.md`]: SHIP, [`${TRIS.id}-review-ship-it.md`]: SHIP_REVIEW_R1 }
 
 test("Stop, a failed report and a dead resolver each abort the rebase the resolver left in the task's worktree, back at the reviewed commit, and say so", () => {
   let wt = ''
   return withBoard(
-    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    resolverSpecs,
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = await shipConflict(repo, bin, fake, worker)
@@ -2948,6 +2949,8 @@ test("Stop, a failed report and a dead resolver each abort the rebase the resolv
       assert.equal(stopped.view.phase, 'conflict')
       assert.match(stopped.view.message ?? '', /^Tris was stopped before it reported\. /)
       assert.match(stopped.view.message ?? '', aborted)
+      assert.ok(!stopped.view.message?.includes('is now at'))
+      assert.equal(stopped.view.resolver?.unreportedTip, undefined)
       atReviewed(wt, reviewed)
 
       // A failed report.
@@ -2972,6 +2975,97 @@ test("Stop, a failed report and a dead resolver each abort the rebase the resolv
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
   ).finally(() => rmSync(wt, { recursive: true, force: true }))
 })
+
+for (const ending of ['Stop', 'a gone resolver', 'a failed report'] as const) {
+  test(`${ending} names the unreported branch tip and the checked commit when the resolver finished its rebase`, () => {
+    let wt = ''
+    return withBoard(
+      resolverSpecs,
+      async ({ dir, bin, fake, worker }) => {
+        const repo = dirname(dir)
+        wt = await shipConflict(repo, bin, fake, worker)
+        const { view } = (await worker.request('task.resolve', { key: SHIP_KEY })) as { view: MergeView }
+        assert.ok(view.branch && view.commit && view.resolver)
+        const { branch, commit, resolver } = view
+        const subject = 'feat: keep both changes'
+        halfRebased(wt)
+        writeFileSync(join(wt, 'README.md'), '# Both changes\n')
+        git(wt, 'add', 'README.md')
+        git(wt, '-c', 'core.editor=true', 'rebase', '--continue')
+        git(wt, 'commit', '--amend', '-qm', subject)
+        const tip = () => String(git(repo, 'rev-parse', `refs/heads/${branch}`)).trim()
+        const moved = tip()
+        assert.notEqual(moved, commit.hash)
+        assert.ok(!/rebase in progress/.test(String(git(wt, 'status'))))
+
+        let ended: MergeView
+        if (ending === 'Stop') {
+          ended = ((await worker.request('task.stopResolve', { key: SHIP_KEY })) as { view: MergeView }).view
+        } else if (ending === 'a gone resolver') {
+          assert.ok(resolver.dispatchId)
+          fake.shows[resolver.dispatchId] = { runId: 'run_board', taskId: resolver.taskId, liveness: 'exited', state: 'ready' }
+          ended = await resolveStatus(worker)
+        } else {
+          sendMail(bin, { type: 'worker_done', subject: 'A check failed', payload: { taskId: resolver.taskId, dispatchId: resolver.dispatchId, outcome: 'failed' } })
+          ended = await waitFor(() => mergePosts(worker).find((entry) => entry.phase === 'conflict' && entry.resolver?.taskId === resolver.taskId))
+        }
+
+        const warning = `${branch} is now at ${moved.slice(0, 7)} (${subject}). Approve & merge checked ${commit.hash.slice(0, 7)}, and ${resolver.name} did not report this change. View changes shows it, and Approve & merge checks it again.`
+        assert.equal(tip(), moved, 'the resolver’s commit stays on the task branch')
+        assert.equal(ended.phase, 'conflict')
+        assert.ok(ended.message?.includes(warning), ended.message ?? 'no message')
+        if (ending === 'a gone resolver') {
+          assert.ok(notices(worker).some((message) => message.endsWith(warning)), 'the notice has the same warning')
+        }
+        const reopened = await resolveStatus(worker)
+        assert.equal(reopened.phase, 'conflict')
+        assert.equal(reopened.commit?.hash, moved)
+        assert.equal(reopened.message, ended.message)
+
+        git(wt, 'reset', '-q', '--hard', commit.hash)
+        const putBack = await resolveStatus(worker)
+        assert.equal(putBack.phase, 'ready')
+        assert.equal(putBack.commit?.hash, commit.hash)
+        assert.equal(putBack.message, null)
+        if (ending === 'Stop') {
+          git(wt, 'commit', '--amend', '-qm', 'feat: update the original commit')
+          const before = mergePosts(worker).length
+          await worker.request('task.merge', { key: SHIP_KEY })
+          await mergeEnd(worker, before)
+          const checkedAgain = await resolveStatus(worker)
+          assert.equal(checkedAgain.phase, 'conflict')
+          assert.equal(checkedAgain.commit?.hash, tip())
+          assert.ok(!checkedAgain.message?.includes(warning))
+        }
+      },
+      { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id } }
+    ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  })
+}
+
+for (const branchMissing of [false, true]) {
+  test(`Stop keeps its existing message when ${branchMissing ? 'the branch tip cannot be read' : 'the branch tip is still the checked commit'}`, () => {
+    let wt = ''
+    return withBoard(
+      resolverSpecs,
+      async ({ dir, bin, fake, worker }) => {
+        const repo = dirname(dir)
+        wt = await shipConflict(repo, bin, fake, worker)
+        const { view } = (await worker.request('task.resolve', { key: SHIP_KEY })) as { view: MergeView }
+        assert.ok(view.branch && view.resolver)
+        if (branchMissing) {
+          git(wt, 'switch', '--detach', '-q')
+          git(repo, 'branch', '-D', view.branch)
+        }
+        const { view: stopped } = (await worker.request('task.stopResolve', { key: SHIP_KEY })) as { view: MergeView }
+        assert.equal(stopped.phase, 'conflict')
+        assert.equal(stopped.message, `${view.resolver.name} was stopped before it reported. Resolve the conflicts again, or click Approve & merge to check ${view.base} again.`)
+        if (branchMissing) assert.ok(worker.logs.some((line) => line.includes(`Could not read the tip of ${view.branch}`)))
+      },
+      { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id } }
+    ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  })
+}
 
 test("View conflicts reads the conflict as it is now without touching the checkout or the task's worktree, and the person's note reaches the resolver's brief", () => {
   let wt = ''

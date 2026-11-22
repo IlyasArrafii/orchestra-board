@@ -2207,7 +2207,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       }
     }
     if (!stored) return view
-    const kept = stored.phase === 'checking' || stored.phase === 'resolving' || stored.phase === 'resolved' || stored.commit?.hash === view.commit?.hash
+    const unreportedTip = stored.phase === 'conflict' ? stored.resolver?.unreportedTip : undefined
+    const kept = unreportedTip
+      ? unreportedTip === view.commit?.hash
+      : stored.phase === 'checking' || stored.phase === 'resolving' || stored.phase === 'resolved' || stored.commit?.hash === view.commit?.hash
     if (!kept) return view
     // A resolver that is gone without a report ends: the card is back at its conflict.
     let current = stored
@@ -2265,7 +2268,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       // The readiness checks yield, so another click can take the lock before this one is ready.
       if (merging.has(id)) continue
       merging.set(id, run)
-      const view: MergeView = { ...emptyView(seen.key, seen.branch), phase: 'checking', resolver: stored?.resolver ?? null }
+      const resolver = stored?.resolver ? { ...stored.resolver, unreportedTip: undefined } : null
+      const view: MergeView = { ...emptyView(seen.key, seen.branch), phase: 'checking', resolver }
       publishMerge(folder, view)
       run.done = checkAndLand(folder, seen, view, run)
         .catch((error: unknown) => {
@@ -2297,8 +2301,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   /**
    * Stop the resolver: the person ends a conflict resolver that has not reported (it paused, hangs or died). Its
    * dispatch is stopped (when the board knows it); once it is stopped, the rebase or merge it left in the middle in
-   * the task's worktree is aborted, so the worktree is back at the reviewed commit. The card is back at
-   * its conflict, so Resolve conflicts or Approve & merge can run again.
+   * the task's worktree is aborted. The card is back at its conflict and names any unreported branch tip.
    */
   orca.panels.handle('task.stopResolve', async (input) => {
     const seen = await currentItem(String(input?.key ?? ''))
@@ -2309,12 +2312,14 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       // A stop that returns proves the worker is stopped (stopDispatch throws otherwise); without a dispatch, Orca's task list says.
       if (dispatchId) await stopDispatch(dispatchId)
       const runs = !dispatchId && (await resolverState(folder, stored)) === 'runs'
-      const restored = runs ? ` Orca may still show ${name} running, so the task's worktree was left untouched.` : await restoreAfterResolver(folder, stored)
+      const { message, ...tip } = runs
+        ? { message: ` Orca may still show ${name} running, so the task's worktree was left untouched.` }
+        : await restoreAfterResolver(folder, stored)
       const view: MergeView = {
         ...stored,
         phase: 'conflict',
-        resolver: { ...stored.resolver, pausedAt: null, waiting: false },
-        message: `${name} was stopped before it reported.${restored} Resolve the conflicts again, or click Approve & merge to check ${stored.base ?? 'the base'} again.`
+        resolver: { ...stored.resolver, ...tip, pausedAt: null, waiting: false },
+        message: `${name} was stopped before it reported.${message} Resolve the conflicts again, or click Approve & merge to check ${stored.base ?? 'the base'} again.`
       }
       publishMerge(folder, view)
       return { message: `${name} stopped resolving the conflicts of "${item.title}".`, view }
@@ -2603,20 +2608,40 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   /**
-   * After a resolver that no longer runs (stopped, gone, or reported a failure): aborts the rebase or merge it left in
-   * the middle in the task's worktree, so the worktree is back at the reviewed commit. Returns the sentence the Merge
-   * section adds, empty when there was nothing to undo. Called under the card's lock.
+   * Aborts an unfinished rebase or merge after a resolver ends, then checks the branch against the commit
+   * Approve & merge checked. The message and any unreported tip belong to the saved conflict.
    */
-  async function restoreAfterResolver(folder: string, view: MergeView): Promise<string> {
-    const branch = view.branch
-    if (!branch) return ''
+  async function restoreAfterResolver(folder: string, view: MergeView): Promise<{ message: string; unreportedTip?: string }> {
+    const { branch, commit, resolver } = view
+    if (!branch || !resolver) return { message: '' }
+    const repoRoot = dirname(folder)
+    let undone: string | null = null
+    let message = ''
     try {
-      const path = await taskWorktreeOf(dirname(folder), branch)
-      const undone = path ? await restoreTaskWorktree(gitCall, path) : null
-      return undone ? ` The board aborted ${undone} it left in the task's worktree, so the worktree is back at the reviewed commit.` : ''
+      const path = await taskWorktreeOf(repoRoot, branch)
+      undone = path ? await restoreTaskWorktree(gitCall, path) : null
     } catch (error) {
-      return ` The board could not abort what it left in the task's worktree: ${errorMessage(error)}`
+      message = ` The board could not abort what it left in the task's worktree: ${errorMessage(error)}`
     }
+    const abort = undone ? ` The board aborted ${undone} it left in the task's worktree` : ''
+    if (commit) {
+      try {
+        // Read the same branch ref as readTaskCommit, even if the base is unavailable.
+        const [tip, subject] = (await gitCall(['log', '-1', '--format=%H%x00%s', `refs/heads/${branch}^{commit}`, '--'], repoRoot)).trim().split('\0')
+        if (tip !== commit.hash) {
+          const before = abort || message
+          const prefix = before && !/[.!?]$/.test(before) ? `${before}.` : before
+          const label = subject ? `${tip.slice(0, 7)} (${subject})` : tip.slice(0, 7)
+          return {
+            unreportedTip: tip,
+            message: `${prefix} ${branch} is now at ${label}. Approve & merge checked ${commit.hash.slice(0, 7)}, and ${resolver.name} did not report this change. View changes shows it, and Approve & merge checks it again.`
+          }
+        }
+      } catch (error) {
+        orca.log(`Could not read the tip of ${branch} after the resolver ended: ${errorMessage(error)}`)
+      }
+    }
+    return { message: abort ? `${abort}, so the worktree is back at the reviewed commit.` : message }
   }
 
   /** The card's view again under its lock: the same resolver still resolving, or null when something else settled it meanwhile. */
@@ -2637,18 +2662,18 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     const ended = await onResolverCard(view.key, 'resolver gone', async () => {
       const current = await resolvingView(folder, view.key, taskId)
       if (!current?.resolver || (await resolverState(folder, current)) !== 'gone') return null
-      const restored = await restoreAfterResolver(folder, current)
+      const { message, ...tip } = await restoreAfterResolver(folder, current)
       const name = current.resolver.name
       const next: MergeView = {
         ...current,
         phase: 'conflict',
-        resolver: { ...current.resolver, pausedAt: null, waiting: false },
-        message: `${name} stopped without reporting.${restored} Resolve the conflicts again, or click Approve & merge to check ${current.base ?? 'the base'} again.`
+        resolver: { ...current.resolver, ...tip, pausedAt: null, waiting: false },
+        message: `${name} stopped without reporting.${message} Resolve the conflicts again, or click Approve & merge to check ${current.base ?? 'the base'} again.`
       }
       publishMerge(folder, next)
-      return { name, title: fullItems.get(view.key)?.title ?? view.key, restored }
+      return { name, title: fullItems.get(view.key)?.title ?? view.key, message }
     })
-    if (ended) notice(`${ended.name} stopped without reporting on "${ended.title}".${ended.restored}`, 'warning')
+    if (ended) notice(`${ended.name} stopped without reporting on "${ended.title}".${ended.message}`, 'warning')
   }
 
   /**
@@ -2669,9 +2694,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         publishMerge(folder, { ...view, phase: 'resolved', resolver, steps: [], conflicts: [], message: null })
         return { ok, text: `${resolver.name} resolved the conflicts of "${title}": ${report} Approve & merge checks it again.` }
       }
-      const restored = await restoreAfterResolver(folder, view)
-      publishMerge(folder, { ...view, phase: 'conflict', resolver, message: `${resolver.name} could not resolve the conflicts: ${report}${restored}` })
-      return { ok, text: `${resolver.name} could not resolve the conflicts of "${title}": ${report}${restored}` }
+      const { message, ...tip } = await restoreAfterResolver(folder, view)
+      const reason = tip.unreportedTip && !/[.!?]$/.test(report) ? `${report}.` : report
+      publishMerge(folder, { ...view, phase: 'conflict', resolver: { ...resolver, ...tip }, message: `${resolver.name} could not resolve the conflicts: ${reason}${message}` })
+      return { ok, text: `${resolver.name} could not resolve the conflicts of "${title}": ${reason}${message}` }
     })
     if (told) notice(told.text, told.ok ? 'success' : 'warning')
     return true
