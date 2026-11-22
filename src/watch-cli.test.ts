@@ -137,6 +137,42 @@ test("watch shows the events of cards not Done and leaves out a Done card's late
     assert.match(all.lines[0], /^\[\d\d:\d\d:\d\d\] /)
   }))
 
+test('watch shows consult events for the consulted card and the consultant ID, and skips them with --needs-you', () =>
+  withTeam(async (t, started) => {
+    const agents = { worker: 'agent-a', consultant: 'agent-c' }
+    const consults = [
+      event('spec:ship', 'Ship it', 'Agent C was consulted: Which setting?', { type: 'consult-started', agents }),
+      event('spec:ship', 'Ship it', 'Agent C answered (Approve): Use the new setting', { type: 'consulted', agents }),
+      event('spec:ship', 'Ship it', 'Agent C stopped without answering the consult', { type: 'failed', role: 'consult', agents })
+    ]
+    const marked = event('spec:other', 'Other', 'Agent D finished; pick a reviewer', { type: 'waits', waitsForYou: true, agents: { worker: 'agent-d' } })
+    t.append(...consults, marked)
+    const forCard = watch(t.dir, ['Ship it', '--since', '1'])
+    const forConsultant = watch(t.dir, ['--agent', 'agent-c', '--since', '1'])
+    const needs = watch(t.dir, ['--needs-you', '--since', '1'])
+    started.push(forCard, forConsultant, needs)
+    const expected = consults.map((entry) => `${entry.title} · ${entry.text}`)
+    const wait = `${marked.title} · ${marked.text}`
+    await waitFor(() => has(forCard, expected[2]) && has(forConsultant, expected[2]) && has(needs, wait), 'the replayed events')
+    assert.deepEqual(shown(forCard).slice(0, 3), expected)
+    assert.deepEqual(shown(forConsultant), expected)
+    assert.deepEqual(shown(needs), [wait])
+  }))
+
+test('watch --agent --until done counts an open consult as the consultant’s work', () =>
+  withTeam(async (t, started) => {
+    const consult: TaskRow = { kind: 'consult', key: 'spec:consult-ship', card: 'spec:ship', agent: 'agent-c', column: 'In Progress', open: true }
+    t.cards({ ...CARDS, tasks: [...CARDS.tasks, consult] })
+    const consultant = watch(t.dir, ['--agent', 'agent-c', '--until', 'done'])
+    started.push(consultant)
+    await waitFor(() => has(consultant, 'Ship it · In Progress · Running'), 'the card with an open consult')
+    const start = event('spec:ship', 'Ship it', 'Agent C was consulted: Which setting?', { type: 'consult-started', agents: { worker: 'agent-a', consultant: 'agent-c' } })
+    t.append(start)
+    await waitFor(() => has(consultant, `Ship it · ${start.text}`), 'the event while the consult is open')
+    t.cards({ ...CARDS, tasks: [...CARDS.tasks, { ...consult, column: 'Done', open: false }] })
+    assert.equal(await exited(consultant), 0)
+  }))
+
 test('watch <task> --links shows its follow-up and its dependent, and a follow-up added while it watches joins', () =>
   withTeam(async (t, started) => {
     const w = watch(t.dir, ['Ship it', '--links'])
