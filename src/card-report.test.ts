@@ -432,7 +432,7 @@ test('the availability function: finished work and an approving review, or a Don
   assert.equal(cardReportAvailable(item({ key: 'k', column: 'Done', state: 'approved', rounds: [round(1, 't1', { subject: 'x' })] }), null), false)
   assert.equal(cardReportAvailable(item({ key: 'k', column: 'Done', state: 'merged', rounds: [round(1, 't1', { subject: 'x' })] }), null), true)
   assert.equal(cardReportAvailable(item({ key: 'k', column: 'Done', state: 'closed', rounds: [round(1, 't1', { subject: 'x' })] }), null), true)
-  assert.equal(cardReportAvailable(item({ key: 'k', column: 'Done', state: 'merged', rounds: [], status: null, report: null }), null), false)
+  assert.equal(cardReportAvailable(item({ key: 'k', column: 'Done', state: 'merged', taskId: null, rounds: [], status: null, report: null }), null), true, 'Orca no longer lists the merged card’s tasks')
 
   // The rework of the last review round, which the board does not review again: no review approved round 2.
   const held = item({
@@ -450,4 +450,19 @@ test('the availability function: finished work and an approving review, or a Don
   assert.match(cardReportBlocker(item({ key: 'k', column: 'Backlog', state: 'not-started', taskId: null, status: null }), null) ?? '', /has not started/)
   const reviewCard = item({ key: 'spec:dewi-review-x', reviews: SPEC, reviewRound: 1 })
   assert.match(cardReportBlocker(reviewCard, null) ?? '', /is not a task card/)
+})
+
+test('a Closed card uses its earlier reported round when its latest round failed without a report', () => {
+  const card = item({
+    key: 'k', column: 'Done', state: 'closed', taskId: 't2', olderTaskIds: ['t1'], status: 'failed',
+    rounds: [round(1, 't1', { outcome: 'failed', subject: 'First round reported' }, { status: 'failed' }), round(2, 't2', null, { status: 'failed' })]
+  })
+  assert.equal(cardReportBlocker(card, null), null)
+  assert.equal(cardReportBlocker({ ...card, state: 'failed-resolved' }, null), null)
+  assert.equal(cardReportBlocker({ ...card, olderTaskIds: [], rounds: [round(1, 't2', null, { status: 'failed' })] }, null), '"Ship it" has no reported round, so its Full report would be empty.')
+  assert.equal(
+    cardReportBlocker({ ...card, taskId: null, olderTaskIds: [], status: null, rounds: [] }, null),
+    '"Ship it" has no reported round, so its Full report would be empty.',
+    'a card closed before work started'
+  )
 })

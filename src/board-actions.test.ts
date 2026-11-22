@@ -5692,6 +5692,89 @@ const historyOf = (dir: string, name: string): CardHistory | undefined => {
   return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as CardHistory) : undefined
 }
 
+test('the board offers Full report on a closed card when an earlier round reported', () => {
+  const spec = '# Task: Finish the draft\n\n## Goal\n\nPrepare a draft.\n'
+  const closed = withReviewLine(spec, 'Closed', 'Stopped after the last attempt.').text
+  return withBoard({ 'worker-draft.md': closed }, async ({ bin, worker }) => {
+    const first = finish({ id: 'task_1', spec, status: 'completed', created_at: '2026-11-09 08:00:00' }, 'Draft prepared')
+    const latest = { id: 'task_2', spec, status: 'failed', created_at: '2026-11-09 09:00:00' }
+    boardSees(bin, [first, latest])
+    const board = (await worker.request('board.load', { force: true })) as BoardResult
+    assert.ok(board.ok)
+    const key = 'spec:worker-draft'
+    const card = board.snapshot.items.find((item) => item.key === key)
+    assert.equal(card?.state, 'failed-resolved', 'a Closed spec whose latest round failed')
+    assert.equal(card?.status, 'failed')
+    assert.equal(card?.report, null)
+    assert.equal(card?.rounds, undefined)
+    const report = (await worker.request('task.cardReport', { key })) as { markdown: string }
+    assert.match(report.markdown, /\*\*Outcome:\*\* Closed without a merge/)
+    assert.match(report.markdown, /Draft prepared/)
+    assert.equal(card?.cardReportAvailable, true)
+
+    const changes = worker.posts.filter(({ event }) => event === 'board.changed').length
+    boardSees(bin, [latest])
+    const refreshed = (await worker.request('board.load', { force: true })) as BoardResult
+    assert.ok(refreshed.ok)
+    assert.equal(refreshed.snapshot.items.find((item) => item.key === key)?.cardReportAvailable, false)
+    assert.equal(worker.posts.filter(({ event }) => event === 'board.changed').length, changes + 1)
+  })
+})
+
+test('the board offers Full report from history after Orca drops the merged card’s tasks', () => {
+  const spec = '# Task: Land the draft\n\n## Goal\n\nLand a draft.\n'
+  const merged = withReviewLine(spec, 'Merged', 'The draft landed.').text
+  return withBoard({ 'worker-draft.md': merged }, async ({ dir, bin, worker }) => {
+    const at = '2026-11-09T09:00:00Z'
+    const history: CardHistory = {
+      version: 1,
+      savedAt: at,
+      rounds: [{ round: 1, taskId: 'task_1', commits: [], report: { path: 'report.md', savedAt: at, missing: false, cut: false, text: 'Kept from the first round.' } }]
+    }
+    const historyDir = join(dir, 'state', 'history')
+    mkdirSync(historyDir, { recursive: true })
+    writeFileSync(join(historyDir, 'worker-draft.json'), JSON.stringify(history))
+    boardSees(bin, [])
+    const board = (await worker.request('board.load', { force: true })) as BoardResult
+    assert.ok(board.ok)
+    const key = 'spec:worker-draft'
+    const card = board.snapshot.items.find((item) => item.key === key)
+    assert.equal(card?.state, 'merged')
+    assert.equal(card?.taskId, null)
+    assert.equal(card?.status, null)
+    assert.equal(card?.report, null)
+    const report = (await worker.request('task.cardReport', { key })) as { markdown: string }
+    assert.match(report.markdown, /Kept from the first round\./)
+    assert.match(report.markdown, /\*\*Commit:\*\* \*not kept\*/)
+    assert.equal(card?.cardReportAvailable, true)
+  })
+})
+
+test('the board hides Full report on closed cards without a reported round', () => {
+  const attempted = '# Task: Draft attempted\n'
+  const unstarted = '# Task: Draft never started\n'
+  return withBoard(
+    {
+      'worker-attempted.md': withReviewLine(attempted, 'Closed', 'Stopped.').text,
+      'worker-unstarted.md': withReviewLine(unstarted, 'Closed', 'Stopped.').text
+    },
+    async ({ bin, worker }) => {
+      boardSees(bin, [{ id: 'task_1', spec: attempted, status: 'failed' }])
+      const board = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.ok(board.ok)
+      for (const [key, title, taskId] of [['spec:worker-attempted', 'Draft attempted', 'task_1'], ['spec:worker-unstarted', 'Draft never started', null]] as const) {
+        const card: BoardItem | undefined = board.snapshot.items.find((item) => item.key === key)
+        assert.equal(card?.column, 'Done')
+        assert.equal(card?.taskId, taskId)
+        await assert.rejects(() => worker.request('task.cardReport', { key }), (error) =>
+          error instanceof Error && error.message === `"${title}" has no reported round, so its Full report would be empty.`
+        )
+        assert.equal(card?.cardReportAvailable, false)
+      }
+    }
+  )
+})
+
 test("a report file is kept whole in the card's history, so Full report reads it after the agent's folder is cleaned; a gone one is noted, and the review's pick is kept", () =>
   withBoard(
     { 'bagas-ship-it.md': SHIPPED },

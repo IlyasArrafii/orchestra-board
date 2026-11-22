@@ -19,6 +19,7 @@ import {
   PERSON_AUTHOR,
   VERDICT_LABEL,
   briefSection,
+  closedWithoutMerge,
   countsAsFailed,
   formatDuration,
   latestReportOf,
@@ -336,7 +337,7 @@ function triageSection(context: Context): string[] {
 /** "Merged into `<base>` as `<hash>` on <date>", "Approved: waits for Approve & merge", or "Closed without a merge". */
 function outcomeText(context: Context): string {
   const { item, history } = context
-  if (item.state === 'closed') return 'Closed without a merge'
+  if (closedWithoutMerge(item.state)) return 'Closed without a merge'
   if (item.state !== 'merged') return item.column === 'Done' ? `Done · ${item.label}` : 'Approved: waits for Approve & merge'
   const landing = history?.landing
   const base = landing?.base ?? null
@@ -377,14 +378,15 @@ function header(context: Context): string[] {
     .map((round) => parseUtc(round.createdAt))
     .filter((value): value is number => value !== null)
     .sort((a, b) => a - b)[0]
+  const closed = closedWithoutMerge(item.state)
   const ended =
     item.state === 'merged'
       ? (parseUtc(context.history?.landing?.merge?.at ?? null) ?? verdictTime(context.lines))
-      : item.state === 'closed'
+      : closed
         ? (verdictTime(context.lines) ?? parseUtc(item.completedAt))
         : null
   if (first !== undefined && ended !== null) out.push(`**Took:** ${formatDuration(ended - first)}, from ${stamp(first)} to ${stamp(ended)}`, '')
-  else if (first !== undefined) out.push(`**Took:** from ${stamp(first)}${item.state === 'merged' || item.state === 'closed' ? ' (its end was not kept)' : ' (not merged yet)'}`, '')
+  else if (first !== undefined) out.push(`**Took:** from ${stamp(first)}${item.state === 'merged' || closed ? ' (its end was not kept)' : ' (not merged yet)'}`, '')
   else out.push(`**Took:** ${NOT_KEPT}`, '')
   const commit = taskCommit(context)
   if (!commit) out.push(`**Commit:** ${NOT_KEPT}`, '')
@@ -444,7 +446,7 @@ function summary(context: Context): string[] {
     const merge = landing.merge ?? null
     out.push(`- Merge · ${checks}${merge ? ` · merge \`${shortHash(merge.hash)}\`` : ' · the merge commit was not kept'}`)
   } else if (context.item.state === 'merged') out.push(`- Merge · ${NOT_KEPT}, merged outside the board`)
-  else if (context.item.state === 'closed') out.push('- Merge · closed without a merge')
+  else if (closedWithoutMerge(context.item.state)) out.push('- Merge · closed without a merge')
   else out.push('- Merge · not merged yet')
   out.push('')
   return out
@@ -458,7 +460,7 @@ function mergeSection(context: Context): string[] {
     out.push(
       context.item.state === 'merged'
         ? `${NOT_KEPT}: the card was merged outside the board, so Approve & merge ran no step.`
-        : context.item.state === 'closed'
+        : closedWithoutMerge(context.item.state)
           ? 'No Approve & merge ran: the card was closed without a merge.'
           : 'Not merged yet: Approve & merge has not run.',
       ''

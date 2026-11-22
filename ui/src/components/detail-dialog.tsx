@@ -9,7 +9,6 @@ import {
   boardReviewerPick,
   briefBody,
   briefSection,
-  cardReportAvailable,
   cleanupText,
   currentTriage,
   triageVerdict,
@@ -389,8 +388,7 @@ export function DetailDialog({
   const reviewedSpec = item.reviews ? linkedSpecFile(item.reviews, (file) => snapshot.items.some((entry) => entry.specFile === file), snapshot.renamed) : null
   const reviewed = reviewedSpec ? snapshot.items.find((entry) => entry.specFile === reviewedSpec) : undefined
   const reviewCard = item.reviewer ? snapshot.items.find((entry) => entry.key === item.reviewer?.key) : undefined
-  // The card's one Full report shows once its work and its review are both finished, and stays on a Done card.
-  const reportAvailable = cardReportAvailable(item, reviewCard)
+  const reportAvailable = item.cardReportAvailable
   const reviewers = workers.filter((entry) => entry.id !== item.persona)
   const jevReviewer = decision?.reviewer && decision.reviewer.agent !== item.persona && !jevNobodyFits(decision.reviewer) ? decision.reviewer.agent : null
   // The reviewer the board starts by itself when the work is reported, when the team's rules name a clear one.

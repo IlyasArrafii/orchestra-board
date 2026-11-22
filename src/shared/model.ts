@@ -307,17 +307,23 @@ export function mergeBlocker(item: BoardItem, review: Pick<BoardItem, 'report'> 
   return null
 }
 
+/** Closing a card with a failed latest round is shown as Failed, resolved. */
+export function closedWithoutMerge(state: BoardItem['state']): boolean {
+  return state === 'closed' || state === 'failed-resolved'
+}
+
 /**
  * Why a card has no Full report yet, or null when it has one: its latest round reported and the review of that round
- * approves (Approve, or Approve with changes), or it is Done · Merged or Done · Closed with a reported round. A card
- * still working, under a running review, or with a review that asks for changes has none; a held rework
- * (roundsUsedHold) has no review of its round, so it waits like any other unreviewed round.
+ * approves (Approve, or Approve with changes), it is Done · Merged, or it was closed with a reported round.
+ * A held rework (roundsUsedHold) has no review of its round, so it waits like any other unreviewed round.
  * `review` is the card of the latest round's review (`item.reviewer.key`), which carries its report subject.
  */
 export function cardReportBlocker(item: BoardItem, review: Pick<BoardItem, 'report'> | null | undefined): string | null {
   if (!isTaskCard(item)) return `"${item.title}" is not a task card, so it has no Full report.`
   if (item.column === 'Done') {
-    if (item.state !== 'merged' && item.state !== 'closed') return `"${item.title}" is Done · ${item.label}: its Full report appears once it is Merged or Closed.`
+    // The board records Merged only after work starts. The verdict outlasts the task IDs Orca lists.
+    if (item.state === 'merged') return null
+    if (!closedWithoutMerge(item.state)) return `"${item.title}" is Done · ${item.label}: its Full report appears once it is Merged or Closed.`
     const reported = item.rounds?.some((round) => roundReported(round)) || roundReported(item)
     return reported ? null : `"${item.title}" has no reported round, so its Full report would be empty.`
   }
@@ -333,7 +339,7 @@ export function cardReportBlocker(item: BoardItem, review: Pick<BoardItem, 'repo
   return null
 }
 
-/** Whether a card's Full report is available: its work and its review are both finished, or it is Done (see cardReportBlocker). */
+/** Whether the board can build the card's Full report (see cardReportBlocker). */
 export function cardReportAvailable(item: BoardItem, review: Pick<BoardItem, 'report'> | null | undefined): boolean {
   return cardReportBlocker(item, review) === null
 }

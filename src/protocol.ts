@@ -287,6 +287,8 @@ export type BoardItem = {
   startManual?: boolean
   /** Original cards: the review of their current round, when one exists. */
   reviewer: { key: string; persona: string; round: number; status: string | null; workerEnded?: boolean } | null
+  /** Only the board snapshot: whether the full card can open Full report. */
+  cardReportAvailable?: boolean
   /** The task brief (the spec below its persona prompt). Only `board.item` sends it. */
   brief?: string
   /** Every Orca task of the card, oldest first (`taskId` is the last one). Only `board.item` sends it. */
@@ -963,8 +965,8 @@ declare module 'orca' {
     /**
      * The card's one Full report, built by the board from what it keeps (the card's history, its spec lines, its
      * rounds and its review, consult and triage cards), so it still builds after the task's worktree and branch are
-     * gone. `markdown` is the report, `builtAt` when it was built. Refused until the card's work and its review are
-     * both finished (or it is Done · Merged or Closed), with a sentence saying why.
+     * gone. `markdown` is the report, `builtAt` when it was built. Before Done, the latest reported round needs an
+     * approving review. In Done, a merge or a close with a reported round is enough. A refusal says why.
      */
     'task.cardReport': { input: { key: string }; output: { markdown: string; builtAt: string } }
     /** Start a review of the card's current round now; `reviewer` overrides Jev's pick. */
