@@ -606,6 +606,12 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   const pickTried = new Set<string>()
   /** Set by the timer and a person's refresh: the next pass retries failed automatic starts. */
   let retryTried = false
+  let retryAnswers = false
+  function afterLeadSave(): void {
+    // A pass already in flight may still record a refusal. Clear its try in the next pass.
+    retryAnswers = true
+    boardPass()
+  }
   function retryLoad(): Promise<BoardResult> {
     retryTried = true
     return load(true)
@@ -639,6 +645,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     automatic = (async () => {
       do {
         again = false
+        if (retryTried || retryAnswers) {
+          retryAnswers = false
+          answerTried.clear()
+        }
         if (retryTried) {
           retryTried = false
           pickTried.clear()
@@ -646,7 +656,6 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           sendBackTried.clear()
           triageTried.clear()
           triageSendTried.clear()
-          answerTried.clear()
         }
         const folder = await teamFolder()
         if (!folder || stopped) return
@@ -943,12 +952,13 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   })
   // A rename rewrites the specs that name the agent and, when the ID follows the name, renames its specs, so it
   // waits until none of its tasks is running. A new name that keeps the ID ("Dewi Lestari" → "Dewi-Lestari") counts.
-  orca.panels.handle('team.saveAgent', (input) =>
-    teamCall(async (folder) => {
+  orca.panels.handle('team.saveAgent', async (input) => {
+    let leadSaved = false
+    const saved = await teamCall(async (folder) => {
       const create = Boolean(input.create)
       const before = String(input.agent?.id ?? '')
       const config = await readConfig(folder)
-      const after = create ? before : agentIdAfterSave(config, input.agent, false)
+      const after = agentIdAfterSave(config, input.agent, create)
       const previous = config.agents.find((agent) => agent.id === before)
       const renames = !create && (after !== before || (previous !== undefined && previous.name !== normalizeAgent(input.agent ?? {}).name))
       if (renames) {
@@ -973,20 +983,28 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         renaming = done
       }
       const state = await saving
+      leadSaved = (!create && configuredLead(config)?.id === before) || configuredLead(state.config)?.id === after
       if (renames) {
         // The cards under their new names, so the team check and the counts Settings shows read them.
         await load(true)
       }
       return state
     })
-  )
+    if (leadSaved) afterLeadSave()
+    return saved
+  })
   orca.panels.handle('team.deleteAgent', (input) => teamCall((folder) => deleteAgent(folder, String(input.id))))
   orca.panels.handle('team.saveTeam', (input) => teamCall((folder) => saveTeam(folder, input.team, String(input.prompt ?? ''), Boolean(input.create))))
   orca.panels.handle('team.deleteTeam', (input) => teamCall((folder) => deleteTeam(folder, String(input.id))))
   // teamCall rewrites CREATING-TASKS.md and the session briefs, which say who picks the agents.
   orca.panels.handle('team.saveBoard', async (input) => {
     const before = teamState?.config.board.maxWorkers
-    const state = await teamCall((folder) => saveBoard(folder, input.board ?? {}))
+    let previousLead: string | null = null
+    const state = await teamCall(async (folder) => {
+      previousLead = (await readConfig(folder)).board.lead
+      return saveBoard(folder, input.board ?? {})
+    })
+    if (state.config.board.lead !== previousLead) afterLeadSave()
     // A new worker limit applies from the next pass, which runs now: a higher one starts queued cards at once.
     if (state.config.board.maxWorkers !== before) void load(true)
     return state
@@ -4069,16 +4087,20 @@ ${section}` }
   let openQuestionCounts = new Map<string, number>()
   /** The last reason a card's answer run did not start, so a start that keeps failing is said once. */
   const answerErrors = new Map<string, string>()
-  /** Answers whose run failed to start (`<card>#<n>`). They wait for the timer or a person's refresh. */
+  /** Answers whose run failed to start (`<card>#<n>`). They wait for a refresh or a lead saved in Settings. */
   const answerTried = new Set<string>()
   /** Answer runs this worker is starting now (`<card>#<n>`), so no pass starts one twice. */
   const answersStarting = new Set<string>()
   /** A run that the record shows started but no read shows after this long ended without acting. */
   const ANSWER_START_LOST_MS = 10 * 60_000
 
+  function configuredLead(config: TeamConfig): Agent | null {
+    return config.board.lead ? findAgent(config.board.lead, config.agents, config.renamed) : null
+  }
+
   /** The team's lead for an answer: one that can act, one that is inactive, or why there is none. */
   function answerLead(config: TeamConfig): { lead: Agent } | { inactive: Agent } | { none: string } {
-    const lead = config.board.lead ? findAgent(config.board.lead, config.agents, config.renamed) : null
+    const lead = configuredLead(config)
     if (!lead) return { none: 'no lead is set in Settings → Decisions' }
     if (!lead.agent) return { none: `${lead.name} has no agent CLI` }
     return lead.active ? { lead } : { inactive: lead }
@@ -4217,15 +4239,15 @@ ${section}` }
       const card = fullItems.get(question.card)
       if (!card?.specFile) continue
       const tag = `${question.card}#${question.n}`
-        // Keep the oldest answer at the head of the card's queue while it waits for a retry.
-        if (answerTried.has(tag)) continue
+      // Keep the oldest answer at the head of the card's queue while it waits for a retry.
+      if (answerTried.has(tag)) continue
       answersStarting.add(tag)
       try {
         const done = await onCard(card.key, 'answer', card, (item, lock) => startAnswer(folder, config, lock, item, question.n, lead.lead))
         answerErrors.delete(question.card)
         if (done) started.push(`${done.name} acts on your answer to question ${question.n} of "${card.title}"`)
       } catch (error) {
-          if (!(error instanceof OrcaError && error.timedOut)) answerTried.add(tag)
+        if (!(error instanceof OrcaError && error.timedOut)) answerTried.add(tag)
         const text = errorMessage(error)
         if (stopped || answerErrors.get(question.card) === text) orca.log(text)
         else {
@@ -4294,7 +4316,7 @@ ${section}` }
       })
       return { name: started.name, taskId: started.taskId }
     } catch (error) {
-      // A launch Orca refused leaves the answer due until the timer or a person's refresh. A timeout keeps its run.
+      // A launch Orca refused leaves the answer due for a retry. A timeout keeps its run.
       if (!(error instanceof OrcaError && error.timedOut)) {
         await rm(spec.specPath, { force: true })
         await questionsStore.change(folder, (state) => {
