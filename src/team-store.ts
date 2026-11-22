@@ -447,6 +447,11 @@ async function planSpecMoves(teamFolder: string, oldId: string, newId: string, i
   return moves
 }
 
+type AgentRenameHooks = {
+  agent: (from: readonly string[], to: string) => Promise<void>
+  spec: (from: string, to: string) => Promise<void>
+}
+
 /**
  * Moves an agent to a new ID: its specs (`moves`, from planSpecMoves), the `**Reviews:**` links that point at them
  * in the specs not started yet (`notStarted`, by spec name before the move), the board's run records and the cards'
@@ -461,11 +466,19 @@ async function moveAgentSpecs(
   newId: string,
   moves: ReadonlyMap<string, string>,
   notStarted: ReadonlySet<string>,
-  log: (message: string) => void
+  log: (message: string) => void,
+  onSpecMoved?: AgentRenameHooks['spec']
 ): Promise<void> {
   if (!moves.size) return
   const tasks = join(teamFolder, 'tasks')
-  for (const [name, next] of moves) await rename(join(tasks, `${name}.md`), join(tasks, `${next}.md`))
+  for (const [name, next] of moves) {
+    await rename(join(tasks, `${name}.md`), join(tasks, `${next}.md`))
+    try {
+      await onSpecMoved?.(name, next)
+    } catch (error) {
+      log(`Rename ${oldId} → ${newId}: waiting records for tasks/${next}.md could not be moved (${errorText(error)}).`)
+    }
+  }
   const started = new Set((await readRuns(teamFolder)).map((run) => run.key))
   const formerName = new Map([...moves].map(([from, to]) => [to, from]))
   for (const file of await readdir(tasks)) {
@@ -493,8 +506,8 @@ async function moveAgentSpecs(
  * from its new name (nextAgentId) and its files move with it: agents/<new>.md replaces agents/<old>.md, and
  * its specs are renamed. team.json `renamed` maps the old ID to the new one; the prompt's first heading takes the
  * new name, and so do the Assignee and Reviewer lines and `**Reviews:**` links of the specs in `notStarted` (spec
- * names the board saw not started); `log` hears about a spec that could not be rewritten. A role typed in the Role picker is added to
- * team.json's roles.
+ * names the board saw not started). The hooks let the worker move its storage records after each file change succeeds.
+ * Hook failures and specs that could not be rewritten are logged. A role typed in the Role picker is added to team.json's roles.
  */
 export async function saveAgent(
   teamFolder: string,
@@ -502,7 +515,8 @@ export async function saveAgent(
   prompt: string,
   create: boolean,
   notStarted: ReadonlySet<string> = new Set(),
-  log: (message: string) => void = () => undefined
+  log: (message: string) => void = () => undefined,
+  onRename?: AgentRenameHooks
 ): Promise<TeamState> {
   const config = await readConfig(teamFolder)
   const ids = config.agents.map((agent) => agent.id)
@@ -535,6 +549,13 @@ export async function saveAgent(
   const heading = renamed && previous ? headingRename(await readPrompt(teamFolder, 'agents', previous.id), previous.name, agent.name) : null
   await writePrompt(teamFolder, 'agents', agent.id, renamed && previous ? renamePromptHeading(prompt, previous.name, agent.name) : prompt)
   await writeConfig(teamFolder, config)
+  if (movesId && from) {
+    try {
+      await onRename?.agent(from.ids, agent.id)
+    } catch (error) {
+      log(`Rename ${current} → ${agent.id}: queued worker choices could not be updated (${errorText(error)}).`)
+    }
+  }
   if (renamed && from) {
     // team.json already names the new ID: whatever the line rewrite meets, the files must move with it.
     await renameInSpecs(teamFolder, from, agent, heading, notStarted, before, log).catch((error: unknown) =>
@@ -542,7 +563,7 @@ export async function saveAgent(
     )
   }
   if (current && movesId) {
-    await moveAgentSpecs(teamFolder, current, agent.id, moves, notStarted, log)
+    await moveAgentSpecs(teamFolder, current, agent.id, moves, notStarted, log, onRename?.spec)
     const old = promptFile(teamFolder, 'agents', current)
     if (existsSync(old)) await rm(old)
   }
