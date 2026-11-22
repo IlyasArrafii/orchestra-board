@@ -172,6 +172,7 @@ function mainFixture(team: string): Answers {
     { file: 'bagas-unread.md', agent: 'Bagas', title: 'Unread', run: 'run_3', tasks: [{ id: 'task_unread', status: 'blocked' }] },
     { file: 'bagas-broke.md', agent: 'Bagas', title: 'Broke', tasks: [{ id: 'task_broke', status: 'failed', result: 'worker crashed' }] },
     { file: 'bagas-dropped.md', agent: 'Bagas', title: 'Dropped', tasks: [{ id: 'task_dropped', status: 'failed', result: 'Cancelled by the user' }] },
+    { file: 'bagas-dropped-merged.md', agent: 'Bagas', title: 'Dropped merged', review: ['Merged — 2026-11-09 10:00 UTC (user via Orchestra Board).'], tasks: [{ id: 'task_dropped_merged', status: 'failed', result: 'Cancelled by the user' }] },
     { file: 'bagas-gaveup.md', agent: 'Bagas', title: 'Gave up', review: ['Closed — 2026-11-09 (user). Not needed.'], tasks: [{ id: 'task_gaveup', status: 'failed', result: '{"outcome":"failed","subject":"Could not","body":"No."}' }] },
     { file: 'bagas-shipped.md', agent: 'Bagas', title: 'Shipped', review: ['Approved — 2026-11-09 (user). Good.'], tasks: [completed('task_shipped', 'Shipped', { result: done('Shipped', { reportPath: '  C:/reports/shipped.md ', filesModified: ['a.ts', '', null, 'b.ts'] }) })] },
     { file: 'bagas-merged.md', agent: 'Bagas', title: 'Merged', lines: ['**Priority:** P1', '**Branch:** orchestra/bagas-merged'], review: ['Approved — 2026-11-09 (user).', 'Merged — 2026-11-09 10:00 UTC (user via Orchestra Board).'], tasks: [completed('task_merged')] },
@@ -207,8 +208,10 @@ function mainFixture(team: string): Answers {
     { file: 'tris-review-flagged-rev.md', agent: 'Tris', title: 'Review — Flagged rev', lines: ['**Reviews:** tasks/bagas-flagged-rev.md (round 1)'], tasks: [completed('task_rev_flagged_rev', 'Approve')] },
     { file: 'bagas-flagged-merged.md', agent: 'Bagas', title: 'Flagged merged', lines: ['**Branch:** orchestra/bagas-flagged-merged'], review: ['Merged — 2026-11-09 10:00 UTC (user via Orchestra Board).'], tasks: [reportedFailed('task_flagged_merged')] },
     { file: 'bagas-flagged-approved.md', agent: 'Bagas', title: 'Flagged approved', review: ['Approved — 2026-11-09 (user). PR open.'], tasks: [reportedFailed('task_flagged_approved')] },
-    // A round that failed with no report stays a failure resolved, whatever the verdict.
+    // A round that failed with no report still follows its Done verdict.
     { file: 'bagas-broke-merged.md', agent: 'Bagas', title: 'Broke merged', review: ['Merged — 2026-11-09 10:00 UTC (user via Orchestra Board).'], tasks: [{ id: 'task_broke_merged', status: 'failed', result: 'worker crashed' }] },
+    { file: 'bagas-broke-approved.md', agent: 'Bagas', title: 'Broke approved', review: ['Approved — 2026-11-09 (user). PR open.'], tasks: [{ id: 'task_broke_approved', status: 'failed', result: 'worker crashed' }] },
+    { file: 'bagas-broke-closed.md', agent: 'Bagas', title: 'Broke closed', review: ['Closed — 2026-11-09 (user).'], tasks: [{ id: 'task_broke_closed', status: 'failed', result: 'worker crashed' }] },
     { file: 'bagas-odd.md', agent: 'Bagas', title: 'Odd', tasks: [{ id: 'task_odd', status: 'paused' }] },
     // Started as P2, edited to P1 since: linked by its heading.
     { file: 'bagas-edited.md', agent: 'Bagas', title: 'Edited', lines: ['**Priority:** P1'], startedAs: specText({ agent: 'Bagas', title: 'Edited' }), tasks: [{ id: 'task_edited', status: 'dispatched' }] },
@@ -260,18 +263,32 @@ test('the Node reader builds the board board.ps1 built: every column and state, 
     assert.deepEqual([card('spec:bagas-renamed-dep').state, card('spec:bagas-oldname').state], ['waiting', 'reviewed'])
     assert.deepEqual([card('spec:bagas-gated2').state, card('spec:bagas-unread').state, card('spec:bagas-ended').state], ['blocked', 'blocked', 'failed'])
     assert.deepEqual(
-      ['bagas-flagged', 'bagas-flagged-inrev', 'bagas-flagged-rev', 'bagas-flagged-merged', 'bagas-flagged-approved', 'bagas-gaveup', 'bagas-broke-merged'].map((name) => [card(`spec:${name}`).state, card(`spec:${name}`).label]),
+      ['bagas-flagged', 'bagas-flagged-inrev', 'bagas-flagged-rev', 'bagas-flagged-merged', 'bagas-flagged-approved', 'bagas-gaveup'].map((name) => [card(`spec:${name}`).state, card(`spec:${name}`).label]),
       [
         ['failed', 'Failed: needs a look'],
         ['reviewing', 'In review: Tris'],
         ['reviewed', 'Reviewed by Tris'],
         ['merged', 'Merged'],
         ['approved', 'Approved'],
-        ['failed-resolved', 'Failed, resolved'],
         ['failed-resolved', 'Failed, resolved']
       ],
-      'a round reported as failed shows its started review and reads its verdict once taken; closed, or with no report, it is a failure resolved'
+      'a round reported as failed shows its started review and follows its Done verdict'
     )
+    assert.deepEqual(
+      ['bagas-broke-merged', 'bagas-broke-approved', 'bagas-broke-closed', 'bagas-dropped', 'bagas-dropped-merged'].map((name) => {
+        const { column, state, label, report } = card(`spec:${name}`)
+        return [column, state, label, report]
+      }),
+      [
+        ['Done', 'merged', 'Merged', null],
+        ['Done', 'approved', 'Approved', null],
+        ['Done', 'failed-resolved', 'Failed, resolved', null],
+        ['Done', 'cancelled', 'Cancelled', null],
+        ['Done', 'cancelled', 'Cancelled', null]
+      ],
+      'a failed round with no report follows its Done verdict, and a cancelled task still reads Cancelled'
+    )
+    assert.equal(card('spec:bagas-dropped-merged').review?.verdict, 'Merged', 'cancellation takes precedence over a Merged verdict')
     assert.equal(card('task:task_inline').persona, 'bagas')
     assert.ok(!snapshot.items.some((item) => item.key === 'task:task_resolver' || item.key === 'task:task_legacy'))
   })

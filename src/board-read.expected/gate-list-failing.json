@@ -83,10 +83,124 @@
       "review": null
     },
     {
-      "key": "spec:bagas-broke-merged",
+      "key": "spec:bagas-broke-approved",
+      "column": "Done",
+      "state": "approved",
+      "label": "Approved",
+      "brief": "# Task: Broke approved\n\n**Priority:** P2\n\n## Goal\nDo it.",
+      "priority": "P2",
+      "persona": "bagas",
+      "name": "broke-approved",
+      "title": "Broke approved",
+      "specFile": "tasks/bagas-broke-approved.md",
+      "reviews": null,
+      "reviewRound": null,
+      "consults": null,
+      "consultRound": null,
+      "triages": null,
+      "triageRound": null,
+      "followUpOf": null,
+      "followUpFrom": null,
+      "startManual": false,
+      "reviewer": null,
+      "proposedAssignee": null,
+      "proposedReviewer": null,
+      "dependsOn": [],
+      "waitingFor": [],
+      "branch": null,
+      "specModified": "2026-11-01T10:00:00Z",
+      "taskId": "task_broke_approved",
+      "olderTaskIds": [],
+      "runId": "run_1",
+      "runObjective": "Orchestra Board",
+      "status": "failed",
+      "workerEnded": false,
+      "deps": [],
+      "createdAt": "2026-11-09T08:00:00Z",
+      "completedAt": null,
+      "time": "2026-11-09T08:00:00",
+      "report": null,
+      "rounds": [
+        {
+          "round": 1,
+          "taskId": "task_broke_approved",
+          "title": "Bagas: Broke approved",
+          "status": "failed",
+          "createdAt": "2026-11-09T08:00:00Z",
+          "completedAt": null,
+          "workerEnded": false,
+          "report": null
+        }
+      ],
+      "review": {
+        "verdict": "Approved",
+        "lines": [
+          "Approved — 2026-11-09 (user). PR open."
+        ]
+      }
+    },
+    {
+      "key": "spec:bagas-broke-closed",
       "column": "Done",
       "state": "failed-resolved",
       "label": "Failed, resolved",
+      "brief": "# Task: Broke closed\n\n**Priority:** P2\n\n## Goal\nDo it.",
+      "priority": "P2",
+      "persona": "bagas",
+      "name": "broke-closed",
+      "title": "Broke closed",
+      "specFile": "tasks/bagas-broke-closed.md",
+      "reviews": null,
+      "reviewRound": null,
+      "consults": null,
+      "consultRound": null,
+      "triages": null,
+      "triageRound": null,
+      "followUpOf": null,
+      "followUpFrom": null,
+      "startManual": false,
+      "reviewer": null,
+      "proposedAssignee": null,
+      "proposedReviewer": null,
+      "dependsOn": [],
+      "waitingFor": [],
+      "branch": null,
+      "specModified": "2026-11-01T10:00:00Z",
+      "taskId": "task_broke_closed",
+      "olderTaskIds": [],
+      "runId": "run_1",
+      "runObjective": "Orchestra Board",
+      "status": "failed",
+      "workerEnded": false,
+      "deps": [],
+      "createdAt": "2026-11-09T08:00:00Z",
+      "completedAt": null,
+      "time": "2026-11-09T08:00:00",
+      "report": null,
+      "rounds": [
+        {
+          "round": 1,
+          "taskId": "task_broke_closed",
+          "title": "Bagas: Broke closed",
+          "status": "failed",
+          "createdAt": "2026-11-09T08:00:00Z",
+          "completedAt": null,
+          "workerEnded": false,
+          "report": null
+        }
+      ],
+      "review": {
+        "verdict": "Closed",
+        "lines": [
+          "Closed — 2026-11-09 (user)."
+        ]
+      }
+    },
+    {
+      "key": "spec:bagas-broke-merged",
+      "column": "Done",
+      "state": "merged",
+      "label": "Merged",
       "brief": "# Task: Broke merged\n\n**Priority:** P2\n\n## Goal\nDo it.",
       "priority": "P2",
       "persona": "bagas",
@@ -261,6 +375,63 @@
         "verdict": "Closed",
         "lines": [
           "Closed — 2026-11-09 (user)."
+        ]
+      }
+    },
+    {
+      "key": "spec:bagas-dropped-merged",
+      "column": "Done",
+      "state": "cancelled",
+      "label": "Cancelled",
+      "brief": "# Task: Dropped merged\n\n**Priority:** P2\n\n## Goal\nDo it.",
+      "priority": "P2",
+      "persona": "bagas",
+      "name": "dropped-merged",
+      "title": "Dropped merged",
+      "specFile": "tasks/bagas-dropped-merged.md",
+      "reviews": null,
+      "reviewRound": null,
+      "consults": null,
+      "consultRound": null,
+      "triages": null,
+      "triageRound": null,
+      "followUpOf": null,
+      "followUpFrom": null,
+      "startManual": false,
+      "reviewer": null,
+      "proposedAssignee": null,
+      "proposedReviewer": null,
+      "dependsOn": [],
+      "waitingFor": [],
+      "branch": null,
+      "specModified": "2026-11-01T10:00:00Z",
+      "taskId": "task_dropped_merged",
+      "olderTaskIds": [],
+      "runId": "run_1",
+      "runObjective": "Orchestra Board",
+      "status": "failed",
+      "workerEnded": false,
+      "deps": [],
+      "createdAt": "2026-11-09T08:00:00Z",
+      "completedAt": null,
+      "time": "2026-11-09T08:00:00",
+      "report": null,
+      "rounds": [
+        {
+          "round": 1,
+          "taskId": "task_dropped_merged",
+          "title": "Bagas: Dropped merged",
+          "status": "failed",
+          "createdAt": "2026-11-09T08:00:00Z",
+          "completedAt": null,
+          "workerEnded": false,
+          "report": null
+        }
+      ],
+      "review": {
+        "verdict": "Merged",
+        "lines": [
+          "Merged — 2026-11-09 10:00 UTC (user via Orchestra Board)."
         ]
       }
     },
