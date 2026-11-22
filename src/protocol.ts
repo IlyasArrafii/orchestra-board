@@ -655,6 +655,8 @@ export type MergeResolver = {
   activeAt?: string | null
   waiting?: boolean
   restored?: string | null
+  /** The full branch tip named in the warning after this resolver ended without reporting a successful resolution. */
+  unreportedTip?: string
 }
 
 /**
