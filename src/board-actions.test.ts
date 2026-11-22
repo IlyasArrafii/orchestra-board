@@ -6868,6 +6868,50 @@ test("a removed card's Orca tasks are left out of the board Run's task list the 
     { agents: [AGENT_A, AGENT_B] }
   ))
 
+test('a dependency on the former spec ID of a removed card waits for a person to start it', () => {
+  const oldRef = 'former-agent-ship-it'
+  const oldPath = 'tasks/FORMER-AGENT-ship-it.MD'
+  const missing = 'former-agent-missing'
+  const followKey = 'spec:agent-a-follow-it'
+  const mixedKey = 'spec:agent-a-follow-both'
+  return withBoard(
+    {
+      'agent-a-ship-it.md': SHIP_HERE,
+      'agent-a-follow-it.md': FOLLOW_A.replace('**Depends on:** Ship it', `**Depends on:** ${oldRef}`),
+      'agent-a-follow-both.md': `${HEAD_A}# Task: Follow both\n\n**Depends on:** ${oldPath}; ${missing}\n\nFollow both.\n`
+    },
+    async ({ dir, fake, worker }) => {
+      const teamFile = join(dir, 'team.json')
+      const team = JSON.parse(readFileSync(teamFile, 'utf8')) as Record<string, unknown>
+      writeFileSync(teamFile, JSON.stringify({ ...team, renamed: { 'former-agent': 'agent-a' } }))
+      const before = await loadBoard(worker)
+      assert.equal(before.items.find((item) => item.key === followKey)?.label, 'Waiting for: Ship it')
+      await worker.request('task.remove', { key: SHIP_A_KEY })
+
+      const after = await loadBoard(worker)
+      const follow = after.items.find((item) => item.key === followKey)
+      const removed = `${oldRef} (removed task)`
+      assert.deepEqual([follow?.state, follow?.label, follow?.waitingForRemoved], ['waiting', `Waiting for: ${removed}`, [removed]])
+      assert.deepEqual(after.problems.find((problem) => problem.key === followKey)?.issues, [
+        { line: 'Depends on', ref: oldRef, text: `Depends on "${oldRef}", a removed task: start it, or edit the line` }
+      ])
+      const mixed = after.items.find((item) => item.key === mixedKey)
+      const removedPath = `${oldPath} (removed task)`
+      assert.deepEqual([mixed?.label, mixed?.waitingForRemoved], [`Waiting for: ${removedPath}; ${missing} (no such task)`, [removedPath]])
+
+      await settle(worker)
+      assert.deepEqual(fake.starts, [], 'the board leaves removed dependencies waiting')
+      await assert.rejects(
+        () => worker.request('task.move', { key: mixedKey, to: 'In Progress' }),
+        (error: unknown) => error instanceof Error && error.message.includes(`It waits for ${missing} (no such task).`) && error.message.includes(`It also waits for ${removedPath},`)
+      )
+      await worker.request('task.move', { key: followKey, to: 'In Progress' })
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-follow-it.md'])
+    },
+    { agents: [AGENT_A] }
+  )
+})
+
 // Replacing a card: a removal that names the card taking its place moves the links to it.
 const OLD_API = `${HEAD_A}# Task: Old API\n\n**Priority:** P1\n**Depends on:** Design the schema\n**Start:** manual\n\nOld API.\n`
 const NEW_API = `${HEAD_A}# Task: New API\n\n**Priority:** P1\n**Depends on:** Old API\n\nNew API.\n`

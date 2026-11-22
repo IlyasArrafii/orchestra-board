@@ -15,7 +15,7 @@ import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import type { BoardItem, BoardReport, Column, ItemState, Priority, TaskRound } from './protocol'
 import { childEnv, COLUMNS, emptySnapshot, isTeamFolder, normalizeSnapshot, type ScriptSnapshot } from './board-source'
 import { orcaCandidates, readRemovedCards, type RemovedCard } from './task-actions'
-import { cardNamed, reviewStartOrder } from './shared/model'
+import { cardNamed, renamedSpecFile as renamedDependencySpecFile, reviewStartOrder } from './shared/model'
 
 /** One orca CLI call (`--json` is added by the runner); resolves with the answer's `result`, rejects on a failed call. */
 export type OrcaCall = (args: string[]) => Promise<unknown>
@@ -799,8 +799,6 @@ function waitForDependencies(items: BoardItem[], team: Team, removed: RemovedCar
     const waitsOn: string[] = []
     for (const dependency of item.dependsOn) {
       const ref = trim(psStr(dependency))
-      const file = ref.replace(/^tasks\//i, '').replace(/\.md$/i, '')
-      const specFile = `tasks/${file}.md`
       // The links' one rule: a title or a spec file, else a card with no spec file by its title after `<Agent>: `.
       const match = cardNamed(ref, items, { except: item.key, renamed })
       if (match) {
@@ -810,7 +808,10 @@ function waitForDependencies(items: BoardItem[], team: Team, removed: RemovedCar
         }
         continue
       }
-      const gone = removed.find((card) => ieq(card.title, ref) || (card.specFile && ieq(card.specFile, specFile)))
+      const file = ref.replace(/^tasks\//i, '').replace(/\.md$/i, '')
+      const specFile = `tasks/${file}.md`
+      const moved = renamedDependencySpecFile(specFile, renamed)
+      const gone = removed.find((card) => ieq(card.title, ref) || (card.specFile && (ieq(card.specFile, specFile) || ieq(card.specFile, moved))))
       if (gone) waitingRemoved.push(`${ref} (removed task)`)
       waiting.push(gone ? `${ref} (removed task)` : `${ref} (no such task)`)
     }
