@@ -244,6 +244,26 @@ test('a round reviewed twice shows the review that stood, in the order the board
   assert.ok(text.indexOf('- Review of round 1 · Tris · stopped') < text.indexOf('- Review of round 1 · Dewi · Approve'), 'the Summary keeps the board order')
 })
 
+test('the latest round shows the review the card names even when a later review stopped', () => {
+  const approved = review(2, 'r1', 'Approve: ready to merge', {
+    key: 'spec:review-1', persona: '<reviewer>', createdAt: '2026-11-10T08:10:00Z'
+  })
+  const stopped = review(2, 'r2', '', {
+    key: 'spec:review-2', persona: '<lead>', createdAt: '2026-11-10T08:20:00Z',
+    status: 'failed', report: null, rounds: [round(2, 'r2', null, { status: 'failed' })]
+  })
+  const card = item({
+    key: 'spec:work', taskId: 't2', olderTaskIds: ['t1'],
+    rounds: [round(1, 't1', { subject: 'First cut' }), round(2, 't2', { subject: 'Shipped it' })],
+    reviewer: { key: approved.key, persona: approved.persona, round: 2, status: 'completed' }
+  })
+  const text = report({ item: card, all: [card, approved, stopped] })
+  assert.match(text, /- Review of round 2 · <reviewer> · Approve[^\n]*\n- Review of round 2 · <lead> · stopped/)
+  const rounds = text.slice(text.indexOf('## Rounds'), text.indexOf('## Merge'))
+  assert.match(rounds, /#### Review of round 2 · <reviewer> · Approve\n\n\*\*Review:\*\* Approve: ready to merge/)
+  assert.ok(!rounds.includes('#### Review of round 2 · <lead>'), 'the stopped review does not stand for the round')
+})
+
 test('a saved full report is shown, with a note when the board cut it; a missing one falls back to the report', () => {
   const card = approvedItem()
   const cut = history({
@@ -315,6 +335,50 @@ test('the triage section lists each item with its outcome and the task it wrote,
   assert.match(text, /- Triage of round 1 · Kris · 4 items: 1 blocker, 1 task, 1 wontfix, 1 question/)
   assert.match(text, /- Merge · not merged yet/)
   assert.match(text, /## Merge\n\nNot merged yet: Approve & merge has not run\./)
+})
+
+test('a triage kept only in history counts and lists the items in its saved report', () => {
+  const card = approvedItem()
+  const kept = history({ linked: [{
+    kind: 'triage', key: 'spec:triage', round: 1, taskId: 'g1',
+    picked: { agent: '<lead>', how: { by: 'person' }, at: '2026-11-10T09:30:00Z' },
+    report: { path: '/reports/triage.md', savedAt: '2026-11-10T10:00:00Z', missing: false, cut: false, text: '- [blocks] Fix the failing check\n- [wontfix] Rename the API' }
+  }] })
+  const text = report({ item: card, all: [card], history: kept })
+  assert.match(text, /- Triage of round 1 · <lead> · 2 items: 1 blocker, 1 wontfix\n/)
+  const triage = text.slice(text.indexOf('## Triage'), text.indexOf('## Merge'))
+  assert.match(triage, /_2 items: 1 blocker, 1 wontfix_/)
+  assert.match(triage, /- \*\*Blocks\*\* — Fix the failing check\n- \*\*Wontfix\*\* — Rename the API/)
+  assert.ok(!triage.includes('not kept'))
+})
+
+test('a triage on the board uses its saved items when the Orca report only points to the file', () => {
+  const card = approvedItem()
+  const triage = item({
+    key: 'spec:triage', persona: '<lead>', triages: SPEC, triageRound: 1, taskId: 'g1',
+    report: { outcome: 'succeeded', subject: 'Triaged', body: 'See the full report.', filesModified: [] }
+  })
+  const kept = history({ linked: [{
+    kind: 'triage', key: triage.key, round: 1, taskId: 'g1',
+    report: { path: '/reports/triage.md', savedAt: '2026-11-10T10:00:00Z', missing: false, cut: false, text: '- [ready-for-agent] Add a test — task: Test the parser' }
+  }] })
+  const text = report({ item: card, all: [card, triage], history: kept })
+  assert.match(text, /- Triage of round 1 · <lead> · 1 item: 1 task\n/)
+  assert.match(text, /_1 item: 1 task_\n\n- \*\*Ready for an agent\*\* — Add a test — task: Test the parser/)
+
+  const updated = { ...triage, rounds: [round(1, 'g1', { body: '- [wontfix] Rename the API' })] }
+  const latest = report({ item: card, all: [card, updated], history: kept })
+  assert.match(latest, /- Triage of round 1 · <lead> · 1 item: 1 wontfix\n/)
+  assert.match(latest, /_1 item: 1 wontfix_\n\n- \*\*Wontfix\*\* — Rename the API/)
+  assert.ok(!latest.includes('**Ready for an agent**'))
+})
+
+test('a completed triage without a report or saved text reads not kept', () => {
+  const card = approvedItem()
+  const triage = item({ key: 'spec:triage', persona: '<lead>', triages: SPEC, triageRound: 1, taskId: 'g1' })
+  const text = report({ item: card, all: [card, triage] })
+  assert.match(text, /- Triage of round 1 · <lead> · not kept\n/)
+  assert.match(text, /## Triage\n\n### <lead> · round 1\n\n_no items in the board's format_\n\n\*not kept\*/)
 })
 
 test('the triage section shows who raised each group, asks a question once, and names the items with no outcome', () => {
