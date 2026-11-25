@@ -1,12 +1,12 @@
 // The board's event log: each event written once with its fields, also after a reload, nothing written for what a
 // board shows the first time, a Done card's events never written again, and the log moved aside past its limit.
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import type { BoardItem, MergeStep, MergeView } from './protocol'
+import type { Agent, BoardItem, MergeStep, MergeView } from './protocol'
 import type { BoardEvent } from './notify'
-import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeDrafts, resolverAsks, setEventLogLimit, type LogDraft, type LogLine } from './event-log'
+import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeDrafts, resolverAsks, SEEN_FILE, setEventLogLimit, type LogDraft, type LogLine } from './event-log'
 
 function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
   return {
@@ -23,9 +23,12 @@ const review = (patch: Partial<BoardItem> = {}) =>
   item({ key: 'spec:agent-b-review-ship-it', title: 'Review — Ship it', persona: 'agent-b', specFile: 'tasks/agent-b-review-ship-it.md', reviews: 'tasks/agent-a-ship-it.md', reviewRound: 1, taskId: 'task_2', column: 'In Progress', status: 'dispatched', ...patch })
 const triage = (patch: Partial<BoardItem> = {}) =>
   item({ key: 'spec:agent-c-triage-ship-it', title: 'Triage — Ship it', persona: 'agent-c', specFile: 'tasks/agent-c-triage-ship-it.md', triages: 'tasks/agent-a-ship-it.md', triageRound: 1, taskId: 'task_3', column: 'In Progress', status: 'dispatched', ...patch })
+const consult = (taskId: string, patch: Partial<BoardItem> = {}) =>
+  item({ key: `spec:agent-b-consult-${taskId}`, title: 'Consult — Ship it', persona: 'Agent B', specFile: `tasks/agent-b-consult-${taskId}.md`, consults: 'tasks/agent-a-ship-it.md', consultRound: 1, taskId, column: 'In Progress', status: 'dispatched', brief: '## Question\nUse environment settings?\nOr a config file?\n\n## Context\nThe card.', ...patch })
 
 const NAMES: Record<string, string> = { 'agent-a': 'Agent A', 'agent-b': 'Agent B', 'agent-c': 'Agent C' }
 const name = (id: string) => NAMES[id] ?? id
+const agents: Agent[] = Object.entries(NAMES).map(([id, name]) => ({ id, name, active: true, role: '', team: null, agent: null, model: null, effort: null, color: '', note: '' }))
 
 function tempFolder(): string {
   return mkdtempSync(join(tmpdir(), 'event-log-'))
@@ -39,12 +42,12 @@ function lines(folder: string, file = 'events.ndjson'): LogLine[] {
   return text.split('\n').filter(Boolean).map((line) => JSON.parse(line) as LogLine)
 }
 
-/** The board's read: the card of a review or a triage is Ship it, by its spec. */
+/** The board's read: the card of a review or triage is Ship it, by its spec. */
 function observer(log: EventLog, folder: string) {
   return (items: BoardItem[], told: BoardEvent[] = []) => {
     const cardOf = (task: BoardItem) => items.find((entry) => entry.specFile && entry.specFile === (task.reviews ?? task.triages)) ?? null
     const drafts = told.flatMap((event) => eventDraft(event, cardOf) ?? [])
-    return log.observe(folder, items, drafts, { name, cardOf })
+    return log.observe(folder, items, drafts, { name, cardOf, agents })
   }
 }
 
@@ -191,6 +194,144 @@ test('each event is written once with its fields, and a reload in the middle wri
     await again([done, followUp, dependent, reviewed, triaged, failedReview], [triageEvent, told('review:task_2', 'Ship it: Agent B approves with changes', reviewed)])
     await reloaded.write(folder, [cardDraft(ship(), 'round-started', 'round:task_1', 'Agent A starts round 1, started by you')])
     assert.equal(lines(folder).length, written.length, 'nothing again after the reload')
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test('consults log the asking card and round, agent IDs, and one answer per task across reads and reloads', async () => {
+  const folder = tempFolder()
+  try {
+    const card = ship({ persona: 'Agent A', taskId: 'task_2', olderTaskIds: ['task_1'], column: 'In Progress' })
+    const observe = observer(new EventLog(() => undefined), folder)
+    const started = consult('task_3')
+    const old = consult('task_old', { status: 'completed', report: { subject: 'Approve', body: '', outcome: 'succeeded', filesModified: [] } })
+    await observe([card, old, { ...started, taskId: null, status: null }])
+    assert.deepEqual(lines(folder), [], 'the first read seeds the old consult and the new spec has no task yet')
+
+    await observe([card, old, started])
+    const starts = lines(folder)
+    assert.equal(starts.length, 1)
+    const [start] = starts
+    assert.equal(start.type, 'consult-started')
+    assert.equal(start.text, 'Agent B was consulted: Use environment settings? Or a config file?')
+
+    const answered = (task: BoardItem, subject: string): BoardItem => ({ ...task, column: 'Done', status: 'completed', report: { subject, body: '', outcome: 'succeeded', filesModified: [] } })
+    const next = [
+      card,
+      old,
+      answered(started, 'Approve with changes: Keep the fallback'),
+      answered(consult('task_4'), 'Settings advice'),
+      answered(consult('task_5', { brief: `## Question\n${'x'.repeat(301)}` }), '**REQUEST CHANGES** — Use a file'),
+      answered(consult('task_6'), 'Approved with no changes: Use the environment'),
+      answered(consult('task_7'), 'Verdict: Approve')
+    ]
+    await observe(next)
+    const written = lines(folder)
+    assert.deepEqual(written.map((line) => line.type), ['consult-started', 'consulted', 'consult-started', 'consulted', 'consult-started', 'consulted', 'consult-started', 'consulted', 'consult-started', 'consulted'])
+    assert.equal(written[4].text, `Agent B was consulted: ${'x'.repeat(299)}…`)
+    assert.deepEqual(written.filter((line) => line.type === 'consulted').map((line) => [line.verdict, line.text]), [
+      ['approve-with-changes', 'Agent B answered (Approve with changes): Keep the fallback'],
+      [null, 'Agent B answered (no verdict): Settings advice'],
+      ['request-changes', 'Agent B answered (Request changes): Use a file'],
+      ['approve', 'Agent B answered (Approve): Use the environment'],
+      ['approve', 'Agent B answered (Approve)']
+    ])
+    for (const line of written) {
+      assert.deepEqual([line.card, line.title, line.spec, line.round], [card.key, card.title, card.specFile, 1])
+      assert.deepEqual(line.agents, { worker: 'agent-a', consultant: 'agent-b' })
+      assert.ok(!('waitsForYou' in line))
+    }
+    await observe(next)
+    await observer(new EventLog(() => undefined), folder)(next)
+    assert.deepEqual(lines(folder), written)
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test('a consult names the worker from the asking round’s title', async () => {
+  const folder = tempFolder()
+  try {
+    const card = ship({
+      persona: 'Agent A', taskId: 'task_2', olderTaskIds: ['task_1'], column: 'In Progress',
+      rounds: [{ round: 1, taskId: 'task_1', title: 'Agent C: Ship it', status: 'completed', createdAt: null, completedAt: null, report: null }]
+    })
+    const observe = observer(new EventLog(() => undefined), folder)
+    await observe([card])
+    await observe([card, consult('task_3', { status: 'completed', report: { subject: 'Approve', body: '', outcome: 'succeeded', filesModified: [] } })])
+    assert.deepEqual(lines(folder).map((line) => [line.type, line.round, line.agents]), [
+      ['consult-started', 1, { worker: 'agent-c', consultant: 'agent-b' }],
+      ['consulted', 1, { worker: 'agent-c', consultant: 'agent-b' }]
+    ])
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test('existing event memory seeds historical consults once and logs later changes', async () => {
+  const folder = tempFolder()
+  try {
+    const card = ship({ taskId: 'task_1', column: 'In Progress', label: 'Running' })
+    await observer(new EventLog(() => undefined), folder)([card])
+
+    const memoryPath = join(folder, 'state', SEEN_FILE)
+    const memory = JSON.parse(readFileSync(memoryPath, 'utf8')) as { consults?: true }
+    delete memory.consults
+    writeFileSync(memoryPath, JSON.stringify(memory))
+
+    const report = { subject: 'Approve: Keep the default', body: '', outcome: 'succeeded' as const, filesModified: [] }
+    const answered = consult('task_2', { column: 'Done', status: 'completed', report })
+    const failed = consult('task_3', { column: 'Under Review', status: 'failed' })
+    const open = consult('task_4')
+    const moved = { ...card, label: 'Rework' }
+    const observe = observer(new EventLog(() => undefined), folder)
+    await observe([moved, answered, failed, open])
+    assert.deepEqual(lines(folder).map((line) => line.type), ['moved'])
+
+    const next = [moved, answered, failed, { ...open, column: 'Done' as const, status: 'completed', report }, consult('task_5')]
+    const reloaded = observer(new EventLog(() => undefined), folder)
+    await reloaded(next)
+    const written = lines(folder)
+    assert.deepEqual(written.slice(1).map((line) => [line.type, line.id]), [
+      ['consulted', 'consult:task_4:end'],
+      ['consult-started', 'consult:task_5:start']
+    ])
+    await reloaded(next)
+    await observer(new EventLog(() => undefined), folder)(next)
+    assert.deepEqual(lines(folder), written)
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test('a failed, cancelled or ended consult without a report logs one failure for the worker', async () => {
+  const folder = tempFolder()
+  try {
+    const card = ship({ taskId: 'task_1', column: 'In Progress' })
+    const observe = observer(new EventLog(() => undefined), folder)
+    await observe([card])
+    const running = [consult('task_2'), consult('task_3'), consult('task_4')]
+    await observe([card, ...running])
+    const stopped: BoardItem[] = [
+      card,
+      { ...running[0], column: 'Under Review', state: 'failed', status: 'failed' },
+      { ...running[1], column: 'Done', state: 'cancelled', status: 'cancelled' },
+      { ...running[2], column: 'Under Review', state: 'failed', status: 'blocked', workerEnded: true }
+    ]
+    await observe(stopped)
+    const written = lines(folder)
+    assert.deepEqual(written.map((line) => line.type), ['consult-started', 'consult-started', 'consult-started', 'failed', 'failed', 'failed'])
+    for (const failure of written.slice(3)) {
+      assert.equal(failure.card, card.key)
+      assert.equal(failure.role, 'consult')
+      assert.deepEqual(failure.agents, { worker: 'agent-a', consultant: 'agent-b' })
+      assert.equal(failure.text, 'Agent B stopped without answering the consult')
+      assert.ok(!('waitsForYou' in failure))
+    }
+    await observe(stopped)
+    await observer(new EventLog(() => undefined), folder)(stopped)
+    assert.deepEqual(lines(folder), written)
   } finally {
     rmSync(folder, { recursive: true, force: true })
   }
@@ -406,7 +547,7 @@ test('a stopped worker writes one marked wait: its failed task line, not its att
   }
 })
 
-test('a stop whose mark is written before its task fails keeps one marked line across reads', async () => {
+test('a consult failure leaves the card’s stopped-worker mark intact across reads', async () => {
   const folder = tempFolder()
   try {
     const log = new EventLog(() => undefined)
@@ -415,7 +556,10 @@ test('a stop whose mark is written before its task fails keeps one marked line a
     await observe([running])
     const mark = { kind: 'stopped' as const, agent: 'Agent A', text: "Agent A's process exited without a report.", at: '2026-11-21T08:00:00Z' }
     // First read: the mark, with Orca still showing the task as dispatched.
-    await observe([ship({ column: 'In Progress', label: 'Worker stopped', taskId: 'task_1', status: 'dispatched', attention: mark })])
+    const stoppedConsult = consult('task_2', { column: 'Under Review', status: 'failed' })
+    await observe([ship({ column: 'In Progress', label: 'Worker stopped', taskId: 'task_1', status: 'dispatched', attention: mark }), stoppedConsult])
+    assert.equal(lines(folder).find((line) => line.role === 'consult')?.type, 'failed')
+    assert.equal(lines(folder).find((line) => line.role === 'consult')?.waitsForYou, undefined)
     // Second read: Orca shows the task failed, and the attention line is not drafted again.
     const failed = ship({ column: 'Under Review', label: 'Failed: needs a look', taskId: 'task_1', status: 'failed', report: null, attention: mark })
     await observe([failed], [told('failed:task_1', 'Ship it: Agent A failed without a report in round 1.', failed)])

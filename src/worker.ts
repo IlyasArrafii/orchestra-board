@@ -4953,7 +4953,7 @@ ${section}` }
     // The event log first, whatever was told before: the read against the board's last view, and what the board tells.
     const drafts = told.flatMap((event) => eventDraft(event, (item) => cardOf(item)) ?? [])
     // A card being removed stays in the log's view: its removal is written by Remove card, with what replaces it.
-    await events.observe(folder, withAttention([...fullItems.values()], attention.current(folder)), drafts, { name, cardOf: (item) => cardOf(item), renamed: teamState?.config.renamed })
+    await events.observe(folder, withAttention([...fullItems.values()], attention.current(folder)), drafts, { name, cardOf: (item) => cardOf(item), agents: config.agents, renamed: config.renamed })
     // The lead's questions after the triage that asked them, and what came of the answers.
     await questionsPass(folder).catch((error) => orca.log(`The lead's questions were not read: ${errorMessage(error)}`))
     if (!(await sent.seeded(folder))) {

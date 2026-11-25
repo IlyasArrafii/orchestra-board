@@ -264,20 +264,28 @@ export function reviewEntries(lines: string[]): ReviewEntry[] {
 /** The verdict a review report's subject starts with ("Approve with changes: …", "REQUEST CHANGES — …"). */
 export type ReviewVerdict = 'approve' | 'approve-with-changes' | 'request-changes'
 
-export function reviewVerdict(subject: string | null | undefined): ReviewVerdict | null {
+// Match the more specific forms before plain approval. "With no changes" (or zero) is a plain approval.
+const REVIEW_VERDICTS: ReadonlyArray<readonly [ReviewVerdict, RegExp]> = [
+  ['request-changes', /^(?:not|cannot|can['’]t|do(?:es)?\s+not|do(?:es)?n['’]t|won['’]t)[\s,-]+approv\w*/i],
+  ['approve-with-changes', /^approved?[\s,-]+(?:with|w\/)[\s,-]+(?:(?!no\b|zero\b|0\b)\w+[\s,-]+)?changes\b/i],
+  ['approve', /^approved?\b(?:[\s,-]+(?:(?:with|w\/)[\s,-]+(?:no|zero|0)[\s,-]+|without[\s,-]+)changes\b)?/i],
+  ['request-changes', /^(?:request(?:s|ed|ing)?[\s,-]+changes|changes[\s,-]+requested)\b/i]
+]
+
+/** Read the verdict and the rest of the subject, keeping the subject's original case. */
+export function reviewSubject(subject: string | null | undefined): { verdict: ReviewVerdict | null; subject: string } {
   const text = (subject ?? '')
-    .toLowerCase()
     .replace(/^[\s*_`#>[\]-]+/, '')
-    .replace(/^(?:verdict|review(?:\s+(?:round|r)\s*\d+)?)\s*[:—–-]\s*/, '')
-  // Words may be joined by spaces, hyphens or commas ("approve-with-changes", "Approve, with changes"). The
-  // approve-with-changes check runs before approve, which would match its first word.
-  // "With no changes" (or zero) is a plain approve.
-  // A negated approval ("Not approved", "Cannot approve") asks for changes; it runs first, as approve would match it.
-  if (/^(?:not|cannot|can['’]t|do(?:es)?\s+not|do(?:es)?n['’]t|won['’]t)[\s,-]+approv/.test(text)) return 'request-changes'
-  if (/^approved?[\s,-]+(?:with|w\/)[\s,-]+(?:(?!no\b|zero\b|0\b)\w+[\s,-]+)?changes\b/.test(text)) return 'approve-with-changes'
-  if (/^approved?\b/.test(text)) return 'approve'
-  if (/^(?:request(?:s|ed|ing)?[\s,-]+changes|changes[\s,-]+requested)\b/.test(text)) return 'request-changes'
-  return null
+    .replace(/^(?:verdict|review(?:\s+(?:round|r)\s*\d+)?)\s*[:—–-]\s*/i, '')
+  for (const [verdict, pattern] of REVIEW_VERDICTS) {
+    const match = pattern.exec(text)
+    if (match) return { verdict, subject: text.slice(match[0].length).replace(/^[*_`\]]*[\s:,.;—–-]*/, '') }
+  }
+  return { verdict: null, subject: subject ?? '' }
+}
+
+export function reviewVerdict(subject: string | null | undefined): ReviewVerdict | null {
+  return reviewSubject(subject).verdict
 }
 
 /** A branch the board made for a task (orchestra/<spec>), the only kind Approve & merge lands. */

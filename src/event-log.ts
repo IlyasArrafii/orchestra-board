@@ -1,16 +1,17 @@
 // The board's event log: one JSON object per line in state/events.ndjson of the team folder, which every
 // `orchestra-board watch` reads without asking the board anything. The worker (worker.ts) says what happened; this
-// module turns the board's reads into events (a card added, moved or removed, a review or triage started, a worker
+// module turns the board's reads into events (a card added, moved or removed, a review or triage started, a consult, a worker
 // that waits), writes each event once, also across reloads, keeps the log bounded, and writes state/cards.json (the
 // cards as the watch reads them) and state/alive (the board's sign of life). Node only.
 import { existsSync } from 'node:fs'
 import { appendFile, mkdir, readFile, rename, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { BoardItem, Column, ItemAttention, MergeView } from './protocol'
+import type { Agent, BoardItem, Column, ItemAttention, MergeView } from './protocol'
 import { roundNumber, type BoardEvent } from './notify'
 import { STATE_DIR } from './board-cli'
 import { writeWhole } from './task-actions'
-import { cardNamed, isQuestionOutcome, isTaskCard, isWorkCard, latestReportOf, linkOf, parseTriage, reportedFailed, reviewVerdict, triageSummary, triageTaskTitles, type RenameMap } from './shared/model'
+import { roundPersona } from './card-detail'
+import { briefSection, cardNamed, isQuestionOutcome, isTaskCard, isWorkCard, latestReportOf, linkOf, namedAgent, ownerOf, parseTriage, reportedFailed, reviewSubject, reviewVerdict, triageSummary, triageTaskTitles, VERDICT_LABEL, type RenameMap } from './shared/model'
 
 export const EVENTS_FILE = 'events.ndjson'
 export const OLD_EVENTS_FILE = 'events.1.ndjson'
@@ -41,6 +42,8 @@ export type EventType =
   | 'reported'
   | 'review-started'
   | 'reviewed'
+  | 'consult-started'
+  | 'consulted'
   | 'triage-started'
   | 'triaged'
   | 'sent-back'
@@ -105,8 +108,9 @@ export type CardView = {
 /**
  * `renewed`: keys the board said may happen again (a task Retry started again may fail again), with how many times;
  * an event with that key is written under `<key>#<n>` from then on, so it is written once more.
+ * `consults` is set after the first read that can log consults, including when upgrading existing memory.
  */
-type Memory = { version: 1; seeded: boolean; cards: Record<string, CardView>; other: string[]; renewed: Record<string, number> }
+type Memory = { version: 1; seeded: boolean; consults?: true; cards: Record<string, CardView>; other: string[]; renewed: Record<string, number> }
 
 const emptyMemory = (): Memory => ({ version: 1, seeded: false, cards: {}, other: [], renewed: {} })
 
@@ -278,16 +282,51 @@ function startDraft(task: BoardItem, card: BoardItem, name: (id: string) => stri
   return null
 }
 
+type ReadContext = {
+  name: (id: string) => string
+  cardOf: (item: BoardItem) => BoardItem | null
+  agents?: Agent[]
+  renamed?: RenameMap
+}
+
+/** Both ends of a consult belong to the asking round. Its one ending can be an answer or a stop. */
+function consultDrafts(task: BoardItem, card: BoardItem, ctx: ReadContext): LogDraft[] {
+  if (!task.taskId) return []
+  const { agents = [], renamed } = ctx
+  const agentId = (persona: string) => namedAgent(persona, agents, renamed)?.id ?? persona
+  const consultant = agentId(task.persona)
+  const who = ctx.name(consultant)
+  const round = task.consultRound ?? roundOf(card)
+  const askingRound = card.rounds?.find((entry) => entry.round === round)
+  const persona = askingRound ? askingRound.persona ?? roundPersona(askingRound, [], agents, card.persona) : card.persona
+  const worker = persona && persona !== '-' ? agentId(persona) : null
+  const fields = { round, agents: { ...(worker ? { worker } : {}), consultant } }
+  const question = oneLine(briefSection(task.brief, 'Question'))
+  const id = `consult:${task.taskId}`
+  const drafts = [cardDraft(card, 'consult-started', `${id}:start`, `${who} was consulted${question ? `: ${question}` : ''}`, fields)]
+  const report = latestReportOf(task)
+  if (report) {
+    const answer = reviewSubject(report.subject)
+    const { verdict } = answer
+    const subject = oneLine(answer.subject)
+    const label = verdict ? VERDICT_LABEL[verdict] : 'no verdict'
+    drafts.push(cardDraft(card, 'consulted', `${id}:end`, `${who} answered (${label})${subject ? `: ${subject}` : ''}`, { ...fields, verdict, subject: report.subject }))
+  } else if (OVER.has(task.status ?? '') || task.workerEnded) {
+    drafts.push(cardDraft(card, 'failed', `${id}:end`, `${who} stopped without answering the consult`, { ...fields, role: 'consult' }))
+  }
+  return drafts
+}
+
 /**
  * What the board read now says against its last view: a card added (with its links), removed, renamed (the same
- * title under a new key: no event), moved to another column or label, a review or triage that started, and an
+ * title under a new key: no event), moved to another column or label, a review or triage that started, a consult, and an
  * attention mark (a worker paused, needs you, or stopped). `before` holds the last view by key; a card Done in it and
  * still Done says nothing.
  */
 export function readDrafts(
   before: Record<string, CardView>,
   items: BoardItem[],
-  ctx: { name: (id: string) => string; cardOf: (item: BoardItem) => BoardItem | null; renamedFrom?: Map<string, string>; renamed?: RenameMap }
+  ctx: ReadContext & { renamedFrom?: Map<string, string> }
 ): LogDraft[] {
   const drafts: LogDraft[] = []
   const after = viewsOf(items)
@@ -322,8 +361,15 @@ export function readDrafts(
     if (card.attention && mark !== was.mark && card.column !== 'Done') drafts.push(attentionDraft(card, card.attention, card.key, ctx.name))
   }
   for (const item of items) {
-    const card = item.reviews || item.triages ? ctx.cardOf(item) : null
+    let card: BoardItem | null = null
+    // The board can show a failed consult separately, but its log still follows the card that asked.
+    if (item.consults) card = ownerOf(item, items, ctx.renamed, { evenFailed: true })
+    else if (item.reviews || item.triages) card = ctx.cardOf(item)
     if (!card || !after.has(card.key) || (previous(card.key)?.column === 'Done' && card.column === 'Done')) continue
+    if (item.consults) {
+      drafts.push(...consultDrafts(item, card, ctx))
+      continue
+    }
     const draft = startDraft(item, card, ctx.name)
     if (draft) drafts.push(draft)
     // A triage's own mark: the card shows only its own task's and its review's (withAttention). Its id holds the mark's
@@ -576,7 +622,7 @@ export class EventLog {
    * After a read: what the cards say against the last view (readDrafts) and what the board tells (`told`, from
    * boardEvents). The first read of a folder with no memory writes nothing: what it shows is not news.
    */
-  observe(folder: string, items: BoardItem[], told: LogDraft[], ctx: { name: (id: string) => string; cardOf: (item: BoardItem) => BoardItem | null; renamed?: RenameMap }): Promise<void> {
+  observe(folder: string, items: BoardItem[], told: LogDraft[], ctx: ReadContext): Promise<void> {
     return this.queue(async () => {
       const { memory, logged } = await this.load(folder)
       const renamedFrom = renames(memory.cards, items)
@@ -609,10 +655,11 @@ export class EventLog {
         return Boolean(mark && (was?.keys ?? []).some((id) => id.startsWith('attention:') && id.endsWith(`:${mark}`) && logged.has(id)))
       }
       // A stopped worker can be read twice: its attention mark and its task's failure, both of type failed. One wait,
-      // one line: the line written first keeps the mark; when both are new, the task's failure does.
+      // one line: the line written first keeps the mark; when both are new, the task's failure does. A consult
+      // failure leaves its worker free to continue, and never takes the mark of another task on the card.
       const stoppedMarks = new Map<string, { attention?: LogDraft; failed?: LogDraft }>()
       for (const draft of drafts) {
-        if (draft.type !== 'failed') continue
+        if (draft.type !== 'failed' || draft.role === 'consult') continue
         const entry = stoppedMarks.get(draft.card) ?? {}
         if (draft.role) entry.failed = draft
         else if (draft.reason === 'stopped') entry.attention = draft
@@ -635,7 +682,8 @@ export class EventLog {
         if (!key) return true
         const was = memory.cards[key] ?? memory.cards[renamedFrom.get(key) ?? ''] ?? null
         // A card Done in both views says nothing; one that left Done (or a first read) records its keys silently.
-        return !memory.seeded || (was?.column === 'Done' && draft.type !== 'moved')
+        const firstConsultRead = !memory.consults && draft.id.startsWith('consult:')
+        return !memory.seeded || firstConsultRead || (was?.column === 'Done' && draft.type !== 'moved')
       }
       const out: LogDraft[] = []
       const said = new Set<string>()
@@ -659,6 +707,7 @@ export class EventLog {
       await this.append(folder, out, logged)
       memory.cards = next
       memory.seeded = true
+      memory.consults = true
       await this.save(folder, memory)
     })
   }
