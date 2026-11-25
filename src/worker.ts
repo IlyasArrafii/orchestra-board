@@ -463,7 +463,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       .map((item) => item.key)
     return {
       ...base,
-      items: withQuestionCounts(withSlots(withResolverMarks(withAttention(items, attention.current(folder)), folder))).map(lightItem),
+      items: withQuestionCounts(withSlots(withResolverMarks(withAttention(items, attention.current(folder)), folder))).map((item) => ({
+        ...lightItem(item),
+        cardReportAvailable: cardReportRefusal(item) === null
+      })),
       agents: state.config.agents,
       teams: state.config.teams,
       board: state.config.board,
@@ -800,11 +803,14 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     }
   })
 
+  function cardReportRefusal(item: BoardItem): string | null {
+    return cardReportBlocker(item, item.reviewer ? fullItems.get(item.reviewer.key) : null)
+  }
+
   /**
    * The card's one Full report, built from what the board keeps in the team folder: the card's history, its spec
    * lines and its rounds, review, consult and triage cards. It reads no agent and no branch, so it works after the
-   * cleanup. A card whose work and review are not both finished is refused with the sentence saying why
-   * (cardReportBlocker), which the side panel asks for too.
+   * cleanup. Refusals use the same decision as the board snapshot.
    */
   orca.panels.handle('task.cardReport', async (input) => {
     try {
@@ -813,8 +819,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const item = fullItems.get(String(input?.key ?? ''))
       if (!item) throw codedError('invalid_params', 'That card is no longer on the board.')
       const all = [...fullItems.values()]
-      const review = item.reviewer ? (fullItems.get(item.reviewer.key) ?? null) : null
-      const refused = cardReportBlocker(item, review)
+      const refused = cardReportRefusal(item)
       if (refused) throw codedError('action_failed', refused)
       const markdown = buildCardReport({
         item,

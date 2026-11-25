@@ -88,7 +88,7 @@ export function countColumns(items: BoardItem[], renamed: RenameMap = {}): Board
 export function boardSignature(items: BoardItem[]): string {
   return items
     .map((item) =>
-      [item.key, item.column, item.state, item.status, item.priority, item.title, item.review?.lines.length ?? 0, item.report?.subject ?? ''].join('|')
+      [item.key, item.column, item.state, item.status, item.priority, item.title, item.review?.lines.length ?? 0, item.report?.subject ?? '', item.cardReportAvailable].join('|')
     )
     .sort()
     .join('\n')
