@@ -346,7 +346,7 @@ test("the asker gets the consultant's whole report; one too long for a reply end
 test('the review spec of a card with consults has a Consults section and the rule about settled decisions', () =>
   withTeam(async (dir) => {
     writeFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), SPEC)
-    const target = { name: 'bagas-ship-it', specFile: 'tasks/bagas-ship-it.md', title: 'Ship it', priority: 'P1' as const, persona: 'bagas', taskId: 'task_1', round: 1, report: { subject: 'Done', body: 'Shipped.', filesModified: [] } }
+    const target = { name: 'bagas-ship-it', specFile: 'tasks/bagas-ship-it.md', title: 'Ship it', priority: 'P1' as const, persona: 'bagas', taskId: 'task_1', round: 1, reportedFailed: false, report: { subject: 'Done', body: 'Shipped.', filesModified: [] } }
     const consults = [{ round: 1, who: 'Tris', picked: 'Jev 0.82', question: 'Config or env? I lean to env.', subject: 'Approve: env', body: 'The gateway sets PORT.' }]
     const review = readFileSync((await createReviewSpec(dir, config, { ...target, consults }, 'tris')).specPath, 'utf8')
     assert.match(review, /## Consults\nBagas consulted teammates during the task\. Each consult, who answered and how the board picked them:\n\n- Round 1, Tris \(Jev 0\.82\), was asked:\n\n {2}> Config or env\? I lean to env\.\n\n {2}Tris answered: \*\*Approve: env\*\*\n\n {2}> The gateway sets PORT\./)

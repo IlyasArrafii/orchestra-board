@@ -1137,6 +1137,7 @@ export type ReviewTarget = {
   persona: string
   taskId: string | null
   round: number
+  reportedFailed: boolean
   report: { subject: string | null; body: string; filesModified: string[] } | null
   /** The card's consults through the board, every round, oldest first: the review sees what was settled in them. */
   consults?: CardConsult[]
@@ -1224,6 +1225,9 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
     `- Implementer: ${implementer ? `${implementer.name} (${implementer.role})` : 'unknown'}${target.taskId ? `; Orca task ${target.taskId}` : ''}.`,
     report?.subject ? `- The worker's report: **${report.subject}**` : '- The worker left no report subject.',
     ...(body ? ['', ...body.replace(/^---\s*$/gm, '***').split('\n').map((line) => `> ${line}`), ''] : []),
+      ...(target.reportedFailed
+        ? ['- The worker reported the round as failed. Check whether what failed comes from the change or from outside it (for example, a check that also fails on the base branch). Say which in the verdict.']
+        : []),
     ...(report?.filesModified.length ? [`- Files changed: ${report.filesModified.map((file) => `\`${file}\``).join(', ')}`] : []),
     reviewChangeLine(target.diff),
     ...(consults.length
@@ -1262,6 +1266,7 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
     '- [ ] Every acceptance criterion in the task spec is checked against the actual change, not against the report, and each `[spec]` finding quotes its criterion.',
     "- [ ] The repository's documented standards are looked for and applied; a baseline smell is a judgement call and never outranks a documented rule.",
     '- [ ] Each finding has its tag, a severity, a file and a line.',
+      ...(target.reportedFailed ? ['- [ ] The verdict says whether what the worker reported as failing comes from the change.'] : []),
     ...(fix ? [`- [ ] Each item under "${TRIAGE_FIX_HEADING.replace(/^## /, '')}" is checked against the change and said fixed or not.`] : []),
     '',
     '## Evidence & reporting',
