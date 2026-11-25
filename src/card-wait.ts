@@ -172,7 +172,8 @@ export const reviewWaits = (item: BoardItem, review: PendingReview | undefined) 
 /**
  * Reviews picked (by the board or a person) whose reviewer has not started yet, by team folder and card key, kept
  * until the reviewer starts. A review start cut off by a reload or a restart, after its spec was written and before
- * the launch, is finished by a later board pass, once: the pass starts the spec already written.
+ * the launch, is finished by a later board pass, once: the pass starts the spec already written. When the live board
+ * sees the start of a held card's extra review fail, it clears the wait so the person can decide what to do next.
  */
 export class ReviewWait {
   private byFolder: Record<string, Record<string, PendingReview>> = {}

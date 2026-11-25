@@ -284,13 +284,13 @@ export function reviewVerdict(subject: string | null | undefined): ReviewVerdict
 export const isTaskBranch = (branch: string | null | undefined): boolean => /^orchestra\/[a-z0-9][a-z0-9-]*$/.test(branch ?? '')
 
 /**
- * Why a card is not ready for Approve & merge, or null when it is: an Under Review task in its own branch whose
- * latest round reported (completed, or reported as failed: roundReported) and whose review of that round approves
- * (with or without changes). `review` is the card of
- * that review (`item.reviewer.key`), which carries its report. While a review asks for changes or still runs, the
- * card is not final, unless the latest round is the rework of the last review round (roundsUsedHold): the board
- * reviews it no more, so it waits for the person, who may merge it. A lead's triage that is still running, or says an
- * item blocks, does not block the merge here on purpose: the Merge section says so, and the verdict stays the person's.
+ * Returns the reason a card cannot use Approve & merge, or null when it can. The task must be Under Review in its
+ * own branch, with its latest round reported (roundReported). A running review blocks the merge, and a completed
+ * review must approve (with or without changes). A held rework (roundsUsedHold)
+ * can be merged by the person before an extra review starts or after it fails or stops without a report.
+ * `review` is the card of the latest round's review (`item.reviewer.key`), which carries its report.
+ * The person decides whether to merge when the lead's triage is still running or reports a blocking item. The
+ * Merge section shows the triage status.
  */
 export function mergeBlocker(item: BoardItem, review: Pick<BoardItem, 'report'> | null | undefined, reviewRounds: number): string | null {
   if (item.column !== 'Under Review' || !isTaskCard(item)) return 'Only a task card in Under Review is merged.'
@@ -315,7 +315,8 @@ export function closedWithoutMerge(state: BoardItem['state']): boolean {
 /**
  * Why a card has no Full report yet, or null when it has one: its latest round reported and the review of that round
  * approves (Approve, or Approve with changes), it is Done · Merged, or it was closed with a reported round.
- * A held rework (roundsUsedHold) has no review of its round, so it waits like any other unreviewed round.
+ * A held rework (roundsUsedHold) can have a failed or stopped review. Its Full report waits for an approving review,
+ * merge or closure.
  * `review` is the card of the latest round's review (`item.reviewer.key`), which carries its report subject.
  */
 export function cardReportBlocker(item: BoardItem, review: Pick<BoardItem, 'report'> | null | undefined): string | null {
@@ -636,13 +637,18 @@ export type RoundsHold = { round: number; reviewed: number; reviewer: string; ro
  * start one more review, Approve & merge, or Send back. Null for any other card: a first report, a report after the
  * board's own send-back with rounds left, a report after the person's Send back (never counted: it is reviewed as
  * Start reviews says), and a report after a send-back for the lead's triage (no review round: always reviewed).
+ * An extra review lifts the hold while it runs and once it completes. A failed or stopped review restores the hold.
  * A round whose worker reported it as failed (reportedFailed) is not held: it waits for its review like any round
  * reported as failed, and Approve & merge runs only once that review approves.
  */
 export function roundsUsedHold(item: BoardItem, reviewRounds: number): RoundsHold | null {
-  if (!item.taskId || !needsReviewer(item)) return null
+  if (!item.taskId || item.column !== 'Under Review' || !isTaskCard(item) || item.status !== 'completed') return null
   const round = item.olderTaskIds.length + 1
   if (round < 2) return null
+  const currentReview = item.reviewer?.round === round ? item.reviewer : null
+  const unreviewed = item.state === 'not-reviewed' && !currentReview?.status
+  const reviewStopped = item.state === 'reviewing' && countsAsFailed(currentReview)
+  if (!unreviewed && !reviewStopped) return null
   const starts = roundStarts(item.review?.lines ?? [])
   // A newer send-back (the person's Send back whose round the board does not see yet) does not lift the hold of the
   // round the board shows.
@@ -2441,18 +2447,19 @@ export function nextStep(input: NextStepInput): NextStep | null {
 
   if (item.column === 'In Progress') return { case: 'working', waiter: 'agent', agent: item.persona, text: `${worker} is working on round ${round}`, actions: [], round, since: parseUtc(item.createdAt) }
 
-  if (needsReviewer(item)) {
-    // The rework of the last review round: the board starts no review of it (roundsUsedHold).
-    const hold = roundsUsedHold(item, board.reviewRounds)
-    if (hold) {
-      return {
-        case: 'rounds-used',
-        waiter: 'you',
-        text: `${roundsHoldText(hold)}. Review it once more, merge it, or send it back to ${worker}.`,
-        actions: [{ kind: 'review' }, { kind: 'merge' }, { kind: 'send-back' }],
-        round
-      }
+  // The rework of the last review round waits for the person, including after an extra review stops.
+  const hold = roundsUsedHold(item, board.reviewRounds)
+  if (hold) {
+    return {
+      case: 'rounds-used',
+      waiter: 'you',
+      text: `${roundsHoldText(hold)}. Review it once more, merge it, or send it back to ${worker}.`,
+      actions: [{ kind: 'review' }, { kind: 'merge' }, { kind: 'send-back' }],
+      round
     }
+  }
+
+  if (needsReviewer(item)) {
     const auto = input.reviewFailed ? null : boardReviewerPick(item, input.items ?? [], board, agents, decision, renamed)
     if (auto) {
       // The fix for a lead's triage is always reviewed, and its review checks the blocking items.
