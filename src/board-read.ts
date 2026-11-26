@@ -338,8 +338,8 @@ function longestPrefix(base: string, ids: Iterable<string>): string | null {
 function readSpec(fileName: string, raw: string, modified: Date, team: Team): Spec {
   const text = lf(raw)
   const baseName = fileName.slice(0, -'.md'.length)
-  const owner = longestPrefix(baseName, team.agentIds)
-  const persona = owner ?? '-'
+  const owner = longestPrefix(baseName, team.agentIds) ?? longestPrefix(baseName, team.renamedIds.keys())
+  const persona = owner ? team.renamedIds.get(owner) ?? owner : '-'
   const name = owner ? baseName.slice(owner.length + 1) : baseName.includes('-') ? baseName.slice(baseName.indexOf('-') + 1) : baseName
   const review = reviewText(text)
   const beforeReview = review !== null ? text.slice(0, text.length - review.length) : text

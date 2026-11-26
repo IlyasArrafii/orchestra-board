@@ -97,8 +97,9 @@ export async function assignSpec(teamFolder: string, config: TeamConfig, key: st
   if (!existsSync(file)) fail(`Spec not found: tasks/${name}.md`)
   const agent = agentId ? findAgent(agentId, config.agents, config.renamed) : null
   if (agentId && !agent) fail(`There is no agent "${agentId}".`)
-  // Agent IDs may hold dashes ("dewi-lestari"), so the owner is the longest ID the file name starts with.
+  // A failed agent rename can leave the spec under an old ID. Prefer current IDs when prefixes overlap.
   const owner = specOwner(name, [...config.agents.map((entry) => entry.id), UNASSIGNED])
+    ?? specOwner(name, Object.keys(config.renamed))
   const rest = owner ? name.slice(owner.length + 1) : name
   const { body } = splitSpec(await readFile(file, 'utf8'))
   const head = agent ? await promptHead(teamFolder, agent) : ''
