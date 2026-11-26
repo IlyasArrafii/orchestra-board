@@ -65,6 +65,7 @@ import { AgentAvatar, ColumnDot, PriorityIcon, StatusIcon } from './icons'
 import { LinkedWorkTasks } from './linked-work-tasks'
 import { Markdown } from './markdown'
 import { cleanupStepId } from './merge-section'
+import { CleanupStop } from './cleanup-stop'
 import { RemoveDialog } from './remove-dialog'
 
 const UNASSIGNED = '__unassigned'
@@ -381,6 +382,7 @@ export function DetailDialog({
   const branch = item.branch && item.branch !== 'new' && item.branch !== 'current' ? item.branch : null
   // Only the details of a Done card carry it, while that card still holds sessions (or, Merged, its worktree).
   const cleanup = item.column === 'Done' ? detail?.cleanup : null
+  const cleanupWaiting = item.column === 'Done' ? detail?.cleanupWaiting : undefined
   const workers = agents.filter((entry) => entry.agent && entry.active)
   const fitOf = (id: string) => decision?.fits?.[id]
   const isReview = Boolean(item.reviews)
@@ -418,6 +420,7 @@ export function DetailDialog({
     reviewFailed: snapshot.reviewFailed.includes(item.key), sendBackPending: snapshot.pendingSendBacks.includes(item.key),
     jevConfigured, cleanup, triage: triageNow
   })
+  const waitingInNextStep = step && cleanupWaiting
   // The round's review, read once: its verdict for the Reviewer row.
   const verdict = item.reviewer?.status === 'completed' ? reviewVerdict(reviewCard?.report?.subject) : null
   // A finished review goes back to the implementer (Next step's Send back) as the note of a Changes requested round.
@@ -471,6 +474,7 @@ export function DetailDialog({
     })(),
     triage: triageNow,
     left: Boolean(cleanup),
+    waiting: cleanupWaiting,
     onCleaned: () => onChanged()
   }
   // Go to Cleanup, on a card with a Merge section: the Report tab opens and scrolls to its Cleanup step, which holds Clean up.
@@ -495,7 +499,9 @@ export function DetailDialog({
     setBusy(label)
     try {
       const result = (await call()) as { key?: string; message?: string }
-      toast.success(typeof done === 'string' ? done : done(result))
+      const message = typeof done === 'string' ? done : done(result)
+      if (label === 'stop-cleanup') toast(message)
+      else toast.success(message)
       onChanged(result?.key)
     } catch (error) {
       toast.error(messageOf(error))
@@ -503,6 +509,16 @@ export function DetailDialog({
       setBusy(null)
     }
   }
+
+  const stopCleanup = cleanupWaiting && (
+    <CleanupStop
+      runs={cleanupWaiting.runs}
+      size="sm"
+      disabled={busy !== null}
+      stopping={busy === 'stop-cleanup'}
+      onStop={() => run('stop-cleanup', () => request('task.cleanup', { key: item.key, stop: true }), (result) => result.message ?? 'Clean up ran.')}
+    />
+  )
 
   const hasReport = Boolean(item.report || card.rounds?.some((round) => round.report))
   // The Goal stands for the brief once there is a report; a brief without one shows its first paragraph.
@@ -789,10 +805,10 @@ export function DetailDialog({
             {step && (
               <section aria-label="Next step" className="mb-3 space-y-2 rounded-md border bg-background px-3 py-2.5">
                 <p className="text-xs text-muted-foreground">
-                  Next step · waits for <span className={cn('font-medium', step.waiter === 'you' ? 'text-foreground' : 'text-muted-foreground')}>{waiterText(step, agents)}</span>
+                  Next step{!waitingInNextStep && <> · waits for <span className={cn('font-medium', step.waiter === 'you' ? 'text-foreground' : 'text-muted-foreground')}>{waiterText(step, agents)}</span></>}
                 </p>
                 <p className={cn('text-[13px] leading-snug [overflow-wrap:anywhere]', step.case === 'needs-you' && 'text-destructive')}>
-                  {step.text}
+                  {waitingInNextStep?.message ?? step.text}
                   {step.case === 'working' && (step.since != null ? <> (since <Time ms={step.since} now={now} />).</> : '.')}
                 </p>
                 {step.case === 'waits-for-tasks' && waited.length > 0 && (
@@ -804,9 +820,10 @@ export function DetailDialog({
                 )}
                 {reviewStep && reviewerGroup(step.waiter === 'you')}
                 {/* The step's other actions and Full report share one row; the reviewer picker keeps its own, full width. */}
-                {(otherActions.length > 0 || reportAvailable) && (
+                {(otherActions.length > 0 || reportAvailable || waitingInNextStep) && (
                   <div className="flex flex-wrap items-center gap-2">
                     {otherActions.length > 0 && <ButtonGroup>{otherActions.map((action, index) => actionButton(action, !reviewStep && index === 0))}</ButtonGroup>}
+                    {waitingInNextStep && stopCleanup}
                     {reportAvailable && (
                       <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setReportOpen(true)}>
                         <FileText /> Full report
@@ -850,13 +867,18 @@ export function DetailDialog({
                   </div>
                 </Row>
               )}
-              {!step && cleanup && (cleanup.sessions > 0 || cleanup.worktree || cleanup.branch) && (
+              {!step && (cleanupWaiting || (cleanup && (cleanup.sessions > 0 || cleanup.worktree || cleanup.branch))) && (
                 <Row label="Left over">
                   <div className="space-y-1">
-                    <span className="block truncate text-xs text-muted-foreground" title={cleanupText(cleanup)}>
-                      {cleanupText(cleanup)}
-                    </span>
-                    <ButtonGroup>{actionButton({ kind: cleanup.inMergeSection ? 'go-to-cleanup' : 'cleanup' }, false)}</ButtonGroup>
+                    {cleanupWaiting ? (
+                      <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{cleanupWaiting.message}</p>
+                    ) : cleanup && (
+                      <span className="block truncate text-xs text-muted-foreground" title={cleanupText(cleanup)}>{cleanupText(cleanup)}</span>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {cleanup && actionButton({ kind: cleanup.inMergeSection ? 'go-to-cleanup' : 'cleanup' }, false)}
+                      {stopCleanup}
+                    </div>
                   </div>
                 </Row>
               )}

@@ -5,8 +5,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { Check, ChevronRight, CircleAlert, CircleDashed, FileDiff, GitCompareArrows, GitMerge, Loader2, Minus, Pause, Play, Wand2, X } from 'lucide-react'
 import { toast } from 'sonner'
-import type { BoardItem, CleanupPart, MergeStep, MergeView } from '@protocol'
+import type { BoardItem, CleanupPart, CleanupWaiting, MergeStep, MergeView } from '@protocol'
 import { cleanupLines, mergeGroups, shortCommand, type MergeGroup } from '@shared/merge-steps'
+import { CleanupStop } from './cleanup-stop'
 import { failureExcerpt, formatDuration, triageWaitText, type TriageVerdict } from '@shared/model'
 import { ConflictDialog } from '@/components/conflicts-view'
 import { CopyButton } from '@/components/copy-button'
@@ -50,6 +51,7 @@ export type MergeProps = {
   triage: (TriageVerdict & { lead: string }) | null
   /** The card still holds something to clean up (its details' "Left over"): the Cleanup step offers Clean up. */
   left: boolean
+  waiting?: CleanupWaiting
   /** After Clean up: the card's details are read again, so the side panel's "Left over" follows. */
   onCleaned: () => void
 }
@@ -245,22 +247,29 @@ function CleanupLine({ state, label, text, title }: { state: CleanupPart['state'
  * reason it kept them (the dispatch IDs only in each line's tooltip), and the card's one Clean up on the step's own
  * row. A card merged before the cleanup was kept part by part shows its sentence.
  */
-function CleanupStep({ id, view, left, busy, onCleanUp }: { id: string; view: MergeView; left: boolean; busy: string | null; onCleanUp: () => void }) {
+function CleanupStep({ id, view, left, waiting, busy, onCleanUp }: { id: string; view: MergeView; left: boolean; waiting?: CleanupWaiting; busy: string | null; onCleanUp: (stop?: true) => void }) {
   const lines = view.cleanupResult ? cleanupLines(view.cleanupResult) : null
-  const warn = left || Boolean(lines?.some((line) => line.state === 'kept'))
+  const warn = left || Boolean(waiting || lines?.some((line) => line.state === 'kept'))
   const Icon = warn ? CircleAlert : Check
   return (
     <div id={id} className="scroll-mt-4 space-y-1" aria-label="Cleanup">
       <div className="flex min-h-6 min-w-0 items-center gap-1.5 text-xs">
         <Icon className={cn('ml-[18px] size-3.5 shrink-0', warn ? 'text-status-review' : 'text-status-done')} aria-label={warn ? 'kept' : 'passed'} />
         <span className="font-medium">Cleanup</span>
-        {left && (
-          <Button variant="outline" size="xs" className="ml-auto" disabled={busy !== null} title="Closes the open sessions; removes the worktree and its branch once the branch has landed" onClick={onCleanUp}>
-            {busy === 'cleanup' && <Loader2 className="animate-spin" />} Clean up
-          </Button>
+        {(left || waiting) && (
+          <div className="ml-auto flex flex-wrap justify-end gap-1.5">
+            {left && (
+              <Button variant="outline" size="xs" disabled={busy !== null} title="Closes the open sessions; removes the worktree and its branch once the branch has landed" onClick={() => onCleanUp()}>
+                {busy === 'cleanup' && <Loader2 className="animate-spin" />} Clean up
+              </Button>
+            )}
+            {waiting && <CleanupStop runs={waiting.runs} size="xs" disabled={busy !== null} stopping={busy === 'stop-cleanup'} onStop={() => onCleanUp(true)} />}
+          </div>
         )}
       </div>
-      {lines ? (
+      {waiting ? (
+        <p className="pl-[38px] text-[11px] text-status-review [overflow-wrap:anywhere]">{waiting.message}</p>
+      ) : lines ? (
         <ul className="space-y-0.5 pl-[18px]">
           {lines.map((line) => (
             <CleanupLine key={line.label} {...line} />
@@ -344,7 +353,10 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
     try {
       const answer = await call()
       setView(answer.view)
-      if (answer.message) toast.success(answer.message)
+      if (answer.message) {
+        if (label === 'stop-cleanup') toast(answer.message)
+        else toast.success(answer.message)
+      }
     } catch (failure) {
       toast.error(messageOf(failure))
     } finally {
@@ -479,10 +491,11 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
           id={cleanupStepId(card.key)}
           view={view}
           left={view.cleanupLeft || merge.left}
+          waiting={merge.waiting}
           busy={busy}
-          onCleanUp={() =>
-            act('cleanup', async () => {
-              const cleaned = await request('task.cleanup', { key: card.key })
+          onCleanUp={(stop) =>
+            act(stop ? 'stop-cleanup' : 'cleanup', async () => {
+              const cleaned = await request('task.cleanup', { key: card.key, stop })
               const next = await request('task.mergeStatus', { key: card.key })
               merge.onCleaned()
               // The Cleanup step shows what it did; the sentence, with its dispatch IDs, is in the plugin's log. A cleanup
