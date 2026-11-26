@@ -18,7 +18,7 @@ import type { Agent, BoardItem, BoardResult, CleanupResult, Decision, MergeView,
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { CLI_SCRIPT, cliScriptText, readyText } from './board-cli'
 import { answerRunning } from './questions'
-import { cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
+import { cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionStatusText, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
 
@@ -69,6 +69,7 @@ type FakeOrca = {
    * stop_unknown and its task blocked, and Orca does not retry from it.
    */
   stopFailures: Record<string, 'stop_unknown'>
+  onDispatchSettled?: (dispatchId: string, state: string) => void
   /** Every dispatch `worker-abandon` abandoned: its worker is abandoned and its task blocked. */
   abandons: string[]
   /** Dispatches whose `worker-abandon` fails. */
@@ -128,6 +129,7 @@ function fakeOrca(fake: FakeOrca): OrcaRunner {
       const shown = fake.shows[dispatchId]
       if (shown) shown.state = state
       for (const task of fake.tasks) if (task.id === shown?.taskId) task.status = 'blocked'
+      fake.onDispatchSettled?.(dispatchId, state)
     }
     if (command === 'orchestration worker-stop') {
       const dispatchId = flag('--dispatch')
@@ -9265,8 +9267,9 @@ test("Clean up waits while the lead acts on an answer, and the board closes the 
       await waitForTaskA(worker, (item) => item.column === 'Done')
       const before = cleanupCalls(fake).length
       const waiting = (await worker.request('task.cleanup', { key: TASK_A_KEY })) as { message: string; waits?: boolean }
-      assert.equal(waiting.message, 'The cleanup waits: Agent C is still acting on your answer to question 1. It runs by itself once Agent C reports.')
+      assert.equal(waiting.message, ANSWER_WAITS)
       assert.equal(waiting.waits, true)
+      assert.deepEqual(fake.stops, [])
       assert.equal(cleanupCalls(fake).length, before, 'no session of the card is closed while the lead acts')
       assert.equal(workerState(fake)[run.id], 'retained')
       await leadActs(ctx, run, '- [none] Retry policy — the client retries already (src/client.ts)', 1)
@@ -9280,7 +9283,9 @@ test("Clean up waits while the lead acts on an answer, and the board closes the 
 type Worker = Ctx['worker']
 const hasBranch = (repo: string, branch: string) => String(git(repo, 'branch', '--list', branch)).trim() !== ''
 const releases = (fake: FakeOrca) => fake.calls.filter((call) => call === 'orchestration worker-release').length
-const AGENT_C_TRIAGE_WAITS = "The cleanup waits: Agent C's triage of round 1 is still running. It runs by itself once Agent C reports."
+const STOP_HINT = 'Choose Stop to end this run and clean up now. Anything the lead has not written yet is lost.'
+const TRIAGE_WAITS = `The cleanup waits: Agent C's triage of round 1 is still running. It runs by itself once Agent C reports. ${STOP_HINT}`
+const ANSWER_WAITS = `The cleanup waits: Agent C is still acting on your answer to question 1. It runs by itself once Agent C reports. ${STOP_HINT}`
 const allReleased = (fake: FakeOrca, ids: string[]) => ids.every((id) => workerState(fake)[id] === 'released') || undefined
 
 /** Ship it's round is approved and Agent C's triage started: its task works, and the board read it. */
@@ -9327,8 +9332,8 @@ test("renaming an agent keeps a merged card's cleanup waiting until the lead rep
       await worker.request('task.merge', { key: TASK_A_KEY })
       const merged = await mergeEnd(worker)
       assert.equal(merged.phase, 'merged', merged.message ?? undefined)
-      assert.equal(merged.cleanup, AGENT_C_TRIAGE_WAITS)
-      await refreshUntil(worker, () => cleanupLog(dir).includes(`cleanup: ${AGENT_C_TRIAGE_WAITS}`) || undefined)
+      assert.equal(merged.cleanup, TRIAGE_WAITS)
+      await refreshUntil(worker, () => cleanupLog(dir).includes(`cleanup: ${TRIAGE_WAITS}`) || undefined)
 
       const waiting = host.data().storage.cleanupWait
       assert.deepEqual(waiting, { [dir]: [TASK_A_KEY] })
@@ -9343,7 +9348,7 @@ test("renaming an agent keeps a merged card's cleanup waiting until the lead rep
       assert.deepEqual([card?.specFile, card?.column], ['tasks/renamed-engineer-ship-it.md', 'Done'])
       assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [RENAMED_TASK_A_KEY] })
       const view = await mergeStatus(worker, RENAMED_TASK_A_KEY)
-      assert.deepEqual([view?.key, view?.cleanup, view?.cleanupLeft], [RENAMED_TASK_A_KEY, AGENT_C_TRIAGE_WAITS, true])
+      assert.deepEqual([view?.key, view?.cleanup, view?.cleanupLeft], [RENAMED_TASK_A_KEY, TRIAGE_WAITS, true])
       await settle(worker, 2)
       assert.ok(existsSync(wt))
       assert.deepEqual(cleanupCalls(fake), [])
@@ -9452,6 +9457,155 @@ test('a waiting review follows a renamed agent and starts its existing spec once
     { agents: [AGENT_A, AGENT_B], board: { reviews: 'auto', picker: 'lead', lead: AGENT_B.id } }
   ))
 
+/** The worker and the board reader talk to separate stand-ins. Both see Orca settle the dispatch on Stop. */
+function mirrorCleanupStops({ bin, fake }: Ctx, ...taskIds: string[]): void {
+  for (const taskId of taskIds) fake.shows[`ctx_${taskId}`] = { runId: 'run_board', taskId, state: 'ready', liveness: 'live', activity: 'idle' }
+  fake.onDispatchSettled = (dispatchId, state) => {
+    const worker = fake.workers.find((row) => row.dispatchId === dispatchId)
+    if (worker) worker.state = state
+    boardSeesWorkers(bin, fake.workers)
+    boardSees(bin, fake.tasks)
+  }
+}
+
+const stopForCleanup = (worker: Worker) => worker.request('task.cleanup', { key: TASK_A_KEY, stop: true }) as Promise<{ message: string; waits?: boolean }>
+const cleanupDetail = async (worker: Worker) => ((await worker.request('board.item', { key: TASK_A_KEY })) as { item: BoardItem }).item
+
+for (const abandoned of [false, true]) {
+  test(`Stop for cleanup of a Merged card settles its paused triage${abandoned ? ' through a confirmed abandon' : ''} and the board finishes the cleanup`, () => {
+    let wt = ''
+    return withBoard(
+      { 'agent-a-ship-it.md': TASK_A },
+      async (ctx) => {
+        const { dir, bin, fake, worker, host } = ctx
+        const repo = dirname(dir)
+        wt = taskACommit(repo, fake)
+        const triage = await triageWorks(ctx)
+        keepSessions(ctx)
+        mirrorCleanupStops(ctx, triage.id)
+        await worker.request('board.load', { force: true })
+        const dispatchId = `ctx_${triage.id}`
+        if (abandoned) fake.stopFailures[dispatchId] = 'stop_unknown'
+        sendMail(bin, { ...idleTurn, payload: { ...idleTurn.payload, taskId: triage.id, dispatchId } })
+        await waitFor(() => host.data().storage.attention?.[dir]?.[triage.id]?.kind === 'paused' || undefined, 15_000)
+        await assert.rejects(() => stopForCleanup(worker), /Only a Done card is cleaned up/)
+        assert.deepEqual(fake.stops, [])
+
+        await worker.request('task.merge', { key: TASK_A_KEY })
+        const waiting = await mergeEnd(worker)
+        assert.equal(waiting.phase, 'merged', waiting.message ?? '')
+        assert.equal(waiting.cleanup, TRIAGE_WAITS)
+        await waitForTaskA(worker, (item) => item.column === 'Done')
+        assert.deepEqual((await cleanupDetail(worker)).cleanupWaiting, { message: TRIAGE_WAITS, runs: ["Agent C's triage of round 1"] })
+
+        const result = await stopForCleanup(worker)
+        assert.match(result.message, /^Stopped Agent C's triage of round 1\. The cleanup runs by itself\.$/)
+        assert.deepEqual(fake.stops, abandoned ? [] : [dispatchId])
+        assert.deepEqual(fake.abandons, abandoned ? [dispatchId] : [])
+        // No refresh requests: Stop itself triggers the pass that removes the worktree.
+        const after = await waitFor(() => mergePosts(worker).find((view) => view.cleanupResult))
+        assert.deepEqual([after.cleanupResult?.worktree.state, after.cleanupResult?.branch.state, after.cleanupLeft], ['done', 'done', false])
+        assert.equal(after.cleanupResult?.sessions.closed, 3)
+        assert.ok(!existsSync(wt) && !hasBranch(repo, SHIP_A_BRANCH))
+        assert.ok(allReleased(fake, ['task_1', 'task_2', triage.id]))
+        assert.equal((await cleanupDetail(worker)).cleanupWaiting, undefined)
+        assert.ok((await questionHistory(worker)).some((step) => step.title.startsWith('Triage stopped') && step.detail.includes('nothing was triaged')))
+        await settle(worker, 2)
+        assert.deepEqual([releases(fake), fake.calls.filter((call) => call === 'worktree rm').length], [3, 1])
+      },
+      { ...QUESTIONS_TEAM, git: true }
+    ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  })
+}
+
+test("Stop for cleanup of a Closed card stops the lead's answer run and leaves the person's answer", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { fake, worker } = ctx
+      await triageAsked(ctx)
+      assert.equal((await sendAnswer(ctx, 'a1.json', { question: 1, answer: 'three times' })).ok, true)
+      const run = await answerRun(ctx, 1)
+      keepSessions(ctx, run.id)
+      mirrorCleanupStops(ctx, run.id)
+      await closeCard(worker)
+      assert.deepEqual((await cleanupDetail(worker)).cleanupWaiting, { message: ANSWER_WAITS, runs: ["Agent C's run on your answer to question 1"] })
+
+      const result = await stopForCleanup(worker)
+      assert.match(result.message, /^Stopped Agent C's run on your answer to question 1\./)
+      assert.deepEqual(fake.stops, [`ctx_${run.id}`])
+      await waitFor(() => worker.posts.some((entry) => entry.event === 'cleanup.finished') || undefined)
+      assert.ok(allReleased(fake, ['task_1', 'task_2', 'task_3', run.id]))
+      const detail = await cleanupDetail(worker)
+      assert.equal(detail.cleanupWaiting, undefined)
+      assert.equal(detail.cleanup, null)
+      const question = detail.questions?.find((entry) => entry.n === 1)
+      assert.ok(question)
+      assert.equal(question.answer?.text, 'three times')
+      assert.equal(questionStatusText(question, () => 'Agent C'), 'answered · Agent C did not act on it')
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('Stop for cleanup stops and names both lead runs that hold the wait', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      await triageAsked(ctx)
+      assert.equal((await sendAnswer(ctx, 'a1.json', { question: 1, answer: 'three times' })).ok, true)
+      const run = await answerRun(ctx, 1)
+      // An earlier triage reported the question while another round's triage still runs.
+      const spec = TRIAGE_C.replace('(round 1)', '(round 2)')
+      writeFileSync(join(dir, 'tasks', 'agent-c-triage-ship-it-r2.md'), spec)
+      const triage = { id: 'task_second_triage', spec, task_title: 'Agent C: Triage — Ship it (round 2)', status: 'dispatched', created_at: orcaNow() }
+      fake.tasks.push(triage)
+      boardSees(bin, fake.tasks)
+      keepSessions(ctx, run.id, triage.id)
+      mirrorCleanupStops(ctx, run.id, triage.id)
+      await closeCard(worker)
+      const names = ["Agent C's triage of round 2", "Agent C's run on your answer to question 1"]
+      assert.deepEqual((await cleanupDetail(worker)).cleanupWaiting?.runs, names)
+
+      const result = await stopForCleanup(worker)
+      assert.ok(names.every((name) => result.message.includes(name)), result.message)
+      assert.deepEqual(fake.stops, [`ctx_${triage.id}`, `ctx_${run.id}`])
+      await waitFor(() => allReleased(fake, ['task_1', 'task_2', 'task_3', run.id, triage.id]))
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('an unconfirmed stop names the triage and keeps the wait, the worktree, the branch and the sessions', () => {
+  let wt = ''
+  return withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker, host } = ctx
+      const repo = dirname(dir)
+      wt = taskACommit(repo, fake)
+      git(repo, 'merge', '-q', '--no-edit', SHIP_A_BRANCH)
+      const triage = await triageWorks(ctx)
+      keepSessions(ctx)
+      mirrorCleanupStops(ctx, triage.id)
+      const dispatchId = `ctx_${triage.id}`
+      fake.stopFailures[dispatchId] = 'stop_unknown'
+      fake.abandonFailures.push(dispatchId)
+      await worker.request('task.move', { key: TASK_A_KEY, to: 'Done', verdict: 'Merged' })
+
+      const result = await stopForCleanup(worker)
+      assert.match(result.message, /^Could not stop Agent C's triage of round 1\./)
+      assert.equal(result.waits, true)
+      await settle(worker, 2)
+      assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [TASK_A_KEY] })
+      assert.equal((await cleanupDetail(worker)).cleanupWaiting?.message, TRIAGE_WAITS)
+      assert.deepEqual(cleanupCalls(fake), [])
+      assert.ok(existsSync(wt) && hasBranch(repo, SHIP_A_BRANCH))
+      assert.deepEqual(workerState(fake), { task_1: 'retained', task_2: 'retained', task_3: 'retained' })
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
 test("a card merged by Approve & merge while the lead's triage works keeps its worktree, branch and the triage's session; the Cleanup step says it waits, and the board cleans up by itself when the triage reports", () => {
   let wt = ''
   return withBoard(
@@ -9465,12 +9619,12 @@ test("a card merged by Approve & merge while the lead's triage works keeps its w
       await worker.request('task.merge', { key: TASK_A_KEY })
       const waiting = await mergeEnd(worker)
       assert.equal(waiting.phase, 'merged', `${waiting.message} ${JSON.stringify(waiting.steps)}`)
-      assert.equal(waiting.cleanup, AGENT_C_TRIAGE_WAITS)
+      assert.equal(waiting.cleanup, TRIAGE_WAITS)
       assert.deepEqual([waiting.cleanupResult ?? null, waiting.cleanupLeft], [null, true], 'nothing was done, and Clean up is offered')
       assert.ok(existsSync(wt) && hasBranch(repo, 'orchestra/agent-a-ship-it'), 'the worktree and the branch stay')
       assert.deepEqual(workerState(fake), { task_1: 'retained', task_2: 'retained', task_3: 'retained' }, "the triage's session is not cut off")
       assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [TASK_A_KEY] }, 'the wait is kept with the card')
-      const waitLine = `cleanup: ${AGENT_C_TRIAGE_WAITS}`
+      const waitLine = `cleanup: ${TRIAGE_WAITS}`
       // The merged view can arrive before its cleanup line is written to disk.
       const waitingLines = await refreshUntil(worker, () => {
         const lines = cleanupLog(dir)
@@ -9531,7 +9685,7 @@ test("a card closed while the lead's triage works keeps the triage's session unt
       keepSessions(ctx)
       const starts = fake.starts.length
       const closed = await closeCard(worker)
-      assert.ok(closed.message.endsWith(AGENT_C_TRIAGE_WAITS), closed.message)
+      assert.ok(closed.message.endsWith(TRIAGE_WAITS), closed.message)
       assert.deepEqual(workerState(fake), { task_1: 'retained', task_2: 'retained', task_3: 'retained' })
       await settle(worker, 2)
       assert.deepEqual(cleanupCalls(fake), [], 'the triage is not cut off by a refresh')
@@ -9565,7 +9719,7 @@ test("a card merged while the lead acts on an answer is cleaned up by itself onc
       const run = await answerRun(ctx, 1)
       keepSessions(ctx, run.id)
       const merged = (await worker.request('task.move', { key: TASK_A_KEY, to: 'Done', verdict: 'Merged' })) as { message: string }
-      assert.ok(merged.message.endsWith('The cleanup waits: Agent C is still acting on your answer to question 1. It runs by itself once Agent C reports.'), merged.message)
+      assert.ok(merged.message.endsWith(ANSWER_WAITS), merged.message)
       assert.ok(existsSync(wt) && hasBranch(repo, 'orchestra/agent-a-ship-it'))
       assert.deepEqual(cleanupCalls(fake), [])
       assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [TASK_A_KEY] })
@@ -9596,7 +9750,7 @@ test("an agent rename while the lead acts on an answer keeps the merged card's c
       keepSessions(ctx, run.id)
       await worker.request('task.merge', { key: TASK_A_KEY })
       const merged = await mergeEnd(worker)
-      const waits = 'The cleanup waits: Agent C is still acting on your answer to question 1. It runs by itself once Agent C reports.'
+      const waits = ANSWER_WAITS
       assert.equal(merged.phase, 'merged', merged.message ?? undefined)
       assert.equal(merged.cleanup, waits)
       await refreshUntil(worker, () => cleanupLog(dir).includes(`cleanup: ${waits}`) || undefined)
@@ -9661,7 +9815,7 @@ test("a plugin reload between the start of the wait and the lead's report does n
       const { dir, fake, worker, host } = ctx
       const triage = await triageWorks(ctx)
       keepSessions(ctx)
-      assert.ok((await closeCard(worker)).message.endsWith(AGENT_C_TRIAGE_WAITS))
+      assert.ok((await closeCard(worker)).message.endsWith(TRIAGE_WAITS))
       assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [TASK_A_KEY] })
       await worker.deactivate()
       // The reloaded worker holds nothing in memory: the wait comes from the plugin's storage.
@@ -9689,7 +9843,8 @@ test('Clean up clicked while the lead acts says the cleanup waits, and the clean
       keepSessions(ctx)
       await closeCard(worker)
       const click = (await worker.request('task.cleanup', { key: TASK_A_KEY })) as { message: string; waits?: boolean }
-      assert.deepEqual([click.message, click.waits], [AGENT_C_TRIAGE_WAITS, true])
+      assert.deepEqual([click.message, click.waits], [TRIAGE_WAITS, true])
+      assert.deepEqual(fake.stops, [])
       assert.deepEqual(cleanupCalls(fake), [])
       assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [TASK_A_KEY] }, 'one wait, however many clicks')
 
@@ -9704,25 +9859,28 @@ test('Clean up clicked while the lead acts says the cleanup waits, and the clean
     QUESTIONS_TEAM
   ))
 
-test('a Clean up that comes right after the lead reported cleans up once, and leaves nothing for the board to run', () =>
-  withBoard(
-    { 'agent-a-ship-it.md': TASK_A },
-    async (ctx) => {
-      const { fake, worker, host } = ctx
-      const triage = await triageWorks(ctx)
-      keepSessions(ctx)
-      await closeCard(worker)
-      triageReports(ctx, triage, ['- [wontfix] Cache the list — not worth it'])
-      // The click reads the board first, which shows the triage reported; the board's own pass may run beside it.
-      const click = (await worker.request('task.cleanup', { key: TASK_A_KEY })) as { message: string; waits?: boolean }
-      assert.equal(click.waits, undefined)
-      await refreshUntil(worker, () => allReleased(fake, ['task_1', 'task_2', 'task_3']))
-      await settle(worker, 2)
-      assert.equal(releases(fake), 3, 'each session was closed once')
-      assert.deepEqual(Object.keys(host.data().storage.cleanupWait ?? {}), [])
-    },
-    QUESTIONS_TEAM
-  ))
+for (const stop of [undefined, true] as const) {
+  test(`${stop ? 'Stop for cleanup' : 'Clean up'} after the lead reported stops nothing and cleans up once`, () =>
+    withBoard(
+      { 'agent-a-ship-it.md': TASK_A },
+      async (ctx) => {
+        const { fake, worker, host } = ctx
+        const triage = await triageWorks(ctx)
+        keepSessions(ctx)
+        await closeCard(worker)
+        triageReports(ctx, triage, ['- [wontfix] Cache the list — not worth it'])
+        // The click reads the board first, which shows the triage reported; the board's own pass may run beside it.
+        const click = (await worker.request('task.cleanup', { key: TASK_A_KEY, ...(stop && { stop }) })) as { waits?: boolean }
+        assert.equal(click.waits, undefined)
+        assert.equal(fake.calls.includes('orchestration worker-stop'), false)
+        await refreshUntil(worker, () => allReleased(fake, ['task_1', 'task_2', 'task_3']))
+        await settle(worker, 2)
+        assert.equal(releases(fake), 3, 'each session was closed once')
+        assert.deepEqual(Object.keys(host.data().storage.cleanupWait ?? {}), [])
+      },
+      QUESTIONS_TEAM
+    ))
+}
 
 test("an answer run's report file is not kept as a round of the card, and a merged card's printed command reaches it after a newer card took its title", () =>
   withBoard(

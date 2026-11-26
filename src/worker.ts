@@ -16,6 +16,7 @@ import {
   cardTaskIds,
   checkDetailSize,
   cleanupHolds,
+  cleanupRunName,
   cleanupWaitText,
   type CleanupHold,
   historyEntry,
@@ -190,6 +191,7 @@ import {
   type InboxMessage,
   type OrcaTaskRow,
   type RecordedRun,
+  type WorkerRow,
   type StartedWorker
 } from './task-actions'
 import { agentIdAfterSave, DEFAULT_BOARD, deleteAgent, deleteTeam, exportTeam, importTeam, normalizeAgent, readConfig, readTeamState, saveAgent, saveBoard, saveTeam } from './team-store'
@@ -773,6 +775,11 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       // Its Merge section's Cleanup step holds Clean up; a card merged outside the board has no Merge section.
       if (answer.item.cleanup && item.state === 'merged') {
         answer.item.cleanup.inMergeSection = Boolean(await mergeView(folder, item).catch(() => null))
+      }
+      if ((await cleanupWait.keys(folder)).includes(item.key)) {
+        // The same runs Stop acts on, including an answer run whose question still names a renamed agent's old spec.
+        const holds = await runsHoldingCleanup(folder, item).catch((): CleanupHold[] => [])
+        if (holds.length) answer.item.cleanupWaiting = { message: cleanupWaitText(holds, agentNameOf), runs: holds.map((hold) => cleanupRunName(hold, agentNameOf)) }
       }
     }
     try {
@@ -2073,6 +2080,44 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     return cleanupHolds(item, cards, answering, renamed)
   }
 
+  /** Under the card's lock, stop only the dispatches holding cleanup. The refresh after cardCall settles the wait. */
+  async function stopCleanupRuns(folder: string, item: BoardItem, key: string): Promise<string | null> {
+    const holds = await runsHoldingCleanup(folder, item)
+    const items = [...fullItems.values()]
+    const live = holds.filter((hold) => {
+      // An answer's task can finish before the questions pass has recorded what it did.
+      const task = hold.taskId ? items.find((entry) => entry.taskId === hold.taskId) : undefined
+      return task?.status !== 'completed' && !countsAsFailed(task)
+    })
+    if (!live.length) return null
+    await cleanupWait.add(folder, key)
+    const runs = await readRuns(folder)
+    const workers = live.some((hold) => hold.taskId && !taskDispatch(hold.taskId, runs, []))
+      ? await listAllWorkers(cleanupDeps().orca).catch(() => [])
+      : []
+    const stoppedRuns: string[] = []
+    const failures: string[] = []
+    for (const hold of live) {
+      const name = cleanupRunName(hold, agentNameOf)
+      const dispatch = hold.taskId && taskDispatch(hold.taskId, runs, workers)
+      if (!dispatch) {
+        failures.push(`Could not stop ${name}. Orca did not name its dispatch.`)
+        continue
+      }
+      try {
+        await stopDispatch(dispatch)
+        stoppedRuns.push(name)
+      } catch (error) {
+        failures.push(`Could not stop ${name}. ${errorMessage(error)}`)
+      }
+    }
+    return [
+      ...(stoppedRuns.length ? [`Stopped ${stoppedRuns.join(', ')}.`] : []),
+      ...failures,
+      failures.length ? 'The cleanup still waits for those runs. It runs by itself once they end.' : 'The cleanup runs by itself.'
+    ].join(' ')
+  }
+
   /**
    * After each refresh: a Done card whose cleanup waited for a lead's run (cleanUpCardResult) gets that cleanup, once, as
    * soon as no such run is left: each one reported or stopped without a report. It runs through the card's queue and
@@ -2098,9 +2143,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           const left = await leftAfterCleanup(folder, item)
           await events.write(folder, [cleanupDraft(mergeCard(lock.key, item), message, left, new Date().toISOString())])
           if (merged) await cleanedAfterMerge(folder, item, message, cleaned.result, left)
-          return { title: item.title, message }
+          return { key: lock.key, title: item.title, message }
         })
         if (!ran) continue
+        orca.panels.post('cleanup.finished', { key: ran.key })
         orca.log(`The cleanup after "${ran.title}" ran by itself once the lead's run ended: ${ran.message}`)
         finished = true
       } catch (error) {
@@ -5106,7 +5152,7 @@ ${section}` }
 
   // A Done card's details offer Clean up while it still holds sessions, or a Merged card its worktree: cards done
   // before the board cleaned up, a review still running when the card was Closed, and a cleanup that failed. Only
-  // Merged removes the worktree and branch. A refresh never cleans up.
+  // Merged removes the worktree and branch. Stop lets the refresh finish any cleanup that was waiting for a lead.
   orca.panels.handle('task.cleanup', async (input) => {
     const seen = await currentItem(String(input.key))
     const refuse = (item: BoardItem) => {
@@ -5115,6 +5161,13 @@ ${section}` }
     refuse(seen)
     return cardCall(seen, 'cleanup', async (item, lock, folder) => {
       refuse(item)
+      if (input.stop === true) {
+        const stoppedRuns = await stopCleanupRuns(folder, item, lock.key)
+        if (stoppedRuns) {
+          orca.log(`Stop for cleanup of "${item.title}": ${stoppedRuns}`)
+          return { message: stoppedRuns, waits: true }
+        }
+      }
       const cleaned = await cleanUpCardResult(folder, item, lock.key, item.state === 'merged')
       const message = cleaned.message || 'Nothing was left to clean up.'
       orca.log(`Clean up of "${item.title}": ${message}`)
@@ -5141,6 +5194,10 @@ ${section}` }
 
   /** The Orca tasks and card keys of each removal running now: the board's own passes leave them alone meanwhile. */
   const removing = { keys: new Set<string>(), taskIds: new Set<string>() }
+
+  function taskDispatch(taskId: string, runs: RecordedRun[], workers: WorkerRow[]): string | undefined {
+    return runs.filter((run) => run.taskId === taskId && run.dispatchId).at(-1)?.dispatchId ?? workers.find((row) => row.taskId === taskId && row.dispatchId)?.dispatchId
+  }
 
   /**
    * What Remove card would do to the card, read from the board, Orca and git; nothing changes. `running` carries the
@@ -5174,7 +5231,7 @@ ${section}` }
       if (!live) continue
       const what = `${name(task.agent)}'s ${REMOVAL_WORK_LABEL[task.kind]}`
       work.push({ kind: task.kind, agent: name(task.agent), taskId: task.taskId })
-      const dispatchId = runs.filter((run) => run.taskId === task.taskId && run.dispatchId).at(-1)?.dispatchId ?? rows.find((row) => row.dispatchId)?.dispatchId
+      const dispatchId = taskDispatch(task.taskId, runs, rows)
       if (dispatchId) running.push({ dispatchId, what })
       else refusals.push(`Orca names no dispatch of ${what} (Orca task ${task.taskId}), so the board cannot stop it`)
     }

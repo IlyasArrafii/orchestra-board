@@ -324,6 +324,8 @@ export type BoardItem = {
    * Clean up (`task.cleanup`) closes and removes. Left out when nothing is left or Orca could not be read.
    */
   cleanup?: CleanupLeft | null
+  /** Only `board.item`, while a Done card's cleanup waits for the lead's runs. */
+  cleanupWaiting?: CleanupWaiting
   /**
    * The board's own mark on the card, from its Run's mail and its check for dead workers: a worker that escalated
    * and waits for you, or one whose terminal is gone with no report, which the board stopped (Retry starts it again).
@@ -431,6 +433,7 @@ export type ItemAttention = {
  * (Approve & merge landed it), whose Cleanup step holds Clean up, so the side panel links there instead.
  */
 export type CleanupLeft = { sessions: number; worktree: string | null; branch: string | null; inMergeSection?: boolean }
+export type CleanupWaiting = { message: string; runs: string[] }
 
 /**
  * One part of what a cleanup did: `done` (removed, deleted), `kept` with its reason, or `none` (nothing to clean).
@@ -886,10 +889,10 @@ declare module 'orca' {
      */
     'task.move': { input: { key: string; to: Column; verdict?: Verdict; note?: string; agent?: string }; output: { message: string; started: boolean } }
     /**
-     * A Done card marked Merged: closes its open sessions, and removes its worktree and branch once the branch has
-     * landed (the same steps as the Merged verdict). The message says what was done and what was kept.
+     * Closes a Done card's sessions. For Merged, it also removes the worktree and branch once landed.
+     * With `stop`, ends the lead's runs holding cleanup and lets the board finish it automatically.
      */
-    'task.cleanup': { input: { key: string }; output: { message: string; waits?: boolean } }
+    'task.cleanup': { input: { key: string; stop?: true }; output: { message: string; waits?: boolean } }
     /** What Remove card would stop, close and delete, for its confirmation; it changes nothing. */
     /** `replacedBy`: the key of the card that replaces it, whose links the plan shows (Replaced by). */
     'task.removePlan': { input: { key: string; replacedBy?: string | null }; output: { plan: RemovalPlan } }
@@ -987,6 +990,8 @@ declare module 'orca' {
     'board.notice': { message: string; tone: 'success' | 'warning' }
     /** A card's Merge section changed: a step ran, the merge landed, the resolver started or reported. */
     'merge.changed': MergeView
+    /** A held-back cleanup ran. The open card's details can read what's left again. */
+    'cleanup.finished': { key: string }
   }
 }
 

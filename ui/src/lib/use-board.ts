@@ -82,15 +82,27 @@ export function useCardDetail(key: string | null, version: number | string): Car
     setItem((current) => (current?.key === key ? current : null))
     setError(null)
     if (!key) return
-    request('board.item', { key })
-      .then((result) => {
-        if (live) setItem(result.item)
-      })
-      .catch((failure) => {
-        if (live) setError({ key, message: messageOf(failure) })
-      })
+    let read = 0
+    const load = () => {
+      const current = ++read
+      request('board.item', { key })
+        .then((result) => {
+          if (live && current === read) {
+            setItem(result.item)
+            setError(null)
+          }
+        })
+        .catch((failure) => {
+          if (live && current === read) setError({ key, message: messageOf(failure) })
+        })
+    }
+    const subscription = orca.plugin.on('cleanup.finished', (event) => {
+      if (event.key === key) load()
+    })
+    load()
     return () => {
       live = false
+      subscription.dispose()
     }
   }, [key, version])
   return { item, error }

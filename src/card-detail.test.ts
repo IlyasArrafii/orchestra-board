@@ -158,35 +158,37 @@ test("a card's task IDs: every round of its work and of its reviews, a review li
 
 test("the runs a card's cleanup waits for: each of its triages that runs and each run on an answer not settled, never a triage that ended or another card's", () => {
   const card = item({ key: 'spec:a-x', column: 'Done', persona: 'a', specFile: 'tasks/a-x.md', taskId: 't_w1' })
-  const triage = (patch: Partial<BoardItem> = {}) => item({ key: 'spec:lea-triage-x-r1', persona: 'lea', triages: 'tasks/a-x.md', triageRound: 1, status: 'dispatched', ...patch })
+  const triage = (patch: Partial<BoardItem> = {}) => item({ key: 'spec:lea-triage-x-r1', persona: 'lea', taskId: 't_t', triages: 'tasks/a-x.md', triageRound: 1, status: 'dispatched', ...patch })
   const answering = (n: number, lead = 'lea', run: QuestionRecord['run'] = { key: `spec:${lead}-answer-x-q${n}`, taskId: null, lead, at: '' }): QuestionRecord => ({
     card: card.key, title: 'x', spec: card.specFile, n, thing: 't', text: 'q', recommends: null, outcome: 'ready-for-human', line: '', triage: 'spec:lea-triage-x-r1', triageTask: 't_t', round: 1, lead,
     askedAt: '', status: 'answered', answer: { text: 'a', relayedBy: null, at: '' }, run, acted: null, closed: null
   })
   const holds = (triages: BoardItem[], questions: QuestionRecord[] = []) => cleanupHolds(card, [card, ...triages], questions)
 
-  assert.deepEqual(holds([triage()]), [{ kind: 'triage', lead: 'lea', round: 1 }])
-  assert.deepEqual(holds([triage({ status: 'blocked' })]), [{ kind: 'triage', lead: 'lea', round: 1 }], 'a gate pending is not an end')
-  assert.deepEqual(holds([triage({ status: 'pending' })]), [{ kind: 'triage', lead: 'lea', round: 1 }], 'queued in Orca: it will run')
+  assert.deepEqual(holds([triage()]), [{ kind: 'triage', lead: 'lea', taskId: 't_t', round: 1 }])
+  assert.deepEqual(holds([triage({ status: 'blocked' })]), holds([triage()]), 'a gate pending is not an end')
+  assert.deepEqual(holds([triage({ status: 'pending' })]), holds([triage()]), 'queued in Orca: it will run')
   for (const ended of [{ status: 'completed' }, { status: 'failed' }, { status: 'blocked', workerEnded: true }, { status: null }]) assert.deepEqual(holds([triage(ended)]), [], JSON.stringify(ended))
   assert.deepEqual(holds([triage({ triages: 'tasks/other.md' })]), [], "another card's triage")
   assert.deepEqual(holds([triage({ triageRound: 2, key: 'spec:lea-triage-x-r2' }), triage({ status: 'completed' })]).map((hold) => hold.kind === 'triage' && hold.round), [2])
 
-  assert.deepEqual(holds([], [answering(2)]), [{ kind: 'answer', lead: 'lea', question: 2 }])
+  assert.deepEqual(holds([], [answering(2)]), [{ kind: 'answer', lead: 'lea', taskId: null, question: 2 }])
   assert.deepEqual(holds([], [answering(1, 'lea', null)]), [], 'an answer whose run has not started is no run')
-  assert.deepEqual(holds([triage()], [answering(1)]), [{ kind: 'triage', lead: 'lea', round: 1 }, { kind: 'answer', lead: 'lea', question: 1 }])
+  assert.deepEqual(holds([triage()], [answering(1)]), [...holds([triage()]), ...holds([], [answering(1)])])
   assert.deepEqual(holds([]), [])
 
   const name = (id: string) => ({ lea: 'Lead', max: 'Other' })[id as 'lea'] ?? id
-  assert.equal(cleanupWaitText(holds([triage({ triageRound: 2 })]), name), "The cleanup waits: Lead's triage of round 2 is still running. It runs by itself once Lead reports.")
-  assert.equal(cleanupWaitText(holds([], [answering(3)]), name), 'The cleanup waits: Lead is still acting on your answer to question 3. It runs by itself once Lead reports.')
+  const one = 'Choose Stop to end this run and clean up now. Anything the lead has not written yet is lost.'
+  const several = 'Choose Stop to end these runs and clean up now. Anything the lead has not written yet is lost.'
+  assert.equal(cleanupWaitText(holds([triage({ triageRound: 2 })]), name), `The cleanup waits: Lead's triage of round 2 is still running. It runs by itself once Lead reports. ${one}`)
+  assert.equal(cleanupWaitText(holds([], [answering(3)]), name), `The cleanup waits: Lead is still acting on your answer to question 3. It runs by itself once Lead reports. ${one}`)
   assert.equal(
     cleanupWaitText(holds([triage()], [answering(1)]), name),
-    "The cleanup waits: Lead's triage of round 1 is still running and Lead is still acting on your answer to question 1. It runs by itself once Lead reports."
+    `The cleanup waits: Lead's triage of round 1 is still running and Lead is still acting on your answer to question 1. It runs by itself once Lead reports. ${several}`
   )
   assert.equal(
     cleanupWaitText(holds([triage()], [answering(1, 'max')]), name),
-    "The cleanup waits: Lead's triage of round 1 is still running and Other is still acting on your answer to question 1. It runs by itself once Lead and Other report."
+    `The cleanup waits: Lead's triage of round 1 is still running and Other is still acting on your answer to question 1. It runs by itself once Lead and Other report. ${several}`
   )
 })
 

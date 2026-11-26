@@ -169,23 +169,32 @@ export function cardTaskIds(item: BoardItem, all: BoardItem[], runs: RecordedRun
  * person's answer to a question. Both write what the person wants kept (tasks, wontfix records, questions), so closing
  * their session or removing the worktree would cut them off.
  */
-export type CleanupHold = { kind: 'triage'; lead: string; round: number } | { kind: 'answer'; lead: string; question: number }
+export type CleanupHold = { lead: string; taskId: string | null } & ({ kind: 'triage'; round: number } | { kind: 'answer'; question: number })
 
 /**
  * The runs the card's cleanup waits for now: each of its triages that runs (triageRunning), and each run on an answer
  * that is not settled yet (`answering`: the card's questions whose answer run runs, from the question record).
  */
 export function cleanupHolds(item: BoardItem, all: BoardItem[], answering: QuestionRecord[], renamed: RenameMap = {}): CleanupHold[] {
-  const triages = triageTasksOf(item, all, renamed).filter(triageRunning).map((triage): CleanupHold => ({ kind: 'triage', lead: triage.persona, round: triage.triageRound ?? 1 }))
-  const answers = answering.flatMap((question): CleanupHold[] => (question.run ? [{ kind: 'answer', lead: question.run.lead, question: question.n }] : []))
+  const triages = triageTasksOf(item, all, renamed).filter(triageRunning).map((triage): CleanupHold => ({ kind: 'triage', lead: triage.persona, taskId: triage.taskId, round: triage.triageRound ?? 1 }))
+  const answers = answering.flatMap((question): CleanupHold[] => {
+    const run = question.run
+    return run ? [{ kind: 'answer', lead: run.lead, taskId: run.taskId ?? all.find((entry) => entry.key === run.key)?.taskId ?? null, question: question.n }] : []
+  })
   return [...triages, ...answers]
+}
+
+/** The run's name in the Stop confirmation and result. */
+export function cleanupRunName(hold: CleanupHold, name: (id: string) => string): string {
+  return hold.kind === 'triage' ? `${name(hold.lead)}'s triage of round ${hold.round}` : `${name(hold.lead)}'s run on your answer to question ${hold.question}`
 }
 
 /** What the cleanup says while it waits: the runs it waits for, and that it runs by itself once their leads report. */
 export function cleanupWaitText(holds: CleanupHold[], name: (id: string) => string): string {
-  const what = holds.map((hold) => (hold.kind === 'triage' ? `${name(hold.lead)}'s triage of round ${hold.round} is still running` : `${name(hold.lead)} is still acting on your answer to question ${hold.question}`))
+  const what = holds.map((hold) => (hold.kind === 'triage' ? `${cleanupRunName(hold, name)} is still running` : `${name(hold.lead)} is still acting on your answer to question ${hold.question}`))
   const leads = [...new Set(holds.map((hold) => name(hold.lead)))]
-  return `The cleanup waits: ${joinAnd(what)}. It runs by itself once ${joinAnd(leads)} report${leads.length === 1 ? 's' : ''}.`
+  const runs = holds.length === 1 ? 'this run' : 'these runs'
+  return `The cleanup waits: ${joinAnd(what)}. It runs by itself once ${joinAnd(leads)} report${leads.length === 1 ? 's' : ''}. Choose Stop to end ${runs} and clean up now. Anything the lead has not written yet is lost.`
 }
 
 /** "a", "a and b", "a, b and c". */
