@@ -7910,8 +7910,8 @@ const SLOT_WORKER = { id: 'worker', name: 'Worker', role: 'Developer', agent: 'c
 const SLOT_PEER = { ...SLOT_WORKER, id: 'peer', name: 'Peer' }
 const renameSpec = (title: string, fields = '', priority = 'P2') => `---\n\n# Task: ${title}\n\n**Priority:** ${priority}\n${fields}\nWork.\n`
 
-const saveWorkerName = (worker: Awaited<ReturnType<typeof mountWorker>>, name: string) =>
-  worker.request('team.saveAgent', { agent: { ...SLOT_WORKER, name, team: null, model: null, effort: null, color: '#3b82f6', note: '' }, prompt: '# Worker', create: false })
+const saveWorkerName = (worker: Awaited<ReturnType<typeof mountWorker>>, name: string, id = SLOT_WORKER.id) =>
+  worker.request('team.saveAgent', { agent: { ...SLOT_WORKER, id, name, team: null, model: null, effort: null, color: '#3b82f6', note: '' }, prompt: '# Worker', create: false })
 
 test('renaming a worker preserves the queue order and a manual card starts when a slot frees after reload', () =>
   withBoard(
@@ -8039,13 +8039,14 @@ test('renaming a worker preserves a picker assignment waiting for a slot and a c
     }
   ))
 
-test('a refresh during a partially failed worker rename keeps both cards queued under their actual spec names', () => {
+test('a partially failed worker rename preserves ownership, queue order and spec names on start', () => {
   const releaseWrite = deferred()
   return withBoard(
     {
       'peer-busy.md': renameSpec('Busy'),
       'worker-first.md': renameSpec('First', '**Start:** manual\n**Assignee:** Worker\n'),
-      'worker-second.md': renameSpec('Second', '**Start:** manual\n**Assignee:** Worker\n')
+      'worker-second.md': renameSpec('Second', '**Start:** manual\n**Assignee:** Worker\n'),
+      'worker-special-check.md': renameSpec('Check')
     },
     async ({ dir, bin, fake, worker, host }) => {
       await worker.request('task.move', { key: 'spec:peer-busy', to: 'In Progress' })
@@ -8083,18 +8084,70 @@ test('a refresh during a partially failed worker rename keeps both cards queued 
       assert.match(String(await saving), /rename/)
       assert.ok(remaining)
       rmdirSync(path(remaining))
+      // Give each action its own leftover without adding files to the rename's move plan.
+      for (const [file, spec] of Object.entries({
+        'worker-z-direct.md': renameSpec('Direct', '**Start:** manual\n'),
+        'worker-z-reassign.md': renameSpec('Reassign'),
+        'worker-z-same.md': renameSpec('Keep agent'),
+        'worker-z-unassign.md': renameSpec('Unassign')
+      })) writeFileSync(join(dir, 'tasks', file), spec)
+
       const actualKeys = names.map((name) => `spec:${name === moved ? 'new-worker' : 'worker'}-${name}`)
-      assert.deepEqual((await queuedCards(worker)).map((item) => [item.key, item.slot?.place]), actualKeys.map((key, i) => [key, i + 1]))
+      const queued = await queuedCards(worker)
+      assert.deepEqual(queued.map((item) => [item.key, item.slot?.place, item.persona]), actualKeys.map((key, i) => [key, i + 1, 'new-worker']))
+      const cards = await boardItems(worker)
+      assert.equal(cards.find((item) => item.key === 'spec:worker-special-check')?.persona, 'worker-special')
+      const ready = await readyOf(worker)
+      assert.equal(ready.cards.find((card) => card.key === 'spec:worker-z-direct')?.agent, 'new-worker')
+      assert.match(readFileSync(join(dir, 'state', 'ready.md'), 'utf8'), /\| Direct \| New Worker/i)
+
+      for (const [slug, agent, prefix] of [
+        ['z-reassign', 'peer', 'peer'],
+        ['z-same', 'new-worker', 'new-worker'],
+        ['z-unassign', null, 'unassigned']
+      ] as const) {
+        assert.deepEqual(await worker.request('task.assign', { key: `spec:worker-${slug}`, agent }), { key: `spec:${prefix}-${slug}` })
+        assert.ok(existsSync(join(dir, 'tasks', `${prefix}-${slug}.md`)))
+        assert.ok(!existsSync(join(dir, 'tasks', `worker-${slug}.md`)))
+      }
 
       reported(fake, bin, 'Busy')
       await refreshUntil(worker, () => notices(worker).find((message) => message === 'A worker slot freed up. Started "First" by New Worker.'))
       reported(fake, bin, 'First')
       await refreshUntil(worker, () => notices(worker).find((message) => message === 'A worker slot freed up. Started "Second" by New Worker.'))
-      assert.deepEqual(fake.starts.map(specArg), ['peer-busy.md', ...names.map((name) => `new-worker-${name === moved ? name : `worker-${name}`}.md`)])
+      assert.deepEqual(fake.starts.map(specArg), ['peer-busy.md', ...actualKeys.map((key) => `${key.slice('spec:'.length)}.md`)])
+
+      reported(fake, bin, 'Second')
+      await boardItems(worker)
+      await worker.request('task.move', { key: 'spec:worker-z-direct', to: 'In Progress' })
+      boardSees(bin, fake.tasks)
+      const running = await boardItems(worker)
+      assert.deepEqual(fake.starts.slice(-1).map(specArg), ['worker-z-direct.md'])
+      assert.equal(running.find((item) => item.key === 'spec:worker-z-direct')?.persona, 'new-worker')
+      assert.equal((await readRuns(dir)).find((run) => run.key === 'spec:worker-z-direct')?.agent, 'new-worker')
+      assert.equal((await readyOf(worker)).busy, 1)
+      await assert.rejects(() => saveWorkerName(worker, 'Next Worker', 'new-worker'), /1 task\(s\) running or queued in Orca/)
+      assert.ok(!readdirSync(join(dir, 'tasks')).some((file) => file.startsWith('new-worker-worker-')))
     },
-    { agents: [SLOT_WORKER, SLOT_PEER], board: { picker: 'lead', lead: 'peer', maxWorkers: 1 } }
+    { agents: [SLOT_WORKER, SLOT_PEER, { ...SLOT_WORKER, id: 'worker-special', name: 'Special Worker' }], board: { picker: 'lead', lead: 'peer', maxWorkers: 1 } }
   )
 })
+
+test('a current agent keeps a spec whose name also starts with a longer old ID', () =>
+  withBoard(
+    { 'worker-former-check.md': renameSpec('Check') },
+    async ({ dir, worker }) => {
+      const teamFile = join(dir, 'team.json')
+      const team = JSON.parse(readFileSync(teamFile, 'utf8')) as Record<string, unknown>
+      writeFileSync(teamFile, JSON.stringify({ ...team, renamed: { 'worker-former': 'peer' } }))
+
+      const key = 'spec:worker-former-check'
+      assert.equal((await boardItems(worker)).find((item) => item.key === key)?.persona, 'worker')
+      assert.deepEqual(await worker.request('task.assign', { key, agent: 'peer' }), { key: 'spec:peer-former-check' })
+      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['peer-former-check.md'])
+    },
+    { agents: [SLOT_WORKER, SLOT_PEER] }
+  ))
 
 /** The spec files changed last a minute apart, oldest first, so Start next lists cards of one priority in that order; a refresh reads them. */
 async function agedSpecs(worker: Awaited<ReturnType<typeof mountWorker>>, dir: string, names: string[]): Promise<void> {
