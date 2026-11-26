@@ -9620,7 +9620,10 @@ for (const abandoned of [false, true]) {
         const dispatchId = `ctx_${triage.id}`
         if (abandoned) fake.stopFailures[dispatchId] = 'stop_unknown'
         sendMail(bin, { ...idleTurn, payload: { ...idleTurn.payload, taskId: triage.id, dispatchId } })
-        await waitFor(() => host.data().storage.attention?.[dir]?.[triage.id]?.kind === 'paused' || undefined, 15_000)
+        await waitFor(() => {
+          const attention = host.data().storage.attention as Record<string, Record<string, AttentionEntry>> | undefined
+          return attention?.[dir]?.[triage.id]?.kind === 'paused' || undefined
+        }, 15_000)
         await assert.rejects(() => stopForCleanup(worker), /Only a Done card is cleaned up/)
         assert.deepEqual(fake.stops, [])
 
