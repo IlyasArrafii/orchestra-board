@@ -2,6 +2,7 @@ import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
 import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine } from './model'
 import { parseMarkdown } from './markdown'
+import { cardReviewStatus } from './model'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -2026,6 +2027,48 @@ const reviewOf = (round: number, subject: string) =>
 const reviewed = (round: number, lines: string[], patch: Partial<BoardItem> = {}) =>
   reported(round, lines, { state: 'reviewed', reviewer: { key: `spec:b-review-x-r${round}`, persona: 'b', round, status: 'completed' }, ...patch })
 
+test('live review status names current hand-back signers and falls back to the signatures', () => {
+  const board = { picker: 'me' as const, reviews: 'auto' as const, reviewRounds: 1 }
+  const originals = [agent('a', 'Agent A'), agent('agent-b', 'Agent B'), agent('agent-c', 'Agent C')]
+  const current = [
+    originals[0],
+    { ...agent('agent-d', 'Agent D'), active: false },
+    { ...agent('agent-e', 'Agent E'), agent: null }
+  ]
+  const holdLines = boardRound(1)
+  const leadLines = leadRound(1)
+  const held = reported(2, [...holdLines])
+  const triaged = reviewed(2, [...leadLines])
+  const cases: Array<{ agents: Agent[]; renamed: Record<string, string>; reviewer: string; lead: string }> = [
+    { agents: current, renamed: { 'agent-b': 'agent-d', 'agent-c': 'agent-e' }, reviewer: 'Agent D', lead: 'Agent E' },
+    { agents: originals, renamed: {}, reviewer: 'Agent B', lead: 'Agent C' },
+    { agents: [originals[0]], renamed: {}, reviewer: 'Agent B', lead: 'Agent C' }
+  ]
+  for (const { agents, renamed, reviewer, lead } of cases) {
+    const context = { board, agents, renamed }
+    const heldStatus = cardReviewStatus(held, undefined, context)
+    const heldText = `Reworked after ${reviewer}'s review of round 1; not reviewed again (Review rounds: 1)`
+    assert.ok(heldStatus.hold)
+    assert.equal(roundsHoldText(heldStatus.hold), heldText)
+    assert.equal(heldStatus.mergeHold, `Round 2 reworked ${reviewer}'s review of round 1 and was not reviewed again (Review rounds: 1)`)
+    assert.equal(nextStep({ ...context, item: held, decision: undefined })?.text, `${heldText}. Review it once more, merge it, or send it back to Agent A.`)
+
+    const triageStatus = cardReviewStatus(triaged, [leadTriage(2)], context)
+    assert.deepEqual(triageStatus.roundsText, ['Review rounds: 0 of 1 used', `Went back once for ${lead}'s triage of round 1, not as a review round`])
+    const sentBefore = triageStatus.triage?.sentBefore
+    assert.ok(sentBefore)
+    assert.equal(
+      triageWaitText(sentBefore),
+      `It waits for you: the board sends a card back for its lead's triage by itself once, and it did so for ${lead}'s triage of round 1. Send it back with the lead's reasons, or merge it as it is.`
+    )
+    const step = nextStep({ ...context, item: triaged, decision: undefined, review: reviewOf(2, 'Approve: clean'), triage: triageStatus.triage })
+    assert.ok(step?.text.includes(`the board sent the card back once already, for ${lead}'s triage of round 1`))
+
+  }
+  assert.deepEqual(held.review?.lines, holdLines)
+  assert.deepEqual(triaged.review?.lines, leadLines)
+})
+
 test("Next step says the board starts the worker when a review's send-back is already written", () => {
   const input = { board: { picker: 'me' as const, reviews: 'ask' as const, reviewRounds: 1 }, agents: LEAD_TEAM, decision: undefined }
   const pendingStep = {
@@ -2100,6 +2143,11 @@ test("the round the lead's send-back started is not held: on its report the boar
     const step = nextStep({ item: card, board: ask, agents: LEAD_TEAM, decision: undefined, items })
     assert.equal(step?.case, 'review-starts')
     assert.equal(step?.text, `The board starts Agent B's review of the fix for Agent C's triage of round ${triaged}.`)
+    const renamedStep = nextStep({
+      item: card, board: ask, agents: [...LEAD_TEAM.slice(0, 2), agent('agent-d', 'Agent D')],
+      decision: undefined, items, renamed: { 'agent-c': 'agent-d' }
+    })
+    assert.equal(renamedStep?.text, `The board starts Agent B's review of the fix for Agent D's triage of round ${triaged}.`)
   }
   // The round's review spec reads what the round had to fix from the hand-back note.
   assert.deepEqual(roundTriageFix([...boardRound(1), ...leadRound(2, ['Retry on timeout — bug', 'Close the file'])], 3), { lead: 'Agent C', round: 2, items: ['Retry on timeout — bug', 'Close the file'] })

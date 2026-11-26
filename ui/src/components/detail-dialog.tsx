@@ -9,9 +9,8 @@ import {
   boardReviewerPick,
   briefBody,
   briefSection,
+  cardReviewStatus,
   cleanupText,
-  currentTriage,
-  triageVerdict,
   countsAsFailed,
   editableBeforeStart,
   fitsByLevel,
@@ -34,11 +33,8 @@ import {
   reportedFailedText,
   reviewHandbackNote,
   reviewVerdict,
-  roundsHoldMergeText,
   roundsHoldText,
-  reviewRoundsText,
   roundsOf,
-  roundsUsedHold,
   roundTime,
   isTaskCard,
   linkOf,
@@ -402,13 +398,7 @@ export function DetailDialog({
   // Jev's Noul saying nobody can review leaves the choice to you: nothing is prefilled.
   const nobodyReviews = jevNobodyFits(decision?.reviewer)
   const chosenReviewer = reviewerChoice ?? prefilledBy ?? (nobodyReviews ? undefined : reviewers[0]?.id)
-  // The lead's triage of this round: running, ready to merge, or what blocks it (with Send back's note).
-  const triageNow = (() => {
-    const triage = currentTriage(item, detail?.triageTasks)
-    const lead = triage ? personaName(triage.persona, agents) : ''
-    const verdict = triage ? triageVerdict(item, detail?.triageTasks, lead) : null
-    return verdict ? { lead, ...verdict } : null
-  })()
+  const { hold, roundsText, mergeHold, triage: triageNow } = cardReviewStatus(item, detail?.triageTasks, snapshot)
   const step = nextStep({
     item, board: snapshot.board, agents, decision, renamed: snapshot.renamed, items: snapshot.items, review: reviewCard,
     reviewFailed: snapshot.reviewFailed.includes(item.key), sendBackPending: snapshot.pendingSendBacks.includes(item.key),
@@ -442,20 +432,18 @@ export function DetailDialog({
     setTab('reviewer')
   }
   const lockedReason = editable.ok ? null : editable.reason
-  // The rework of the last review round, which the board does not review again: it waits for you (Settings → Review rounds).
-  const hold = isReview ? null : roundsUsedHold(item, snapshot.board.reviewRounds)
   // A Done card with no review of its current round: one never reviewed reads "Not reviewed"; one whose earlier
   // rounds were reviewed names the last round, which the review did not reach.
   const doneNotReviewed =
     item.column === 'Done' && !item.reviewer
-      ? reviewRoundsText(item, snapshot.board.reviewRounds).length > 0
+      ? roundsText.length > 0
         ? `Round ${item.olderTaskIds.length + 1} not reviewed`
         : 'Not reviewed'
       : null
   // The Merge section at the end of the Report tab: on a final card (its review approves), and on a Merged one.
   const merge = {
     shown: !isReview && (item.state === 'merged' || mergeBlocker(item, reviewCard, snapshot.board.reviewRounds) === null),
-    roundsUsed: hold ? roundsHoldMergeText(hold) : null,
+    roundsUsed: mergeHold,
     // A round its worker reported as failed merges once its review approves: the section says what the worker reported.
     reportedFailed: !isReview && reportedFailed(item) ? reportedFailedText(personaName(item.persona, agents), item.taskId ? item.olderTaskIds.length + 1 : 1, item.report?.subject) : null,
     resolverName: personaName(snapshot.board.resolver ?? item.persona, agents),
@@ -1005,7 +993,7 @@ export function DetailDialog({
                       <span className="text-xs text-muted-foreground">{snapshot.board.reviews === 'auto' ? 'Starts when the work is reported, or the board asks you' : 'The board asks you when the work is reported'}</span>
                     )}
                     {/* The review rounds the card used, and the lead's send-back, which used none. */}
-                    {reviewRoundsText(item, snapshot.board.reviewRounds).map((line) => (
+                    {roundsText.map((line) => (
                       <p key={line} className="text-xs leading-snug text-muted-foreground">
                         {line}
                       </p>
