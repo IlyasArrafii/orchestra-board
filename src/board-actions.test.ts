@@ -3050,6 +3050,78 @@ function atReviewed(wt: string, reviewed: string): void {
 const resolveStatus = async (worker: Awaited<ReturnType<typeof mountWorker>>) => ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
 const resolverSpecs = { [`${SHIP_KEY.slice('spec:'.length)}.md`]: SHIP, [`${TRIS.id}-review-ship-it.md`]: SHIP_REVIEW_R1 }
 
+// The mock host returns the handler's raw answer, so check it before any JSON serialization.
+function assertJsonAnswer(value: unknown, path = 'answer'): void {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) return
+  if (Array.isArray(value)) {
+    for (const [index, entry] of value.entries()) assertJsonAnswer(entry, `${path}[${index}]`)
+    return
+  }
+  assert.ok(value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype, `${path} is not a JSON value`)
+  for (const [key, entry] of Object.entries(value)) assertJsonAnswer(entry, `${path}.${key}`)
+}
+
+test('the JSON answer assertion checks nested values and rejects non-JSON types', () => {
+  assertJsonAnswer([null, 'text', 0, false, [1.5], { nested: { value: true } }])
+  assert.throws(() => assertJsonAnswer({ nested: { value: undefined } }), /answer\.nested\.value/)
+  assert.throws(() => assertJsonAnswer([undefined]), /answer\[0\]/)
+  for (const value of [() => {}, NaN, Infinity, Symbol(), BigInt(1), new Date()]) {
+    assert.throws(() => assertJsonAnswer({ value }), /answer\.value/)
+  }
+})
+
+for (const reported of [true, false]) {
+  test(`Approve & merge answers JSON after a resolver ${reported ? 'reports success' : 'exits without reporting'}`, () => {
+    let wt = ''
+    const releaseFile = '.orca-team/state/release-check'
+    const command = `node -e "setInterval(() => { if (require('node:fs').existsSync(require('node:path').join(process.env.ORCHESTRA_CHECKOUT, '${releaseFile}'))) process.exit(1) }, 50)"`
+    return withBoard(
+      resolverSpecs,
+      async ({ dir, bin, fake, worker }) => {
+        const repo = dirname(dir)
+        wt = await shipConflict(repo, bin, fake, worker)
+        const { view } = (await worker.request('task.resolve', { key: SHIP_KEY })) as { view: MergeView }
+        const resolver = view.resolver
+        assert.ok(resolver?.dispatchId)
+        halfRebased(wt)
+        writeFileSync(join(wt, 'README.md'), '# Both changes\n')
+        git(wt, 'add', 'README.md')
+        git(wt, '-c', 'core.editor=true', 'rebase', '--continue')
+        const tip = String(git(wt, 'rev-parse', 'HEAD')).trim()
+        if (reported) {
+          sendMail(bin, { type: 'worker_done', subject: 'Resolved both changes', payload: { taskId: resolver.taskId, dispatchId: resolver.dispatchId, outcome: 'succeeded' } })
+          await waitFor(() => mergePosts(worker).find((entry) => entry.phase === 'resolved'))
+        } else {
+          fake.shows[resolver.dispatchId] = { runId: 'run_board', taskId: resolver.taskId, liveness: 'exited', state: 'ready' }
+          const conflict = await resolveStatus(worker)
+          assert.equal(conflict.phase, 'conflict')
+          assert.equal(conflict.resolver?.unreportedTip, tip)
+        }
+
+        const before = mergePosts(worker).length
+        const answer = (await worker.request('task.merge', { key: SHIP_KEY })) as { view: MergeView }
+        try {
+          assertJsonAnswer(answer)
+          assert.equal(answer.view.phase, 'checking')
+          assert.equal(answer.view.resolver?.taskId, resolver.taskId)
+          assert.ok(answer.view.resolver && !Object.hasOwn(answer.view.resolver, 'unreportedTip'))
+
+          await waitFor(() => mergePosts(worker).slice(before).find((entry) => entry.steps.some((step) => step.kind === 'check' && step.state === 'running')))
+          const status = (await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }
+          assertJsonAnswer(status)
+          assert.equal(status.view.phase, 'checking')
+          assert.ok(status.view.steps.some((step) => step.kind === 'check' && step.state === 'running'))
+        } finally {
+          writeFileSync(join(repo, releaseFile), '')
+          await mergeEnd(worker, before)
+          await checksCleanedUp(repo)
+        }
+      },
+      { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id, checks: [{ name: 'Project check', command }] } }
+    ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  })
+}
+
 test("Stop, a failed report and a dead resolver each abort the rebase the resolver left in the task's worktree, back at the reviewed commit, and say so", () => {
   let wt = ''
   return withBoard(

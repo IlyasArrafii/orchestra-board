@@ -2348,7 +2348,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       // The readiness checks yield, so another click can take the lock before this one is ready.
       if (merging.has(id)) continue
       merging.set(id, run)
-      const resolver = stored?.resolver ? { ...stored.resolver, unreportedTip: undefined } : null
+      const resolver = stored?.resolver ? { ...stored.resolver } : null
+      if (resolver) delete resolver.unreportedTip
       const view: MergeView = { ...emptyView(seen.key, seen.branch), phase: 'checking', resolver }
       publishMerge(folder, view)
       run.done = checkAndLand(folder, seen, view, run)
