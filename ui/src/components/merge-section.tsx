@@ -8,7 +8,7 @@ import { toast } from 'sonner'
 import type { BoardItem, CleanupPart, CleanupWaiting, MergeStep, MergeView } from '@protocol'
 import { cleanupLines, mergeGroups, shortCommand, type MergeGroup } from '@shared/merge-steps'
 import { CleanupStop } from './cleanup-stop'
-import { failureExcerpt, formatDuration, triageWaitText, type TriageVerdict } from '@shared/model'
+import { failureExcerpt, formatDuration, formatRunDuration, triageWaitText, type TriageVerdict } from '@shared/model'
 import { ConflictDialog } from '@/components/conflicts-view'
 import { CopyButton } from '@/components/copy-button'
 import { Button } from '@/components/ui/button'
@@ -132,7 +132,7 @@ function StepRow({ entry, marked, conflicts, onOpenConflict }: { entry: MergeSte
             {shortCommand(entry.command)}
           </code>
         )}
-        {entry.ms !== null && entry.state !== 'running' && <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">{formatDuration(entry.ms)}</span>}
+        {entry.ms !== null && entry.state !== 'running' && <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">{formatRunDuration(entry.ms)}</span>}
       </div>
       {entry.detail && !entry.checkout && <p className={cn('pl-5.5 text-[11px] [overflow-wrap:anywhere]', entry.state === 'failed' ? 'text-destructive' : 'text-muted-foreground')}>{entry.detail}</p>}
       {entry.checkout && <CheckoutBlock checkout={entry.checkout} />}
@@ -178,7 +178,7 @@ function GroupRow({ group, open, onToggle }: { group: MergeGroup; open: boolean;
       <span className="shrink-0 font-medium">{group.name}</span>
       <span className="ml-auto shrink-0 text-[11px] text-muted-foreground tabular-nums">
         {group.passed} of {group.steps.length}
-        {group.ms !== null && group.state !== 'running' && ` · ${formatDuration(group.ms)}`}
+        {group.ms !== null && group.state !== 'running' && ` · ${formatRunDuration(group.ms)}`}
       </span>
     </button>
   )

@@ -217,6 +217,16 @@ export function formatDuration(ms: number): string {
   return restHours ? `${days}d ${restHours}h` : `${days}d`
 }
 
+export function formatRunDuration(ms: number): string {
+  if (ms >= 3_600_000) return formatDuration(ms)
+  if (ms < 1_000) return '<1s'
+  const seconds = Math.floor(ms / 1_000)
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  const restSeconds = seconds % 60
+  return restSeconds ? `${minutes}m ${restSeconds}s` : `${minutes}m`
+}
+
 /**
  * "Approved — 2026-11-08 14:05 UTC (Lead). note" → head, date, the time when the line has one, and the rest.
  * Lines written before times were added carry only a date; `when` is then null.
