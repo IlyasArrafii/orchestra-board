@@ -1497,6 +1497,8 @@ async function startsPersonsSendBackFromOlderRead(
     return snapshot
   })
   try {
+    // A read that started before the mock can still pick up tasks.json. Let it finish before publishing the result.
+    await worker.request('board.load', { force: true })
     boardSees(bin, fake.tasks)
     await worker.request('board.load', { force: true })
     const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('Your send back started now') || message.startsWith(boardNotice)))
