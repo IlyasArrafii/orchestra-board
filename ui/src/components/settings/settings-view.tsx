@@ -422,7 +422,10 @@ function AgentsPanel({ state, onState }: { state: TeamState; onState: (state: Te
         setDetectedAt(result.detectedAt ?? null)
         if (result.error) return failed(result.error)
         setDetectError(null)
-        if (refresh) toast.success(detectChange(detectedRef.current, result.agents, result.catalogError ?? null))
+        if (refresh) {
+          const showToast = result.catalogError ? toast.warning : toast.success
+          showToast(detectChange(detectedRef.current, result.agents, result.catalogError ?? null))
+        }
         detectedRef.current = result.agents
       })
       .catch((error) => failed(messageOf(error)))
