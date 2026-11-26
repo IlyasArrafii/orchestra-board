@@ -3383,7 +3383,8 @@ export function filterDiffFiles<T extends Pick<DiffFile, 'path' | 'oldPath'>>(fi
 
 /**
  * The details' one time row for a round: Finished "<relative> · took <duration>" once it finished, else Started
- * "<relative> · working", or "· stopped" when its task stopped without finishing (countsAsFailed). Null before a start.
+ * "<relative> · stopped" when its task stopped without finishing (countsAsFailed), "· blocked" while its task
+ * is blocked and its worker has not ended, or "· working" otherwise. Null before a start.
  * `started` and `finished` are for the row's tooltip.
  */
 export function roundTime(
@@ -3394,7 +3395,8 @@ export function roundTime(
   if (started === null) return null
   const finished = parseUtc(item.completedAt)
   if (finished !== null) return { label: 'Finished', text: `${relativeTime(finished, now)} · took ${formatDuration(finished - started)}`, started, finished }
-  return { label: 'Started', text: `${relativeTime(started, now)} · ${countsAsFailed(item) ? 'stopped' : 'working'}`, started, finished: null }
+  const activity = countsAsFailed(item) ? 'stopped' : item.status === 'blocked' ? 'blocked' : 'working'
+  return { label: 'Started', text: `${relativeTime(started, now)} · ${activity}`, started, finished: null }
 }
 
 /**

@@ -823,6 +823,14 @@ test('the round time row: Finished with how long it took, Started while it works
   assert.equal(roundTime({ ...card, createdAt: null }, now), null)
 })
 
+test('the round time row says Started and blocked while a blocked worker has not ended', () => {
+  const now = Date.parse('2026-01-01T12:00:00Z')
+  const card = { createdAt: '2026-01-01T10:30:00Z', completedAt: null, status: 'blocked' }
+  const expected = { label: 'Started', text: '2h ago · blocked', started: Date.parse(card.createdAt), finished: null }
+  assert.deepEqual(roundTime({ ...card, workerEnded: false }, now), expected)
+  assert.deepEqual(roundTime(card, now), expected)
+})
+
 test('a waiting card shows how many tasks it waits for; any other card keeps its label', () => {
   const waiting = { state: 'waiting' as const, label: 'Waiting for: A long title of a task', waitingFor: ['A long title of a task'] }
   assert.equal(shortLabel(waiting), 'Waiting for 1 task')
