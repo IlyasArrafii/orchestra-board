@@ -19,20 +19,25 @@ const END = /^>{7}(?: (.*))?$/
 
 type Hunk = { base: string[]; original: { label: string; lines: string[] } | null; task: string[]; next: number }
 
+/** After a rename git appends the path on this side to the branch label. */
+function matchesBranch(label: string | undefined, branch: string): boolean {
+  return label !== undefined && (label === branch || label.startsWith(`${branch}:`))
+}
+
 /** The conflict whose `<<<<<<<` line is `lines[at]`, or null when its markers do not close in order. */
-function readHunk(lines: string[], at: number): Hunk | null {
+function readHunk(lines: string[], at: number, baseBranch: string, taskBranch: string): Hunk | null {
   const base: string[] = []
   const task: string[] = []
   let original: Hunk['original'] = null
   let section: 'base' | 'original' | 'task' = 'base'
   for (let n = at + 1; n < lines.length; n += 1) {
     const line = lines[n]
-    if (START.test(line)) return null
+    if (matchesBranch(START.exec(line)?.[1], baseBranch)) return null
     if (section === 'base' && ORIGINAL.test(line)) {
       original = { label: ORIGINAL.exec(line)?.[1] ?? '', lines: [] }
       section = 'original'
     } else if (section !== 'task' && MIDDLE.test(line)) section = 'task'
-    else if (section === 'task' && END.test(line)) return { base, original, task, next: n + 1 }
+    else if (section === 'task' && matchesBranch(END.exec(line)?.[1], taskBranch)) return { base, original, task, next: n + 1 }
     else (section === 'base' ? base : section === 'task' ? task : (original as NonNullable<Hunk['original']>).lines).push(line)
   }
   return null
@@ -44,9 +49,9 @@ const run = (from: number, count: number) => Array.from({ length: count }, (_, n
  * A file with git's conflict markers (diff3 style: the original between `|||||||` and `=======`) → its parts in
  * order: the unchanged lines and each conflict's base side, task side and original. Each side is numbered as the
  * file reads with that side taken in every conflict (renumber then gives each side its own file's numbers); a line
- * ending's CR is dropped. Markers that do not close in order are read as plain lines.
+ * ending's CR is dropped. A conflict's outer marker labels must match the two branches, in order.
  */
-export function parseConflicts(text: string): { parts: ConflictPart[]; conflicts: number } {
+export function parseConflicts(text: string, baseBranch: string, taskBranch: string): { parts: ConflictPart[]; conflicts: number } {
   const lines = text.split('\n').map((line) => line.replace(/\r$/, ''))
   if (lines.at(-1) === '') lines.pop()
   const parts: ConflictPart[] = []
@@ -67,7 +72,7 @@ export function parseConflicts(text: string): { parts: ConflictPart[]; conflicts
     context = []
   }
   for (let n = 0; n < lines.length; ) {
-    const hunk = START.test(lines[n]) ? readHunk(lines, n) : null
+    const hunk = matchesBranch(START.exec(lines[n])?.[1], baseBranch) ? readHunk(lines, n, baseBranch, taskBranch) : null
     if (!hunk) {
       context.push(lines[n])
       n += 1
@@ -263,7 +268,7 @@ async function readFile(git: GitRunner, repoRoot: string, revs: Revs, path: stri
     return { file, full: [] }
   }
   if (blob.includes('\0')) return { file: { ...file, binary: true }, full: [] }
-  const parsed = parseConflicts(blob)
+  const parsed = parseConflicts(blob, revs.base, revs.branch)
   if (!parsed.conflicts) return { file, full: [] }
   // Each side's own file, for its line numbers; a side without the file at this path (a rename) keeps its own count.
   const real = (rev: string | null): Promise<string[] | null> => (rev ? git(['cat-file', 'blob', `${rev}:${path}`], repoRoot).then(splitLines, () => null) : Promise.resolve(null))
