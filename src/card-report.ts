@@ -17,7 +17,6 @@ import {
 } from './card-detail'
 import { cleanupLines } from './shared/merge-steps'
 import {
-  PERSON_AUTHOR,
   VERDICT_LABEL,
   briefSection,
   closedWithoutMerge,
@@ -33,6 +32,7 @@ import {
   roundStarts,
   roundStatus,
   roundsOf,
+  sendBackWho,
   triageListOf,
   triageRaisedBy,
   triageSummary,
@@ -218,16 +218,6 @@ function contextOf(input: CardReportInput): Context {
 function roundWorker(context: Context, round: TaskRound): string {
   const picked = historyEntry(context.history, round.taskId)?.picked?.agent
   return context.name(picked || roundPersona(round, context.runs, context.agents, context.item.persona))
-}
-
-/** The first line of a send-back's note, and who wrote it: you, the board for a review, or the board for a triage. */
-function sendBackWho(entry: ReviewEntry): string {
-  const by = entry.by?.trim()
-  if (!by || by === PERSON_AUTHOR || by.toLowerCase() === 'user') return 'you'
-  const named = /^(.*) via Orchestra Board$/.exec(by)
-  if (!named) return by
-  const triage = /'s triage of round \d+:/.test(entry.note.split('\n')[0])
-  return `the board, for ${named[1]}'s ${triage ? 'triage' : 'review'}`
 }
 
 /** One round of the work: its report, the note that sent it back, and its review. */

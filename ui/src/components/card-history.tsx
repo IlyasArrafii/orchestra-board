@@ -142,12 +142,12 @@ function Clamp({ lines, toggle = 'button', className, children }: { lines: numbe
   )
 }
 
-function Empty({ children }: { children: ReactNode }) {
+export function Empty({ children }: { children: ReactNode }) {
   return <p className="text-sm text-muted-foreground">{children}</p>
 }
 
 /** The details could not load (board.item failed, for example with an answer too large for Orca). */
-function Failed({ message }: { message: string }) {
+export function Failed({ message }: { message: string }) {
   return (
     <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">
       {message}
@@ -250,6 +250,27 @@ function RoundChanges({ round, finished }: { round: TaskRound; finished: boolean
 
 type LoadedReport = { text: string | null; info: SavedReportInfo } | { error: string }
 
+export function ReportDialog({ title, description, children, onClose }: {
+  title: string
+  description: ReactNode
+  children: ReactNode
+  onClose: () => void
+}) {
+  return (
+    <Dialog open onOpenChange={(value) => !value && onClose()}>
+      <DialogContent className="flex max-h-[90vh] w-[min(900px,96vw)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none">
+        <header className="border-b px-4 py-3 pr-12">
+          <DialogTitle className="text-[15px] leading-snug">Full report · {title}</DialogTitle>
+          <DialogDescription asChild>
+            <div className="mt-1 space-y-0.5 text-xs text-muted-foreground">{description}</div>
+          </DialogDescription>
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3 text-[13px]">{children}</div>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 /** The full report the card's history keeps for one task, read when it opens (task.fullReport). */
 function FullReportDialog({ cardKey, round, now, onClose }: { cardKey: string; round: TaskRound; now: number; onClose: () => void }) {
   const [loaded, setLoaded] = useState<LoadedReport | null>(null)
@@ -270,33 +291,31 @@ function FullReportDialog({ cardKey, round, now, onClose }: { cardKey: string; r
   else if (loaded.text === null) content = <Empty>{missingNote(loaded.info)}</Empty>
   else content = <Markdown source={loaded.text} />
   return (
-    <Dialog open onOpenChange={(value) => !value && onClose()}>
-      <DialogContent className="flex max-h-[90vh] w-[min(900px,96vw)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none">
-        <header className="border-b px-4 py-3 pr-12">
-          <DialogTitle className="text-[15px] leading-snug">Full report · round {round.round}</DialogTitle>
-          <DialogDescription asChild>
-            <div className="mt-1 space-y-0.5 text-xs text-muted-foreground">
-              <p>
-                The copy the board kept in the card's history
-                {saved !== null && (
-                  <>
-                    {' '}
-                    <Time ms={saved} now={now} />
-                  </>
-                )}
-                {info?.cut ? ', cut at the size the board keeps.' : '.'}
-              </p>
-              {info && (
-                <p className="truncate font-mono text-[11px]" title={info.path}>
-                  {info.path}
-                </p>
-              )}
-            </div>
-          </DialogDescription>
-        </header>
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3 text-[13px]">{content}</div>
-      </DialogContent>
-    </Dialog>
+    <ReportDialog
+      title={`round ${round.round}`}
+      onClose={onClose}
+      description={
+        <>
+          <p>
+            The copy the board kept in the card's history
+            {saved !== null && (
+              <>
+                {' '}
+                <Time ms={saved} now={now} />
+              </>
+            )}
+            {info?.cut ? ', cut at the size the board keeps.' : '.'}
+          </p>
+          {info && (
+            <p className="truncate font-mono text-[11px]" title={info.path}>
+              {info.path}
+            </p>
+          )}
+        </>
+      }
+    >
+      {content}
+    </ReportDialog>
   )
 }
 

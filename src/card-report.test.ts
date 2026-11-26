@@ -173,6 +173,22 @@ test('a send-back the person wrote says it was theirs', () => {
   assert.match(text, /\*\*Sent back\*\* by you:\n\nPlease fix the test\./)
 })
 
+test('a triage send-back uses the signed author and the hand-back kind', () => {
+  const note = "<lead alias>'s triage of round 1: these items block the merge."
+  const card = item({
+    key: 'spec:task',
+    taskId: 't2',
+    olderTaskIds: ['t1'],
+    rounds: [round(1, 't1', { subject: 'First cut' }), round(2, 't2', { subject: 'Addressed triage' })],
+    review: {
+      verdict: null,
+      lines: [`Changes requested — 2026-11-10 05:30 UTC (<lead> via Orchestra Board). ${note}`]
+    }
+  })
+  const text = report({ item: card, all: [card], history: null })
+  assert.ok(text.includes(`**Sent back** by the board, for <lead>'s triage:\n\n${note}`))
+})
+
 test("a round its worker reported as failed is reported as it was, and still shows in the summary", () => {
   const card = item({
     key: 'spec:ana-x',
