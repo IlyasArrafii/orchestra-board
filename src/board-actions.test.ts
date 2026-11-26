@@ -2617,7 +2617,7 @@ test('a round its worker reported as failed starts no review by itself; once its
       const reported = {
         ...shippedTask('task_1', '2026-11-09 08:00:00'),
         status: 'failed',
-        result: JSON.stringify({ outcome: 'failed', subject: 'A check outside the change fails', body: 'Shipped it; an unrelated check fails.', filesModified: ['README.md'] })
+        result: JSON.stringify({ outcome: 'failed', subject: 'Shipped it', body: 'The change is ready.', filesModified: ['README.md'] })
       } as OrcaTaskRow
       fake.tasks.push(reported)
       boardSees(bin, fake.tasks)
@@ -2632,6 +2632,8 @@ test('a round its worker reported as failed starts no review by itself; once its
       // The person starts its review: the card shows it, and Approve & merge waits for it.
       const reply = (await worker.request('task.review', { key: SHIP_KEY, reviewer: 'tris' })) as { message: string }
       assert.match(reply.message, /^Tris is reviewing it \(Orca task task_2\)/)
+      const brief = readFileSync(join(dir, 'tasks', 'tris-review-ship-it.md'), 'utf8')
+      assert.match(brief, /^- The worker reported the round as failed\. Check whether what failed comes from the change or from outside it/m)
       boardSees(bin, fake.tasks)
       const reviewing = await shipItCard(worker)
       assert.deepEqual([reviewing?.state, reviewing?.label], ['reviewing', 'In review: Tris'])
@@ -3744,11 +3746,14 @@ test('with reviews ask, a report waits for you; switching to automatically start
     { board: { picker: 'lead', lead: 'bagas', reviews: 'ask' }, agents: [TRIS] }
   ))
 
-test('with you as picker, a report waits for you though its spec names a reviewer', () =>
+test('with you as picker, a completed round waits for you and its review brief has no failure note', () =>
   withBoard(
     { 'bagas-ship-it.md': SHIPPED },
-    async ({ bin, fake, worker }) => {
-      const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
+    async ({ dir, bin, fake, worker }) => {
+      const round1 = {
+        ...shippedTask('task_1', '2026-11-09 08:00:00'),
+        result: JSON.stringify({ outcome: 'succeeded', subject: 'Shipped it', body: 'The change is ready.', filesModified: ['README.md'] })
+      }
       fake.tasks.push(round1)
       boardSees(bin, [round1])
       await worker.request('board.load', { force: true })
@@ -3757,6 +3762,9 @@ test('with you as picker, a report waits for you though its spec names a reviewe
       await new Promise((resolve) => setTimeout(resolve, 1500))
       assert.equal(fake.starts.length, 0)
       assert.equal((await shipItCard(worker))?.state, 'not-reviewed')
+      await worker.request('task.review', { key: SHIP_KEY, reviewer: 'tris' })
+      const brief = readFileSync(join(dir, 'tasks', 'tris-review-ship-it.md'), 'utf8')
+      assert.ok(!brief.includes('The worker reported the round as failed'), brief)
     },
     { agents: [TRIS] }
   ))

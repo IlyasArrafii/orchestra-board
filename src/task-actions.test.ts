@@ -192,6 +192,7 @@ test('a review spec carries the reviewer prompts, links back to the card and quo
       persona: 'bagas',
       taskId: 'task_1',
       round: 2,
+      reportedFailed: false,
       report: { subject: 'Login added', body: 'Done.\n---\nTests pass.', filesModified: ['apps/api/src/login.ts'] }
     }
     const spec = await createReviewSpec(dir, config, target, 'rizki')
@@ -220,6 +221,31 @@ test('a review spec carries the reviewer prompts, links back to the card and quo
     for (const name of config.agents.flatMap((agent) => [agent.id, agent.name])) {
       assert.ok(![...REVIEW_AXES, REVIEW_FINDINGS].some((line) => line.toLowerCase().includes(name.toLowerCase())), name)
     }
+  }))
+
+test('only a round reported as failed asks the reviewer to say whether the change caused the failure', () =>
+  withFolder(async (dir) => {
+    const target = {
+      name: 'agent-a-update-docs',
+      specFile: 'tasks/agent-a-update-docs.md',
+      title: 'Update docs',
+      priority: 'P1' as const,
+      persona: 'agent-a',
+      taskId: 'task_1',
+      round: 1,
+      report: { subject: 'Docs updated', body: 'The docs are ready.', filesModified: ['README.md'] }
+    }
+    const failed = await createReviewSpec(dir, config, { ...target, reportedFailed: true }, 'rizki')
+    const completed = await createReviewSpec(dir, config, { ...target, reportedFailed: false }, 'rizki')
+    const failedBrief = readFileSync(failed.specPath, 'utf8')
+    const completedBrief = readFileSync(completed.specPath, 'utf8')
+    const note = '- The worker reported the round as failed. Check whether what failed comes from the change or from outside it (for example, a check that also fails on the base branch). Say which in the verdict.'
+    const criterion = '- [ ] The verdict says whether what the worker reported as failing comes from the change.'
+    const context = failedBrief.split('\n## Context\n')[1]?.split('\n## ')[0]
+    const criteria = failedBrief.split('\n## Acceptance criteria\n')[1]?.split('\n## ')[0]
+    assert.ok(context?.includes(`> The docs are ready.\n\n${note}\n`))
+    assert.ok(criteria?.split('\n').includes(criterion))
+    assert.equal(completedBrief, failedBrief.replace(`${note}\n`, '').replace(`${criterion}\n`, ''))
   }))
 
 test('launch flags come from team.json, and the lead is never started', () => {

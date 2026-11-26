@@ -156,7 +156,7 @@ test('every work spec asks for a Follow-ups section with only new ones: earlier 
 test("every review spec has the reviewer's Follow-ups rule: only what is new, a disagreement, or None new; a finding still held is carried over once", () =>
   withTeam(async (dir) => {
     writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), '# Agent A\n\n---\n\n# Task: Ship it\n\nShip it.\n')
-    const review = await createReviewSpec(dir, config, { name: 'agent-a-ship-it', specFile: 'tasks/agent-a-ship-it.md', title: 'Ship it', priority: 'P1', persona: 'agent-a', taskId: 'task_1', round: 1, report: null }, 'agent-b')
+    const review = await createReviewSpec(dir, config, { name: 'agent-a-ship-it', specFile: 'tasks/agent-a-ship-it.md', title: 'Ship it', priority: 'P1', persona: 'agent-a', taskId: 'task_1', round: 1, reportedFailed: false, report: null }, 'agent-b')
     const text = readFileSync(review.specPath, 'utf8')
     assert.ok(!text.includes(FOLLOW_UPS_RULE), "the work spec's rule is not the reviewer's")
     assert.ok(text.includes(REVIEW_FOLLOW_UPS_RULE))
@@ -171,7 +171,7 @@ test("every review spec has the reviewer's Follow-ups rule: only what is new, a 
 test("the review of a round the lead's triage sent back names the blocking items to check, and the triage procedure says the once-per-card rule", () =>
   withTeam(async (dir) => {
     writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), '# Agent A\n\n---\n\n# Task: Ship it\n\nShip it.\n')
-    const reviewTarget = { name: 'agent-a-ship-it', specFile: 'tasks/agent-a-ship-it.md', title: 'Ship it', priority: 'P1' as const, persona: 'agent-a', taskId: 'task_2', round: 2, report: null }
+    const reviewTarget = { name: 'agent-a-ship-it', specFile: 'tasks/agent-a-ship-it.md', title: 'Ship it', priority: 'P1' as const, persona: 'agent-a', taskId: 'task_2', round: 2, reportedFailed: false, report: null }
     const fix = await createReviewSpec(dir, config, { ...reviewTarget, triageFix: { lead: 'Agent C', round: 1, items: ['Retry on timeout — bug: the upload hangs', 'Close the file'] } }, 'agent-b')
     const text = readFileSync(fix.specPath, 'utf8')
     assert.match(text, /\n## What this round had to fix\nAgent C's triage of round 1 found these items block the merge, and sent the task back to have them fixed: this round had to fix them\. Check each one against the change, besides the usual review, and say for each whether it is fixed\.\n\n1\. Retry on timeout — bug: the upload hangs\n2\. Close the file\n\n## How to review\n/)
