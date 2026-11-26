@@ -583,24 +583,26 @@ export function keptTriageItems(history: CardHistory | null, taskId: string | nu
   return taskId ? history?.linked?.find((entry) => entry.taskId === taskId)?.items : undefined
 }
 
+/** A triage's items from Orca's latest report, falling back to its saved report when the body has no items. */
+export function triageReportItems(body: string | null | undefined, saved: string | null | undefined): TriageItem[] {
+  const { items } = parseTriage(body)
+  return items.length || !saved ? items : parseTriage(saved).items
+}
+
 /**
  * The items of a card's triages, as the Full report reads them: each triage's latest report from Orca, else the full
  * report the card's history keeps for it, and a triage only the history keeps. Oldest triage first.
  */
 export function cardTriageItems(card: BoardItem, all: BoardItem[], history: CardHistory | null, renamed: RenameMap = {}): TriageItem[] {
   const tasks = triageTasksOf(card, all, renamed)
-  const texts: string[] = []
-  for (const task of tasks) {
-    const body = latestReportOf(task)?.body
-    const saved = savedReport(history, task.taskId ?? '')?.text
-    const text = parseTriage(body).items.length || !saved ? body : saved
-    if (text) texts.push(text)
-  }
+  const items = tasks.flatMap((task) => triageReportItems(latestReportOf(task)?.body, savedReport(history, task.taskId ?? '')?.text))
   const known = new Set(tasks.flatMap((task) => [task.key, task.taskId ?? '']))
   for (const entry of history?.linked ?? []) {
-    if (entry.kind === 'triage' && !known.has(entry.key) && !known.has(entry.taskId) && entry.report?.text) texts.push(entry.report.text)
+    if (entry.kind === 'triage' && !known.has(entry.key) && !known.has(entry.taskId) && entry.report?.text) {
+      items.push(...triageReportItems(undefined, entry.report.text))
+    }
   }
-  return texts.flatMap((text) => parseTriage(text).items)
+  return items
 }
 
 /**

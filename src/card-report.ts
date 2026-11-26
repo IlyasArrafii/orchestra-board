@@ -9,6 +9,7 @@ import {
   reviewTasksOf,
   roundPersona,
   savedReport,
+  triageReportItems,
   triageTasksOf,
   type CardHistory,
   type HistoryLinked,
@@ -23,7 +24,6 @@ import {
   countsAsFailed,
   formatDuration,
   latestReportOf,
-  parseTriage,
   parseUtc,
   personaName,
   reviewEntries,
@@ -81,7 +81,7 @@ type Context = {
   rounds: TaskRound[]
   reviews: LinkedTask[]
   consults: LinkedTask[]
-  triages: LinkedTask[]
+  triages: Array<LinkedTask & { reportItems: TriageItem[] }>
   lines: string[]
   runs: RecordedRun[]
   agents: Agent[]
@@ -195,7 +195,10 @@ function contextOf(input: CardReportInput): Context {
     rounds: reportRounds(item, history),
     reviews: linkedTasks('review', reviewTasksOf(item, all, renamed), history),
     consults: linkedTasks('consult', consultTasksOf(item, all, renamed), history),
-    triages: linkedTasks('triage', triageTasksOf(item, all, renamed), history),
+    triages: linkedTasks('triage', triageTasksOf(item, all, renamed), history).map((triage) => ({
+      ...triage,
+      reportItems: triageReportItems(triage.report?.body, triage.saved?.text)
+    })),
     lines,
     runs,
     agents,
@@ -308,27 +311,27 @@ function triageSection(context: Context): string[] {
       out.push(countsAsFailed(triage) ? '*The triage stopped without a report.*' : '*The triage is still running; its report is not there yet.*', '')
       continue
     }
-    const parsed = parseTriage(triage.report?.body)
+    const { reportItems } = triage
     out.push(`### ${context.name(triage.persona)} · round ${triage.round}`, '')
-    out.push(`_${triageSummary(parsed.items)}_`, '')
-    if (!parsed.items.length && !triage.saved?.text) out.push(NOT_KEPT, '')
-    for (const item of parsed.items) {
+    out.push(`_${triageSummary(reportItems)}_`, '')
+    if (!triage.report && !triage.saved?.text) out.push(NOT_KEPT, '')
+    for (const item of reportItems) {
       // The parser leaves the item's `— task: …` in its detail too: it shows once, after the reason (if any).
       const detail = item.task ? item.detail.split(/(?:^|\s+[—–-]\s+)task:/i)[0].trim() : item.detail
       out.push(`- **${OUTCOME_LABEL[item.outcome]}** — ${item.text}${detail ? ` — ${detail}` : ''}${item.task ? ` — task: ${item.task}` : ''}${item.recommends ? ` — recommends: ${item.recommends}` : ''}${raisedBy(item, triage.items)}`)
     }
-    if (parsed.items.length) out.push('')
-    const unplaced = triageUnplaced(parsed.items, triage.items)
+    if (reportItems.length) out.push('')
+    const unplaced = triageUnplaced(reportItems, triage.items)
     if (unplaced) out.push(unplaced, '')
     // One line per group, so a question two agents raised is asked once.
-    const questions = parsed.items.filter((item) => item.outcome === 'ready-for-human' || item.outcome === 'needs-info')
+    const questions = reportItems.filter((item) => item.outcome === 'ready-for-human' || item.outcome === 'needs-info')
     if (questions.length) {
       out.push('**Questions for you:**', '')
       for (const item of questions) out.push(`- ${item.text}${item.detail ? ` — ${item.detail}` : ''}${item.recommends ? ` (${context.name(triage.persona)} recommends: ${item.recommends})` : ''}${raisedBy(item, triage.items)}`)
       out.push('')
     }
     if (triage.saved?.text) out.push(savedNote(triage.saved), '', triage.saved.text.trim(), '')
-    else if (triage.report?.body && !parsed.items.length) out.push(triage.report.body.trim(), '')
+    else if (triage.report?.body && !reportItems.length) out.push(triage.report.body.trim(), '')
     if (triage.worktreeChanged) out.push(`**Worktree:** ${triage.worktreeChanged}`, '')
   }
   return out
@@ -429,13 +432,11 @@ function summary(context: Context): string[] {
   }
   for (const triage of context.triages) {
     const state =
-      triage.status === 'completed'
-        ? triageSummary(parseTriage(triage.report?.body).items)
-        : triage.status !== null && !countsAsFailed(triage)
-          ? 'running'
-          : triage.status !== null
-            ? 'stopped'
-            : 'not kept'
+      triage.status !== null && triage.status !== 'completed'
+        ? (countsAsFailed(triage) ? 'stopped' : 'running')
+        : triage.report || triage.saved?.text
+          ? triageSummary(triage.reportItems)
+          : 'not kept'
     out.push(`- Triage of round ${triage.round} · ${context.name(triage.persona)} · ${state}`)
   }
   const landing = context.history?.landing
