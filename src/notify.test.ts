@@ -132,6 +132,21 @@ const card = (patch: Partial<BoardItem>): BoardItem =>
     ...patch
   }) as BoardItem
 
+test('failed reviews and triages give the report subject when the agent left a report', () => {
+  const parent = card({})
+  const ctx = { name: () => 'Agent B', reviewStarts: () => false, waitsForReviewer: () => false, cardOf: () => parent }
+  for (const [link, role, noReport, suffix] of [
+    [{ reviews: parent.specFile }, 'review', "Agent B's review failed without a report.", ''],
+    [{ triages: parent.specFile }, 'triage', "Agent B's triage stopped without a report; the card waits for you.", '; the card waits for you.']
+  ] as const) {
+    const task = card({ ...link, taskId: 'task_2', status: 'failed', state: 'failed', report: null })
+    assert.equal(boardEvents([task], ctx)[0]?.body, `Build it: ${noReport}`)
+    const report = { outcome: 'failed', subject: 'Could not finish', body: '', filesModified: [] }
+    assert.equal(boardEvents([{ ...task, report }], ctx)[0]?.body, `Build it: Agent B reported the ${role} as failed: Could not finish${suffix}`)
+    assert.equal(boardEvents([{ ...task, report: { ...report, subject: '  ' } }], ctx)[0]?.body, `Build it: Agent B reported the ${role} as failed, with no subject${suffix || '.'}`)
+  }
+})
+
 test('a report says whether the review starts or waits for a reviewer; a review says its verdict; a failed task is a problem', () => {
   const names: Record<string, string> = { a: 'Ana', b: 'Ben' }
   const reported = card({ olderTaskIds: ['task_0'] })

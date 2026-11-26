@@ -4306,7 +4306,8 @@ ${section}` }
         // A start cut off before Orca named its task (the record has none, and no read shows one) acted on nothing.
         const lost = !question.run.taskId && !run?.taskId && Date.now() - (Date.parse(question.run.at) || 0) > ANSWER_START_LOST_MS && !answersStarting.has(`${question.card}#${question.n}`)
         if (!lost && (!run?.taskId || (run.status !== 'completed' && !countsAsFailed(run)))) continue
-        const acted = run?.status === 'completed' ? actedOf(parseAnswerReport(latestReportOf(run)?.body), lead, now) : notActed(lead, now)
+        const report = run ? latestReportOf(run) : null
+        const acted = run?.status === 'completed' ? actedOf(parseAnswerReport(report?.body), lead, now) : notActed(lead, now, report)
         if (run?.taskId) {
           question.run.taskId = run.taskId
           const found = await triageWorktree(folder, run.taskId).catch(() => null)

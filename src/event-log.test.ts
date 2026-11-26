@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, MergeStep, MergeView } from './protocol'
-import type { BoardEvent } from './notify'
+import { boardEvents, type BoardEvent } from './notify'
 import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeDrafts, resolverAsks, SEEN_FILE, setEventLogLimit, type LogDraft, type LogLine } from './event-log'
 
 function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
@@ -59,6 +59,24 @@ const view = (patch: Partial<MergeView>): MergeView => ({
   ...patch
 })
 const SHIP_CARD = { key: 'spec:agent-a-ship-it', title: 'Ship it', spec: 'tasks/agent-a-ship-it.md', round: 1, worker: 'agent-a' }
+
+test('a review reported as failed logs the notice text and waits for you', async () => {
+  const folder = tempFolder()
+  try {
+    const observe = observer(new EventLog(() => undefined), folder)
+    const parent = ship()
+    const running = review()
+    await observe([parent, running])
+    const failed = review({ status: 'failed', column: 'Under Review', report: { outcome: 'failed', subject: 'Could not run the checks', body: '', filesModified: [] } })
+    const events = boardEvents([failed], { name, cardOf: () => parent, reviewStarts: () => false, waitsForReviewer: () => false })
+    await observe([parent, failed], events)
+    const line = lines(folder).find((entry) => entry.type === 'failed')
+    assert.equal(line?.text, 'Agent B reported the review as failed: Could not run the checks')
+    assert.equal(line?.waitsForYou, true)
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
 
 test('each event is written once with its fields, and a reload in the middle writes none of them again', async () => {
   const folder = tempFolder()

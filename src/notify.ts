@@ -3,7 +3,7 @@
 // when; this module keeps the rules, the sent keys and the clock. Node only.
 import { NOTIFY_SETTINGS, type BoardItem, type NotifyKind } from './protocol'
 import type { InboxMessage } from './task-actions'
-import { latestReportOf, parseTriage, reportedFailed, reportedFailedText, reviewChangesWait, reviewVerdict, triageSummary, type ReviewVerdict, type RoundsHold } from './shared/model'
+import { latestReportOf, parseTriage, reportedFailed, reportedFailedText, reportedReviewFailureText, reportedTriageFailureText, reviewChangesWait, reviewVerdict, triageSummary, type ReviewVerdict, type RoundsHold } from './shared/model'
 
 /**
  * One thing the person hears about. `key` names the Orca task (or the card) and the event, so it is told once;
@@ -174,7 +174,10 @@ export function boardEvents(
       // The lead's triage of an approved round: what it made of the leftovers, and whether the card may merge.
       const title = ctx.cardOf(item)?.title ?? item.title
       if (failed) {
-        events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: 'Triage stopped', body: `${title}: ${ctx.name(item.persona)}'s triage stopped without a report; the card waits for you.`, tone: 'warning', item })
+        const report = latestReportOf(item)
+        const lead = ctx.name(item.persona)
+        const text = report ? reportedTriageFailureText(lead, report.subject) : `${lead}'s triage stopped without a report`
+        events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: 'Triage stopped', body: `${title}: ${text}; the card waits for you.`, tone: 'warning', item })
       } else if (item.status === 'completed') {
         const { items: triaged } = parseTriage(latestReportOf(item)?.body)
         const blocks = triaged.filter((entry) => entry.outcome === 'blocks').length
@@ -193,7 +196,10 @@ export function boardEvents(
       const card = ctx.cardOf(item)
       const title = card?.title ?? item.title
       if (failed) {
-        events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: 'Review failed', body: `${title}: ${ctx.name(item.persona)}'s review failed without a report.`, tone: 'warning', item })
+        const report = latestReportOf(item)
+        const reviewer = ctx.name(item.persona)
+        const text = report ? reportedReviewFailureText(reviewer, report.subject) : `${reviewer}'s review failed without a report.`
+        events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: 'Review failed', body: `${title}: ${text}`, tone: 'warning', item })
       } else if (item.status === 'completed') {
         const verdict = reviewVerdict(item.report?.subject)
         const triaged = card && (verdict === 'approve' || verdict === 'approve-with-changes') && ctx.triageFollows?.(card)

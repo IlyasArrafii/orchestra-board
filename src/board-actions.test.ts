@@ -9782,6 +9782,37 @@ test("an agent rename while the lead acts on an answer keeps the merged card's c
   ).finally(() => rmSync(wt, { recursive: true, force: true }))
 })
 
+test('a failed answer run records its report subject and the question can be answered again', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      await triageAsked(ctx)
+      writeFileSync(join(dir, CLI_SCRIPT), cliScriptText(), 'utf8')
+      const subject = 'Could not check the retry policy'
+      const expected = [
+        `Agent C reported the run on your answer as failed: ${subject}. Answer again to start it once more.`,
+        'Agent C did not act on your answer: the run stopped without a report. Answer again to start it once more.'
+      ]
+      for (const [index, text] of expected.entries()) {
+        assert.equal((await sendAnswer(ctx, `answer-${index}.json`, { question: 1, answer: `Try ${index + 1} times` })).ok, true)
+        const run = await answerRun(ctx, index + 1)
+        const result = index === 0 ? JSON.stringify({ outcome: 'failed', subject, body: '- [no-change] Already handled', filesModified: [] }) : undefined
+        Object.assign(run, { status: 'failed', result, completed_at: orcaNow() })
+        boardSees(ctx.bin, fake.tasks)
+        const line = await refreshUntil(worker, () => eventLines(dir).filter((entry) => entry.type === 'acted')[index])
+        assert.equal(line.text, text)
+        assert.equal(storedQuestions(dir)[0].acted?.outcome, 'not-acted')
+        assert.equal(storedQuestions(dir)[0].acted?.text, text)
+        await waitFor(() => readFileSync(join(dir, 'state', 'questions.md'), 'utf8').includes(text) || undefined)
+        const printed = execFileSync(process.execPath, [join(dir, CLI_SCRIPT), 'questions', 'Ship it', '--all'], { encoding: 'utf8', cwd: dir, windowsHide: true })
+        assert.ok(printed.includes(text))
+        assert.match(printed, /Command: orchestra-board answer "Ship it" 1/)
+      }
+    },
+    QUESTIONS_TEAM
+  ))
+
 test('a triage that stops without a report lets the held-back cleanup run, and so does an answer run that stops without one', async () => {
   await withBoard(
     { 'agent-a-ship-it.md': TASK_A },

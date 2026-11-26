@@ -7,11 +7,11 @@
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { QuestionActed, QuestionRecord } from './protocol'
+import type { BoardReport, QuestionActed, QuestionRecord } from './protocol'
 import { clipLine, type LogDraft } from './event-log'
 import { STATE_DIR } from './board-cli'
 import { writeWhole } from './task-actions'
-import { answerCommand, answeredText, bracketedLine, commandCardName, DETAIL_SEPARATOR, isAction, isQuestionOutcome, questionOpen, questionStatusText, questionTime, unquoteTitle, type TriageItem } from './shared/model'
+import { answerCommand, answeredText, bracketedLine, commandCardName, DETAIL_SEPARATOR, isAction, isQuestionOutcome, questionOpen, questionStatusText, questionTime, reportedFailureText, unquoteTitle, type TriageItem } from './shared/model'
 
 export const QUESTIONS_FILE = 'questions.json'
 /** What `orchestra-board questions` prints: the CLI's contract. */
@@ -285,8 +285,14 @@ export function actedOf(line: AnswerLine | null, lead: string, at: string): Ques
   }
 }
 
-/** A run that ended without a report. */
-export const notActed = (lead: string, at: string): QuestionActed => ({ outcome: 'not-acted', text: `${lead} did not act on your answer: the run stopped without a report. Answer again to start it once more.`, at })
+/** A run that stopped before it acted on the answer. */
+export function notActed(lead: string, at: string, report?: BoardReport | null): QuestionActed {
+  const reason = report
+    ? reportedFailureText(`${lead} reported the run on your answer as failed`, report.subject)
+    : `${lead} did not act on your answer: the run stopped without a report`
+  const end = /[.!?]$/.test(reason) ? '' : '.'
+  return { outcome: 'not-acted', text: `${reason}${end} Answer again to start it once more.`, at }
+}
 
 /** An answer no lead can act on: no lead is set, or it has no agent CLI. */
 export const noLead = (why: string, at: string): QuestionActed => ({ outcome: 'no-lead', text: `No lead to act on your answer (${why}): act on it yourself.`, at })
