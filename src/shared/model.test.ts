@@ -435,6 +435,18 @@ test('a task Orca leaves blocked after its worker ended counts as failed; one bl
   assert.deepEqual(titles(review('blocked', false)).at(-1), ['Review delivered (round 1)', 'review'])
 })
 
+test('a review reported as failed shows its subject in History without a verdict', () => {
+  const review = item({
+    key: 'review', persona: 'b', reviews: 'tasks/x.md', reviewRound: 1, status: 'failed',
+    createdAt: '2026-11-09T09:00:00Z', completedAt: '2026-11-09T09:30:00Z',
+    report: { outcome: 'failed', subject: 'Approve: partial findings', body: '', filesModified: [] }
+  })
+  const card = item({ key: 'x', specFile: 'tasks/x.md', reviewTasks: [review] })
+  const step = historySteps(card, [agent('b', 'Reviewer')]).find((entry) => entry.title === 'Review reported as failed (round 1)')
+  assert.equal(step?.detail, 'Reviewer reported the review as failed: Approve: partial findings')
+  assert.equal(step?.aside, '')
+})
+
 test('moves follow the team workflow: start, request changes, verdicts; the rest is refused', () => {
   const spec = { specFile: 'tasks/x.md' }
   const backlog = item({ key: 'a', column: 'Backlog', state: 'not-started', ...spec })
@@ -1348,7 +1360,14 @@ test("a triage report reads one item per line, and only blocking items in the bo
   assert.deepEqual(triageVerdict(card(), [triage('- [wontfix] x — y')], 'Lead'), { running: false, stopped: false, blocks: [], note: null, changed: null, sentBefore: null })
   assert.equal(triageVerdict(card(), [], 'Lead'), null)
   // A triage that ended without a report, or never started, triaged nothing: never "ready to merge".
-  assert.deepEqual(triageVerdict(card(), [triage(body, 2, 'failed')], 'Lead'), { running: false, stopped: true, blocks: [], note: null, changed: null, sentBefore: null })
+  const stopped = { ...triage(body, 2, 'failed'), report: null, createdAt: '2026-11-10T08:00:00Z' }
+  const flagged = { ...stopped, report: { outcome: 'failed', subject: 'Could not verify an item', body, filesModified: [] } }
+  assert.deepEqual(triageVerdict(card(), [stopped], 'Lead'), { running: false, stopped: true, blocks: [], note: null, changed: null, sentBefore: null })
+  assert.deepEqual(triageVerdict(card(), [flagged], 'Lead'), { running: false, stopped: true, reportedFailure: 'Lead reported the triage as failed: Could not verify an item', blocks: [], note: null, changed: null, sentBefore: null })
+  const historyOf = (entry: BoardItem) => historySteps({ ...card(), triageTasks: [entry] }, [agent('lea', 'Lead')])
+  assert.equal(historyOf(stopped).find((step) => step.title === 'Triage stopped · round 2')?.detail, 'The lead stopped without a report: nothing was triaged, and the card waits for you.')
+  const failure = historyOf(flagged).find((step) => step.title === 'Triage reported as failed · round 2')
+  assert.equal(failure?.detail, 'Lead reported the triage as failed: Could not verify an item\n\nNothing was triaged, and the card waits for you.')
   assert.deepEqual(triageVerdict(card(), [{ ...triage(body, 2, 'blocked'), workerEnded: true }], 'Lead')?.stopped, true)
   assert.deepEqual(triageVerdict(card(), [{ ...triage(body), status: null }], 'Lead')?.stopped, true, 'a spec never started')
   assert.deepEqual(triageVerdict(card(), [triage(body, 2, 'dispatched')], 'Lead'), { running: true, stopped: false, blocks: [], note: null, changed: null, sentBefore: null })
@@ -1742,6 +1761,10 @@ test('Next step says who the card waits for and the action that moves it on, in 
   assert.deepEqual(kinds(reviewStopped), ['review'])
 
   const review = (subject: string) => item({ key: 'spec:review', column: 'Done', state: 'review-done', persona: 'reviewer', status: 'completed', report: { outcome: 'succeeded', subject, body: '', filesModified: [] } })
+  const failedReview = { ...review('Approve: partial findings'), status: 'failed', report: { outcome: 'failed', subject: 'Approve: partial findings', body: '', filesModified: [] } }
+  const failedReviewStep = step({ ...reported, ...reviewer('failed') }, { review: failedReview })
+  assert.equal(failedReviewStep.text, 'Reviewer reported the review as failed: Approve: partial findings')
+  assert.deepEqual(kinds(failedReviewStep), ['review'])
   const done = { ...reported, state: 'reviewed' as const, ...reviewer('completed') }
   // A review that asks for changes once the review rounds are used up (the person's Send back of round 1 here) waits for you.
   const usedUp = {
@@ -2201,6 +2224,21 @@ test('a failed or stopped extra review restores the hold, its actions, and its p
     assert.deepEqual(step?.actions.map(({ kind }) => kind), ['review', 'merge', 'send-back'])
     assert.equal(roundsUsedHold(card, 2), null, 'a review round remains')
     assert.equal(mergeBlocker(card, null, 2), 'The review of round 2 has not finished.')
+  }
+})
+
+test('a failed extra review names its report in a separate sentence before the hold', () => {
+  const review = { ...reviewOf(2, 'Could not run the checks'), status: 'failed' }
+  const card = reported(2, boardRound(1), { state: 'reviewing', reviewer: { key: review.key, persona: 'b', round: 2, status: 'failed' } })
+  const snapshot = askSnapshot([card, review], 1)
+  for (const subject of ['Could not run the checks', 'Could not run the checks.']) {
+    const step = nextStep({
+      item: card, board: snapshot.board, agents: snapshot.agents, decision: undefined,
+      review: { ...review, report: { outcome: 'failed', subject, body: '', filesModified: [] } }
+    })
+    assert.equal(step?.case, 'rounds-used')
+    assert.match(step?.text ?? '', /^Agent B reported the review as failed: Could not run the checks\. Reworked after /)
+    assert.deepEqual(step?.actions.map(({ kind }) => kind), ['review', 'merge', 'send-back'])
   }
 })
 

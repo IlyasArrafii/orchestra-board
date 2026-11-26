@@ -312,6 +312,30 @@ test('a round, its commit and its saved report build from the history alone (the
   assert.match(text, /The round, in full\./)
 })
 
+test('a failed review keeps its report and treats an approval prefix as part of the subject', () => {
+  const card = approvedItem()
+  const failed = review(1, 'r1', 'Approve: partial findings', { status: 'failed', rounds: [round(1, 'r1', { outcome: 'failed', subject: 'Approve: partial findings', body: 'Partial findings only.' }, { status: 'failed' })] })
+  const text = report({ item: card, all: [card, failed], history: null })
+  assert.match(text, /^- Review of round 1 · Dewi · reported as failed: Approve: partial findings$/m)
+  assert.match(text, /^#### Review of round 1 · Dewi · reported as failed: Approve: partial findings$/m)
+  assert.ok(text.includes('Partial findings only.'))
+  assert.ok(!text.includes('· Dewi · Approve'))
+})
+
+test('a failed triage keeps its raw report and presents none of its items as outcomes or questions', () => {
+  const card = approvedItem()
+  const stopped = item({ key: 'spec:kris-triage-x', persona: 'kris', triages: SPEC, triageRound: 1, taskId: 'g1', status: 'failed' })
+  const body = '- [blocks] Fix the failing check\n- [ready-for-human] Pick the port'
+  const failed = { ...stopped, report: { outcome: 'failed', subject: 'Could not verify the items', body, filesModified: [] } }
+  const text = report({ item: card, all: [card, failed], history: null })
+  assert.match(text, /^- Triage of round 1 · Kris · reported as failed: Could not verify the items$/m)
+  assert.ok(text.includes(`_reported as failed: Could not verify the items_\n\n${body}`))
+  assert.ok(!/2 items:|\*\*Blocks\*\*|\*\*Ready for a person\*\*|Questions for you/.test(text))
+  const stoppedText = report({ item: card, all: [card, stopped], history: null })
+  assert.match(stoppedText, /^- Triage of round 1 · Kris · stopped$/m)
+  assert.ok(stoppedText.includes('*The triage stopped without a report.*'))
+})
+
 test('the triage section lists each item with its outcome and the task it wrote, and its questions', () => {
   const card = approvedItem()
   const triage = item({

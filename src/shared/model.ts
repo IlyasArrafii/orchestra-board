@@ -1,6 +1,7 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
 import type { Agent, BoardItem, FollowUpWhy, QuestionRecord, TriageCounts, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, DetectedAgent, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, TriageListed, Verdict, WorkerSlot, WatchStatus } from '../protocol'
+import { withSentenceStop } from './sentence'
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
@@ -1202,8 +1203,10 @@ export function currentTriage(item: BoardItem, triages: BoardItem[] | undefined)
 export type TriageVerdict = {
   /** The lead is still triaging. */
   running: boolean
-  /** The triage ended without a report (it failed, or its spec never started): nothing was triaged. */
+  /** The triage failed or its spec never started: nothing was triaged. */
   stopped: boolean
+  /** The lead and report subject, present when a stopped triage left a report. */
+  reportedFailure?: string
   blocks: TriageItem[]
   note: string | null
   /** What the triage changed in the task's worktree, when the board saw a change on its completion. */
@@ -1228,7 +1231,9 @@ export function triageVerdict(item: BoardItem, triages: BoardItem[] | undefined,
   const changed = triage.rounds?.at(-1)?.worktreeChanged ?? null
   if (triage.status !== 'completed') {
     const running = triageRunning(triage)
-    return { running, stopped: !running, blocks: [], note: null, changed, sentBefore: null }
+    const report = latestReportOf(triage)
+    const reportedFailure = countsAsFailed(triage) && report ? reportedTriageFailureText(lead, report.subject) : null
+    return { running, stopped: !running, ...(reportedFailure ? { reportedFailure } : {}), blocks: [], note: null, changed, sentBefore: null }
   }
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
   const blocks = triageBlocks(triage)
@@ -2455,13 +2460,19 @@ export function nextStep(input: NextStepInput): NextStep | null {
 
   if (item.column === 'In Progress') return { case: 'working', waiter: 'agent', agent: item.persona, text: `${worker} is working on round ${round}`, actions: [], round, since: parseUtc(item.createdAt) }
 
+  const current = item.reviewer && item.reviewer.round === round && item.reviewer.status ? item.reviewer : null
+  const reviewReport = current && countsAsFailed(current) && review?.key === current.key ? latestReportOf(review) : null
+  const reviewFailure = reviewReport && current
+    ? reportedReviewFailureText(name(current.persona), reviewReport.subject)
+    : null
+
   // The rework of the last review round waits for the person, including after an extra review stops.
   const hold = roundsUsedHold(item, board.reviewRounds)
   if (hold) {
     return {
       case: 'rounds-used',
       waiter: 'you',
-      text: `${roundsHoldText(hold)}. Review it once more, merge it, or send it back to ${worker}.`,
+      text: `${reviewFailure ? `${withSentenceStop(reviewFailure)} ` : ''}${roundsHoldText(hold)}. Review it once more, merge it, or send it back to ${worker}.`,
       actions: [{ kind: 'review' }, { kind: 'merge' }, { kind: 'send-back' }],
       round
     }
@@ -2493,10 +2504,12 @@ export function nextStep(input: NextStepInput): NextStep | null {
       round
     }
   }
-  const current = item.reviewer && item.reviewer.round === round && item.reviewer.status ? item.reviewer : null
   if (!current) return { case: 'reviewing', waiter: 'agent', agent: item.persona, text: `${worker} has not reported round ${round} yet.`, actions: [], round }
   const reviewer = name(current.persona)
-  if (countsAsFailed(current)) return { case: 'review-stopped', waiter: 'you', text: `${reviewer}'s review stopped.`, actions: [{ kind: 'review' }], round }
+  if (countsAsFailed(current)) {
+    const text = reviewFailure ?? `${reviewer}'s review stopped.`
+    return { case: 'review-stopped', waiter: 'you', text, actions: [{ kind: 'review' }], round }
+  }
   if (current.status !== 'completed') return { case: 'reviewing', waiter: 'agent', agent: current.persona, text: `${reviewer} is reviewing round ${round}.`, actions: [], round }
 
   if (item.column === 'Under Review' && input.sendBackPending) {
@@ -2783,10 +2796,25 @@ export function roundReported(task: { status: string | null; workerEnded?: boole
   return task?.status === 'completed' || reportedFailed(task)
 }
 
-/** How the card says a round reported as failed: "Bagas reported round 2 as failed: The typecheck fails outside the change". */
+/** How the card names the worker and the report subject when a round was reported as failed. */
 export function reportedFailedText(worker: string, round: number, subject: string | null | undefined): string {
+  const text = reportedFailureText(`${worker} reported round ${round} as failed`, subject)
+  return subject?.trim() ? text : `${text}.`
+}
+
+export function reportedReviewFailureText(reviewer: string, subject: string | null | undefined): string {
+  const text = reportedFailureText(`${reviewer} reported the review as failed`, subject)
+  return subject?.trim() ? text : withSentenceStop(text)
+}
+
+export function reportedTriageFailureText(lead: string, subject: string | null | undefined): string {
+  return reportedFailureText(`${lead} reported the triage as failed`, subject)
+}
+
+/** Add the failed report's subject, or explain that it had none. */
+export function reportedFailureText(text: string, subject: string | null | undefined): string {
   const said = subject?.trim()
-  return said ? `${worker} reported round ${round} as failed: ${said}` : `${worker} reported round ${round} as failed, with no subject.`
+  return said ? `${text}: ${said}` : `${text}, with no subject`
 }
 
 /** How a round ended, or where it is: "succeeded", "failed", "working", … */
@@ -3040,16 +3068,18 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     const picked = review.rounds?.find((round) => round.picked)?.picked
     if (started !== null) timed.push({ key: started, title: `Review started${label}`, aside: '', when: started, date: null, by: withPick(name(review.persona), picked), detail: '', tone: 'review' })
     if (finished === null) continue
-    const verdict = reviewVerdict(review.report?.subject)
     const stopped = countsAsFailed(review)
+    const report = latestReportOf(review)
+    const verdict = stopped ? null : reviewVerdict(review.report?.subject)
+    const state = stopped ? (report ? 'Review reported as failed' : 'Review stopped') : 'Review delivered'
     timed.push({
       key: finished,
-      title: `${stopped ? 'Review stopped' : 'Review delivered'}${label}`,
+      title: `${state}${label}`,
       aside: verdict ? VERDICT_LABEL[verdict] : '',
       when: finished,
       date: null,
       by: name(review.persona),
-      detail: review.report?.subject ?? '',
+      detail: stopped && report ? reportedReviewFailureText(name(review.persona), report.subject) : (review.report?.subject ?? ''),
       tone: stopped ? 'danger' : verdict ? VERDICT_TONE[verdict] : 'review'
     })
   }
@@ -3096,12 +3126,16 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     const finished = parseUtc(triage.completedAt)
     const failed = countsAsFailed(triage)
     timed.push({ key: started, title: `Triage started · round ${round}`, aside: finished === null && !failed ? 'triaging' : '', when: started, date: null, by: lead, detail: '', tone: 'note', triage: finished === null ? triage.key : undefined })
+    const report = latestReportOf(triage)
     if (failed) {
-      timed.push({ key: (finished ?? started) + 0.1, title: `Triage stopped · round ${round}`, aside: '', when: finished ?? started, date: null, by: lead, detail: 'The lead stopped without a report: nothing was triaged, and the card waits for you.', tone: 'danger' })
+      const state = report ? 'Triage reported as failed' : 'Triage stopped'
+      const detail = report
+        ? `${reportedTriageFailureText(lead, report.subject)}\n\nNothing was triaged, and the card waits for you.`
+        : 'The lead stopped without a report: nothing was triaged, and the card waits for you.'
+      timed.push({ key: (finished ?? started) + 0.1, title: `${state} · round ${round}`, aside: '', when: finished ?? started, date: null, by: lead, detail, tone: 'danger' })
       continue
     }
     if (finished === null) continue
-    const report = latestReportOf(triage)
     const parsed = parseTriage(report?.body)
     const blocks = parsed.items.some((entry) => entry.outcome === 'blocks')
     // A triage is read-only: one that changed the task's worktree is said first, since the review never saw that change.

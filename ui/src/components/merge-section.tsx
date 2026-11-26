@@ -45,7 +45,7 @@ export type MergeProps = {
    */
   review: { reviewer: string; subject: string; findings: string[]; note: string | null; noteMissing: string | null } | null
   /**
-   * The lead's triage of the latest round, when one ran: still running, stopped without a report, or its blocking items with the note Send back
+   * The lead's triage of the latest round, when one ran: still running, stopped, or its blocking items with the note Send back
    * with the lead's reasons writes (null when nothing blocks: the card is ready to merge), and what it changed in the worktree. Null without a triage.
    */
   triage: (TriageVerdict & { lead: string }) | null
@@ -454,7 +454,11 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
             {merge.triage.sentBefore && <p className="mt-1 text-[11px] text-status-review [overflow-wrap:anywhere]">{triageWaitText(merge.triage.sentBefore)}</p>}
           </div>
         ) : merge.triage.stopped ? (
-          <p className="text-xs text-status-review">{merge.triage.lead}'s triage stopped without a report: nothing was triaged, so what the task leaves over is still open.</p>
+          <p className="text-xs text-status-review [overflow-wrap:anywhere]">
+            {merge.triage.reportedFailure
+              ? <>{merge.triage.reportedFailure}<br />Nothing was triaged, so what the task leaves over is still open.</>
+              : <>{merge.triage.lead}'s triage stopped without a report: nothing was triaged, so what the task leaves over is still open.</>}
+          </p>
         ) : merge.triage.changed ? null : (
           <p className="text-xs text-status-done">{merge.triage.lead} triaged what the task leaves over: ready to merge.</p>
         )

@@ -27,6 +27,8 @@ import {
   parseUtc,
   personaName,
   reviewEntries,
+  reportedFailed,
+  reportedFailureText,
   reviewVerdict,
   roundStarts,
   roundStatus,
@@ -197,7 +199,7 @@ function contextOf(input: CardReportInput): Context {
     consults: linkedTasks('consult', consultTasksOf(item, all, renamed), history),
     triages: linkedTasks('triage', triageTasksOf(item, all, renamed), history).map((triage) => ({
       ...triage,
-      reportItems: triageReportItems(triage.report?.body, triage.saved?.text)
+      reportItems: countsAsFailed(triage) ? [] : triageReportItems(triage.report?.body, triage.saved?.text)
     })),
     lines,
     runs,
@@ -251,10 +253,15 @@ function roundSection(context: Context, round: TaskRound): string[] {
   return out
 }
 
+function reviewState(review: LinkedTask): string {
+  if (reportedFailed(review)) return reportedFailureText('reported as failed', review.report?.subject)
+  if (countsAsFailed(review)) return 'stopped'
+  const verdict = reviewVerdict(review.report?.subject)
+  return verdict ? VERDICT_LABEL[verdict] : 'no verdict'
+}
+
 function reviewSection(context: Context, review: LinkedTask): string[] {
-  const subject = review.report?.subject ?? null
-  const verdict = reviewVerdict(subject)
-  const state = verdict ? VERDICT_LABEL[verdict] : countsAsFailed(review) ? 'stopped' : 'no verdict'
+  const state = reviewState(review)
   const out = [`#### Review of round ${review.round} · ${context.name(review.persona)} · ${state}`, '']
   // A review's subject and body stay beside its saved report (unlike a round's report, which the file replaces).
   const report = reportLines(review.report, 'Review:')
@@ -305,14 +312,19 @@ function raisedBy(item: TriageItem, list: TriageListed[] | null): string {
 function triageSection(context: Context): string[] {
   const out: string[] = ['## Triage', '']
   for (const triage of context.triages) {
-    // A triage that has not finished kept no items: say where it stands instead of calling its report missing.
+    out.push(`### ${context.name(triage.persona)} · round ${triage.round}`, '')
+    if (countsAsFailed(triage)) {
+      out.push(triage.report ? `_${reportedFailureText('reported as failed', triage.report.subject)}_` : '*The triage stopped without a report.*', '')
+      if (triage.saved?.text) out.push(savedNote(triage.saved), '', triage.saved.text.trim(), '')
+      else if (triage.report?.body) out.push(triage.report.body.trim(), '')
+      if (triage.worktreeChanged) out.push(`**Worktree:** ${triage.worktreeChanged}`, '')
+      continue
+    }
     if (triage.status !== null && triage.status !== 'completed' && !triage.report && !triage.saved?.text) {
-      out.push(`### ${context.name(triage.persona)} · round ${triage.round}`, '')
-      out.push(countsAsFailed(triage) ? '*The triage stopped without a report.*' : '*The triage is still running; its report is not there yet.*', '')
+      out.push('*The triage is still running; its report is not there yet.*', '')
       continue
     }
     const { reportItems } = triage
-    out.push(`### ${context.name(triage.persona)} · round ${triage.round}`, '')
     out.push(`_${triageSummary(reportItems)}_`, '')
     if (!triage.report && !triage.saved?.text) out.push(NOT_KEPT, '')
     for (const item of reportItems) {
@@ -426,17 +438,18 @@ function summary(context: Context): string[] {
     out.push(`- Round ${round.round} · ${roundWorker(context, round)} · ${roundStatus(round)}${subject}${took}`)
   }
   for (const review of context.reviews) {
-    const verdict = reviewVerdict(review.report?.subject)
-    const subject = review.report?.subject ? ` · ${review.report.subject}` : ''
-    out.push(`- Review of round ${review.round} · ${context.name(review.persona)} · ${verdict ? VERDICT_LABEL[verdict] : countsAsFailed(review) ? 'stopped' : 'no verdict'}${subject}`)
+    const subject = !countsAsFailed(review) && review.report?.subject ? ` · ${review.report.subject}` : ''
+    out.push(`- Review of round ${review.round} · ${context.name(review.persona)} · ${reviewState(review)}${subject}`)
   }
   for (const triage of context.triages) {
     const state =
-      triage.status !== null && triage.status !== 'completed'
-        ? (countsAsFailed(triage) ? 'stopped' : 'running')
-        : triage.report || triage.saved?.text
-          ? triageSummary(triage.reportItems)
-          : 'not kept'
+      countsAsFailed(triage)
+        ? triage.report ? reportedFailureText('reported as failed', triage.report.subject) : 'stopped'
+        : triage.status !== null && triage.status !== 'completed'
+          ? 'running'
+          : triage.report || triage.saved?.text
+            ? triageSummary(triage.reportItems)
+            : 'not kept'
     out.push(`- Triage of round ${triage.round} · ${context.name(triage.persona)} · ${state}`)
   }
   const landing = context.history?.landing
