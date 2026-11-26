@@ -389,9 +389,10 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     assert.match(manual, /## steer <task> "<update>"[\s\S]*A running task you wrote that only needs an update is steered, never replaced or removed\./, 'agents steer their running tasks instead of replacing them')
     assert.match(manual, /refuses a card that has not started \(edit its spec instead\), one under review \(send it back with a note instead\) and one that is done/)
     const steer = manual.slice(manual.indexOf('## steer <task>'), manual.indexOf('## remove <task>'))
-    assert.match(steer, /If the command prints a line beginning "Orca did not answer in time", the update stays recorded as a `Steer` line and may have reached the worker\. Show the line as it is\. Send the same update again only if the person asks after checking the worker's session\./)
+    assert.match(steer, /If the command prints a line beginning "Orca did not answer in time" or the outcome file in requests\/done\/ has that line as its message, the update stays recorded as a `Steer` line and may have reached the worker\. Show the line as it is\. Send the same update again only if the person asks after checking the worker's session\./)
     const requests = manual.slice(manual.indexOf('### How assign, start, review, steer, remove and answer run'), manual.indexOf('## task <title>'))
     assert.match(requests, /1: the board refused and the line says why, or Orca did not confirm a steer\. For an unconfirmed steer, the line says the update stays recorded and may have reached the worker\. 2:/)
+    assert.match(requests, /The file way[^\n]*`"ok": false` means the board refused the request or, for a steer, Orca did not confirm it\. When Orca did not confirm a steer, the message begins "Orca did not answer in time"\. The update stays recorded as a `Steer` line and may have reached the worker\./)
     assert.ok(manual.includes(`## tasks\n\nRun this and show its output as it is:\n\n    ${command} tasks\n`), 'tasks prints what the board keeps current')
     assert.ok(!manual.includes('-Json'), 'no command reads the raw board JSON')
     assert.ok(manual.includes(`Chat sessions: ${CHAT_SESSION_RULE}`), 'agent sessions start, assign and review only through these commands')
@@ -419,6 +420,18 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     assert.equal(readFileSync(skillPath(repo), 'utf8'), 'my own skill', 'a skill that is not ours is never replaced')
   } finally {
     rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('orchestra-board help lists an unconfirmed steer under exit code 1', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-help-'))
+  try {
+    await ensureGuide(dir, jevTeam)
+    const usage = await cli(dir, ['help']).done
+    assert.equal(usage.code, 0)
+    assert.match(usage.stdout, /Exit code 0: done\. 1: the board refused, the command was wrong, or Orca did not confirm a steer\. 2: no outcome in time\./)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 

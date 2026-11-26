@@ -382,7 +382,7 @@ An update of plain words only (letters, digits, spaces and . , : ; ? -) may go o
 
 Steer a card whose worker runs (In Progress, working or paused) when its task is right but needs an update. When Orca confirms the send, the worker gets the update at once in its own session and applies it in the same round. The board records the update in the spec as a \`Steer\` line under \`## Review\`, which the review checks too. A running task you wrote that only needs an update is steered, never replaced or removed. The board refuses a card that has not started (edit its spec instead), one under review (send it back with a note instead) and one that is done (there is nothing to steer).
 
-If the command prints a line beginning "Orca did not answer in time", the update stays recorded as a \`Steer\` line and may have reached the worker. Show the line as it is. Send the same update again only if the person asks after checking the worker's session.
+If the command prints a line beginning "Orca did not answer in time" or the outcome file in requests/done/ has that line as its message, the update stays recorded as a \`Steer\` line and may have reached the worker. Show the line as it is. Send the same update again only if the person asks after checking the worker's session.
 
 ## remove <task>
 
@@ -406,7 +406,7 @@ The command writes one request file to ${join(teamFolder, REQUESTS_DIR)}, \`{ "a
 
 Exit code 0: done. 1: the board refused and the line says why, or Orca did not confirm a steer. For an unconfirmed steer, the line says the update stays recorded and may have reached the worker. 2: no outcome within ${REQUEST_WAIT_SECONDS} seconds, and the line says which case it is: the board is not running in Orca, so the command withdrew the request and nothing changed (send it again once the board runs); or the board is still working on it (check with \`tasks\`, and do not send it again).
 
-The file way is always safe, whatever the text holds, because no shell reads it: write that JSON yourself with your file tool to requests/<any name>.tmp, rename it to the same name ending in .json, wait for requests/done/<that name> (\`{ "ok": true | false, "message": "<what the board did>" }\`), show its message and remove it.
+The file way is always safe, whatever the text holds, because no shell reads it: write that JSON yourself with your file tool to requests/<any name>.tmp, rename it to the same name ending in .json, wait for requests/done/<that name> (\`{ "ok": true | false, "message": "<what the board did>" }\`), show its message and remove it. \`"ok": false\` means the board refused the request or, for a steer, Orca did not confirm it. When Orca did not confirm a steer, the message begins "Orca did not answer in time". The update stays recorded as a \`Steer\` line and may have reached the worker.
 
 ## task <title>
 
