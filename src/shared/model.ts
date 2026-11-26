@@ -482,14 +482,19 @@ export function automaticRounds(lines: string[]): number {
 }
 
 /**
- * The send-backs the board made by itself for the card's lead's triage, oldest first: the lead's name as the board
- * signed it and the triaged round. The board makes one per card; a card sent back under an older rule may hold more.
+ * The send-backs the board made by itself for the card's lead's triage, oldest first: the lead's current name
+ * and the triaged round. The board makes one per card; a card sent back under an older rule may hold more.
  * The person's Send back with the lead's reasons is not one of them.
  */
-export function leadSendBacks(lines: string[]): Array<{ lead: string; round: number }> {
+export function leadSendBacks(lines: string[], agents: Agent[] = [], renamed?: RenameMap): Array<{ lead: string; round: number }> {
   return roundStarts(lines)
     .filter((entry) => isAutomatic(entry) && isTriageHandback(entry))
-    .map((entry) => ({ lead: (entry.by ?? '').replace(BOARD_AUTHOR, '').trim(), round: handbackRound(entry) ?? 0 }))
+    .map((entry) => ({ lead: handbackSigner(entry, agents, renamed), round: handbackRound(entry) ?? 0 }))
+}
+
+function handbackSigner(entry: ReviewEntry, agents: Agent[], renamed?: RenameMap): string {
+  const signed = (entry.by ?? '').replace(BOARD_AUTHOR, '').trim()
+  return namedAgent(signed, agents, renamed)?.name ?? signed
 }
 
 /**
@@ -516,13 +521,13 @@ export function roundTriageFix(lines: string[], round: number): { lead: string; 
  * so a card in a later round, reworking or waiting for its next review, shows it by the hand-backs its lines hold: a
  * review's, or a triage's (a triage follows an approving review).
  */
-export function reviewRoundsText(item: BoardItem, reviewRounds: number): string[] {
+export function reviewRoundsText(item: BoardItem, reviewRounds: number, agents: Agent[] = [], renamed?: RenameMap): string[] {
   if (!isTaskCard(item)) return []
   const lines = item.review?.lines ?? []
   if (!item.reviewer && !roundStarts(lines).some((entry) => handbackOf(entry))) return []
   return [
     `Review rounds: ${automaticRounds(lines)} of ${reviewRoundsOf(reviewRounds)} used`,
-    ...leadSendBacks(lines).map((sent) => `Went back once for ${sent.lead}'s triage of round ${sent.round}, not as a review round`)
+    ...leadSendBacks(lines, agents, renamed).map((sent) => `Went back once for ${sent.lead}'s triage of round ${sent.round}, not as a review round`)
   ]
 }
 
@@ -663,7 +668,7 @@ export function reviewRoundsFlow(reviewRounds: number): string {
   return `${rounds}: ${Array.from({ length: rounds }, () => 'review → rework').join(' → ')} → waits for you.`
 }
 
-/** A held rework (roundsUsedHold): the reworked `round`, the `reviewed` round whose review asked for it, that reviewer's name as the board signed it, and the setting. */
+/** A held rework (roundsUsedHold): the reworked `round`, the `reviewed` round whose review asked for it, the reviewer's current name when known, and the setting. */
 export type RoundsHold = { round: number; reviewed: number; reviewer: string; rounds: number }
 
 /**
@@ -677,7 +682,7 @@ export type RoundsHold = { round: number; reviewed: number; reviewer: string; ro
  * A round whose worker reported it as failed (reportedFailed) is not held: it waits for its review like any round
  * reported as failed, and Approve & merge runs only once that review approves.
  */
-export function roundsUsedHold(item: BoardItem, reviewRounds: number): RoundsHold | null {
+export function roundsUsedHold(item: BoardItem, reviewRounds: number, agents: Agent[] = [], renamed?: RenameMap): RoundsHold | null {
   if (!item.taskId || item.column !== 'Under Review' || !isTaskCard(item) || item.status !== 'completed') return null
   const round = item.olderTaskIds.length + 1
   if (round < 2) return null
@@ -694,7 +699,7 @@ export function roundsUsedHold(item: BoardItem, reviewRounds: number): RoundsHol
   if (!started || !isReviewRound(started)) return null
   const rounds = reviewRoundsOf(reviewRounds)
   if (starts.slice(0, index + 1).filter(isReviewRound).length < rounds) return null
-  return { round, reviewed: round - 1, reviewer: (started.by ?? '').replace(BOARD_AUTHOR, '').trim(), rounds }
+  return { round, reviewed: round - 1, reviewer: handbackSigner(started, agents, renamed), rounds }
 }
 
 /** How the card says a held rework (roundsUsedHold): "Reworked after B's review of round 1; not reviewed again (Review rounds: 1)". */
@@ -1252,7 +1257,7 @@ export const triageWaitText = (sent: { lead: string; round: number }) =>
 /** A lead's triage task that neither reported nor stopped: it works, or waits in Orca for its start. A spec never started is not running. */
 export const triageRunning = (triage: Pick<BoardItem, 'status' | 'workerEnded'>): boolean => Boolean(triage.status) && triage.status !== 'completed' && !countsAsFailed(triage)
 
-export function triageVerdict(item: BoardItem, triages: BoardItem[] | undefined, lead: string): TriageVerdict | null {
+export function triageVerdict(item: BoardItem, triages: BoardItem[] | undefined, lead: string, agents: Agent[] = [], renamed?: RenameMap): TriageVerdict | null {
   const triage = currentTriage(item, triages)
   if (!triage) return null
   const changed = triage.rounds?.at(-1)?.worktreeChanged ?? null
@@ -1265,8 +1270,27 @@ export function triageVerdict(item: BoardItem, triages: BoardItem[] | undefined,
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
   const blocks = triageBlocks(triage)
   // The send-back of this very round, written and not started yet, is still the board's to finish.
-  const sentBefore = blocks.length ? (leadSendBacks(item.review?.lines ?? []).find((sent) => sent.round !== round) ?? null) : null
+  const sentBefore = blocks.length ? (leadSendBacks(item.review?.lines ?? [], agents, renamed).find((sent) => sent.round !== round) ?? null) : null
   return { running: false, stopped: false, blocks, note: blocks.length ? triageHandbackNote({ lead, round, blocks }) : null, changed, sentBefore }
+}
+
+/** The review status shared by the details' Reviewer row, Next step and Merge section. */
+export function cardReviewStatus(
+  item: BoardItem,
+  triages: BoardItem[] | undefined,
+  { board, agents, renamed }: Pick<BoardSnapshot, 'agents' | 'renamed'> & { board: Pick<BoardPolicy, 'reviewRounds'> }
+) {
+  const hold = roundsUsedHold(item, board.reviewRounds, agents, renamed)
+  const roundsText = reviewRoundsText(item, board.reviewRounds, agents, renamed)
+  const triage = currentTriage(item, triages)
+  const lead = triage ? personaName(triage.persona, agents) : ''
+  const verdict = triage ? triageVerdict(item, triages, lead, agents, renamed) : null
+  return {
+    hold,
+    roundsText,
+    mergeHold: hold ? roundsHoldMergeText(hold) : null,
+    triage: verdict ? { lead, ...verdict } : null
+  }
 }
 
 /** The cards a card's triages wrote: their `**Follow-up of:**` line names this card (cardNamed, the links' one rule). */
@@ -2494,7 +2518,7 @@ export function nextStep(input: NextStepInput): NextStep | null {
     : null
 
   // The rework of the last review round waits for the person, including after an extra review stops.
-  const hold = roundsUsedHold(item, board.reviewRounds)
+  const hold = roundsUsedHold(item, board.reviewRounds, agents, renamed)
   if (hold) {
     return {
       case: 'rounds-used',
@@ -2510,7 +2534,7 @@ export function nextStep(input: NextStepInput): NextStep | null {
     if (auto) {
       // The fix for a lead's triage is always reviewed, and its review checks the blocking items.
       const fix = item.taskId ? roundTriageFix(item.review?.lines ?? [], round) : null
-      const of = fix ? ` of the fix for ${fix.lead}'s triage of round ${fix.round}` : ''
+      const of = fix ? ` of the fix for ${namedAgent(fix.lead, agents, renamed)?.name ?? fix.lead}'s triage of round ${fix.round}` : ''
       return { case: 'review-starts', waiter: 'board', text: `The board starts ${name(auto.agent)}'s review${of}.`, actions: [], suggested: from(auto), round }
     }
     // With Jev as the picker and no decision yet, the board asks Jev and then starts the review or asks you; with no
