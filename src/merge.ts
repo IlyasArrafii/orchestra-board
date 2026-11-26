@@ -790,6 +790,15 @@ export class MergeViews {
     await this.save()
   }
 
+  async rename(folder: string, from: string, to: string): Promise<void> {
+    await this.loaded
+    const views = this.byFolder[folder] ?? {}
+    if (from === to || !views[from]) return
+    const { [from]: view, ...rest } = views
+    this.byFolder = { ...this.byFolder, [folder]: { ...rest, [to]: { ...view, key: to } } }
+    await this.save()
+  }
+
   private save(): Promise<void> {
     const snapshot = this.byFolder
     this.saving = this.saving.then(() => this.storage.set(VIEWS_KEY, snapshot as never)).catch((error: unknown) => this.log(`The cards' merge checks were not kept: ${errorText(error)}`))

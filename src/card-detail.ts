@@ -493,7 +493,10 @@ export async function readCardHistory(teamFolder: string, key: string): Promise<
   if (!file) return null
   try {
     const history = JSON.parse((await readFile(file, 'utf8')).replace(/^﻿/, '')) as Partial<CardHistory> | null
-    return history?.version === 1 && Array.isArray(history.rounds) ? (history as CardHistory) : null
+    if (history?.version !== 1 || !Array.isArray(history.rounds)) return null
+    // A renamed history file still holds the Merge section saved under the card's former key.
+    if (history.landing && history.landing.key !== key) history.landing = { ...history.landing, key }
+    return history as CardHistory
   } catch {
     return null
   }
