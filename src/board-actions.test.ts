@@ -9308,6 +9308,150 @@ function triageReports(ctx: Ctx, task: OrcaTaskRow, lines: string[]): void {
 const closeCard = (worker: Worker) => worker.request('task.move', { key: TASK_A_KEY, to: 'Done', verdict: 'Closed' }) as Promise<{ message: string }>
 const cleanupLog = (dir: string) => logLines(dir).filter((line) => line.type === 'cleanup').map((line) => line.text)
 
+const RENAMED_TASK_A_KEY = 'spec:renamed-engineer-ship-it'
+const saveEngineerName = (worker: Worker, name: string) =>
+  worker.request('team.saveAgent', { agent: { ...AGENT_A, name, team: null, model: null, effort: null, color: '#3b82f6', note: '' }, prompt: '# Agent A\nYou build.\n', create: false }) as Promise<TeamState>
+const mergeStatus = async (worker: Worker, key: string) =>
+  ((await worker.request('task.mergeStatus', { key })) as { view: MergeView | null }).view
+
+test("renaming an agent keeps a merged card's cleanup waiting until the lead reports", () => {
+  let wt = ''
+  return withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker, host } = ctx
+      const repo = dirname(dir)
+      wt = taskACommit(repo, fake)
+      const triage = await triageWorks(ctx)
+      keepSessions(ctx)
+      await worker.request('task.merge', { key: TASK_A_KEY })
+      const merged = await mergeEnd(worker)
+      assert.equal(merged.phase, 'merged', merged.message ?? undefined)
+      assert.equal(merged.cleanup, AGENT_C_TRIAGE_WAITS)
+      await refreshUntil(worker, () => cleanupLog(dir).includes(`cleanup: ${AGENT_C_TRIAGE_WAITS}`) || undefined)
+
+      const waiting = host.data().storage.cleanupWait
+      assert.deepEqual(waiting, { [dir]: [TASK_A_KEY] })
+      const sameId = await saveEngineerName(worker, 'AGENT A')
+      assert.equal(sameId.config.agents.find((agent) => agent.id === AGENT_A.id)?.name, 'AGENT A')
+      assert.deepEqual(host.data().storage.cleanupWait, waiting)
+
+      await saveEngineerName(worker, 'Renamed Engineer')
+      const board = (await worker.request('board.load', { force: true })) as BoardResult
+      assert.ok(board.ok)
+      const card = board.snapshot.items.find((item) => item.key === RENAMED_TASK_A_KEY)
+      assert.deepEqual([card?.specFile, card?.column], ['tasks/renamed-engineer-ship-it.md', 'Done'])
+      assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [RENAMED_TASK_A_KEY] })
+      const view = await mergeStatus(worker, RENAMED_TASK_A_KEY)
+      assert.deepEqual([view?.key, view?.cleanup, view?.cleanupLeft], [RENAMED_TASK_A_KEY, AGENT_C_TRIAGE_WAITS, true])
+      await settle(worker, 2)
+      assert.ok(existsSync(wt))
+      assert.deepEqual(cleanupCalls(fake), [])
+
+      triageReports(ctx, triage, ASKS)
+      const cleaned = await refreshUntil(worker, () => mergePosts(worker).find((entry) => entry.key === RENAMED_TASK_A_KEY && entry.cleanupResult))
+      assert.equal(cleaned.cleanupLeft, false)
+      assert.ok(!existsSync(wt), 'the worktree was removed')
+      assert.deepEqual(host.data().storage.cleanupWait, {})
+      assert.deepEqual(await mergeStatus(worker, RENAMED_TASK_A_KEY), cleaned)
+      const lines = cleanupLog(dir)
+      assert.equal(lines.length, 2)
+      assert.match(lines[1], /^cleanup: Closed 3 sessions of the task\. Removed the worktree/)
+      assert.equal(fake.calls.filter((call) => call === 'worktree rm').length, 1)
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test("renaming an agent moves a card's conflicting Merge section to its new key", () => {
+  let wt = ''
+  return withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker, host } = ctx
+      const repo = dirname(dir)
+      wt = taskACommit(repo, fake)
+      writeFileSync(join(repo, 'README.md'), '# Repo, elsewhere\n')
+      git(repo, 'commit', '-q', '-am', 'feat: elsewhere')
+      await approvedRound(ctx, NO_FOLLOW_UPS)
+      await worker.request('board.load', { force: true })
+      await worker.request('task.merge', { key: TASK_A_KEY })
+      const conflict = await mergeEnd(worker)
+      assert.equal(conflict.phase, 'conflict')
+      assert.deepEqual(conflict.conflicts, ['README.md'])
+      await checksCleanedUp(repo)
+      const before = await mergeStatus(worker, TASK_A_KEY)
+      assert.equal(before?.phase, 'conflict')
+      const stored = host.data().storage.mergeViews
+
+      await saveEngineerName(worker, 'AGENT A')
+      assert.deepEqual(host.data().storage.mergeViews, stored)
+      assert.deepEqual(await mergeStatus(worker, TASK_A_KEY), before)
+
+      await saveEngineerName(worker, 'Renamed Engineer')
+      const board = (await worker.request('board.load')) as BoardResult
+      assert.ok(board.ok)
+      assert.equal(board.snapshot.items.find((item) => item.key === RENAMED_TASK_A_KEY)?.column, 'Under Review')
+      assert.deepEqual(await mergeStatus(worker, RENAMED_TASK_A_KEY), { ...before, key: RENAMED_TASK_A_KEY })
+      assert.deepEqual(host.data().storage.mergeViews, { [dir]: { [RENAMED_TASK_A_KEY]: { ...conflict, key: RENAMED_TASK_A_KEY } } })
+      assert.equal(await mergeStatus(worker, TASK_A_KEY), null)
+    },
+    { agents: [AGENT_A, AGENT_B], git: true }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test('a waiting review follows a renamed agent and starts its existing spec once after reload', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker, host }) => {
+      const refused = 'Orca could not open a terminal.'
+      fake.failStart = refused
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      const refusals = () => notices(worker).filter((message) => message.includes(refused))
+      await worker.command('orchestra-board.refresh')
+      await waitFor(() => refusals()[0])
+      const spec = specArg(fake.starts[0])
+      const reviewFile = join(dir, 'tasks', spec)
+      assert.match(readFileSync(reviewFile, 'utf8'), /\*\*Reviews:\*\* tasks\/agent-a-ship-it\.md/)
+      assert.deepEqual(waitingReviews(host, dir), { [TASK_A_KEY]: { round: 1, reviewer: AGENT_B.id } })
+      // Once the review is picked, the saved wait is what lets the board start it after a reload.
+      const team = (await worker.request('team.load')) as TeamState
+      await worker.request('team.saveBoard', { board: { ...team.config.board, reviews: 'ask' } })
+
+      const waiting = host.data().storage.reviewWait
+      await saveEngineerName(worker, 'AGENT A')
+      assert.deepEqual(host.data().storage.reviewWait, waiting)
+
+      await saveEngineerName(worker, 'Renamed Engineer')
+      assert.deepEqual(waitingReviews(host, dir), { [RENAMED_TASK_A_KEY]: { round: 1, reviewer: AGENT_B.id } })
+      const written = readFileSync(reviewFile, 'utf8')
+      assert.match(written, /\*\*Reviews:\*\* tasks\/renamed-engineer-ship-it\.md/)
+      await waitFor(() => refusals()[1])
+      assert.equal(fake.made.length, 0)
+      await worker.deactivate()
+      fake.failStart = undefined
+
+      const reloaded = await mountWorker(workerModule, { host })
+      try {
+        await waitFor(() => reviewStarted(reloaded)[0])
+        boardSees(bin, fake.tasks)
+        await settle(reloaded, 2)
+        assert.deepEqual(fake.made.map(specArg), [spec])
+        assert.equal(fake.tasks[1].spec, written)
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), [spec, 'renamed-engineer-ship-it.md'].sort())
+        assert.deepEqual(host.data().storage.reviewWait, {})
+        const board = (await reloaded.request('board.load')) as BoardResult
+        assert.ok(board.ok)
+        assert.equal(board.snapshot.items.find((item) => item.key === RENAMED_TASK_A_KEY)?.state, 'reviewing')
+      } finally {
+        await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
+    },
+    { agents: [AGENT_A, AGENT_B], board: { reviews: 'auto', picker: 'lead', lead: AGENT_B.id } }
+  ))
+
 test("a card merged by Approve & merge while the lead's triage works keeps its worktree, branch and the triage's session; the Cleanup step says it waits, and the board cleans up by itself when the triage reports", () => {
   let wt = ''
   return withBoard(
@@ -9432,6 +9576,44 @@ test("a card merged while the lead acts on an answer is cleaned up by itself onc
       await refreshUntil(worker, () => (!existsSync(wt) ? true : undefined))
       assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released', task_3: 'released', [run.id]: 'released' })
       assert.ok(!hasBranch(repo, 'orchestra/agent-a-ship-it'))
+      assert.deepEqual([releases(fake), fake.calls.filter((call) => call === 'worktree rm').length], [4, 1])
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+})
+
+test("an agent rename while the lead acts on an answer keeps the merged card's cleanup waiting until that run reports", () => {
+  let wt = ''
+  return withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker, host } = ctx
+      wt = taskACommit(dirname(dir), fake)
+      await triageAsked(ctx, [ASKS[2]])
+      const reply = await sendAnswer(ctx, 'a1.json', { question: 1, answer: 'three times' })
+      assert.ok(reply.ok, reply.message)
+      const run = await answerRun(ctx, 1)
+      keepSessions(ctx, run.id)
+      await worker.request('task.merge', { key: TASK_A_KEY })
+      const merged = await mergeEnd(worker)
+      const waits = 'The cleanup waits: Agent C is still acting on your answer to question 1. It runs by itself once Agent C reports.'
+      assert.equal(merged.phase, 'merged', merged.message ?? undefined)
+      assert.equal(merged.cleanup, waits)
+      await refreshUntil(worker, () => cleanupLog(dir).includes(`cleanup: ${waits}`) || undefined)
+
+      await saveEngineerName(worker, 'Renamed Engineer')
+      await settle(worker, 2)
+      assert.ok(existsSync(wt), 'the worktree stays while the lead acts')
+      assert.deepEqual(cleanupCalls(fake), [])
+      assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [RENAMED_TASK_A_KEY] })
+      const waiting = await mergeStatus(worker, RENAMED_TASK_A_KEY)
+      assert.deepEqual([waiting?.key, waiting?.cleanup, waiting?.cleanupLeft], [RENAMED_TASK_A_KEY, waits, true])
+
+      await leadActs(ctx, run, '- [none] Retry policy — the client retries already (src/client.ts)', 1)
+      const line = await refreshUntil(worker, () => cleanupLog(dir).find((entry) => entry.startsWith('cleanup: Closed 4 sessions')))
+      assert.match(line, /Removed the worktree/)
+      assert.ok(!existsSync(wt))
+      assert.deepEqual(host.data().storage.cleanupWait, {})
       assert.deepEqual([releases(fake), fake.calls.filter((call) => call === 'worktree rm').length], [4, 1])
     },
     { ...QUESTIONS_TEAM, git: true }

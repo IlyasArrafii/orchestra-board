@@ -207,6 +207,15 @@ export class ReviewWait {
     await this.prune(folder, (each) => each !== key)
   }
 
+  /** The card's spec moved. Its pending review still belongs to the same round and reviewer. */
+  async rename(folder: string, from: string, to: string): Promise<void> {
+    await this.loaded
+    const entries = this.byFolder[folder] ?? {}
+    if (from === to || !entries[from]) return
+    const { [from]: review, ...rest } = entries
+    await this.write(folder, { ...rest, [to]: review })
+  }
+
   /**
    * After a board read: a review waits while its card is in Under Review in the review's round, whatever reviews
    * the round has (a second review, or one after a failed review, is waited for too); it stops waiting when the card

@@ -88,7 +88,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { cardNamed, isAction, latestReportOf, parseTriage, parseUtc, personSendBackPending, questionOpen } from './shared/model'
+import { cardNamed, isAction, latestReportOf, linkedSpecFile, parseTriage, parseUtc, personSendBackPending, questionOpen } from './shared/model'
 import { withSentenceStop } from './shared/sentence'
 import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
@@ -991,7 +991,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
             startQueue.rename(folder, oldKey, newKey),
             readySince.rename(folder, oldKey, newKey),
             checkoutWait.rename(folder, oldKey, newKey),
-            pickWait.rename(folder, oldKey, newKey)
+            pickWait.rename(folder, oldKey, newKey),
+            reviewWait.rename(folder, oldKey, newKey),
+            cleanupWait.rename(folder, oldKey, newKey),
+            mergeViews.rename(folder, oldKey, newKey)
           ])
           const failure = moved.find((result) => result.status === 'rejected')
           if (failure) throw failure.reason
@@ -2056,8 +2059,18 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
 
   /** The runs of the card's leads that the cleanup waits for now: its running triages and its runs on answers (cleanupHolds). */
   async function runsHoldingCleanup(folder: string, item: BoardItem): Promise<CleanupHold[]> {
-    const answering = questionsOf(await questionsStore.read(folder), item.key).filter(answerRunning)
-    return cleanupHolds(item, [...fullItems.values()], answering, teamState?.config.renamed)
+    const { questions } = await questionsStore.read(folder)
+    const cards = [...fullItems.values()]
+    const renamed = teamState?.config.renamed
+    const specs = new Set(cards.map((card) => card.specFile))
+    // A question the person already answered may still name the old spec while the lead acts on it.
+    const answering = questions.filter((question) =>
+      answerRunning(question) && (
+        question.card === item.key ||
+        (item.specFile && question.spec && linkedSpecFile(question.spec, (file) => specs.has(file), renamed) === item.specFile)
+      )
+    )
+    return cleanupHolds(item, cards, answering, renamed)
   }
 
   /**
@@ -2067,6 +2080,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * twice. The person has nothing to decide: the card's Merge section shows what it did, and so do the log and the event log.
    */
   async function finishWaitingCleanups(folder: string): Promise<void> {
+    while (renaming) await renaming
     await cleanupWait.settle(folder, fullItems)
     let finished = false
     for (const key of await cleanupWait.keys(folder)) {
@@ -2701,6 +2715,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * what it left in the middle in the task's worktree aborted (a report means it no longer works there).
    */
   async function onResolverReport(folder: string, taskId: string, message: InboxMessage): Promise<boolean> {
+    while (renaming) await renaming
     const found = (await mergeViews.all(folder)).find((entry) => entry.phase === 'resolving' && entry.resolver?.taskId === taskId)
     if (!found?.resolver) return false
     const report = clip((message.subject || message.body || '').trim() || '(no report)')
@@ -2729,6 +2744,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * them at once; an idle turn only after 15 quiet minutes. True when the escalation was a resolver's.
    */
   async function onResolverEscalation(folder: string, message: InboxMessage): Promise<boolean> {
+    while (renaming) await renaming
     const { taskId } = messagePayload(message)
     const view = taskId ? (await mergeViews.all(folder)).find((entry) => entry.phase === 'resolving' && entry.resolver?.taskId === taskId) : undefined
     if (!view?.resolver) return false
@@ -2852,7 +2868,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
 
   /** Every action that changes a card waits for the card's lock (see card-queue.ts). */
   const cards = new CardQueue()
-  /** An agent rename while it moves specs and their waiting records. Card jobs and queue pruning wait for it. */
+  /** An agent rename while it moves specs and their records. Card jobs and wait pruning wait for it. */
   let renaming: Promise<unknown> | null = null
   /** The label of the board's own jobs on a card (inbox import, a card whose dependencies are Done) until they start it. */
   const AUTOMATIC = 'auto'
@@ -3856,6 +3872,7 @@ ${section}` }
   async function startReviews(folder: string): Promise<void> {
     await saveReportedRounds(folder)
     await saveMissedReports(folder)
+    while (renaming) await renaming
     await reviewWait.settle(folder, fullItems)
     const pending = await reviewWait.entries(folder)
     const failedBefore = JSON.stringify([...reviewErrors.keys()])
