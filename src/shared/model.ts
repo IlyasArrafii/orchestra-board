@@ -292,6 +292,16 @@ export function reviewVerdict(subject: string | null | undefined): ReviewVerdict
 /** A branch the board made for a task (orchestra/<spec>), the only kind Approve & merge lands. */
 export const isTaskBranch = (branch: string | null | undefined): boolean => /^orchestra\/[a-z0-9][a-z0-9-]*$/.test(branch ?? '')
 
+function latestReviewBlocker(item: BoardItem, round: number, review: Pick<BoardItem, 'report'> | null | undefined) {
+  if (!roundReported(item)) return 'round-not-reported'
+  if (!item.reviewer || item.reviewer.round !== round || !item.reviewer.status) return 'review-not-started'
+  if (item.reviewer.status !== 'completed') return 'review-not-finished'
+  const verdict = reviewVerdict(review?.report?.subject)
+  if (verdict === 'request-changes') return 'changes-requested'
+  if (!verdict) return 'no-verdict'
+  return null
+}
+
 /**
  * Returns the reason a card cannot use Approve & merge, or null when it can. The task must be Under Review in its
  * own branch, with its latest round reported (roundReported). A running review blocks the merge, and a completed
@@ -304,16 +314,18 @@ export const isTaskBranch = (branch: string | null | undefined): boolean => /^or
 export function mergeBlocker(item: BoardItem, review: Pick<BoardItem, 'report'> | null | undefined, reviewRounds: number): string | null {
   if (item.column !== 'Under Review' || !isTaskCard(item)) return 'Only a task card in Under Review is merged.'
   if (!isTaskBranch(item.branch)) return 'The task did not run in a branch of its own (orchestra/…), so the board does not merge it.'
-  if (!roundReported(item)) return countsAsFailed(item) ? 'The latest round failed without a report.' : 'The latest round has not reported.'
-  // The last round's rework, which the board does not review again (roundsUsedHold), is the person's to merge.
-  if (roundsUsedHold(item, reviewRounds)) return null
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
-  if (!item.reviewer || item.reviewer.round !== round || !item.reviewer.status) return `Round ${round} has no review yet.`
-  if (item.reviewer.status !== 'completed') return `The review of round ${round} has not finished.`
-  const verdict = reviewVerdict(review?.report?.subject)
-  if (verdict === 'request-changes') return `The review of round ${round} asks for changes.`
-  if (!verdict) return `The review of round ${round} gave no verdict.`
-  return null
+  const blocker = latestReviewBlocker(item, round, review)
+  if (blocker === 'round-not-reported') return countsAsFailed(item) ? 'The latest round failed without a report.' : 'The latest round has not reported.'
+  // A reported rework with no rounds left is the person's to merge.
+  if (roundsUsedHold(item, reviewRounds)) return null
+  switch (blocker) {
+    case 'review-not-started': return `Round ${round} has no review yet.`
+    case 'review-not-finished': return `The review of round ${round} has not finished.`
+    case 'changes-requested': return `The review of round ${round} asks for changes.`
+    case 'no-verdict': return `The review of round ${round} gave no verdict.`
+    case null: return null
+  }
 }
 
 /** Closing a card with a failed latest round is shown as Failed, resolved. */
@@ -340,13 +352,14 @@ export function cardReportBlocker(item: BoardItem, review: Pick<BoardItem, 'repo
   const round = item.taskId ? item.olderTaskIds.length + 1 : 1
   if (item.column === 'Backlog') return `"${item.title}" has not started, so it has no round to report.`
   if (item.column === 'In Progress') return `"${item.title}" is still working on round ${round}: its Full report appears once that round has reported and its review approves.`
-  if (!roundReported(item)) return `Round ${round} has not reported, so there is nothing to report yet.`
-  if (!item.reviewer || item.reviewer.round !== round || !item.reviewer.status) return `Round ${round} has no review yet: its Full report appears once its review approves.`
-  if (item.reviewer.status !== 'completed') return `The review of round ${round} has not finished: its Full report appears once it delivers a verdict.`
-  const verdict = reviewVerdict(review?.report?.subject)
-  if (verdict === 'request-changes') return `The review of round ${round} asks for changes: its Full report appears once the next round is done and reviewed.`
-  if (!verdict) return `The review of round ${round} gave no verdict, so its Full report is not ready.`
-  return null
+  switch (latestReviewBlocker(item, round, review)) {
+    case 'round-not-reported': return `Round ${round} has not reported, so there is nothing to report yet.`
+    case 'review-not-started': return `Round ${round} has no review yet: its Full report appears once its review approves.`
+    case 'review-not-finished': return `The review of round ${round} has not finished: its Full report appears once it delivers a verdict.`
+    case 'changes-requested': return `The review of round ${round} asks for changes: its Full report appears once the next round is done and reviewed.`
+    case 'no-verdict': return `The review of round ${round} gave no verdict, so its Full report is not ready.`
+    case null: return null
+  }
 }
 
 /** Whether the board can build the card's Full report (see cardReportBlocker). */
@@ -390,6 +403,10 @@ const BOARD_AUTHOR = / via Orchestra Board$/
 /** Who the board writes a line of the person's as (Changes requested, Send back, a verdict). */
 export const PERSON_AUTHOR = `${PERSON} via Orchestra Board`
 
+function boardAuthorName(by: string): string | null {
+  return BOARD_AUTHOR.test(by) ? by.replace(BOARD_AUTHOR, '') : null
+}
+
 /**
  * Who writes the lines of a round the board sends back by itself: "<reviewer> via Orchestra Board". The board
  * controls the name it puts there, so the line reads back as the reviewer's: "(" and ")" go, which would end the
@@ -407,8 +424,9 @@ export function boardAuthor(reviewer: { id: string; name: string }): string {
 
 /** Whether a Changes requested entry is one the board wrote by itself for a reviewer (boardAuthor), not the person's. */
 function isAutomatic(entry: ReviewEntry): boolean {
-  if (entry.head !== 'Changes requested' || !entry.by || !BOARD_AUTHOR.test(entry.by)) return false
-  return entry.by.replace(BOARD_AUTHOR, '').trim().toLowerCase() !== PERSON
+  if (entry.head !== 'Changes requested' || !entry.by) return false
+  const name = boardAuthorName(entry.by)
+  return name !== null && name.trim().toLowerCase() !== PERSON
 }
 
 /**
@@ -418,6 +436,15 @@ function isAutomatic(entry: ReviewEntry): boolean {
 const handbackOf = (entry: ReviewEntry): { who: string; kind: 'review' | 'triage'; round: number } | null => {
   const named = /^(.*)'s (review|triage) of round (\d+):/.exec(entry.note.split('\n')[0])
   return named ? { who: named[1].trim(), kind: named[2] as 'review' | 'triage', round: Number(named[3]) } : null
+}
+
+/** Who wrote a send-back, as the card's Full report names them. */
+export function sendBackWho(entry: ReviewEntry): string {
+  const by = entry.by?.trim()
+  if (!by || by === PERSON_AUTHOR || by.toLowerCase() === PERSON) return 'you'
+  const name = boardAuthorName(by)
+  if (name === null) return by
+  return `the board, for ${name}'s ${handbackOf(entry)?.kind ?? 'review'}`
 }
 
 /** The round a hand-back note names, or null for a note of the person's own. */

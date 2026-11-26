@@ -60,7 +60,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { messageOf, request } from '@/lib/orca'
 import { cn } from '@/lib/utils'
 import { FitPill, NeedsYouBadge, StateBadge, identOf } from './board-card'
-import { CardTabs, ReviewDetail, Time, VerdictBadge, fullTime } from './card-history'
+import { CardTabs, Empty, Failed, ReportDialog, ReviewDetail, Time, VerdictBadge, fullTime } from './card-history'
 import { AgentAvatar, ColumnDot, PriorityIcon, StatusIcon } from './icons'
 import { LinkedWorkTasks } from './linked-work-tasks'
 import { Markdown } from './markdown'
@@ -132,36 +132,30 @@ function CardReportDialog({ cardKey, title, now, onClose }: { cardKey: string; t
   }, [cardKey])
   const built = loaded ? Date.parse(loaded.builtAt) : Number.NaN
   return (
-    <Dialog open onOpenChange={(value) => !value && onClose()}>
-      <DialogContent className="flex max-h-[90vh] w-[min(900px,96vw)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none">
-        <header className="border-b px-4 py-3 pr-12">
-          <DialogTitle className="text-[15px] leading-snug">Full report · {title}</DialogTitle>
-          <DialogDescription asChild>
-            <div className="mt-1 text-xs text-muted-foreground">
-              <p>
-                The board built it from the card's history
-                {Number.isFinite(built) && (
-                  <>
-                    {' '}
-                    <Time ms={built} now={now} />
-                  </>
-                )}
-                .
-              </p>
-            </div>
-          </DialogDescription>
-        </header>
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3 text-[13px]">
-          {error ? (
-            <p className="text-sm text-destructive">{error}</p>
-          ) : loaded ? (
-            <Markdown source={loaded.markdown} />
-          ) : (
-            <p className="text-sm text-muted-foreground">Building the report…</p>
+    <ReportDialog
+      title={title}
+      onClose={onClose}
+      description={
+        <p>
+          The board built it from the card's history
+          {Number.isFinite(built) && (
+            <>
+              {' '}
+              <Time ms={built} now={now} />
+            </>
           )}
-        </div>
-      </DialogContent>
-    </Dialog>
+          .
+        </p>
+      }
+    >
+      {error ? (
+        <Failed message={error} />
+      ) : loaded ? (
+        <Markdown source={loaded.markdown} />
+      ) : (
+        <Empty>Building the report…</Empty>
+      )}
+    </ReportDialog>
   )
 }
 
