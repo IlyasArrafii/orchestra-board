@@ -15,7 +15,7 @@ const conflictsOf = (parts: ConflictPart[]) => parts.filter((part): part is Conf
 
 test('one conflict: the base side, the task side, the lines around it, each numbered on its own side', () => {
   const text = ['a', 'b', '<<<<<<< main', 'base 1', 'base 2', '=======', 'task 1', '>>>>>>> feature', 'c', ''].join('\n')
-  const { parts, conflicts } = parseConflicts(text)
+  const { parts, conflicts } = parseConflicts(text, 'main', 'feature')
   assert.equal(conflicts, 1)
   assert.deepEqual(parts, [
     { kind: 'context', lines: ['a', 'b'], base: [1, 2], task: [1, 2] },
@@ -26,7 +26,7 @@ test('one conflict: the base side, the task side, the lines around it, each numb
 
 test('several conflicts in one file, each side numbered as the file reads with that side taken', () => {
   const text = ['<<<<<<< main', 'b1', '=======', 't1', 't2', 't3', '>>>>>>> feature', 'same', '<<<<<<< main', 'b2', '=======', '>>>>>>> feature', 'end'].join('\n')
-  const { parts, conflicts } = parseConflicts(text)
+  const { parts, conflicts } = parseConflicts(text, 'main', 'feature')
   assert.equal(conflicts, 2)
   const [first, second] = conflictsOf(parts)
   assert.deepEqual([first.base, first.task], [{ lines: ['b1'], numbers: [1] }, { lines: ['t1', 't2', 't3'], numbers: [1, 2, 3] }])
@@ -37,7 +37,7 @@ test('several conflicts in one file, each side numbered as the file reads with t
 
 test('the original section between ||||||| and ======= is kept with its label and numbers', () => {
   const text = ['top', '<<<<<<< main', 'base', '||||||| 1a2b3c4', 'orig 1', 'orig 2', '=======', 'task', '>>>>>>> feature', 'after'].join('\n')
-  const { parts } = parseConflicts(text)
+  const { parts } = parseConflicts(text, 'main', 'feature')
   const [hunk] = conflictsOf(parts)
   assert.deepEqual(hunk.original, { lines: ['orig 1', 'orig 2'], numbers: [2, 3], label: '1a2b3c4' })
   assert.deepEqual(hunk.base, { lines: ['base'], numbers: [2] })
@@ -46,14 +46,14 @@ test('the original section between ||||||| and ======= is kept with its label an
 
 test('marker labels that are branch names with slashes, and paths after a colon, are read whole', () => {
   const text = ['<<<<<<< team/base-branch', 'b', '||||||| merged common ancestors', 'o', '=======', 't', '>>>>>>> feature/some/task:src/old name.ts'].join('\n')
-  const { parts, conflicts } = parseConflicts(text)
+  const { parts, conflicts } = parseConflicts(text, 'team/base-branch', 'feature/some/task')
   assert.equal(conflicts, 1)
   assert.deepEqual(parts, [{ kind: 'conflict', base: { lines: ['b'], numbers: [1] }, task: { lines: ['t'], numbers: [1] }, original: { lines: ['o'], numbers: [1], label: 'merged common ancestors' } }])
 })
 
 test('CRLF line endings: the markers are found and the CRs dropped', () => {
   const text = ['x', '<<<<<<< main', 'base', '||||||| abc', 'orig', '=======', 'task', '>>>>>>> feature/x', 'y', ''].join('\r\n')
-  const { parts, conflicts } = parseConflicts(text)
+  const { parts, conflicts } = parseConflicts(text, 'main', 'feature/x')
   assert.equal(conflicts, 1)
   assert.deepEqual(parts, [
     { kind: 'context', lines: ['x'], base: [1], task: [1] },
@@ -63,10 +63,54 @@ test('CRLF line endings: the markers are found and the CRs dropped', () => {
 })
 
 test('a file with no markers is all context; markers that never close, or longer runs, are plain lines', () => {
-  assert.deepEqual(parseConflicts('one\ntwo\n'), { parts: [{ kind: 'context', lines: ['one', 'two'], base: [1, 2], task: [1, 2] }], conflicts: 0 })
-  assert.deepEqual(parseConflicts(''), { parts: [], conflicts: 0 })
-  assert.equal(parseConflicts(['<<<<<<< main', 'a', '=======', 'b'].join('\n')).conflicts, 0, 'no closing >>>>>>>')
-  assert.equal(parseConflicts(['<<<<<<<< not a marker', '========', '>>>>>>>> nor this'].join('\n')).conflicts, 0)
+  assert.deepEqual(parseConflicts('one\ntwo\n', 'main', 'feature'), { parts: [{ kind: 'context', lines: ['one', 'two'], base: [1, 2], task: [1, 2] }], conflicts: 0 })
+  assert.deepEqual(parseConflicts('', 'main', 'feature'), { parts: [], conflicts: 0 })
+  assert.equal(parseConflicts(['<<<<<<< main', 'a', '=======', 'b'].join('\n'), 'main', 'feature').conflicts, 0, 'no closing >>>>>>>')
+  assert.equal(parseConflicts(['<<<<<<<< not a marker', '========', '>>>>>>>> nor this'].join('\n'), 'main', 'feature').conflicts, 0)
+})
+
+test('a marker example beside a real conflict keeps its context line numbers', () => {
+  const example = ['<<<<<<< example/base', 'before', '=======', 'after', '>>>>>>> example/task']
+  const text = ['<<<<<<< <base>', 'base 1', 'base 2', '=======', 'task', '>>>>>>> <task branch>', ...example].join('\n')
+  const { parts, conflicts } = parseConflicts(text, '<base>', '<task branch>')
+  assert.equal(conflicts, 1)
+  assert.deepEqual(parts[1], { kind: 'context', lines: example, base: [3, 4, 5, 6, 7], task: [2, 3, 4, 5, 6] })
+})
+
+test('example outer markers inside a conflict stay on their own sides', () => {
+  const base = ['base', '<<<<<<< example/base', 'example opening marker']
+  const task = ['task', '>>>>>>> example/task', 'example closing marker']
+  const text = ['<<<<<<< <base>', ...base, '||||||| abc', 'original', '=======', ...task, '>>>>>>> <task branch>'].join('\n')
+  assert.deepEqual(parseConflicts(text, '<base>', '<task branch>'), {
+    parts: [{ kind: 'conflict', base: { lines: base, numbers: [1, 2, 3] }, task: { lines: task, numbers: [1, 2, 3] }, original: { lines: ['original'], numbers: [1], label: 'abc' } }],
+    conflicts: 1
+  })
+})
+
+test('rename labels accept a different path on each side', () => {
+  const text = ['<<<<<<< <base>:old/name.txt', 'base', '||||||| abc:old/name.txt', 'original', '=======', 'task', '>>>>>>> <task branch>:new/name.txt'].join('\n')
+  const { parts, conflicts } = parseConflicts(text, '<base>', '<task branch>')
+  assert.equal(conflicts, 1)
+  assert.deepEqual(parts, [{ kind: 'conflict', base: { lines: ['base'], numbers: [1] }, task: { lines: ['task'], numbers: [1] }, original: { lines: ['original'], numbers: [1], label: 'abc:old/name.txt' } }])
+})
+
+test('unlabelled marker examples are context', () => {
+  const lines = ['<<<<<<<', 'before', '=======', 'after', '>>>>>>>']
+  assert.deepEqual(parseConflicts(lines.join('\n'), '<base>', '<task branch>'), {
+    parts: [{ kind: 'context', lines, base: [1, 2, 3, 4, 5], task: [1, 2, 3, 4, 5] }],
+    conflicts: 0
+  })
+})
+
+test('a longer branch name with the expected prefix does not match either marker', () => {
+  const numbers = [1, 2, 3, 4, 5]
+  for (const [start, end] of [['<base>-next', '<task branch>'], ['<base>', '<task branch>-next']]) {
+    const lines = [`<<<<<<< ${start}`, 'before', '=======', 'after', `>>>>>>> ${end}`]
+    assert.deepEqual(parseConflicts(lines.join('\n'), '<base>', '<task branch>'), {
+      parts: [{ kind: 'context', lines, base: numbers, task: numbers }],
+      conflicts: 0
+    })
+  }
 })
 
 test('lineMap matches each line to its line in the other file; inserted lines have none; too many edits give up', () => {
@@ -78,7 +122,7 @@ test('lineMap matches each line to its line in the other file; inserted lines ha
 })
 
 test("renumber gives a side its own file's numbers, and none at all without that file or when it differs too much", () => {
-  const { parts } = parseConflicts(['new', 'a', '<<<<<<< main', 'base', '||||||| abc', 'orig', '=======', 'task', '>>>>>>> feature', 'z'].join('\n'))
+  const { parts } = parseConflicts(['new', 'a', '<<<<<<< main', 'base', '||||||| abc', 'orig', '=======', 'task', '>>>>>>> feature', 'z'].join('\n'), 'main', 'feature')
   const base = renumber(parts, 'base', ['a', 'base', 'z'])
   assert.deepEqual(base[0], { kind: 'context', lines: ['new', 'a'], base: [null, 1], task: [1, 2] }, "a line merged in from the task has no base number")
   assert.deepEqual(conflictsOf(base)[0].base.numbers, [2])
@@ -95,7 +139,7 @@ test("renumber gives a side its own file's numbers, and none at all without that
 test('foldContext keeps CONTEXT lines next to each conflict and turns the rest into gaps', () => {
   const lines = (from: number, count: number) => Array.from({ length: count }, (_, n) => `l${from + n}`)
   const text = [...lines(1, 10), '<<<<<<< main', 'b', '=======', 't', '>>>>>>> feature', ...lines(11, 10), '<<<<<<< main', 'b', '=======', 't', '>>>>>>> feature', ...lines(21, 2)].join('\n')
-  const folded = foldContext(parseConflicts(text).parts)
+  const folded = foldContext(parseConflicts(text, 'main', 'feature').parts)
   assert.deepEqual(
     folded.map((part) => (part.kind === 'gap' ? `gap ${part.count}` : part.kind === 'context' ? part.lines.join(',') : 'conflict')),
     ['gap 7', 'l8,l9,l10', 'conflict', 'l11,l12,l13', 'gap 4', 'l18,l19,l20', 'conflict', 'l21,l22']
