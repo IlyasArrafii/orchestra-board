@@ -177,17 +177,16 @@ test('no readable catalog says why: no file, no user data, bad JSON, an unknown 
 })
 
 /**
- * Detection on a user-data folder whose catalog holds models for claude, codex and gemini, with no agent binary
- * on the PATH, and `orca agent installed` answered by `answer`.
+ * Detection with a fixture catalog, no agent binary on the PATH, and `orca agent installed` answered by `answer`.
  */
-async function detectWith(answer: OrcaRunner) {
+async function detectWith(answer: OrcaRunner, extraModels: Record<string, string> = {}) {
   const userData = mkdtempSync(join(tmpdir(), 'orchestra-userdata-'))
   const emptyPath = mkdtempSync(join(tmpdir(), 'orchestra-path-'))
-  const models = (id: string) => ({ at: 1, models: [{ id, label: id }] })
-  writeFileSync(
-    join(userData, 'agent-model-catalog.json'),
-    JSON.stringify({ entries: [{ agent: 'claude', discovered: models('opus') }, { agent: 'codex', discovered: models('gpt') }, { agent: 'gemini', discovered: models('pro') }] })
-  )
+  const entries = Object.entries({ claude: 'opus', codex: 'gpt', gemini: 'pro', ...extraModels }).map(([agent, id]) => ({
+    agent,
+    discovered: { at: 1, models: [{ id, label: id }] }
+  }))
+  writeFileSync(join(userData, 'agent-model-catalog.json'), JSON.stringify({ entries }))
   const asked: Array<{ args: string[]; timeoutMs: number }> = []
   setOrcaRunner((args, env, timeoutMs) => {
     asked.push({ args, timeoutMs })
@@ -248,7 +247,8 @@ test('an agent Orca lists that the table does not hold is available under its na
     listed([
       { id: 'my-custom-agent', name: 'My Custom Agent', default: false },
       { id: 'claude', name: 'Claude', default: true }
-    ])
+    ]),
+    { 'my-custom-agent': 'custom-model' }
   )
   const custom = result.agents[0]
   assert.deepEqual(
@@ -261,6 +261,27 @@ test('an agent Orca lists that the table does not hold is available under its na
 test('an agent Orca lists that takes none has no models, even when the catalog holds some', async () => {
   const result = await detectWith(listed([{ id: 'gemini', name: 'Gemini', default: false }]))
   assert.deepEqual(result.agents[0].models, [])
+})
+
+test("Qwen Code uses Orca's id in its list and in the fallback", async () => {
+  const id = 'qwen-code'
+  const label = 'Qwen Code'
+  const fromOrca = await detectWith(listed([{ id, name: label, default: false }]))
+  const fromFiles = await detectWith(
+    async () => {
+      throw new OrcaError('Unknown command: agent installed', { code: 'invalid_argument' })
+    },
+    { [id]: 'qwen-model' }
+  )
+  assert.equal(fromOrca.fallbackReason, null)
+  assert.equal(fromFiles.fallbackReason, 'this Orca has no "orca agent installed"')
+  for (const { agents } of [fromOrca, fromFiles]) {
+    const qwen = agents.filter((agent) => agent.label === label)
+    assert.deepEqual(qwen.map((agent) => agent.id), [id])
+    assert.equal(qwen[0].installed, true)
+    assert.equal(qwen[0].enabled, true)
+    assert.equal(agents.some((agent) => agent.id === 'qwen'), false)
+  }
 })
 
 test("an Orca without the command: today's detection, and the reason says so", async () => {
