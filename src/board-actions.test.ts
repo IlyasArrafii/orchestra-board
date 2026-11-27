@@ -5,7 +5,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
-import { test as nodeTest } from 'node:test'
+import { test as nodeTest, type TestContext } from 'node:test'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { removeTempFolder, removeTempFolderWithRetry } from './test-temp-folder'
 import * as workerModule from './worker'
@@ -528,12 +528,45 @@ async function withBoard(
   }
 }
 
-function deferred(): { promise: Promise<void>; resolve: () => void } {
+type Gate = { promise: Promise<void>; resolve: () => void }
+
+function deferred(): Gate {
   let resolve = () => {}
   const promise = new Promise<void>((done) => {
     resolve = done
   })
   return { promise, resolve }
+}
+
+/**
+ * Holds an assign job before its rename (until `gates.rename`) and after it (until `gates.finish`), so a test can land
+ * the rename while another request waits. `onStart` runs when a start job reaches the card's queue; `onRun` sees every
+ * card job as it is called. `gates.settled` resolves once the assign's job has ended and its lock is released.
+ */
+function holdAssign(
+  t: TestContext,
+  gates: { assigning: Gate; rename: Gate; renamed: Gate; finish: Gate; settled?: Gate },
+  onStart?: () => void | Promise<void>,
+  onRun?: (key: Parameters<CardQueue['run']>[0], label: string) => void
+): void {
+  const run = CardQueue.prototype.run
+  t.mock.method(CardQueue.prototype, 'run', async function <T>(this: CardQueue, key: Parameters<CardQueue['run']>[0], label: string, job: (lock: CardLock) => Promise<T>): Promise<T> {
+    onRun?.(key, label)
+    if (label === 'start') await onStart?.()
+    if (label !== 'assign') return run.call(this, key, label, job) as Promise<T>
+    try {
+      return (await run.call(this, key, label, async (lock) => {
+        gates.assigning.resolve()
+        await gates.rename.promise
+        const value = await job(lock)
+        gates.renamed.resolve()
+        await gates.finish.promise
+        return value
+      })) as T
+    } finally {
+      gates.settled?.resolve()
+    }
+  })
 }
 
 /**
@@ -725,34 +758,16 @@ nodeTest('Start next follows a rename that its selection read has not seen', (t)
     const renamed = deferred()
     const finishAssign = deferred()
     const queuingStart = deferred()
-    const run = CardQueue.prototype.run
-    t.mock.method(CardQueue.prototype, 'run', function <T>(this: CardQueue, key: Parameters<CardQueue['run']>[0], label: string, job: (lock: CardLock) => Promise<T>): Promise<T> {
-      if (label === 'start') queuingStart.resolve()
-      if (label !== 'assign') return run.call(this, key, label, job) as Promise<T>
-      return run.call(this, key, label, async (lock) => {
-        assigning.resolve()
-        await picking.promise
-        const value = await job(lock)
-        renamed.resolve()
-        await finishAssign.promise
-        return value
-      }) as Promise<T>
-    })
-    const request = CardQueue.prototype.request
-    let holdPick = false
-    t.mock.method(CardQueue.prototype, 'request', async function <T>(this: CardQueue, key: string, job: (target: CardRequest) => Promise<T>): Promise<T> {
-      if (holdPick && key === renameRaceKey) {
-        holdPick = false
-        picking.resolve()
-        await renamed.promise
-      }
-      return request.call(this, key, job) as Promise<T>
+    // Start next's selection read runs while the assign waits to rename; the rename lands just before the start's lock.
+    holdAssign(t, { assigning, rename: picking, renamed, finish: finishAssign }, async () => {
+      picking.resolve()
+      await renamed.promise
+      queuingStart.resolve()
     })
     const assign = worker.request('task.assign', { key: renameRaceKey, agent: renameRaceAgent.id })
     let start: Promise<StartNextResult> | undefined
     try {
       await Promise.race([assigning.promise, assign])
-      holdPick = true
       start = startNextOf(worker, [{ key: renameRaceKey, agent: renameRaceAgent.id }])
       await Promise.race([queuingStart.promise, start, assign])
     } finally {
@@ -815,6 +830,135 @@ nodeTest('a CLI assign follows a rename completed before its first board read', 
       ok: false,
       message: '"Write the guide" is already started: Orca task task_1 (dispatched). Orca keeps its own copy of the spec.'
     })
+    assert.deepEqual(fake.starts.map(specArg), ['writer-write-guide.md'])
+    assert.deepEqual(readdirSync(join(dir, 'tasks')), ['writer-write-guide.md'])
+  }, { agents: [renameRaceAgent] }))
+
+nodeTest('Start next follows a rename of a ticked card that ended before its first board read', (t) =>
+  withBoard({ 'unassigned-write-guide.md': renameRaceSpec }, async ({ dir, fake, worker }) => {
+    const assigning = deferred()
+    const rename = deferred()
+    const renamed = deferred()
+    const finishAssign = deferred()
+    const readHeld = deferred()
+    const releaseRead = deferred()
+    holdAssign(t, { assigning, rename, renamed, finish: finishAssign })
+    const read = BoardReader.prototype.read
+    let holdRead = false
+    t.mock.method(BoardReader.prototype, 'read', async function (this: BoardReader, folder: string) {
+      if (holdRead) {
+        holdRead = false
+        readHeld.resolve()
+        await releaseRead.promise
+      }
+      return read.call(this, folder)
+    })
+    const assign = worker.request('task.assign', { key: renameRaceKey, agent: renameRaceAgent.id })
+    await Promise.race([assigning.promise, assign])
+    holdRead = true
+    const start = startNextOf(worker, [{ key: renameRaceKey, agent: renameRaceAgent.id }])
+    await Promise.race([readHeld.promise, start])
+    try {
+      // The assign renames the ticked card while Start next waits for its first board read.
+      rename.resolve()
+      await renamed.promise
+      finishAssign.resolve()
+    } finally {
+      releaseRead.resolve()
+    }
+    const outcome = await start
+    await assign
+    assert.deepEqual(outcome.notStarted, [])
+    assert.deepEqual(outcome.started, [{ title: 'Write the guide', agent: 'Writer' }])
+    assert.deepEqual(fake.starts.map(specArg), ['writer-write-guide.md'], 'the renamed spec starts once')
+    assert.deepEqual(readdirSync(join(dir, 'tasks')), ['writer-write-guide.md'])
+  }, { agents: [renameRaceAgent] }))
+
+nodeTest('a CLI start --next follows a rename of a ticked card that ended before its Start next read', (t) =>
+  withBoard({ 'unassigned-write-guide.md': renameRaceSpec }, async ({ dir, fake, worker }) => {
+    const filename = 'next-guide.json'
+    const claim = join(dir, 'requests', 'processing', filename)
+    const assigning = deferred()
+    const rename = deferred()
+    const renamed = deferred()
+    const finishAssign = deferred()
+    const readHeld = deferred()
+    const releaseRead = deferred()
+    holdAssign(t, { assigning, rename, renamed, finish: finishAssign })
+    const read = BoardReader.prototype.read
+    let reads = 0
+    let held = false
+    let holdRead = false
+    t.mock.method(BoardReader.prototype, 'read', async function (this: BoardReader, folder: string) {
+      if (existsSync(claim)) reads += 1
+      // The request's own read computes the picks; Start next's read behind it is where the rename lands.
+      if (holdRead && reads === 2) {
+        holdRead = false
+        held = true
+        readHeld.resolve()
+        await releaseRead.promise
+      }
+      return read.call(this, folder)
+    })
+    const assign = worker.request('task.assign', { key: renameRaceKey, agent: renameRaceAgent.id })
+    await Promise.race([assigning.promise, assign])
+    writeRequest(dir, filename, { action: 'next', count: null })
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(join(dir, 'requests', filename), old, old)
+    holdRead = true
+    await worker.request('board.load', { force: true })
+    await waitFor(() => (held ? true : undefined))
+    try {
+      rename.resolve()
+      await renamed.promise
+      finishAssign.resolve()
+    } finally {
+      releaseRead.resolve()
+    }
+    assert.deepEqual(await requestOutcome(worker, dir, filename), { ok: true, message: 'Started "Write the guide" by Writer.' })
+    await assign
+    assert.deepEqual(fake.starts.map(specArg), ['writer-write-guide.md'], 'the renamed spec starts once')
+    assert.deepEqual(readdirSync(join(dir, 'tasks')), ['writer-write-guide.md'])
+  }, { agents: [renameRaceAgent] }))
+
+nodeTest("a CLI start --next reserves the last board read's cards before its read, so a rename in that window follows", (t) =>
+  withBoard({ 'unassigned-write-guide.md': renameRaceSpec }, async ({ dir, fake, worker }) => {
+    const filename = 'next-reserved.json'
+    const claim = join(dir, 'requests', 'processing', filename)
+    const gates = { assigning: deferred(), rename: deferred(), renamed: deferred(), finish: deferred(), settled: deferred() }
+    holdAssign(t, gates)
+    const read = BoardReader.prototype.read
+    let holdRead = true
+    let held = false
+    const releaseRead = deferred()
+    t.mock.method(BoardReader.prototype, 'read', async function (this: BoardReader, folder: string) {
+      const result = await read.call(this, folder)
+      // The request's own read returns the board it captured before the rename; the assign settles while it is held.
+      if (holdRead && existsSync(claim)) {
+        holdRead = false
+        held = true
+        await releaseRead.promise
+      }
+      return result
+    })
+    await loadBoard(worker)
+    const assign = worker.request('task.assign', { key: renameRaceKey, agent: renameRaceAgent.id })
+    await Promise.race([gates.assigning.promise, assign])
+    writeRequest(dir, filename, { action: 'next', count: null })
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(join(dir, 'requests', filename), old, old)
+    await worker.request('board.load', { force: true })
+    await waitFor(() => (held ? true : undefined))
+    try {
+      gates.rename.resolve()
+      await gates.renamed.promise
+      gates.finish.resolve()
+      await gates.settled.promise
+    } finally {
+      releaseRead.resolve()
+    }
+    assert.deepEqual(await requestOutcome(worker, dir, filename), { ok: true, message: 'Started "Write the guide" by Writer.' })
+    await assign
     assert.deepEqual(fake.starts.map(specArg), ['writer-write-guide.md'])
     assert.deepEqual(readdirSync(join(dir, 'tasks')), ['writer-write-guide.md'])
   }, { agents: [renameRaceAgent] }))
@@ -7526,6 +7670,287 @@ test('orchestra-board remove --replaced-by does what Remove card with Replaced b
     assert.ok(notices(worker).includes(`orchestra-board remove "tasks/agent-a-old-api.md" --replaced-by "New API": ${message}`))
     assert.equal(specText(dir, 'agent-a-new-api.md').split('\nReplaces — ').length, 2, 'one Replaces line')
   }, REMOVE_AGENTS))
+
+/** An unassigned card to remove with a replacement: an assign renames it while Remove card reads the board. */
+const unassignedOldApi = '---\n\n# Task: Old API\n\n**Priority:** P1\n\nOld API.\n'
+const unassignedOldApiKey = 'spec:unassigned-old-api'
+const docsWaitingOnOldApi = `${HEAD_A}# Task: API docs\n\n**Priority:** P2\n**Depends on:** Old API\n\nDocs.\n`
+
+nodeTest('Remove card with a replacement follows a rename of the removed card that ended before its first read', (t) =>
+  withBoard({ 'unassigned-old-api.md': unassignedOldApi, 'agent-a-new-api.md': NEW_API, 'agent-a-api-docs.md': docsWaitingOnOldApi }, async ({ dir, worker }) => {
+    const assigning = deferred()
+    const rename = deferred()
+    const renamed = deferred()
+    const finishAssign = deferred()
+    const readHeld = deferred()
+    const releaseRead = deferred()
+    holdAssign(t, { assigning, rename, renamed, finish: finishAssign })
+    const read = BoardReader.prototype.read
+    let holdRead = false
+    t.mock.method(BoardReader.prototype, 'read', async function (this: BoardReader, folder: string) {
+      if (holdRead) {
+        holdRead = false
+        readHeld.resolve()
+        await releaseRead.promise
+      }
+      return read.call(this, folder)
+    })
+    await loadBoard(worker)
+    const assign = worker.request('task.assign', { key: unassignedOldApiKey, agent: renameRaceAgent.id })
+    await Promise.race([assigning.promise, assign])
+    holdRead = true
+    const removal = worker.request('task.remove', { key: unassignedOldApiKey, replacedBy: NEW_API_KEY })
+    await Promise.race([readHeld.promise, removal])
+    try {
+      // The assign renames the removed card while Remove card waits for its first board read.
+      rename.resolve()
+      await renamed.promise
+      finishAssign.resolve()
+    } finally {
+      releaseRead.resolve()
+    }
+    const result = (await removal) as { message: string }
+    await assign
+    assert.match(result.message, /^Removed "Old API"\./)
+    assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-api-docs.md', 'agent-a-new-api.md'], 'the renamed spec is the one removed')
+    assert.equal(dependsLine(specText(dir, 'agent-a-api-docs.md')), '**Depends on:** New API')
+    assert.ok(specText(dir, 'agent-a-api-docs.md').startsWith(docsWaitingOnOldApi.replace('**Depends on:** Old API', '**Depends on:** New API').trimEnd()), 'the rest of the dependent is unchanged')
+    const replacement = (await boardItems(worker)).find((item) => item.title === 'New API') as BoardItem
+    assert.ok(historySteps(replacement).some((step) => step.title === 'Replaces Old API'), "the replacement's History names the removed card")
+  }, { agents: [AGENT_A, renameRaceAgent] }))
+
+nodeTest('orchestra-board remove --replaced-by follows a rename of the replacement that ended before its board read', (t) =>
+  withBoard(apiSpecs(), async ({ dir, fake, worker }) => {
+    const assigning = deferred()
+    const rename = deferred()
+    const renamed = deferred()
+    const finishAssign = deferred()
+    const readHeld = deferred()
+    const releaseRead = deferred()
+    const filename = 'replace-renamed.json'
+    const claim = join(dir, 'requests', 'processing', filename)
+    holdAssign(t, { assigning, rename, renamed, finish: finishAssign })
+    const read = BoardReader.prototype.read
+    let holdRead = false
+    let held = false
+    t.mock.method(BoardReader.prototype, 'read', async function (this: BoardReader, folder: string) {
+      if (holdRead && existsSync(claim)) {
+        holdRead = false
+        held = true
+        readHeld.resolve()
+        await releaseRead.promise
+      }
+      return read.call(this, folder)
+    })
+    await loadBoard(worker)
+    const assign = worker.request('task.assign', { key: NEW_API_KEY, agent: renameRaceAgent.id })
+    await Promise.race([assigning.promise, assign])
+    writeRequest(dir, filename, { action: 'remove', task: 'Old API', replacedBy: 'tasks/agent-a-new-api.md' })
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(join(dir, 'requests', filename), old, old)
+    holdRead = true
+    await worker.request('board.load', { force: true })
+    await waitFor(() => (held ? true : undefined))
+    try {
+      rename.resolve()
+      await renamed.promise
+      finishAssign.resolve()
+    } finally {
+      releaseRead.resolve()
+    }
+    const message = 'Removed "Old API". "API docs" waits for "New API" now. "API notes" waits for "New API" now. "New API" waits for Design the schema too. Deleted tasks/agent-a-old-api.md.'
+    assert.deepEqual(await requestOutcome(worker, dir, filename), { ok: true, message })
+    await assign
+    assert.equal(dependsLine(specText(dir, 'agent-a-api-docs.md')), '**Depends on:** New API; Design the schema')
+    assert.ok(existsSync(join(dir, 'tasks', 'writer-new-api.md')), 'the replacement keeps its new spec name')
+    assert.equal((await boardItems(worker)).find((item) => item.title === 'New API')?.key, 'spec:writer-new-api')
+  }, { agents: [AGENT_A, renameRaceAgent] }))
+
+nodeTest('a removal with a replacement still refuses when a dependent whose link moves is renamed while it waits', (t) =>
+  withBoard(apiSpecs(), async ({ dir, worker }) => {
+    await loadBoard(worker)
+    const waiting = deferred()
+    const release = deferred()
+    const run = CardQueue.prototype.run
+    let arm = false
+    t.mock.method(CardQueue.prototype, 'run', async function <T>(this: CardQueue, key: Parameters<CardQueue['run']>[0], label: string, job: (lock: CardLock) => Promise<T>): Promise<T> {
+      if (arm && (label === 'remove' || label === 'relink')) {
+        arm = false
+        waiting.resolve()
+        await release.promise
+      }
+      return run.call(this, key, label, job) as Promise<T>
+    })
+    arm = true
+    const removal = worker.request('task.remove', { key: OLD_API_KEY, replacedBy: NEW_API_KEY })
+    await Promise.race([waiting.promise, removal])
+    // The plan's first dependent is renamed while the removal waits, before it takes any lock.
+    await worker.request('task.assign', { key: 'spec:agent-a-api-docs', agent: renameRaceAgent.id })
+    release.resolve()
+    await assert.rejects(
+      () => removal,
+      (error: unknown) => error instanceof Error && error.message === 'The cards linked to "Old API" changed while the removal waited: open Remove card again to see what moves.'
+    )
+    assert.ok(existsSync(join(dir, 'tasks', 'agent-a-old-api.md')), 'the card is not removed')
+    assert.equal(specText(dir, 'agent-a-new-api.md'), NEW_API, 'the replacement gets no Replaces line')
+    assert.equal(dependsLine(specText(dir, 'writer-api-docs.md')), '**Depends on:** tasks/agent-a-old-api.md; Design the schema', 'the renamed dependent keeps its link')
+    assert.ok(!existsSync(join(dir, 'state', 'removed-tasks.json')), 'nothing is recorded as removed')
+  }, { agents: [AGENT_A, renameRaceAgent] }))
+
+nodeTest('a removal whose replacement is renamed by an assign ahead in its queue removes it', (t) =>
+  withBoard(apiSpecs(), async ({ dir, worker }) => {
+    await loadBoard(worker)
+    const gates = { assigning: deferred(), rename: deferred(), renamed: deferred(), finish: deferred(), settled: deferred() }
+    const replacementQueued = deferred()
+    const keyOf = (target: Parameters<CardQueue['run']>[0]) => (typeof target === 'string' ? target : target.key)
+    holdAssign(t, gates, undefined, (key, label) => {
+      if (label === 'relink' && keyOf(key) === NEW_API_KEY) replacementQueued.resolve()
+    })
+    const assign = worker.request('task.assign', { key: NEW_API_KEY, agent: renameRaceAgent.id })
+    await Promise.race([gates.assigning.promise, assign])
+    const removal = worker.request('task.remove', { key: OLD_API_KEY, replacedBy: NEW_API_KEY })
+    // The removal's job queued on New API's lock behind the assign; release the rename it waits for.
+    await Promise.race([replacementQueued.promise, removal])
+    gates.rename.resolve()
+    await gates.renamed.promise
+    gates.finish.resolve()
+    await gates.settled.promise
+    const result = (await removal) as { message: string }
+    await assign
+    assert.match(result.message, /^Removed "Old API"\./)
+    assert.equal(dependsLine(specText(dir, 'agent-a-api-docs.md')), '**Depends on:** New API; Design the schema')
+    assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-old-api.md')), 'the removed card is gone')
+    assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-new-api.md')), 'the replacement kept its new spec name')
+    assert.ok(existsSync(join(dir, 'tasks', 'writer-new-api.md')))
+    assert.match(specText(dir, 'writer-new-api.md'), /\n## Review\nReplaces — .* Old API/, "the replacement's History")
+  }, { agents: [AGENT_A, renameRaceAgent] }))
+
+nodeTest('a removal refuses when the replacement is removed and the removed card is renamed into its freed name', (t) =>
+  withBoard(
+    {
+      ...apiSpecs(),
+      'agent-a-shared-api.md': `${HEAD_A}# Task: Shared API\n\n**Priority:** P2\n\nOne.\n`,
+      'agent-b-shared-api.md': `# Agent B\nYou review.\n\n---\n\n# Task: Shared API\n\n**Priority:** P2\n\nTwo.\n`
+    },
+    async ({ dir, worker }) => {
+      await loadBoard(worker)
+      const turnHeld = deferred()
+      const releaseTurn = deferred()
+      const run = CardQueue.prototype.run
+      let holdFirst = true
+      t.mock.method(CardQueue.prototype, 'run', function <T>(this: CardQueue, key: Parameters<CardQueue['run']>[0], label: string, job: (lock: CardLock) => Promise<T>): Promise<T> {
+        return run.call(this, key, label, async (lock) => {
+          if (holdFirst) {
+            holdFirst = false
+            turnHeld.resolve()
+            await releaseTurn.promise
+          }
+          return job(lock)
+        }) as Promise<T>
+      })
+      const read = BoardReader.prototype.read
+      let watchPlan = false
+      const planHeld = deferred()
+      const releasePlan = deferred()
+      t.mock.method(BoardReader.prototype, 'read', async function (this: BoardReader, folder: string) {
+        const result = await read.call(this, folder)
+        if (watchPlan) {
+          watchPlan = false
+          planHeld.resolve()
+          await releasePlan.promise
+        }
+        return result
+      })
+      const first = worker.request('task.remove', { key: OLD_API_KEY, replacedBy: NEW_API_KEY })
+      await Promise.race([turnHeld.promise, first])
+      // The second removal's plan read sees both cards on the board; hold it until the test changes them.
+      watchPlan = true
+      const second = worker.request('task.remove', { key: 'spec:agent-a-shared-api', replacedBy: 'spec:agent-b-shared-api' })
+      await planHeld.promise
+      releasePlan.resolve()
+      // Its replacement is removed plainly, and its removed card is renamed into the replacement's freed name.
+      await worker.request('task.remove', { key: 'spec:agent-b-shared-api' })
+      await worker.request('task.assign', { key: 'spec:agent-a-shared-api', agent: 'agent-b' })
+      assert.ok(existsSync(join(dir, 'tasks', 'agent-b-shared-api.md')), 'the removed card took the freed name')
+      releaseTurn.resolve()
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        const settled = await Promise.race([
+          Promise.allSettled([first, second]),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('The second removal waited on its locks.')), 3000)
+          })
+        ])
+        assert.deepEqual(settled.map((outcome) => outcome.status), ['fulfilled', 'rejected'])
+        const rejected = settled[1] as PromiseRejectedResult
+        assert.equal(
+          rejected.reason instanceof Error ? rejected.reason.message : String(rejected.reason),
+          'The cards linked to "Shared API" changed while the removal waited: open Remove card again to see what moves.'
+        )
+      } finally {
+        clearTimeout(timer)
+      }
+      assert.ok(existsSync(join(dir, 'tasks', 'agent-b-shared-api.md')), 'the second removal did not remove the renamed card')
+      assert.ok(!readFileSync(join(dir, 'tasks', 'agent-b-shared-api.md'), 'utf8').includes('\nReplaces — '), 'the second removal wrote no Replaces line')
+    },
+    { agents: [AGENT_A, AGENT_B] }
+  ))
+
+nodeTest('two removals that share a replacement and a dependent take their locks one at a time and both settle', (t) =>
+  withBoard(
+    { 'design-schema.md': DONE_SCHEMA, 'agent-a-old-api.md': OLD_API, 'agent-a-new-api.md': NEW_API, 'agent-a-api-docs.md': API_DOCS },
+    async ({ dir, worker }) => {
+      await loadBoard(worker)
+      const aLocked = deferred()
+      const releaseA = deferred()
+      const bLocked = deferred()
+      const run = CardQueue.prototype.run
+      let holdFirst = true
+      let watchReplacement = false
+      const keyOf = (target: Parameters<CardQueue['run']>[0]) => (typeof target === 'string' ? target : target.key)
+      t.mock.method(CardQueue.prototype, 'run', async function <T>(this: CardQueue, key: Parameters<CardQueue['run']>[0], label: string, job: (lock: CardLock) => Promise<T>): Promise<T> {
+        if (watchReplacement && keyOf(key) === 'spec:aaa-new-api') {
+          watchReplacement = false
+          bLocked.resolve()
+        }
+        return run.call(this, key, label, async (lock) => {
+          if (holdFirst) {
+            holdFirst = false
+            aLocked.resolve()
+            await releaseA.promise
+          }
+          return job(lock)
+        }) as Promise<T>
+      })
+      const removalA = worker.request('task.remove', { key: OLD_API_KEY, replacedBy: NEW_API_KEY })
+      await Promise.race([aLocked.promise, removalA])
+      // The replacement is renamed while the first removal holds its first lock.
+      await worker.request('task.assign', { key: NEW_API_KEY, agent: 'aaa' })
+      watchReplacement = true
+      const removalB = worker.request('task.remove', { key: 'spec:agent-a-api-docs', replacedBy: 'spec:aaa-new-api' })
+      // Without one removal taking its locks at a time, the second reaches the renamed replacement's lock here. The
+      // wait is a liveness probe for that deadlock: the worker's reads are file and CLI I/O, so no fake clock can
+      // drive them, and the new code leaves the second removal waiting on the one-lock-at-a-time chain.
+      await Promise.race([bLocked.promise, new Promise((resolve) => setTimeout(resolve, 500))])
+      releaseA.resolve()
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        const settled = await Promise.race([
+          Promise.allSettled([removalA, removalB]),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('The two removals waited for each other.')), 3000)
+          })
+        ])
+        assert.deepEqual(settled.map((outcome) => outcome.status), ['fulfilled', 'fulfilled'])
+      } finally {
+        clearTimeout(timer)
+      }
+      assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-old-api.md')), 'the first card is removed')
+      assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-api-docs.md')), 'the shared dependent is removed')
+      assert.ok(existsSync(join(dir, 'tasks', 'aaa-new-api.md')), 'the renamed replacement stays')
+    },
+    { agents: [AGENT_A, { id: 'aaa', name: 'Aaa', role: 'Engineer', agent: 'claude', active: true }] }
+  ))
 
 // ---- Worker slots: Settings → Decisions → Max concurrent workers ----
 
