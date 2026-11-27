@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine } from './model'
+import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine } from './model'
 import { parseMarkdown } from './markdown'
 import { cardReviewStatus } from './model'
 
@@ -926,6 +926,11 @@ const BOARD_ROUND = [
 ]
 /** BOARD_ROUND for another round: each board hand-back names the round its review was of. */
 const boardRoundOf = (n: number) => BOARD_ROUND.map((line) => line.replace('round 2', `round ${n}`))
+/** The person's hand-back at `minute` ("10:06") of a fixed day: Changes requested with `note`, then Rework. */
+const personHandbackAt = (minute: string, note: string) => [
+  `Changes requested — 2026-11-09 ${minute} UTC (${PERSON_AUTHOR}). ${note}`,
+  `Rework — 2026-11-09 ${minute} UTC (${PERSON_AUTHOR}). Agent A continues with the changes above: amend the task's commit, add no commit.`
+]
 
 test("automatic rounds are the Changes requested lines a reviewer wrote through the board; the person's do not count", () => {
   assert.equal(automaticRounds([]), 0)
@@ -980,6 +985,35 @@ test('a hand-back whose lines are written and whose start did not happen is pend
   const person = lines.map((line) => line.replace(`(${by})`, `(${PERSON_AUTHOR})`))
   assert.equal(sendBackPending(person, note, by), 'person')
   assert.equal(sendBackPending(person.map((line) => line.replace('two findings', 'one finding')), note, by), null, 'the person wrote another note')
+})
+
+test("the person's same-note pair from before the round's start writes a new pair, even when the launch copy lacks it", () => {
+  const note = 'Add a test for the retry.'
+  const earlier = personHandbackAt('09:30', 'Handle the timeout.')
+  const lines = [...earlier, ...personHandbackAt('09:59', note)]
+  // Round 2 started at 10:00: the pair belongs to an earlier hand-back, and the launch copy not holding it changes nothing.
+  assert.equal(personSendBackPending(lines, note, earlier, Date.parse('2026-11-09T10:00:30Z')), false)
+})
+
+test("the person's same-note pair written after the round's start is pending while the launch copy lacks it", () => {
+  const note = 'Add a test for the retry.'
+  const earlier = personHandbackAt('09:30', 'Handle the timeout.')
+  const lines = [...earlier, ...personHandbackAt('10:06', note)]
+  assert.equal(personSendBackPending(lines, note, earlier, Date.parse('2026-11-09T10:05:40Z')), true)
+})
+
+test("the person's pair the launch copy already holds is not pending: the worker received it", () => {
+  const note = 'Add a test for the retry.'
+  const earlier = personHandbackAt('09:30', 'Handle the timeout.')
+  const lines = [...earlier, ...personHandbackAt('10:06', note)]
+  assert.equal(personSendBackPending(lines, note, lines, Date.parse('2026-11-09T10:05:40Z')), false)
+})
+
+test("the person's same-note pair is not pending when the round has no start time", () => {
+  const note = 'Add a test for the retry.'
+  const earlier = personHandbackAt('09:30', 'Handle the timeout.')
+  const lines = [...earlier, ...personHandbackAt('10:06', note)]
+  assert.equal(personSendBackPending(lines, note, earlier, null), false)
 })
 
 test("the reviewer of a card's round is its review card's agent id, the one started last", () => {
