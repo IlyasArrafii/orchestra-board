@@ -6607,19 +6607,20 @@ test('a triage leaves the task branch at the same commit and its worktree as git
       await worker.request('task.review', { key: SHIP_KEY, reviewer: 'agent-b' })
       finish(fake.tasks[1], 'Approve: clean', NO_FOLLOW_UPS)
       boardSees(bin, fake.tasks)
-      const start = await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+      const start = await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined), 'the lead to start triage')
       assert.equal(flagOf(start, '--worktree'), 'branch:orchestra/bagas-ship-it')
-      const run = await recordedRun(dir, (entry) => entry.kind === 'triage')
+      const run = await refreshUntil(worker, async () => (await readRuns(dir)).find((entry) => entry.kind === 'triage'), 'the triage run to be recorded')
       assert.deepEqual(run.before, before, 'the board keeps HEAD and git status as the lead found them')
       assert.match(readFileSync(join(dir, 'tasks', 'agent-c-triage-ship-it-r1.md'), 'utf8'), new RegExp(`You start in the task's worktree, \`${wt.replace(/[\\.]/g, '\\$&')}\`, on \`orchestra/bagas-ship-it\`, made from \`main\``))
       finish(fake.tasks[2], 'Triaged: 1 task', '- [ready-for-agent] Retry — task: Retry the upload')
       boardSees(bin, fake.tasks)
-      await settle(worker, 2)
+      await refreshUntil(worker, () => historyOf(dir, 'bagas-ship-it')?.linked?.find((entry) => entry.taskId === run.taskId)?.worktree, 'the triage worktree comparison to be saved in the card history')
       assert.deepEqual({ head: String(git(wt, 'rev-parse', 'HEAD')).trim(), status: String(git(wt, 'status', '--porcelain')).trimEnd() }, before)
       // The triage's session belongs to the card: Closed closes it with the work's and the review's.
       fake.workers.push(retained('task_1'), retained('task_2'), retained('task_3'))
       boardSeesWorkers(bin, fake.workers)
       await worker.request('task.move', { key: SHIP_KEY, to: 'Done', verdict: 'Closed' })
+      await refreshUntil(worker, () => allReleased(fake, ['task_1', 'task_2', 'task_3']), 'Closed to release the work, review and triage sessions')
       assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released', task_3: 'released' })
     },
     { git: true, agents: [AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 } }
