@@ -356,7 +356,7 @@ function alive(pid: number): boolean {
   }
 }
 
-const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { stdio: 'pipe' })
+const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { stdio: 'pipe', env: { ...process.env, GIT_EDITOR: 'true' } })
 
 function boardHost(dir: string, options: BoardOptions = {}) {
   return mockHost({
@@ -3258,7 +3258,7 @@ for (const reported of [true, false]) {
         halfRebased(wt)
         writeFileSync(join(wt, 'README.md'), '# Both changes\n')
         git(wt, 'add', 'README.md')
-        git(wt, '-c', 'core.editor=true', 'rebase', '--continue')
+        git(wt, 'rebase', '--continue')
         const tip = String(git(wt, 'rev-parse', 'HEAD')).trim()
         if (reported) {
           sendMail(bin, { type: 'worker_done', subject: 'Resolved both changes', payload: { taskId: resolver.taskId, dispatchId: resolver.dispatchId, outcome: 'succeeded' } })
@@ -3357,7 +3357,7 @@ for (const ending of ['Stop', 'a gone resolver', 'a failed report'] as const) {
         halfRebased(wt)
         writeFileSync(join(wt, 'README.md'), '# Both changes\n')
         git(wt, 'add', 'README.md')
-        git(wt, '-c', 'core.editor=true', 'rebase', '--continue')
+        git(wt, 'rebase', '--continue')
         git(wt, 'commit', '--amend', '-qm', subject)
         const tip = () => String(git(repo, 'rev-parse', `refs/heads/${branch}`)).trim()
         const moved = tip()
@@ -3422,7 +3422,7 @@ test('Stop aborts an unfinished rebase after the resolver moved the branch and n
       halfRebased(wt)
       writeFileSync(join(wt, 'README.md'), '# Both changes\n')
       git(wt, 'add', 'README.md')
-      git(wt, '-c', 'core.editor=true', 'rebase', '--continue')
+      git(wt, 'rebase', '--continue')
       const moved = String(git(repo, 'rev-parse', branchRef)).trim()
       assert.notEqual(moved, view.commit.hash)
 
