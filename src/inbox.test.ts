@@ -173,7 +173,7 @@ const nodeEnv = () => ({ ...process.env, ELECTRON_RUN_AS_NODE: '1' })
 const cli = (dir: string, args: string[], options: { cwd?: string; input?: string } = {}) => runProcess(process.execPath, [join(dir, CLI_SCRIPT), ...args], { ...options, env: nodeEnv() })
 
 /** The Windows launcher, run by cmd from a command line as a shell runs it: cmd parses the line once, the launcher never again. */
-const viaLauncher = (dir: string, line: string, options: { cwd?: string; input?: string } = {}) =>
+const viaLauncher = (dir: string, line: string, options: { cwd?: string; input?: string; env?: NodeJS.ProcessEnv } = {}) =>
   runProcess(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `""${join(dir, launcherName(CLI_SCRIPT, 'windows'))}" ${line}"`], { ...options, verbatim: true })
 
 /**
@@ -489,35 +489,36 @@ test('the launchers run the CLI on Orca\'s executable with ELECTRON_RUN_AS_NODE,
     if (process.platform !== 'win32') return
     // Run it as a shell does: cmd parses the line once; the launcher hands the arguments over untouched.
     const cwd = join(dir, 'cwd')
+    const temp = join(dir, 'temp')
     mkdirSync(cwd)
+    mkdirSync(temp)
+    const options = { cwd, env: { ...process.env, TEMP: temp, TMP: temp } }
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ agents: jevTeam.agents }))
     // cmd hands the launcher no>body&x|y: a launcher that passed it on with %* would write a file named body and run x.
-    const ran = await viaLauncher(dir, 'session no^>body^&x^|y --print-only', { cwd }).done
+    const ran = await viaLauncher(dir, 'session no^>body^&x^|y --print-only', options).done
     assert.equal(ran.stderr, "There is no agent 'no>body&x|y'. The agents are: ana, bagas.")
     assert.equal(ran.code, 1, 'the exit code comes back through the launcher')
-    const temp = () => readdirSync(tmpdir()).filter((name) => name.startsWith('orchestra-board-'))
-    const tempBefore = new Set(temp())
-    const help = await viaLauncher(dir, 'help', { cwd }).done
+    const help = await viaLauncher(dir, 'help', options).done
     assert.deepEqual([help.code, help.stdout.split('\n')[0]], [0, 'Usage: orchestra-board <command>'], 'the CLI runs on Orca with no other runtime')
     for (const name of ['100%about', 'x%ay', '%~fa']) {
-      const percent = await viaLauncher(dir, `session ${name} --print-only`, { cwd }).done
+      const percent = await viaLauncher(dir, `session ${name} --print-only`, options).done
       assert.equal(percent.stderr, `There is no agent '${name}'. The agents are: ana, bagas.`, `${name} is not taken for a FOR variable`)
     }
-    const asksHelp = await viaLauncher(dir, '/?', { cwd }).done
+    const asksHelp = await viaLauncher(dir, '/?', options).done
     assert.equal(asksHelp.code, 1)
     assert.match(asksHelp.stderr, /^There is no command '\/\?'\.\n\nUsage: orchestra-board <command>/, '/? reaches the CLI, not REM')
     // Launchers started in the same second each read their own arguments.
-    const together = await Promise.all([0, 1, 2, 3, 4, 5].map((index) => viaLauncher(dir, `session mine-${index} --print-only`, { cwd }).done))
+    const together = await Promise.all([0, 1, 2, 3, 4, 5].map((index) => viaLauncher(dir, `session mine-${index} --print-only`, options).done))
     assert.deepEqual(together.map((each) => each.stderr), [0, 1, 2, 3, 4, 5].map((index) => `There is no agent 'mine-${index}'. The agents are: ana, bagas.`))
     // Orca under a profile folder with a letter outside the old code page.
     const app = orcaApp()
     symlinkSync(dirname(app), link, 'junction')
     await ensureLauncher(dir, CLI_SCRIPT, join(link, basename(app)))
-    const accented = await viaLauncher(dir, 'help', { cwd }).done
+    const accented = await viaLauncher(dir, 'help', options).done
     assert.deepEqual([accented.code, accented.stdout.split('\n')[0]], [0, 'Usage: orchestra-board <command>'], 'a non-ASCII path to Orca')
     assert.ok(!unlinkLink(link), `the link ${link} is removed`)
     assert.ok(existsSync(app), `the folder the link pointed at still holds ${basename(app)}`)
-    assert.deepEqual(temp().filter((name) => !tempBefore.has(name)), [], 'each launcher removes its arguments folder')
+    assert.deepEqual(readdirSync(temp).filter((name) => name.startsWith('orchestra-board-')), [], 'each launcher removes its arguments folder')
     assert.deepEqual(readdirSync(cwd), [], 'no file appears in the folder the command ran in')
   } finally {
     // A recursive removal runs only on a folder that holds no link: through the link it would delete Orca's installation.
