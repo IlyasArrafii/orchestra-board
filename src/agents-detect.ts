@@ -34,7 +34,7 @@ export const KNOWN_AGENTS: Known[] = [
   { id: 'aider', label: 'Aider', bins: ['aider'], takes: 'none' },
   { id: 'amp', label: 'Amp', bins: ['amp'], takes: 'none' },
   { id: 'kimi', label: 'Kimi', bins: ['kimi'], takes: 'none' },
-  { id: 'qwen', label: 'Qwen', bins: ['qwen'], takes: 'none' },
+  { id: 'qwen-code', label: 'Qwen Code', bins: ['qwen'], takes: 'none' },
   { id: 'goose', label: 'Goose', bins: ['goose'], takes: 'none' },
   { id: 'crush', label: 'Crush', bins: ['crush'], takes: 'none' },
   { id: 'zcode', label: 'ZCode', bins: ['zcode'], takes: 'none' }
@@ -231,7 +231,7 @@ export const ORCA_AGENTS_TIMEOUT_MS = 10_000
 type OrcaAgent = { id: string; name: string; isDefault: boolean }
 
 /** `orca agent installed`'s agents, or null when the answer is not in the shape this board knows. */
-export function parseOrcaAgents(result: unknown): OrcaAgent[] | null {
+function parseOrcaAgents(result: unknown): OrcaAgent[] | null {
   const list = (result as { agents?: unknown } | null)?.agents
   if (!Array.isArray(list)) return null
   const agents: OrcaAgent[] = []
