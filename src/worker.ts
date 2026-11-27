@@ -3138,10 +3138,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     const prepare = async (tasks: readonly OrcaTaskRow[]) => {
       if (pendingBy) return
       if (!automatic) {
-        const launch = tasks.find((task) => task.id === item.taskId)
-        if (launch?.spec?.trim()) {
+        const launched = tasks.find((task) => task.id === item.taskId)
+        if (launched?.spec?.trim()) {
           const lines = reviewLinesOf(await readCardSpec(folder, lock, item))
-          if (personSendBackPending(lines, note, reviewLinesOf(launch.spec), orcaTime(launch.created_at))) return
+          if (personSendBackPending(lines, note, reviewLinesOf(launched.spec), orcaTime(launched.created_at))) return
         }
       }
       const now = new Date()

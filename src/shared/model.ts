@@ -750,9 +750,11 @@ export function sendBackPending(lines: string[], note: string, by: string): 'boa
 }
 
 /**
- * Whether the person's matching pair was written after the worker started the current round. Review times have
- * minute precision. The launch copy tells whether the worker already received a pair written in that same minute,
- * even when the note is identical or the card's brief has since been edited.
+ * Whether the person's matching pair is the current round's hand-back whose start did not happen: both its lines
+ * are at or after the minute the round's worker started (review times have minute precision), and the card holds
+ * more `Changes requested` entries than the launch copy, so the worker never received it. The count covers every
+ * such pair, also one written minutes later, even when the note is identical or the card's brief has since been
+ * edited.
  */
 export function personSendBackPending(lines: string[], note: string, launchLines: string[], startedAt: number | null): boolean {
   const entries = reviewEntries(lines)
