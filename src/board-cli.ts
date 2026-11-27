@@ -14,6 +14,7 @@ import { comparable } from './setup'
 import { linkOf, queuedPlace, slotLine, slotPlace } from './shared/model'
 
 export const CLI_SCRIPT = 'orchestra-board.mjs'
+export const WINDOWS_COMMAND_SCRIPT = 'windows-command.mjs'
 export const CONSOLE_INPUT_SCRIPT = 'console-input.mjs'
 export const STATE_DIR = 'state'
 export const BOARD_STATE_FILE = 'board.md'
@@ -24,6 +25,7 @@ export const REQUEST_WAIT_SECONDS = 60
 export const LEGACY_SCRIPTS = ['tasks.ps1', 'request.ps1', 'session.ps1']
 
 const CLI_SOURCE = fileURLToPath(new URL('../scripts/orchestra-board.mjs', import.meta.url))
+const WINDOWS_COMMAND_SOURCE = fileURLToPath(new URL('../scripts/windows-command.mjs', import.meta.url))
 const CONSOLE_INPUT_SOURCE = fileURLToPath(new URL('../scripts/console-input.mjs', import.meta.url))
 const SETTINGS_LINE = /^const BOARD = .*$/m
 
@@ -61,10 +63,12 @@ export function cliCommand(teamFolder: string, platform: LauncherPlatform = laun
 }
 
 /**
- * Writes the shared console input module, orchestra-board.mjs and this platform's launcher when missing or out of
- * date, and removes the PowerShell scripts earlier boards wrote.
+ * Writes its shared Windows command module, its shared console input module, orchestra-board.mjs and this platform's
+ * launcher when missing or out of date, and removes the PowerShell scripts earlier boards wrote.
  */
 export async function ensureCli(teamFolder: string, executable: string = process.execPath, runtime: string | null = null): Promise<void> {
+  // The command line imports this module: it is written before the command line, never after.
+  await writeIfChanged(join(teamFolder, WINDOWS_COMMAND_SCRIPT), await readFile(WINDOWS_COMMAND_SOURCE, 'utf8'))
   await ensureConsoleInput(teamFolder)
   await writeIfChanged(join(teamFolder, CLI_SCRIPT), cliScriptText(runtime))
   await ensureLauncher(teamFolder, CLI_SCRIPT, executable)
