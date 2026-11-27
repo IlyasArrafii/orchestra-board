@@ -4881,10 +4881,14 @@ test("a check of the board's workers that judged a dispatch before a Retry or a 
 
       // The board's saves wait while `held` is set, as on a slow disk (the test reads no storage).
       let held: Promise<void> | null = null
-      const saved: string[] = []
+      // Answers about Build it's old dispatch the board had taken when the Retry dropped its card's mark. Counted as
+      // the held write arrives: a poll could see the write only after a check answered, and that check then waits for
+      // the card's lock, so no second answer would come to wait for.
+      let marksReads = -1
       host.respond('storage.set', async (params: unknown) => {
         if (held) {
-          saved.push(String((params as { key?: unknown }).key))
+          const key = String((params as { key?: unknown }).key)
+          if (key === 'attention' && marksReads < 0) marksReads = asked.ctx_task_1
           await held
         }
         return { ok: true }
@@ -4896,7 +4900,6 @@ test("a check of the board's workers that judged a dispatch before a Retry or a 
         // longer hold the card, and its latest dispatch is still the old one. A check that starts then judges the old
         // dispatch exited and waits for the card's lock, which the Retry holds.
         held = release.promise
-        const exitedReads = asked.ctx_task_1
         const retry = worker.request('task.retry', { key: 'spec:bagas-build-it' }) as Promise<{ message: string }>
         let failed: unknown
         retry.catch((error: unknown) => {
@@ -4904,11 +4907,13 @@ test("a check of the board's workers that judged a dispatch before a Retry or a 
         })
         await waitFor(() => {
           if (failed) throw failed
-          return saved.includes('attention') ? true : undefined
+          return marksReads >= 0 ? true : undefined
         })
-        // The Retry reads Orca's answer about the old dispatch once (--retry-of). A check skips a stopped worker, so
-        // while the mark held, none asked about it: the second answer is the check that waits for the lock.
-        await waitFor(() => (asked.ctx_task_1 >= exitedReads + 2 ? true : undefined))
+        // The Retry's call to Orca has ended before the board drops the card's mark, so every answer it took about the
+        // old dispatch is in the count, however often it read one. A check skips a stopped worker, so while the mark
+        // held, none asked about it: the next answer is the check that judged it and waits for the card's lock.
+        const judgedReads = marksReads
+        await waitFor(() => (asked.ctx_task_1 >= judgedReads + 1 ? true : undefined))
         release.resolve()
         held = null
         assert.equal((await retry).message, 'Bagas started again on "Build it" (Orca task task_1).')
