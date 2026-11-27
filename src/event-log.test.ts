@@ -1,9 +1,10 @@
 // The board's event log: each event written once with its fields, also after a reload, nothing written for what a
 // board shows the first time, a Done card's events never written again, and the log moved aside past its limit.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import type { Agent, BoardItem, MergeStep, MergeView } from './protocol'
 import { boardEvents, type BoardEvent } from './notify'
 import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeDrafts, resolverAsks, SEEN_FILE, setEventLogLimit, type LogDraft, type LogLine } from './event-log'
@@ -74,7 +75,7 @@ test('a review reported as failed logs the notice text and waits for you', async
     assert.equal(line?.text, 'Agent B reported the review as failed: Could not run the checks')
     assert.equal(line?.waitsForYou, true)
   } finally {
-    rmSync(folder, { recursive: true, force: true })
+    removeTempFolder(folder)
   }
 })
 
@@ -213,7 +214,7 @@ test('each event is written once with its fields, and a reload in the middle wri
     await reloaded.write(folder, [cardDraft(ship(), 'round-started', 'round:task_1', 'Agent A starts round 1, started by you')])
     assert.equal(lines(folder).length, written.length, 'nothing again after the reload')
   } finally {
-    rmSync(folder, { recursive: true, force: true })
+    removeTempFolder(folder)
   }
 })
 
@@ -264,7 +265,7 @@ test('consults log the asking card and round, agent IDs, and one answer per task
     await observer(new EventLog(() => undefined), folder)(next)
     assert.deepEqual(lines(folder), written)
   } finally {
-    rmSync(folder, { recursive: true, force: true })
+    removeTempFolder(folder)
   }
 })
 
@@ -283,7 +284,7 @@ test('a consult names the worker from the asking round’s title', async () => {
       ['consulted', 1, { worker: 'agent-c', consultant: 'agent-b' }]
     ])
   } finally {
-    rmSync(folder, { recursive: true, force: true })
+    removeTempFolder(folder)
   }
 })
 
@@ -319,7 +320,7 @@ test('existing event memory seeds historical consults once and logs later change
     await observer(new EventLog(() => undefined), folder)(next)
     assert.deepEqual(lines(folder), written)
   } finally {
-    rmSync(folder, { recursive: true, force: true })
+    removeTempFolder(folder)
   }
 })
 
@@ -351,7 +352,7 @@ test('a failed, cancelled or ended consult without a report logs one failure for
     await observer(new EventLog(() => undefined), folder)(stopped)
     assert.deepEqual(lines(folder), written)
   } finally {
-    rmSync(folder, { recursive: true, force: true })
+    removeTempFolder(folder)
   }
 })
 
@@ -376,7 +377,7 @@ test('with no memory on a board with history nothing is written; one new report 
     for (let pass = 0; pass < 3; pass += 1) await observer(new EventLog(() => undefined), folder)([merged, oldReview, reported, working], oldTold)
     assert.equal(lines(folder).length, 2)
   } finally {
-    rmSync(folder, { recursive: true, force: true })
+    removeTempFolder(folder)
   }
 })
 
@@ -416,7 +417,7 @@ test("a Done card's past review is never written: not on the first read with no 
     assert.ok(![...lines(folder), ...lines(folder, 'events.1.ndjson')].some((line) => line.type === 'reviewed'), 'no review of a Done card comes back')
   } finally {
     setEventLogLimit(null)
-    rmSync(folder, { recursive: true, force: true })
+    removeTempFolder(folder)
   }
 })
 
@@ -441,7 +442,7 @@ test('past the size limit the log moves to events.1.ndjson, and the next event s
     assert.equal(lines(folder).length, 2)
   } finally {
     setEventLogLimit(null)
-    rmSync(folder, { recursive: true, force: true })
+    removeTempFolder(folder)
   }
 })
 
@@ -561,7 +562,7 @@ test('a stopped worker writes one marked wait: its failed task line, not its att
     assert.equal(written.find((line) => line.waitsForYou)?.role, 'work', "the task's failed line keeps the mark")
     assert.equal(written.filter((line) => line.id.startsWith('attention:')).length, 1, 'the stop is still written')
   } finally {
-    rmSync(folder, { recursive: true, force: true })
+    removeTempFolder(folder)
   }
 })
 
@@ -587,7 +588,7 @@ test('a consult failure leaves the card’s stopped-worker mark intact across re
     assert.ok(marked[0].id.startsWith('attention:'), 'the stop mark was written first and keeps the mark')
     assert.equal(written.find((line) => line.id === 'failed:task_1')?.waitsForYou, undefined, "the task's failed line is the second line")
   } finally {
-    rmSync(folder, { recursive: true, force: true })
+    removeTempFolder(folder)
   }
 })
 
@@ -609,7 +610,7 @@ test("a task Retry starts again that fails again is written again, once, also af
     await observer(new EventLog(() => undefined), folder)([failed], [failure])
     assert.deepEqual(lines(folder).filter((line) => line.type === 'failed').map((line) => line.id), ['failed:task_1', 'failed:task_1#1'])
   } finally {
-    rmSync(folder, { recursive: true, force: true })
+    removeTempFolder(folder)
   }
 })
 

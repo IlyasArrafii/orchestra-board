@@ -1,7 +1,8 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import type { Agent } from './protocol'
 import { agentIdAfterSave, DEFAULT_BOARD, normalizeBoard, deleteAgent, deleteTeam, followRename, idFromName, normalizePrompt, normalizeRenamed, PRESET_ROLES, readConfig, readTeamState, renameAgentLines, renamePromptHeading, saveAgent, saveBoard, saveTeam } from './team-store'
 
@@ -21,7 +22,7 @@ async function withFolder(run: (dir: string) => Promise<void>): Promise<void> {
   try {
     await run(dir)
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 }
 

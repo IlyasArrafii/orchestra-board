@@ -1,7 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import { CheckoutWait, CleanupWait, PickWait, startable, StartQueue } from './card-wait'
 import type { BoardItem } from './protocol'
 
@@ -25,7 +26,7 @@ function card(key: string, changes: Partial<BoardItem> = {}): BoardItem {
 function withFolder(run: (folder: string) => Promise<void>): Promise<void> {
   const folder = mkdtempSync(join(tmpdir(), 'orchestra-wait-'))
   mkdirSync(join(folder, 'tasks'))
-  return run(folder).finally(() => rmSync(folder, { recursive: true, force: true }))
+  return run(folder).finally(() => removeTempFolder(folder))
 }
 
 const spec = (folder: string, name: string) => writeFileSync(join(folder, 'tasks', `${name}.md`), '# Task: x\n')

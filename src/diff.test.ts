@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import { readCardHistory, saveCardHistory } from './card-detail'
 import { diffRange, gitQuote, insideFolder, LARGE_FILE_LINES, parseEntries, parseHunks, readDiff, readDiffFile, readLines, safeTreePath, sameRange, type DiffRange } from './diff'
 import type { GitRunner } from './git-history'
@@ -88,7 +89,7 @@ test('a task branch\'s diff: modified, added, deleted, renamed, binary and a lar
     assert.deepEqual((await readLines(runGit, repo, head, 'edit.ts', 29, 99)).lines, ['line 29', 'line 30'])
     await assert.rejects(() => readLines(runGit, repo, head, '../outside', 1, 2))
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    removeTempFolder(repo)
   }
 })
 
@@ -119,7 +120,7 @@ test('after the merge and the cleanup, the diff comes from the recorded merge co
     git(repo, ['branch', 'task/empty'])
     assert.match(String(await diffRange(repo, { branch: 'task/empty', merge: null })), /no commits of its own/)
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    removeTempFolder(repo)
   }
 })
 
@@ -162,7 +163,7 @@ test('the file list and the counts are read without the patch, so a huge file ne
       assert.equal(out.includes('diff --git'), false, args.join(' '))
     }
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    removeTempFolder(repo)
   }
 })
 
@@ -208,7 +209,7 @@ test('a quoted path still finds its hunks', async () => {
     const [file] = (await readDiff(runGit, repo, range)).files
     assert.deepEqual([file.path, file.hunks[0]?.lines], [name, ['+one', '+two']])
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    removeTempFolder(repo)
   }
 })
 
@@ -238,7 +239,7 @@ test('the diff is the same whatever the person\'s git diff settings: prefixes, b
     assert.deepEqual(await readDiff(configured, repo, range), plain)
     assert.deepEqual(await readDiffFile(configured, repo, range, 'a.txt', null), await readDiffFile(runGit, repo, range, 'a.txt', null))
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    removeTempFolder(repo)
   }
 })
 

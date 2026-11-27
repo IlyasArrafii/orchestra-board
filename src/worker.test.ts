@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { removeTempFolderWithRetry } from './test-temp-folder'
 import * as workerModule from './worker'
 import { SKILL_MARKER } from './inbox'
 import { OrcaError, setOrcaRunner } from './task-actions'
@@ -84,21 +85,8 @@ async function withWorker(
     await worker.deactivate()
     setBoardOrca(null)
     process.env.PATH = savedPath
-    await removeDir(repo)
-    await removeDir(bin)
-  }
-}
-
-/** rmSync with retries: Windows refuses to delete a folder a finishing child process still has open. */
-async function removeDir(path: string): Promise<void> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      rmSync(path, { recursive: true, force: true })
-      return
-    } catch (error) {
-      if (attempt >= 60) throw error
-      await new Promise((resolve) => setTimeout(resolve, 250))
-    }
+    await removeTempFolderWithRetry(repo)
+    await removeTempFolderWithRetry(bin)
   }
 }
 
@@ -264,6 +252,6 @@ test('agents.detect returns when it read the agents: a cached result keeps its t
       setOrcaRunner(null)
       if (saved === undefined) delete process.env.ORCA_USER_DATA_PATH
       else process.env.ORCA_USER_DATA_PATH = saved
-      await removeDir(userData)
+      await removeTempFolderWithRetry(userData)
     }
   }))

@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import { saveCardHistory } from './card-detail'
 import { assignCommits, branchCommits, landingMerge, parseNumstatLog, runGit, safeBranch } from './git-history'
 import type { BoardItem, RoundCommit, TaskRound } from './protocol'
@@ -78,7 +79,7 @@ test('the commits of a task branch since it left its base, before and after it i
     assert.equal(await branchCommits(repo, 'new'), null)
     assert.equal(await branchCommits(join(repo, 'nowhere'), 'orchestra/x'), null, 'a folder git cannot read gives no commits')
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    removeTempFolder(repo)
   }
 })
 
@@ -120,7 +121,7 @@ test('after a rebase onto a moved base and a --no-ff merge, the Report and the s
     const landed = await landingMerge(runGit, repo, tip, 'main')
     assert.deepEqual(landed, { merge: git(repo, ['rev-parse', 'HEAD']), fork: git(repo, ['rev-parse', 'HEAD~1~1']) })
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    removeTempFolder(repo)
   }
 })
 
@@ -143,6 +144,6 @@ test('a cherry-picked or squashed branch has no merge that landed it', async () 
     git(repo, ['commit', '-q', '-m', 'Squashed'])
     assert.equal(await landingMerge(runGit, repo, tip, 'main'), null)
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    removeTempFolder(repo)
   }
 })

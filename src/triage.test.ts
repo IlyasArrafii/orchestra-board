@@ -1,10 +1,11 @@
 // The lead's triage of what an approved task leaves over: the triage spec, the out-of-scope record, the follow-ups the
 // inbox imports as cards only the person starts, the Follow-ups rule in every work and review spec, and the triage's
 // place in its card (details and cleanup).
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import { cardDetail, cardTaskIds, readCardHistory, recordTriageItems, recordTriageWorktree, triageRounds, updateCardHistory } from './card-detail'
 import { boardEvents } from './notify'
 import { guideText, inboxBrief, parseInboxTask, startsManually } from './inbox'
@@ -25,7 +26,7 @@ function withTeam(run: (dir: string) => Promise<void>): Promise<void> {
   mkdirSync(join(dir, 'tasks'))
   mkdirSync(join(dir, 'agents'))
   for (const entry of agents) writeFileSync(join(dir, 'agents', `${entry.id}.md`), `# ${entry.name}\n`)
-  return run(dir).finally(() => rmSync(dir, { recursive: true, force: true }))
+  return run(dir).finally(() => removeTempFolder(dir))
 }
 
 const target = { name: 'agent-a-ship-it', specFile: 'tasks/agent-a-ship-it.md', title: 'Ship it', priority: 'P1' as const, worker: 'agent-a', taskId: 'task_1', round: 1 }

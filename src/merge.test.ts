@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import { readCardHistory, saveCardHistory, writeLanding } from './card-detail'
 import {
   CHECK_PREFIX,
@@ -58,7 +59,7 @@ function repoWithTask(commits = 1, author = IDENTITY): { parent: string; repo: s
     writeFileSync(join(wt, 'README.md'), `# Repo, shipped ${n}\n`)
     execFileSync('git', ['-C', wt, ...author, 'commit', '-q', '-am', n === commits ? 'feat: ship it\n\nWhy it ships.' : `wip ${n}`], { stdio: 'pipe' })
   }
-  return { parent, repo, wt, cleanup: () => rmSync(parent, { recursive: true, force: true }) }
+  return { parent, repo, wt, cleanup: () => removeTempFolder(parent) }
 }
 
 test('a task commit message reads <type>: <summary>', () => {
@@ -180,7 +181,7 @@ test('a failed checkout check names each file with its kind, an empty untracked 
     assert.equal(capped?.checkout.more, 1)
     assert.equal(capped?.detail, '11 uncommitted files.')
   } finally {
-    rmSync(root, { recursive: true, force: true })
+    removeTempFolder(root)
   }
 })
 
@@ -195,7 +196,7 @@ test('a checkout on another branch, or a detached HEAD, says which apart from th
     assert.deepEqual(other?.checkout.files, [])
     assert.equal(await checkoutProblem(root, 'main', 'main', []), null)
   } finally {
-    rmSync(root, { recursive: true, force: true })
+    removeTempFolder(root)
   }
 })
 
@@ -301,7 +302,7 @@ test('the checks come from the repository: package.json scripts with their packa
       { name: 'Worker typecheck', command: 'tsc -p .orca/tsconfig.worker.json', cwd: '' }
     ])
   } finally {
-    rmSync(root, { recursive: true, force: true })
+    removeTempFolder(root)
   }
 })
 
@@ -319,7 +320,7 @@ test("a plugin's repository writes its gitignored types before the first check, 
     assert.deepEqual(checks[0], { name: 'Plugin types', command: 'orca plugin types .', cwd: '', worker: false })
     assert.deepEqual(checks.map((check) => check.name), ['Plugin types', 'typecheck', 'Plugin tests', 'Worker typecheck'])
   } finally {
-    rmSync(root, { recursive: true, force: true })
+    removeTempFolder(root)
   }
 })
 

@@ -4,11 +4,11 @@
 // where a stand-in records the folder it runs in.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
-import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
+import { removeTempFolderWithRetry } from './test-temp-folder'
 import { CLI_SCRIPT, cliScriptText } from './board-cli'
 import type { LogLine } from './event-log'
 
@@ -103,16 +103,6 @@ const line = (d: Dev, match: (text: string) => boolean) => shown(d).find(match)
 const head = (b: Bench) => git(b.runtime, 'rev-parse', 'HEAD')
 const samePath = (a: string, b: string) => resolve(a).toLowerCase() === resolve(b).toLowerCase()
 
-/**
- * Removes a test's temporary folder. On Windows a git or an update that `dev` started a moment before it was killed can
- * still work in the folder, and the removal is refused (EPERM, EBUSY) until it ends. Node tries again on those errors,
- * waiting a little longer each time (100 ms, then 200 ms, … about 3.6 s in all). A folder that is still held after that
- * throws: it is a leak. It is `rm`, not `rmSync`: on Node 24.14 for Windows `rmSync` ignores its retries for this error.
- */
-async function removeFolder(folder: string): Promise<void> {
-  await rm(folder, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
-}
-
 async function withBench(run: (b: Bench, started: Dev[]) => Promise<void>, cli?: BenchOptions): Promise<void> {
   const b = bench(cli)
   const started: Dev[] = []
@@ -121,7 +111,7 @@ async function withBench(run: (b: Bench, started: Dev[]) => Promise<void>, cli?:
   } finally {
     for (const d of started) d.stop()
     await Promise.all(started.map((d) => Promise.race([d.exit, sleep(2000)])))
-    await removeFolder(b.root)
+    await removeTempFolderWithRetry(b.root)
   }
 }
 
@@ -141,12 +131,12 @@ test('removing a test folder waits for a process that still works in it and ends
   try {
     await waitFor(() => said.includes('running'), 'the process in the folder')
     assert.equal(holder.exitCode, null, 'the process still works in the folder when the removal starts')
-    await removeFolder(folder)
+    await removeTempFolderWithRetry(folder)
     assert.ok(!existsSync(folder), 'the folder is gone')
   } finally {
     holder.kill()
     await Promise.race([exit, sleep(2000)])
-    await removeFolder(folder)
+    await removeTempFolderWithRetry(folder)
   }
 })
 

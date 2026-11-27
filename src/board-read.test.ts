@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { test as nodeTest } from 'node:test'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import { BoardReader, cliOrca, orcaOnPath, pathOrca, printedFolder, readBoard, SharedReads, sortLikePowerShell, type OrcaCall, type OrcaFileRun } from './board-read'
 import { orcaCandidates } from './task-actions'
 import { childEnv, type ScriptSnapshot } from './board-source'
@@ -65,7 +66,7 @@ async function withFolder(run: (paths: { team: string; bin: string }) => Promise
     await run({ team, bin })
   } finally {
     process.env.PATH = savedPath
-    rmSync(root, { recursive: true, force: true })
+    removeTempFolder(root)
   }
 }
 
@@ -463,7 +464,7 @@ test('the Node reader asks for the task-lists of all Runs at once and keeps thei
     assert.deepEqual(snapshot.items.map((item) => item.taskId), runs.map((runId) => `task_${runId}`))
     assert.deepEqual(seen.filter((call) => call.includes('task-list')).length, runs.length)
   } finally {
-    rmSync(root, { recursive: true, force: true })
+    removeTempFolder(root)
   }
 })
 
@@ -473,7 +474,7 @@ test("the Node reader of a folder with no team yet is an empty board and asks Or
     const snapshot = await readBoard(root, async () => assert.fail('no orca call'))
     assert.deepEqual([snapshot.items, snapshot.columns], [[], ['Backlog', 'In Progress', 'Under Review', 'Done']])
   } finally {
-    rmSync(root, { recursive: true, force: true })
+    removeTempFolder(root)
   }
 })
 
@@ -509,7 +510,7 @@ function withApp(bundled: boolean, run: (paths: { exec: string; cli: string }) =
     mkdirSync(join(root, 'resources', 'bin'), { recursive: true })
     writeFileSync(cli, '')
   }
-  return run({ exec: join(root, 'Orca.exe'), cli }).finally(() => rmSync(root, { recursive: true, force: true }))
+  return run({ exec: join(root, 'Orca.exe'), cli }).finally(() => removeTempFolder(root))
 }
 
 /** Every file the runner was asked to run, each answering run-list with no Runs. */
@@ -559,7 +560,7 @@ test('cliOrca with no orca CLI fails the call, and the board read fails with its
       const reader = new BoardReader({ log: () => undefined, read: (folder) => readBoard(folder, none) })
       await assert.rejects(() => reader.read(root), /^Error: The orca CLI was not found\.$/)
     } finally {
-      rmSync(root, { recursive: true, force: true })
+      removeTempFolder(root)
     }
   })
 )

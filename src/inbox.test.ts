@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import { BOARD_STATE_FILE, boardText, CLI_SCRIPT, cliCommand, cliScriptText, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, runtimeFolder, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState, writeReadyState } from './board-cli'
 import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, commandsText, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, SESSION_NEW_TAB_RULE, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, skillText, START_RULE, TEXT_RULE } from './inbox'
 import { ensureLauncher, launcherName, launcherText } from './node-launcher'
@@ -50,7 +51,7 @@ test('the guide names the inbox folder and is rewritten only when it changes', a
     await ensureGuide(dir, jevTeam)
     assert.equal(readFileSync(join(dir, GUIDE_FILE), 'utf8'), guideText(dir, { ...jevTeam, template: null }))
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -73,7 +74,7 @@ test("the guide uses the team's brief template, and says who picks the worker", 
     assert.match(byLead, /leave it out and the task runs in the current checkout/)
     assert.match(guideText(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [ana], template: null }), /a person picks who does it/)
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -104,7 +105,7 @@ test('the guide and the task command ask in rounds, look facts up, and give a br
       assert.ok(guide.includes(line), `the existing line stays: ${line}`)
     assert.ok(DEFAULT_BRIEF.startsWith('# Task: <short title>\n\n**Priority:** P1 | P2 | P3\n\n## Goal'))
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    removeTempFolder(repo)
   }
 })
 
@@ -127,7 +128,7 @@ test('the inbox waits for files to settle, skips folders and other files, and ar
     const later = await readInbox(dir, Date.now() + 60_000)
     assert.deepEqual(later.ready.map((entry) => entry.name), ['b.md'])
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -245,7 +246,7 @@ test("sessions/<id>.md and the CLI's session start the same session in any termi
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, roles: [], teams: [], agents: [{ ...team.agents[0], effort: 'max' }], board: team.board }))
     assert.deepEqual((await printed('ana')).slice(0, 5), ['claude', '--model', 'claude-opus-5-5', '--effort', 'max'], 'a change to team.json applies to the next start')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -310,7 +311,7 @@ test("session starts the agent's CLI in this terminal with its model, effort and
     assert.equal(fromPipe.console, true, "with the topic piped in, the agent CLI's stdin is still the console")
     assert.deepEqual(readdirSync(cwd), [], 'and no file appears')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -419,7 +420,7 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     await ensureGuide(team, on)
     assert.equal(readFileSync(skillPath(repo), 'utf8'), 'my own skill', 'a skill that is not ours is never replaced')
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    removeTempFolder(repo)
   }
 })
 
@@ -431,7 +432,7 @@ test('orchestra-board help lists an unconfirmed steer under exit code 1', async 
     assert.equal(usage.code, 0)
     assert.match(usage.stdout, /Exit code 0: done\. 1: the board refused, the command was wrong, or Orca did not confirm a steer\. 2: no outcome in time\./)
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -446,7 +447,7 @@ test('the board stops writing tasks.ps1, request.ps1 and session.ps1 and removes
     assert.ok(existsSync(join(dir, 'board.ps1')), 'a file the board never wrote stays')
     assert.equal(readdirSync(dir).filter((name) => name.endsWith('.ps1')).length, 1)
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -521,9 +522,9 @@ test('the launchers run the CLI on Orca\'s executable with ELECTRON_RUN_AS_NODE,
     assert.deepEqual(readdirSync(temp).filter((name) => name.startsWith('orchestra-board-')), [], 'each launcher removes its arguments folder')
     assert.deepEqual(readdirSync(cwd), [], 'no file appears in the folder the command ran in')
   } finally {
-    // A recursive removal runs only on a folder that holds no link: through the link it would delete Orca's installation.
+    // Remove the link to the installation explicitly even if an earlier assertion failed.
     if (unlinkLink(link)) throw new Error(`The link ${link} could not be removed, so ${dir} stays.`)
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -600,7 +601,7 @@ test('assign, start, review and steer write one JSON request, print the outcome,
     const tab = await runRequest(dir, ['session', 'Ana', 'plan billing', '--new-tab'], { ok: true, message: 'Ana started in a new claude terminal in repo.' })
     assert.deepEqual([tab.code, tab.stdout, tab.request], [0, 'Ana started in a new claude terminal in repo.', { action: 'session', agent: 'ana', topic: 'plan billing' }], '--new-tab asks the board for Start session')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -632,7 +633,7 @@ test('a steer update and a topic with shell characters and a line break reach th
     }
     assert.deepEqual(readdirSync(cwd), [], 'no file appears in the folder the command ran in')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -761,7 +762,7 @@ test('state/board.md and state/tasks.md hold what board and tasks print, rewritt
     assert.equal(columns.code, 0)
     assert.equal(columns.stdout.replace(stamp, ''), boardText(items).trimEnd())
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -821,7 +822,7 @@ test('ready prints Start next…\'s list as the board wrote it; start --next [n]
     const guide = readFileSync(join(dir, GUIDE_FILE), 'utf8')
     for (const text of ['Start next…', '`orchestra-board start --next`', '`orchestra-board ready`']) assert.ok(guide.includes(text), `CREATING-TASKS.md names ${text}`)
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -855,7 +856,7 @@ test('ORCHESTRA.md, the skill and the CLI name dev only for a board that runs fr
     assert.ok(!mentionsDev(readFileSync(skill, 'utf8')), 'the skill')
     assert.ok(!readFileSync(join(team, CLI_SCRIPT), 'utf8').includes('"runtime"'), 'the CLI')
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    removeTempFolder(repo)
   }
 })
 
