@@ -78,6 +78,52 @@ test('an idle card forgets its old names, so a new card may take a freed name', 
   assert.equal(key, 'spec:unassigned-x')
 })
 
+test('a request arriving during a rename follows it, even after the renaming job settles', async () => {
+  const queue = new CardQueue()
+  const renamed = deferred()
+  const finishRename = deferred()
+  const finishRead = deferred()
+  const assign = queue.run('spec:before', 'assign', async (lock) => {
+    lock.renamed('spec:after')
+    renamed.resolve()
+    await finishRename.promise
+  })
+  await renamed.promise
+  const pending = queue.request('spec:before', async (request) => {
+    await finishRead.promise
+    return queue.run(request, 'start', async (lock) => lock.key)
+  })
+  finishRename.resolve()
+  await assign
+  await queue.request('spec:before', async (request) => {
+    assert.equal(request.key, 'spec:before')
+  })
+  finishRead.resolve()
+  assert.equal(await pending, 'spec:after')
+})
+
+test('a request for a reused name gets its own lock while the renamed card still has work queued', async () => {
+  const queue = new CardQueue()
+  const finish = deferred()
+  const rename = queue.run('spec:before', 'assign', async (lock) => lock.renamed('spec:after'))
+  const wait = queue.run('spec:before', 'start', async (lock) => {
+    await finish.promise
+    return lock.key
+  })
+  await rename
+  try {
+    await queue.request('spec:before', (request) => {
+      const started = queue.run(request, 'priority', async (lock) => lock.key)
+      assert.ok(queue.busy('spec:before', 'priority'))
+      assert.ok(!queue.busy('spec:after', 'priority'))
+      return started.then((key) => assert.equal(key, 'spec:before'))
+    })
+  } finally {
+    finish.resolve()
+    assert.equal(await wait, 'spec:after')
+  }
+})
+
 test('a job may change its label: busy sees the new one, and the card is released all the same', async () => {
   const queue = new CardQueue()
   const gate = deferred()

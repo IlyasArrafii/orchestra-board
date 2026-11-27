@@ -7,7 +7,7 @@ import { basename, dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { detectAgents } from './agents-detect'
-import { CardQueue, type CardLock } from './card-queue'
+import { CardQueue, type CardLock, type CardRequest } from './card-queue'
 import {
   cardConsults,
   cardDetail,
@@ -1881,10 +1881,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * Starts a stopped worker again: the same agent on the same Orca task (its spec) and worktree, under the card's
    * lock. A worker that is not answering is stopped first, since the person chose to.
    */
-  orca.panels.handle('task.retry', async (input) => {
-    const seen = await currentItem(String(input?.key ?? ''))
+  orca.panels.handle('task.retry', (input) => cards.request(String(input?.key ?? ''), async (request) => {
+    const seen = await currentItem(request)
     if (cards.busy(seen.key, 'start')) throw startedError(`"${seen.title}" is already starting.`)
-    return cardCall(seen, 'start', async (item, lock, folder) => {
+    return cardCall(request, seen, 'start', async (item, lock, folder) => {
       const review = item.reviewer ? fullItems.get(item.reviewer.key) : undefined
       const marks = attention.current(folder)
       const retryable = (taskId: string | null | undefined) => Boolean(taskId && (marks[taskId]?.kind === 'stopped' || marks[taskId]?.kind === 'silent'))
@@ -1922,15 +1922,15 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const beyond = await beyondLimit(folder, lock)
       return { message: `${agent.name} ${stoppedMark.kind === 'silent' ? 'was stopped and ' : ''}started again on "${ran.title}" (Orca task ${started.taskId})${beyond}.` }
     })
-  })
+  }))
 
   /**
    * Tells a paused worker of the card (or of its current review) to continue: a usage limit whose reset time the
    * board could not read, or an idle turn. The mark goes; a worker that stops again sends a new escalation.
    */
-  orca.panels.handle('task.continue', async (input) => {
-    const seen = await currentItem(String(input?.key ?? ''))
-    return cardCall(seen, 'continue', async (item, _lock, folder) => {
+  orca.panels.handle('task.continue', (input) => cards.request(String(input?.key ?? ''), async (request) => {
+    const seen = await currentItem(request)
+    return cardCall(request, seen, 'continue', async (item, _lock, folder) => {
       const review = item.reviewer ? fullItems.get(item.reviewer.key) : undefined
       const marks = attention.current(folder)
       const ran = [item, review].find((entry) => entry?.taskId && marks[entry.taskId]?.kind === 'paused' && !hiddenMark(marks[entry.taskId]))
@@ -1940,7 +1940,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       await attention.delete(folder, ran.taskId, 'paused')
       return { message: `${paused.agent} was told to continue on "${ran.title}" and finish with worker_done.` }
     })
-  })
+  }))
 
   /**
    * Steers the card's running worker (steerRefusal says when it applies): appends a `Steer` line under `## Review`,
@@ -2005,10 +2005,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   /** Steer on the card's details: the person's update to the task its worker runs, signed as the person. */
-  orca.panels.handle('task.steer', async (input) => {
-    const seen = await currentItem(String(input?.key ?? ''))
-    return cardCall(seen, 'steer', (item, lock, folder) => steerCard(folder, lock, item, String(input?.update ?? ''), null))
-  })
+  orca.panels.handle('task.steer', (input) => cards.request(String(input?.key ?? ''), async (request) => {
+    const seen = await currentItem(request)
+    return cardCall(request, seen, 'steer', (item, lock, folder) => steerCard(folder, lock, item, String(input?.update ?? ''), null))
+  }))
 
   orca.panels.handle('watch.status', () => watcher.status)
 
@@ -2384,9 +2384,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * dispatch is stopped (when the board knows it); once it is stopped, the rebase or merge it left in the middle in
    * the task's worktree is aborted. The card is back at its conflict and names any unreported branch tip.
    */
-  orca.panels.handle('task.stopResolve', async (input) => {
-    const seen = await currentItem(String(input?.key ?? ''))
-    return cardCall(seen, 'stop resolver', async (item, _lock, folder) => {
+  orca.panels.handle('task.stopResolve', (input) => cards.request(String(input?.key ?? ''), async (request) => {
+    const seen = await currentItem(request)
+    return cardCall(request, seen, 'stop resolver', async (item, _lock, folder) => {
       const stored = await mergeViews.get(folder, item.key)
       if (stored?.phase !== 'resolving' || !stored.resolver) throw codedError('invalid_params', `No agent is resolving the conflicts of "${item.title}".`)
       const { name, dispatchId } = stored.resolver
@@ -2405,7 +2405,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       publishMerge(folder, view)
       return { message: `${name} stopped resolving the conflicts of "${item.title}".`, view }
     })
-  })
+  }))
 
   /** The environment of a check: the board's, without Electron's Node switch, plus where the merge goes. */
   function checkEnv(repoRoot: string, base: string, branch: string): NodeJS.ProcessEnv {
@@ -2582,61 +2582,63 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   orca.panels.handle('task.resolve', async (input) => {
     const given = resolveNote(input?.note)
     if ('refused' in given) throw codedError('invalid_params', given.refused)
-    const seen = await currentItem(String(input?.key ?? ''))
-    return cardCall(seen, 'resolve', async (item, lock, folder) => {
-      const stored = await mergeViews.get(folder, item.key)
-      if (stored?.phase !== 'conflict') throw codedError('invalid_params', `Approve & merge found no conflict on "${item.title}" to resolve. Click Approve & merge first.`)
-      const blocker = mergeBlockerOf(item)
-      if (blocker) throw codedError('invalid_params', `"${item.title}" is not ready to merge. ${blocker}`)
-      const config = await readConfig(folder)
-      const agentId = config.board.resolver ?? item.persona
-      const agent = findAgent(agentId, config.agents, config.renamed)
-      if (!agent) throw codedError('invalid_params', `There is no agent "${agentId}" to resolve the conflicts. Pick one in Settings → Board.`)
-      if (!agent.active || !agent.agent) throw codedError('invalid_params', `${agent.name} cannot be started (inactive, or no agent CLI). Pick another in Settings → Board.`)
-      // A resolver that still runs holds the card at `resolving`, refused above: a card at its conflict has a resolver
-      // the board stopped, saw gone or heard report, so what it left in the task's worktree may be aborted.
-      const repoRoot = dirname(folder)
-      const branch = item.branch as string
-      let restored: string | null = null
-      const taskWorktree = await taskWorktreeOf(repoRoot, branch)
-      const left = taskWorktree ? await worktreeOperation(gitCall, taskWorktree) : null
-      if (taskWorktree && left) {
-        if (!stored.resolver) throw codedError('invalid_params', `The task's worktree is in the middle of ${left}: finish or abort it first.`)
-        const undone = await restoreTaskWorktree(gitCall, taskWorktree).catch((error: unknown) => {
-          throw codedError('action_failed', `The task's worktree is in the middle of ${left}, and the board could not abort it: ${errorMessage(error)}`)
+    return cards.request(String(input?.key ?? ''), async (request) => {
+      const seen = await currentItem(request)
+      return cardCall(request, seen, 'resolve', async (item, lock, folder) => {
+        const stored = await mergeViews.get(folder, item.key)
+        if (stored?.phase !== 'conflict') throw codedError('invalid_params', `Approve & merge found no conflict on "${item.title}" to resolve. Click Approve & merge first.`)
+        const blocker = mergeBlockerOf(item)
+        if (blocker) throw codedError('invalid_params', `"${item.title}" is not ready to merge. ${blocker}`)
+        const config = await readConfig(folder)
+        const agentId = config.board.resolver ?? item.persona
+        const agent = findAgent(agentId, config.agents, config.renamed)
+        if (!agent) throw codedError('invalid_params', `There is no agent "${agentId}" to resolve the conflicts. Pick one in Settings → Board.`)
+        if (!agent.active || !agent.agent) throw codedError('invalid_params', `${agent.name} cannot be started (inactive, or no agent CLI). Pick another in Settings → Board.`)
+        // A resolver that still runs holds the card at `resolving`, refused above: a card at its conflict has a resolver
+        // the board stopped, saw gone or heard report, so what it left in the task's worktree may be aborted.
+        const repoRoot = dirname(folder)
+        const branch = item.branch as string
+        let restored: string | null = null
+        const taskWorktree = await taskWorktreeOf(repoRoot, branch)
+        const left = taskWorktree ? await worktreeOperation(gitCall, taskWorktree) : null
+        if (taskWorktree && left) {
+          if (!stored.resolver) throw codedError('invalid_params', `The task's worktree is in the middle of ${left}: finish or abort it first.`)
+          const undone = await restoreTaskWorktree(gitCall, taskWorktree).catch((error: unknown) => {
+            throw codedError('action_failed', `The task's worktree is in the middle of ${left}, and the board could not abort it: ${errorMessage(error)}`)
+          })
+          restored = `The task's worktree was left in the middle of ${undone ?? left} by an earlier resolver that no longer runs: the board aborted it, so the worktree is back at the reviewed commit.`
+          orca.log(`"${item.title}": ${restored}`)
+        }
+        const name = specPathOf(folder, lock.key).name
+        const specPath = join(folder, 'state', 'resolve', `${name}-${Date.now()}.md`)
+        const brief = resolveBrief({
+          title: item.title,
+          specFile: item.specFile as string,
+          specPath: join(folder, item.specFile as string),
+          branch,
+          base: stored.base ?? 'the base branch',
+          conflicts: stored.conflicts,
+          checks: await discoverChecks(gitCall, repoRoot, config.board.checks, orcaCandidates()[0]).catch(() => []),
+          reviewSpecs: reviewTasksOf(item, [...fullItems.values()], config.renamed).map((review) => join(folder, review.specFile as string)),
+          checkout: repoRoot,
+          note: given.note
         })
-        restored = `The task's worktree was left in the middle of ${undone ?? left} by an earlier resolver that no longer runs: the board aborted it, so the worktree is back at the reviewed commit.`
-        orca.log(`"${item.title}": ${restored}`)
-      }
-      const name = specPathOf(folder, lock.key).name
-      const specPath = join(folder, 'state', 'resolve', `${name}-${Date.now()}.md`)
-      const brief = resolveBrief({
-        title: item.title,
-        specFile: item.specFile as string,
-        specPath: join(folder, item.specFile as string),
-        branch,
-        base: stored.base ?? 'the base branch',
-        conflicts: stored.conflicts,
-        checks: await discoverChecks(gitCall, repoRoot, config.board.checks, orcaCandidates()[0]).catch(() => []),
-        reviewSpecs: reviewTasksOf(item, [...fullItems.values()], config.renamed).map((review) => join(folder, review.specFile as string)),
-        checkout: repoRoot,
-        note: given.note
+        await mkdir(dirname(specPath), { recursive: true })
+        await writeFile(specPath, joinSpec(await promptHead(folder, agent), brief), 'utf8')
+        const home = await boardHome(folder)
+        refuseIfStopped(item.title)
+        const worktree = worktreeSelector(branch, repoRoot)
+        const started = await whileStarting(lock.key, async () => {
+          const run = await startWorker(childEnv(process.env), { agent, specPath, title: `Resolve conflicts — ${item.title}`, worktree, home })
+          const { model, effort } = launchSettings(agent)
+          await recordRun(folder, { ...run, key: lock.key, agent: agent.id, kind: 'resolve', worktree, model, effort })
+          return run
+        })
+        const resolver = { agent: agent.id, name: agent.name, taskId: started.taskId, dispatchId: started.dispatchId, startedAt: new Date().toISOString(), report: null, restored }
+        const view: MergeView = { ...stored, phase: 'resolving', message: null, resolver }
+        publishMerge(folder, view)
+        return { message: `${agent.name} is resolving the conflicts of "${item.title}" in its worktree (Orca task ${started.taskId}).${restored ? ` ${restored}` : ''}`, view }
       })
-      await mkdir(dirname(specPath), { recursive: true })
-      await writeFile(specPath, joinSpec(await promptHead(folder, agent), brief), 'utf8')
-      const home = await boardHome(folder)
-      refuseIfStopped(item.title)
-      const worktree = worktreeSelector(branch, repoRoot)
-      const started = await whileStarting(lock.key, async () => {
-        const run = await startWorker(childEnv(process.env), { agent, specPath, title: `Resolve conflicts — ${item.title}`, worktree, home })
-        const { model, effort } = launchSettings(agent)
-        await recordRun(folder, { ...run, key: lock.key, agent: agent.id, kind: 'resolve', worktree, model, effort })
-        return run
-      })
-      const resolver = { agent: agent.id, name: agent.name, taskId: started.taskId, dispatchId: started.dispatchId, startedAt: new Date().toISOString(), report: null, restored }
-      const view: MergeView = { ...stored, phase: 'resolving', message: null, resolver }
-      publishMerge(folder, view)
-      return { message: `${agent.name} is resolving the conflicts of "${item.title}" in its worktree (Orca task ${started.taskId}).${restored ? ` ${restored}` : ''}`, view }
     })
   })
 
@@ -2856,9 +2858,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   /** Continue: tells a resolver that paused without reporting, on its dispatch from the board's terminal, to finish the rebase and report. */
-  orca.panels.handle('task.continueResolve', async (input) => {
-    const seen = await currentItem(String(input?.key ?? ''))
-    return cardCall(seen, 'continue resolver', async (item, _lock, folder) => {
+  orca.panels.handle('task.continueResolve', (input) => cards.request(String(input?.key ?? ''), async (request) => {
+    const seen = await currentItem(request)
+    return cardCall(request, seen, 'continue resolver', async (item, _lock, folder) => {
       const stored = await mergeViews.get(folder, item.key)
       const resolver = stored?.phase === 'resolving' ? stored.resolver : null
       if (!stored || !resolver?.pausedAt || (resolver.activeAt && !resolver.waiting)) throw codedError('invalid_params', `No resolver of "${item.title}" is paused.`)
@@ -2870,7 +2872,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       publishMerge(folder, view)
       return { message: `${resolver.name} was told to finish resolving the conflicts of "${item.title}" and report.`, view }
     })
-  })
+  }))
 
   /** Once per team folder after the worker starts: the temporary worktrees of checks a stopped board left are removed. */
   async function sweepChecks(folder: string): Promise<void> {
@@ -2894,11 +2896,15 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   /** The card as the board last saw it; actions refuse cards that are gone or changed state. */
-  async function currentItem(key: string, seen?: BoardItem): Promise<BoardItem> {
+  async function currentItem(target: string | CardRequest, seen?: BoardItem): Promise<BoardItem> {
+    const before = typeof target === 'string' ? target : target.key
     const result = await load(true)
     // A board that did not load says nothing about the card, so this is not a change someone made.
     if (!result.ok) throw codedError('action_failed', 'The board could not be read, so nothing changed. The plugin log has the error.')
+    const key = typeof target === 'string' ? target : target.key
     const item = fullItems.get(key)
+    // The read may have listed the old spec just before it was renamed.
+    if (!item && key !== before) return currentItem(target, seen)
     if (!item) throw seen ? staleCardError(seen) : changedError(codedError('invalid_params', `The card ${key} is no longer on the board.`))
     return item
   }
@@ -2915,6 +2921,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
 
   /** Every action that changes a card waits for the card's lock (see card-queue.ts). */
   const cards = new CardQueue()
+  function withCardRequest<T>(target: string | CardRequest, run: (request: CardRequest) => Promise<T>): Promise<T> {
+    return typeof target === 'string' ? cards.request(target, run) : run(target)
+  }
   /** An agent rename while it moves specs and their records. Card jobs and wait pruning wait for it. */
   let renaming: Promise<unknown> | null = null
   /** The label of the board's own jobs on a card (inbox import, a card whose dependencies are Done) until they start it. */
@@ -2924,7 +2933,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * Runs `job` under the card's lock. Reuses `seen` when its read is known and no job on the card settled since
    * that read began. A wait or rename also makes the job read the card again under its current name.
    */
-  function onCard<T>(key: string, label: string, seen: BoardItem | undefined, job: (item: BoardItem, lock: CardLock) => Promise<T>): Promise<T> {
+  function onCard<T>(key: string | CardRequest, label: string, seen: BoardItem | undefined, job: (item: BoardItem, lock: CardLock) => Promise<T>): Promise<T> {
     return cards.run(key, label, async (lock) => {
       // A rename moves spec files under every card: a job waits for it, then reads its card as the rename left it.
       const duringRename = renaming
@@ -2938,9 +2947,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   /** A person's action on a card: under its lock, then a refresh so the board shows the result. */
-  async function cardCall<T>(seen: BoardItem, label: string, job: (item: BoardItem, lock: CardLock, folder: string) => Promise<T>): Promise<T> {
+  async function cardCall<T>(request: CardRequest, seen: BoardItem, label: string, job: (item: BoardItem, lock: CardLock, folder: string) => Promise<T>): Promise<T> {
     try {
-      const value = await onCard(seen.key, label, seen, async (item, lock) => job(item, lock, await requireFolder()))
+      const value = await onCard(request, label, seen, async (item, lock) => job(item, lock, await requireFolder()))
       await load(true)
       return value
     } catch (error) {
@@ -5066,16 +5075,18 @@ ${section}` }
   )
 
   /** Assign in a card's details, and `orchestra-board assign`. */
-  async function assignAction(input: { key: string; agent: string | null }): Promise<{ key: string }> {
-    const seen = await currentItem(String(input.key))
-    const editable = editableBeforeStart(seen)
-    if (!editable.ok) throw codedError('invalid_params', editable.reason)
-    return cardCall(seen, 'assign', async (item, lock, folder) => {
-      await refuseEditAfterStart(folder, lock, item)
-      const config = await readConfig(folder)
-      const agent = input.agent ? currentAgentId(String(input.agent), config.agents, config.renamed) : null
-      await renameCard(folder, lock, (await assignSpec(folder, config, lock.key, agent)).key, agent ? pickNow(agent, { by: 'person' }) : null)
-      return { key: lock.key }
+  async function assignAction(input: { key: string; agent: string | null }, target: string | CardRequest = String(input.key)): Promise<{ key: string }> {
+    return withCardRequest(target, async (request) => {
+      const seen = await currentItem(request)
+      const editable = editableBeforeStart(seen)
+      if (!editable.ok) throw codedError('invalid_params', editable.reason)
+      return cardCall(request, seen, 'assign', async (item, lock, folder) => {
+        await refuseEditAfterStart(folder, lock, item)
+        const config = await readConfig(folder)
+        const agent = input.agent ? currentAgentId(String(input.agent), config.agents, config.renamed) : null
+        await renameCard(folder, lock, (await assignSpec(folder, config, lock.key, agent)).key, agent ? pickNow(agent, { by: 'person' }) : null)
+        return { key: lock.key }
+      })
     })
   }
   orca.panels.handle('task.assign', (input) => assignAction(input))
@@ -5084,41 +5095,43 @@ ${section}` }
   orca.panels.handle('task.fixLine', async (input) => {
     const line = input?.line
     if (line !== 'Assignee' && line !== 'Reviewer' && line !== 'Depends on') throw codedError('invalid_params', 'Only an Assignee, Reviewer or Depends on line can be fixed here.')
-    const seen = await currentItem(String(input.key))
-    const editable = editableBeforeStart(seen)
-    if (!editable.ok) throw codedError('invalid_params', editable.reason)
-    return cardCall(seen, 'fix', async (item, lock, folder) => {
-      await refuseEditAfterStart(folder, lock, item)
-      const value = typeof input.value === 'string' ? input.value.replace(/\s+/g, ' ').trim() : ''
-      if (!value) {
-        await removeSpecLine(folder, lock.key, line)
-        return { key: lock.key, message: `Dropped the ${line} line of "${item.title}".` }
-      }
-      if (line === 'Depends on') {
-        const titles = value.split(';').map((title) => title.trim()).filter(Boolean)
-        await removeSpecLine(folder, lock.key, line)
-        await setSpecLine(folder, lock.key, line, titles.join('; '))
-        return { key: lock.key, message: `"${item.title}" depends on ${titles.join('; ')} now.` }
-      }
-      const config = await readConfig(folder)
-      const agent = resolveAgentRef(value, config.agents, config.renamed)
-      if (!agent) throw codedError('invalid_params', `"${value}" is not an active agent with a CLI.`)
-      if (line === 'Reviewer' && agent.id === item.persona) throw codedError('invalid_params', 'The implementer cannot review their own work.')
-      await setSpecLine(folder, lock.key, line, agent.id)
-      return { key: lock.key, message: `The ${line} of "${item.title}" is ${agent.name} now.` }
+    return cards.request(String(input.key), async (request) => {
+      const seen = await currentItem(request)
+      const editable = editableBeforeStart(seen)
+      if (!editable.ok) throw codedError('invalid_params', editable.reason)
+      return cardCall(request, seen, 'fix', async (item, lock, folder) => {
+        await refuseEditAfterStart(folder, lock, item)
+        const value = typeof input.value === 'string' ? input.value.replace(/\s+/g, ' ').trim() : ''
+        if (!value) {
+          await removeSpecLine(folder, lock.key, line)
+          return { key: lock.key, message: `Dropped the ${line} line of "${item.title}".` }
+        }
+        if (line === 'Depends on') {
+          const titles = value.split(';').map((title) => title.trim()).filter(Boolean)
+          await removeSpecLine(folder, lock.key, line)
+          await setSpecLine(folder, lock.key, line, titles.join('; '))
+          return { key: lock.key, message: `"${item.title}" depends on ${titles.join('; ')} now.` }
+        }
+        const config = await readConfig(folder)
+        const agent = resolveAgentRef(value, config.agents, config.renamed)
+        if (!agent) throw codedError('invalid_params', `"${value}" is not an active agent with a CLI.`)
+        if (line === 'Reviewer' && agent.id === item.persona) throw codedError('invalid_params', 'The implementer cannot review their own work.')
+        await setSpecLine(folder, lock.key, line, agent.id)
+        return { key: lock.key, message: `The ${line} of "${item.title}" is ${agent.name} now.` }
+      })
     })
   })
 
-  orca.panels.handle('task.priority', async (input) => {
-    const seen = await currentItem(String(input.key))
+  orca.panels.handle('task.priority', (input) => cards.request(String(input.key), async (request) => {
+    const seen = await currentItem(request)
     const editable = editableBeforeStart(seen)
     if (!editable.ok) throw codedError('invalid_params', editable.reason)
-    return cardCall(seen, 'priority', async (item, lock, folder) => {
+    return cardCall(request, seen, 'priority', async (item, lock, folder) => {
       await refuseEditAfterStart(folder, lock, item)
       await setPriority(folder, lock.key, input.priority)
       return { key: lock.key }
     })
-  })
+  }))
 
   // A working session: the agent's CLI in a new terminal of the workspace the team works in, told who it is
   // and how to write tasks. It starts through `orca agent launch`, which takes the agent's model and effort
@@ -5156,13 +5169,13 @@ ${section}` }
   // A Done card's details offer Clean up while it still holds sessions, or a Merged card its worktree: cards done
   // before the board cleaned up, a review still running when the card was Closed, and a cleanup that failed. Only
   // Merged removes the worktree and branch. Stop lets the refresh finish any cleanup that was waiting for a lead.
-  orca.panels.handle('task.cleanup', async (input) => {
-    const seen = await currentItem(String(input.key))
+  orca.panels.handle('task.cleanup', (input) => cards.request(String(input.key), async (request) => {
+    const seen = await currentItem(request)
     const refuse = (item: BoardItem) => {
       if (item.column !== 'Done') throw codedError('invalid_params', `Only a Done card is cleaned up; "${item.title}" is ${item.label}.`)
     }
     refuse(seen)
-    return cardCall(seen, 'cleanup', async (item, lock, folder) => {
+    return cardCall(request, seen, 'cleanup', async (item, lock, folder) => {
       refuse(item)
       if (input.stop === true) {
         const stoppedRuns = await stopCleanupRuns(folder, item, lock.key)
@@ -5177,7 +5190,7 @@ ${section}` }
       if (item.state === 'merged') await cleanedAfterMerge(folder, item, message, cleaned.result)
       return cleaned.waits ? { message, waits: true } : { message }
     })
-  })
+  }))
 
   /**
    * A cleanup on a card Approve & merge landed (Clean up, or the cleanup the board ran by itself): its Merge section says
@@ -5341,15 +5354,21 @@ ${section}` }
    * runs (stop, close, remove the worktree and branch, record, delete). A step that fails throws its message, which
    * says what was done; the card stays until every step passed.
    */
-  async function removeAction(input: { key: string; replacedBy?: string | null; outOfScope?: boolean }): Promise<{ message: string }> {
-    const seen = await currentItem(String(input.key))
-    const refused = removalBlocked(seen)
-    if (refused) throw codedError('invalid_params', refused)
+  async function removeAction(input: { key: string; replacedBy?: string | null; outOfScope?: boolean }, target?: CardRequest): Promise<{ message: string }> {
+    const key = String(input.key)
     const replacedBy = replacementKey(input.replacedBy)
     const notNeeded = input.outOfScope === true
-    if (notNeeded && replacedBy) throw codedError('invalid_params', 'A card removed with a replacement is not recorded in out-of-scope/: name no replacement, or leave "Not needed" unticked.')
-    if (notNeeded && !seen.followUpOf) throw codedError('invalid_params', `"${seen.title}" is not a follow-up (it has no Follow-up of line), so it is not recorded in out-of-scope/.`)
-    if (!replacedBy) return cardCall(seen, 'remove', (item, lock, folder) => removeLocked(folder, item, lock, null, notNeeded))
+    if (!replacedBy) return withCardRequest(target ?? key, async (request) => {
+      const seen = await currentItem(request)
+      const refused = removalBlocked(seen)
+      if (refused) throw codedError('invalid_params', refused)
+      if (notNeeded && !seen.followUpOf) throw codedError('invalid_params', `"${seen.title}" is not a follow-up (it has no Follow-up of line), so it is not recorded in out-of-scope/.`)
+      return cardCall(request, seen, 'remove', (item, lock, folder) => removeLocked(folder, item, lock, null, notNeeded))
+    })
+    const seen = await currentItem(key)
+    const refused = removalBlocked(seen)
+    if (refused) throw codedError('invalid_params', refused)
+    if (notNeeded) throw codedError('invalid_params', 'A card removed with a replacement is not recorded in out-of-scope/: name no replacement, or leave "Not needed" unticked.')
     const replacement = fullItems.get(replacedBy)
     if (!replacement) throw codedError('invalid_params', 'The card named to replace it is no longer on the board: pick another.')
     const refusal = replacementRefused(seen, replacement)
@@ -5458,16 +5477,18 @@ ${section}` }
   }
 
   /** Review in a card's details, and `orchestra-board review`. */
-  async function reviewAction(input: { key: string; reviewer?: string }): Promise<{ message: string }> {
-    const seen = await currentItem(String(input.key))
-    const chosen = input.reviewer ? String(input.reviewer) : undefined
-    return {
-      message: await cardCall(seen, 'review', async (item, lock, folder) => {
-        const done = await startReview(folder, lock, item, chosen, async (config, open) => open ?? (await pickReviewer(item, config)))
-        if (!done) throw reviewedError('This round already has a review. Pick a reviewer to ask for another one.')
-        return `${done.name} is reviewing it (Orca task ${done.taskId})${done.reused ? ', from the review spec this round already had' : ''}.`
-      })
-    }
+  async function reviewAction(input: { key: string; reviewer?: string }, target: string | CardRequest = String(input.key)): Promise<{ message: string }> {
+    return withCardRequest(target, async (request) => {
+      const seen = await currentItem(request)
+      const chosen = input.reviewer ? String(input.reviewer) : undefined
+      return {
+        message: await cardCall(request, seen, 'review', async (item, lock, folder) => {
+          const done = await startReview(folder, lock, item, chosen, async (config, open) => open ?? (await pickReviewer(item, config)))
+          if (!done) throw reviewedError('This round already has a review. Pick a reviewer to ask for another one.')
+          return `${done.name} is reviewing it (Orca task ${done.taskId})${done.reused ? ', from the review spec this round already had' : ''}.`
+        })
+      }
+    })
   }
   orca.panels.handle('task.review', (input) => reviewAction(input))
 
@@ -5475,41 +5496,43 @@ ${section}` }
    * A card moved on the board: Start (to In Progress), a verdict, or changes requested. `orchestra-board start` is
    * the same move with `onlyStart`: it starts a card that has not started, and refuses any other move.
    */
-  async function moveAction(input: { key: string; to: Column; verdict?: Verdict; note?: string; agent?: string }, onlyStart = false): Promise<{ message: string; started: boolean }> {
-    const seen = await currentItem(String(input.key))
-    const first = onlyStart ? startOnly(seen) : planMove(seen, input.to)
-    const note = String(input.note ?? '').trim()
-    if (first.action === 'refuse') throw codedError('invalid_params', first.reason)
-    // A second Start while the first is queued or running answers at once instead of waiting up to a minute for it.
-    // The board's own job on the card (an inbox pick, a ready card) counts only once it starts: until then this
-    // Start waits behind it, and starts the card when the pick came to nothing.
-    const starts = first.action === 'start' || first.action === 'changes'
-    if (starts && cards.busy(seen.key, 'start')) throw startedError(`"${seen.title}" is already starting.`)
-    return cardCall(seen, starts ? 'start' : 'move', async (item, lock, folder) => {
-      // An earlier job on the card may have moved it; the move is planned again on the card as it is now.
-      const plan = onlyStart ? startOnly(item) : planMove(item, input.to)
-      if (plan.action === 'refuse') throw codedError('invalid_params', plan.reason)
-      if (plan.action === 'start') {
-        const started = await personStart(folder, lock, item, input.agent ? String(input.agent) : undefined)
-        // The person's Start never waits for a worker slot; beyond the limit it says so.
-        const beyond = await beyondLimit(folder, lock)
-        if (beyond) return { message: `Started "${item.title}" by ${started.name}${beyond}. Orca task ${started.taskId}.`, started: true }
-        return { message: `${started.name} started on it (Orca task ${started.taskId}).`, started: true }
-      }
-      if (plan.action === 'verdict') {
-        const verdict = input.verdict
-        if (!verdict || !plan.options.includes(verdict)) throw codedError('invalid_params', `Choose one of: ${plan.options.join(', ')}.`)
-        // Closing a card before its start: refused when a start got there first, as an assign is.
-        if (item.state === 'not-started' || item.state === 'waiting') await refuseEditAfterStart(folder, lock, item)
-        const line = await appendReview(folder, lock.key, verdict, note)
-        // Approved leaves a PR open, so its sessions and worktree stay.
-        const after = verdict === 'Approved' ? '' : await cleanUpCard(folder, item, lock.key, verdict === 'Merged')
-        // The person sees the answer in the board; the desktop notification carries it to a closed board too.
-        await notify(folder, { key: `done:${item.taskId ?? item.key}`, kind: 'done', title: `Done · ${verdict}`, body: `"${item.title}" is Done · ${verdict}.${after ? ` ${after}` : ''}`, tone: 'success' }, false)
-        return { message: `Wrote "${line}" in ${item.specFile}.${after ? ` ${after}` : ''}`, started: false }
-      }
-      if (!note) throw codedError('invalid_params', 'Say what should change; the agent gets your note.')
-      return { message: reworkMessage(await reworkCard(folder, lock, item, note)), started: true }
+  async function moveAction(input: { key: string; to: Column; verdict?: Verdict; note?: string; agent?: string }, onlyStart = false, target: string | CardRequest = String(input.key)): Promise<{ message: string; started: boolean }> {
+    return withCardRequest(target, async (request) => {
+      const seen = await currentItem(request)
+      const first = onlyStart ? startOnly(seen) : planMove(seen, input.to)
+      const note = String(input.note ?? '').trim()
+      if (first.action === 'refuse') throw codedError('invalid_params', first.reason)
+      // A second Start while the first is queued or running answers at once instead of waiting up to a minute for it.
+      // The board's own job on the card (an inbox pick, a ready card) counts only once it starts: until then this
+      // Start waits behind it, and starts the card when the pick came to nothing.
+      const starts = first.action === 'start' || first.action === 'changes'
+      if (starts && cards.busy(seen.key, 'start')) throw startedError(`"${seen.title}" is already starting.`)
+      return cardCall(request, seen, starts ? 'start' : 'move', async (item, lock, folder) => {
+        // An earlier job on the card may have moved it; the move is planned again on the card as it is now.
+        const plan = onlyStart ? startOnly(item) : planMove(item, input.to)
+        if (plan.action === 'refuse') throw codedError('invalid_params', plan.reason)
+        if (plan.action === 'start') {
+          const started = await personStart(folder, lock, item, input.agent ? String(input.agent) : undefined)
+          // The person's Start never waits for a worker slot; beyond the limit it says so.
+          const beyond = await beyondLimit(folder, lock)
+          if (beyond) return { message: `Started "${item.title}" by ${started.name}${beyond}. Orca task ${started.taskId}.`, started: true }
+          return { message: `${started.name} started on it (Orca task ${started.taskId}).`, started: true }
+        }
+        if (plan.action === 'verdict') {
+          const verdict = input.verdict
+          if (!verdict || !plan.options.includes(verdict)) throw codedError('invalid_params', `Choose one of: ${plan.options.join(', ')}.`)
+          // Closing a card before its start: refused when a start got there first, as an assign is.
+          if (item.state === 'not-started' || item.state === 'waiting') await refuseEditAfterStart(folder, lock, item)
+          const line = await appendReview(folder, lock.key, verdict, note)
+          // Approved leaves a PR open, so its sessions and worktree stay.
+          const after = verdict === 'Approved' ? '' : await cleanUpCard(folder, item, lock.key, verdict === 'Merged')
+          // The person sees the answer in the board; the desktop notification carries it to a closed board too.
+          await notify(folder, { key: `done:${item.taskId ?? item.key}`, kind: 'done', title: `Done · ${verdict}`, body: `"${item.title}" is Done · ${verdict}.${after ? ` ${after}` : ''}`, tone: 'success' }, false)
+          return { message: `Wrote "${line}" in ${item.specFile}.${after ? ` ${after}` : ''}`, started: false }
+        }
+        if (!note) throw codedError('invalid_params', 'Say what should change; the agent gets your note.')
+        return { message: reworkMessage(await reworkCard(folder, lock, item, note)), started: true }
+      })
     })
   }
   orca.panels.handle('task.move', (input) => moveAction(input))
@@ -5590,22 +5613,24 @@ ${section}` }
    * waits there for a clean checkout (`checkout`).
    */
   async function startPicked(key: string, agentId: string | null, kept?: PickHow): Promise<{ name: string } | { checkout: true }> {
-    const seen = fullItems.get(key)
-    if (!seen) throw changedError(codedError('invalid_params', `The card ${key} is no longer on the board.`))
-    if (cards.busy(key, 'start')) throw startedError(`"${seen.title}" is already starting.`)
-    return cardCall(seen, 'start', async (item, lock, folder) => {
-      const plan = startOnly(item)
-      if (plan.action === 'refuse') throw codedError('invalid_params', plan.reason)
-      // A card with an assignee starts with it, as Start on it does; the chosen worker is only for a card with none.
-      const chosen = item.persona === '-' ? agentId : null
-      const how = chosen ? kept : undefined
-      try {
-        return { name: (await personStart(folder, lock, item, chosen ?? undefined, how)).name }
-      } catch (error) {
-        if (!(error as PickFailure).uncommitted) throw error
-        await queueStart(folder, lock.key, chosen, how)
-        return { checkout: true as const }
-      }
+    return cards.request(key, async (request) => {
+      const seen = fullItems.get(request.key) ?? (request.key !== key ? await currentItem(request) : undefined)
+      if (!seen) throw changedError(codedError('invalid_params', `The card ${key} is no longer on the board.`))
+      if (cards.busy(request.key, 'start')) throw startedError(`"${seen.title}" is already starting.`)
+      return cardCall(request, seen, 'start', async (item, lock, folder) => {
+        const plan = startOnly(item)
+        if (plan.action === 'refuse') throw codedError('invalid_params', plan.reason)
+        // A card with an assignee starts with it, as Start on it does; the chosen worker is only for a card with none.
+        const chosen = item.persona === '-' ? agentId : null
+        const how = chosen ? kept : undefined
+        try {
+          return { name: (await personStart(folder, lock, item, chosen ?? undefined, how)).name }
+        } catch (error) {
+          if (!(error as PickFailure).uncommitted) throw error
+          await queueStart(folder, lock.key, chosen, how)
+          return { checkout: true as const }
+        }
+      })
     })
   }
 
@@ -5711,15 +5736,15 @@ ${section}` }
   })
 
   /** Take out of the queue: a card the person queued waits for Start again; under its lock, so a start from the queue is either before or after it. */
-  orca.panels.handle('task.unqueue', async (input) => {
-    const seen = await currentItem(String(input?.key ?? ''))
-    const message = await cardCall(seen, 'unqueue', async (item, lock, folder) => {
+  orca.panels.handle('task.unqueue', (input) => cards.request(String(input?.key ?? ''), async (request) => {
+    const seen = await currentItem(request)
+    const message = await cardCall(request, seen, 'unqueue', async (item, lock, folder) => {
       if (!(await startQueue.delete(folder, ...lock.names))) throw codedError('invalid_params', `"${item.title}" is not in the queue as a card you queued.`)
       return `Took "${item.title}" out of the queue`
     })
     // A card the board queues by itself (its dependencies are Done) stays in its queue.
     return { message: slotView.has(seen.key) ? `${message}; the board still queues it by itself, since its dependencies are Done.` : `${message}: it waits for Start again.` }
-  })
+  }))
 
   /** `orchestra-board start`: Start, on a card that has not started; any other move of the card is refused. */
   function startOnly(item: BoardItem): ReturnType<typeof planMove> {
@@ -5794,58 +5819,79 @@ ${section}` }
   async function runRequest(folder: string, request: BoardRequest): Promise<RequestOutcome> {
     try {
       if (request.action === 'session') return { ok: true, ...(await startSession(request.agent, request.topic)) }
-      const board = await freshLoad()
-      if (!board.ok) return { ok: false, message: 'The board could not be read, so nothing changed. The plugin log has the error.' }
-      if (request.action === 'next') return await nextRequest(folder, request.count)
-      const card = request.action === 'answer' ? await answerCard(folder, request.task) : findRequestCard(request.task, [...fullItems.values()], request.action === 'remove')
-      if ('error' in card) return { ok: false, message: card.error }
-      if (request.action === 'answer') return await answerQuestionRequest(folder, request, card)
-      // Remove card, as the button runs it: the same refusals, and the message says what went.
-      if (request.action === 'remove') {
-        let replacedBy: string | null = null
-        if (request.replacedBy) {
-          const replacement = findRequestCard(request.replacedBy, [...fullItems.values()])
+      const replacementRef = request.action === 'remove' ? request.replacedBy : undefined
+      const followsCard = request.action !== 'next' && request.action !== 'answer' && !replacementRef
+      const known = followsCard ? findRequestCard(request.task, [...fullItems.values()], request.action === 'remove') : undefined
+      const read = async (target?: CardRequest): Promise<RequestOutcome> => {
+        const board = await freshLoad()
+        if (!board.ok) return { ok: false, message: 'The board could not be read, so nothing changed. The plugin log has the error.' }
+        if (request.action === 'next') return nextRequest(folder, request.count)
+        if (request.action === 'answer') {
+          const card = await answerCard(folder, request.task)
+          return 'error' in card ? { ok: false, message: card.error } : answerQuestionRequest(folder, request, card)
+        }
+        if (target && known && 'key' in known && target.key !== known.key) {
+          const card = fullItems.get(target.key) ?? await currentItem(target)
+          return runSelectedRequest(folder, request, card, target)
+        }
+        const card = findRequestCard(request.task, [...fullItems.values()], request.action === 'remove')
+        if ('error' in card) return { ok: false, message: card.error }
+        if (replacementRef) {
+          const replacement = findRequestCard(replacementRef, [...fullItems.values()])
           if ('error' in replacement) return { ok: false, message: `--replaced-by: ${replacement.error}` }
-          replacedBy = replacement.key
+          return { ok: true, message: (await removeAction({ key: card.key, replacedBy: replacement.key })).message }
         }
-        return { ok: true, message: (await removeAction({ key: card.key, replacedBy })).message }
+        return withCardRequest(target?.key === card.key ? target : card.key, (current) => runSelectedRequest(folder, request, card, current))
       }
-      const config = await readConfig(folder)
-      if (request.action === 'steer') {
-        // The agent who asks signs the line: any agent of the team, a lead too, whether or not it has a CLI.
-        const signer = request.agent ? namedAgent(request.agent, config.agents, config.renamed) : null
-        if (request.agent && !signer) return { ok: false, message: `"${request.agent}" is no agent of the team. The agents are: ${config.agents.map((entry) => `${entry.name} (${entry.id})`).join(', ') || 'none'}.` }
-        const { message, unconfirmed } = await cardCall(card, 'steer', (item, lock, folder) => steerCard(folder, lock, item, request.update ?? '', signer))
-        // An update Orca did not confirm is never reported as delivered: the agent reads that the board cannot tell.
-        return unconfirmed ? { ok: false, message } : { ok: true, message: `"${card.title}": ${message}` }
-      }
-      let agent: Agent | null = null
-      if (request.agent) {
-        agent = resolveAgentRef(request.agent, config.agents, config.renamed)
-        if (!agent) {
-          const startable = config.agents.filter((entry) => entry.active && entry.agent).map((entry) => `${entry.name} (${entry.id})`)
-          return { ok: false, message: `"${request.agent}" is not an active agent with a CLI. The agents are: ${startable.join(', ') || 'none'}.` }
-        }
-      }
-      if (request.action === 'assign') {
-        if (!agent) return { ok: false, message: 'assign needs an agent: orchestra-board assign <task> <agent>.' }
-        await assignAction({ key: card.key, agent: agent.id })
-        // A card that waits for its Depends on cannot be started: the board starts it once those tasks are Done.
-        const next = card.state === 'waiting' && card.waitingFor.length
-          ? `It waits for ${card.waitingFor.join('; ')} and starts by itself once that is Done and a worker slot is free.`
-          : 'It has not started: `orchestra-board start` starts it.'
-        return { ok: true, message: `"${card.title}" is assigned to ${agent.name}. ${next}` }
-      }
-      if (request.action === 'start') {
-        const { message } = await moveAction({ key: card.key, to: 'In Progress', ...(agent ? { agent: agent.id } : {}) }, true)
-        // A start beyond the worker limit names the card already ("Started "<title>" by ...").
-        return { ok: true, message: message.startsWith(`Started "${card.title}"`) ? message : `"${card.title}": ${message}` }
-      }
-      const { message } = await reviewAction({ key: card.key, ...(agent ? { reviewer: agent.id } : {}) })
-      return { ok: true, message: `"${card.title}": ${message}` }
+      if (known && 'key' in known) return await cards.request(known.key, read)
+      return await read()
     } catch (error) {
       return { ok: false, message: errorMessage(error) }
     }
+  }
+
+  async function runSelectedRequest(
+    folder: string,
+    request: Exclude<BoardRequest, { action: 'session' | 'next' | 'answer' }>,
+    card: BoardItem,
+    target: CardRequest
+  ): Promise<RequestOutcome> {
+    if (request.action === 'remove') {
+      return { ok: true, message: (await removeAction({ key: card.key }, target)).message }
+    }
+    const config = await readConfig(folder)
+    if (request.action === 'steer') {
+      // The agent who asks signs the line: any agent of the team, a lead too, whether or not it has a CLI.
+      const signer = request.agent ? namedAgent(request.agent, config.agents, config.renamed) : null
+      if (request.agent && !signer) return { ok: false, message: `"${request.agent}" is no agent of the team. The agents are: ${config.agents.map((entry) => `${entry.name} (${entry.id})`).join(', ') || 'none'}.` }
+      const { message, unconfirmed } = await cardCall(target, card, 'steer', (item, lock, folder) => steerCard(folder, lock, item, request.update ?? '', signer))
+      // An update Orca did not confirm is never reported as delivered: the agent reads that the board cannot tell.
+      return unconfirmed ? { ok: false, message } : { ok: true, message: `"${card.title}": ${message}` }
+    }
+    let agent: Agent | null = null
+    if (request.agent) {
+      agent = resolveAgentRef(request.agent, config.agents, config.renamed)
+      if (!agent) {
+        const startable = config.agents.filter((entry) => entry.active && entry.agent).map((entry) => `${entry.name} (${entry.id})`)
+        return { ok: false, message: `"${request.agent}" is not an active agent with a CLI. The agents are: ${startable.join(', ') || 'none'}.` }
+      }
+    }
+    if (request.action === 'assign') {
+      if (!agent) return { ok: false, message: 'assign needs an agent: orchestra-board assign <task> <agent>.' }
+      await assignAction({ key: card.key, agent: agent.id }, target)
+      // A card that waits for its Depends on cannot be started: the board starts it once those tasks are Done.
+      const next = card.state === 'waiting' && card.waitingFor.length
+        ? `It waits for ${card.waitingFor.join('; ')} and starts by itself once that is Done and a worker slot is free.`
+        : 'It has not started: `orchestra-board start` starts it.'
+      return { ok: true, message: `"${card.title}" is assigned to ${agent.name}. ${next}` }
+    }
+    if (request.action === 'start') {
+      const { message } = await moveAction({ key: card.key, to: 'In Progress', ...(agent ? { agent: agent.id } : {}) }, true, target)
+      // A start beyond the worker limit names the card already ("Started "<title>" by ...").
+      return { ok: true, message: message.startsWith(`Started "${card.title}"`) ? message : `"${card.title}": ${message}` }
+    }
+    const { message } = await reviewAction({ key: card.key, ...(agent ? { reviewer: agent.id } : {}) }, target)
+    return { ok: true, message: `"${card.title}": ${message}` }
   }
 
   /**
