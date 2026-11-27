@@ -5,7 +5,7 @@ import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { openConsoleInput } from '../scripts/console-input.mjs'
 import { removeTempFolder } from './test-temp-folder'
-import { BOARD_STATE_FILE, boardText, CLI_SCRIPT, cliCommand, cliScriptText, CONSOLE_INPUT_SCRIPT, ensureConsoleInput, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, runtimeFolder, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState, writeReadyState } from './board-cli'
+import { BOARD_STATE_FILE, boardText, CLI_SCRIPT, cliCommand, cliScriptText, CONSOLE_INPUT_SCRIPT, ensureConsoleInput, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, runtimeFolder, STATE_DIR, TASKS_STATE_FILE, tasksText, WINDOWS_COMMAND_SCRIPT, writeBoardState, writeReadyState } from './board-cli'
 import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, commandsText, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, SESSION_NEW_TAB_RULE, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, skillText, START_RULE, TEXT_RULE } from './inbox'
 import { ensureLauncher, launcherName, launcherText } from './node-launcher'
 import type { Agent, BoardItem, ReadyList } from './protocol'
@@ -483,10 +483,15 @@ test('the launchers run the CLI on Orca\'s executable with ELECTRON_RUN_AS_NODE,
     assert.equal(readFileSync(join(dir, CLI_SCRIPT), 'utf8'), cliScriptText(), 'the CLI with the board\'s settings')
     const input = join(dir, CONSOLE_INPUT_SCRIPT)
     const inputSource = readFileSync(new URL('../scripts/console-input.mjs', import.meta.url), 'utf8')
+    const commandModule = join(dir, WINDOWS_COMMAND_SCRIPT)
+    const commandSource = readFileSync(new URL('../scripts/windows-command.mjs', import.meta.url), 'utf8')
     assert.equal(readFileSync(input, 'utf8'), inputSource, "the team folder holds the plugin's console input module")
+    assert.equal(readFileSync(commandModule, 'utf8'), commandSource, "the team folder holds the plugin's Windows command module")
     writeFileSync(input, 'old')
+    writeFileSync(commandModule, 'old')
     await ensureGuide(dir, jevTeam)
     assert.equal(readFileSync(input, 'utf8'), inputSource, 'writing the CLI refreshes the console input module')
+    assert.equal(readFileSync(commandModule, 'utf8'), commandSource, 'and the Windows command module')
     await ensureLauncher(dir, CLI_SCRIPT, orcaApp())
     assert.match(cliScriptText(), /^const BOARD = \{"flags":\{"claude":\{"model":\["--model","\{model\}"\],"effort":\["--model","\{model\}","--effort","\{effort\}"\]\}/m, 'the flags come from launchFlags')
     if (process.platform !== 'win32') return

@@ -8,9 +8,10 @@
 // a yes. The probe file is the only thing it writes in the team folder.
 import { spawnSync } from 'node:child_process'
 import { existsSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { delimiter, dirname, extname, join, resolve, sep } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import { commandSpawn } from './windows-command.mjs'
 
 const USAGE = `Usage: node scripts/dev-runtime.mjs <action> [options]   (or bun in place of node)
 
@@ -77,33 +78,11 @@ function git(args) {
   return result.stdout.trim()
 }
 
-/** The file Windows runs for `command`: the PATH and PATHEXT search a shell does; null when there is none. */
-function windowsCommand(command) {
-  const extensions = extname(command) ? [''] : (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
-  for (const dir of (process.env.Path || process.env.PATH || '').split(delimiter).filter(Boolean)) {
-    for (const extension of extensions) {
-      const file = join(dir.replace(/^"(.*)"$/, '$1'), command + extension)
-      if (existsSync(file)) return file
-    }
-  }
-  return null
-}
-
-const CMD_META = /([()\][%!^"`<>&|;, *?])/g
-
-/** One argument for a .cmd or .bat on cmd's command line: quoted as the C runtime reads it, then each meta character escaped twice (cmd parses the line, and the script's %* parses it again). */
-function cmdArgument(arg) {
-  const quoted = `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1')}"`
-  return quoted.replace(CMD_META, '^$1').replace(CMD_META, '^$1')
-}
-
-/** The orca CLI on PATH, as a file and arguments spawnSync runs: a .cmd runs through cmd, escaped. */
+/** The orca CLI as a file and arguments spawnSync runs: a .cmd or .bat runs through cmd, escaped; throws when the orca CLI is not on the PATH. */
 function orcaCommand(args) {
-  if (!WINDOWS) return ['orca', args, false]
-  const found = windowsCommand('orca')
+  const found = commandSpawn('orca', args)
   if (!found) throw new Failure('The orca CLI is not on the PATH.')
-  if (!/\.(cmd|bat)$/i.test(found)) return [found, args, false]
-  return [process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${found.replace(CMD_META, '^$1')} ${args.map(cmdArgument).join(' ')}"`], true]
+  return [found.file, found.args, found.verbatim]
 }
 
 /** Every answer of the orca CLI as { exit, ok, result, error }: a refusal (exit 1 or 3) is an answer the caller reads. */

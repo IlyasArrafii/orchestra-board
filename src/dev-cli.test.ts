@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
 import { removeTempFolderWithRetry } from './test-temp-folder'
-import { CLI_SCRIPT, cliScriptText, CONSOLE_INPUT_SCRIPT } from './board-cli'
+import { CLI_SCRIPT, cliScriptText, CONSOLE_INPUT_SCRIPT, WINDOWS_COMMAND_SCRIPT } from './board-cli'
 import type { LogLine } from './event-log'
 
 const WAIT_MS = 30_000
@@ -48,12 +48,14 @@ function bench(cli: BenchOptions = { runtime: true }): Bench {
   git(root, 'init', '-q', '-b', 'main', repo)
   mkdirSync(join(repo, 'scripts'), { recursive: true })
   copyFileSync(DEV_RUNTIME, join(repo, 'scripts', 'dev-runtime.mjs'))
+  copyFileSync(new URL('../scripts/windows-command.mjs', import.meta.url), join(repo, 'scripts', WINDOWS_COMMAND_SCRIPT))
   writeFileSync(join(repo, '.gitignore'), `${teamName}/\n`)
   git(repo, 'add', '.')
   git(repo, 'commit', '-q', '-m', 'chore: start')
   git(repo, 'worktree', 'add', '-q', '--detach', runtime, 'main')
   mkdirSync(join(team, 'state'), { recursive: true })
   copyFileSync(new URL('../scripts/console-input.mjs', import.meta.url), join(team, CONSOLE_INPUT_SCRIPT))
+  copyFileSync(new URL('../scripts/windows-command.mjs', import.meta.url), join(team, WINDOWS_COMMAND_SCRIPT))
   writeFileSync(join(team, CLI_SCRIPT), cliScriptText(cli.runtime ? runtime : null), 'utf8')
   writeFileSync(join(team, 'state', 'events.ndjson'), '', 'utf8')
   return {

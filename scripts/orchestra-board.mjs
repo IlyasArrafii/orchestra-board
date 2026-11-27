@@ -9,10 +9,11 @@
 // from a runtime folder (BOARD.runtime), the checkout's scripts/dev-runtime.mjs.
 import { spawn, spawnSync } from 'node:child_process'
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { basename, delimiter, dirname, extname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { openConsoleInput } from './console-input.mjs'
+import { commandSpawn } from './windows-command.mjs'
 
 const BOARD = { flags: {}, noEffort: [], waitSeconds: 60 }
 
@@ -391,47 +392,17 @@ async function session(args) {
   return run(command, commandArgs)
 }
 
-const CMD_META = /([()\][%!^"`<>&|;, *?])/g
-
-/** One argument for a .cmd or .bat on cmd's command line: quoted as the C runtime reads it, then each meta character escaped twice (cmd parses the line, and the script's %* parses it again). */
-function cmdArgument(arg) {
-  const quoted = `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1')}"`
-  return quoted.replace(CMD_META, '^$1').replace(CMD_META, '^$1')
-}
-
-/** The file Windows runs for `command`: the PATH and PATHEXT search a shell does; null when there is none. */
-function windowsCommand(command) {
-  if (/[\\/]/.test(command)) return existsSync(command) ? command : null
-  const extensions = extname(command) ? [''] : (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
-  for (const dir of (process.env.Path || process.env.PATH || '').split(delimiter).filter(Boolean)) {
-    for (const extension of extensions) {
-      const file = join(dir, command + extension)
-      if (existsSync(file)) return file
-    }
-  }
-  return null
-}
-
 /** Runs the agent's CLI in this terminal and returns its exit code; a .cmd shim (an npm CLI) runs through cmd, escaped. */
 function run(command, args) {
   const env = { ...process.env }
   delete env.ELECTRON_RUN_AS_NODE
   delete env.ORCHESTRA_ARGS_FILE
-  let file = command
-  let fileArgs = args
-  let verbatim = false
-  if (process.platform === 'win32') {
-    const found = windowsCommand(command)
-    if (found && /\.(cmd|bat)$/i.test(found)) {
-      file = env.ComSpec || 'cmd.exe'
-      fileArgs = ['/d', '/s', '/c', `"${found.replace(CMD_META, '^$1')} ${args.map(cmdArgument).join(' ')}"`]
-      verbatim = true
-    } else if (found) file = found
-  }
+  // A command Windows has no file for is spawned as it is, and the error below names it.
+  const target = commandSpawn(command, args) ?? { file: command, args, verbatim: false }
   // A piped topic or Orca's null stdin may leave the terminal's keyboard on a separate device.
   const input = process.stdin.isTTY ? null : openConsoleInput(process.platform)
   return new Promise((resolve) => {
-    const child = spawn(file, fileArgs, { stdio: [input ?? 'inherit', 'inherit', 'inherit'], env, windowsVerbatimArguments: verbatim })
+    const child = spawn(target.file, target.args, { stdio: [input ?? 'inherit', 'inherit', 'inherit'], env, windowsVerbatimArguments: target.verbatim })
     if (input !== null) child.on('spawn', () => closeSync(input))
     child.on('error', (error) => {
       console.error(error.code === 'ENOENT' ? `${command} is not on the PATH: install it, or pass another with --cli.` : `${command} did not start: ${error.message}`)

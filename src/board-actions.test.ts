@@ -18,7 +18,7 @@ import { setClock, setPauseTiming } from './notify'
 import { setCheckWorktreeRemovalGate, setMergeTiming } from './merge'
 import type { Agent, BoardItem, BoardResult, CleanupResult, Decision, MergeView, NextPick, QuestionRecord, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
-import { CLI_SCRIPT, cliScriptText, ensureConsoleInput, readyText } from './board-cli'
+import { CLI_SCRIPT, ensureCli, readyText } from './board-cli'
 import { answerRunning } from './questions'
 import { cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionStatusText, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
@@ -9565,8 +9565,7 @@ test('answer --text-file records an answer with > < | & ^ % ! as written, and le
     async (ctx) => {
       const { dir, worker } = ctx
       await triageAsked(ctx)
-      await ensureConsoleInput(dir)
-      writeFileSync(join(dir, CLI_SCRIPT), cliScriptText(), 'utf8')
+      await ensureCli(dir)
       const text = 'Retry > 3 < 5 | "never" & cap ^ 2 at 100% !now\nsecond line'
       const scratch = mkdtempSync(join(tmpdir(), 'answer-text-'))
       const cwd = mkdtempSync(join(tmpdir(), 'answer-cwd-'))
@@ -10117,8 +10116,7 @@ test('a failed answer run records its report subject and the question can be ans
     async (ctx) => {
       const { dir, fake, worker } = ctx
       await triageAsked(ctx)
-      await ensureConsoleInput(dir)
-      writeFileSync(join(dir, CLI_SCRIPT), cliScriptText(), 'utf8')
+      await ensureCli(dir)
       const subject = 'Could not check the retry policy'
       const expected = [
         `Agent C reported the run on your answer as failed: ${subject}. Answer again to start it once more.`,
