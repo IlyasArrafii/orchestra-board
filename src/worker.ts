@@ -226,6 +226,12 @@ type PickFailure = { started?: boolean; changed?: boolean; uncommitted?: boolean
 /** A start's pick for the card's history: the card, which of its tasks (Orca names the task at the start), and how. */
 type StartPick = { card: string; task: { kind: 'work'; round: number } | { kind: 'review' | 'consult' | 'triage'; key: string; round: number }; how: PickHow }
 
+/** A card a request named, tracked from the request's arrival until it queues or the request ends. */
+type TrackedRequest = { readonly key: string; readonly request: CardRequest; end(): void }
+
+/** A card a removal locks, with the label its job shows in the card's queue. */
+type LockTarget = { readonly target: string | CardRequest; readonly label: 'remove' | 'relink' }
+
 const pickNow = (agent: string, how: PickHow): RoundPick => ({ agent, how, at: new Date().toISOString() })
 
 /** The team picker's worker for a card, and how it was picked; null with the reason when there is no clear one. */
@@ -2909,6 +2915,25 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     return item
   }
 
+  /** The card under a tracked request's current key; undefined when the board has none (the caller words the refusal). */
+  async function requestedItem(request: CardRequest): Promise<BoardItem | undefined> {
+    const before = request.key
+    const item = fullItems.get(before)
+    if (item) return item
+    await load(true)
+    // The read may still list the old name while the request already followed the rename.
+    if (!fullItems.get(request.key) && request.key !== before) return requestedItem(request)
+    return fullItems.get(request.key)
+  }
+
+  /** The card under a key the removal holds a lock for; a read raced by its rename may still list the name before. */
+  async function itemAt(key: string): Promise<BoardItem | undefined> {
+    const item = fullItems.get(key)
+    if (item) return item
+    await load(true)
+    return fullItems.get(key)
+  }
+
   async function taskCall<T>(run: (folder: string) => Promise<T>): Promise<T> {
     try {
       const value = await run(await ensureFolder())
@@ -2923,6 +2948,13 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   const cards = new CardQueue()
   function withCardRequest<T>(target: string | CardRequest, run: (request: CardRequest) => Promise<T>): Promise<T> {
     return typeof target === 'string' ? cards.request(target, run) : run(target)
+  }
+  /**
+   * Registers every card a request names before its first board read, so a rename that ends while the request waits
+   * moves the request to the new name (CardQueue.reserve). `end` drops a registration no lock took.
+   */
+  function trackRequests(keys: readonly string[]): TrackedRequest[] {
+    return [...new Set(keys)].map((key) => ({ key, ...cards.reserve(key) }))
   }
   /** An agent rename while it moves specs and their records. Card jobs and wait pruning wait for it. */
   let renaming: Promise<unknown> | null = null
@@ -5354,7 +5386,7 @@ ${section}` }
    * runs (stop, close, remove the worktree and branch, record, delete). A step that fails throws its message, which
    * says what was done; the card stays until every step passed.
    */
-  async function removeAction(input: { key: string; replacedBy?: string | null; outOfScope?: boolean }, target?: CardRequest): Promise<{ message: string }> {
+  async function removeAction(input: { key: string; replacedBy?: string | null; outOfScope?: boolean }, target?: CardRequest, replacementTarget?: CardRequest): Promise<{ message: string }> {
     const key = String(input.key)
     const replacedBy = replacementKey(input.replacedBy)
     const notNeeded = input.outOfScope === true
@@ -5365,57 +5397,107 @@ ${section}` }
       if (notNeeded && !seen.followUpOf) throw codedError('invalid_params', `"${seen.title}" is not a follow-up (it has no Follow-up of line), so it is not recorded in out-of-scope/.`)
       return cardCall(request, seen, 'remove', (item, lock, folder) => removeLocked(folder, item, lock, null, notNeeded))
     })
-    const seen = await currentItem(key)
-    const refused = removalBlocked(seen)
-    if (refused) throw codedError('invalid_params', refused)
-    if (notNeeded) throw codedError('invalid_params', 'A card removed with a replacement is not recorded in out-of-scope/: name no replacement, or leave "Not needed" unticked.')
-    const replacement = fullItems.get(replacedBy)
-    if (!replacement) throw codedError('invalid_params', 'The card named to replace it is no longer on the board: pick another.')
-    const refusal = replacementRefused(seen, replacement)
-    if (refusal) throw codedError('invalid_params', refusal)
-    // The cards whose specs the links move in: under their locks too, so no start or edit of theirs runs meanwhile.
-    const linked = (removed: BoardItem, by: BoardItem) => {
-      const moves = replacementMoves(removed, by, [...fullItems.values()], teamState?.config.renamed)
-      return [by.key, ...moves.moved.map((move) => move.item.key)]
+    // A removal with a replacement names both cards: track them as the request arrives, before its first read, so an
+    // assign that renames either one while it waits moves the request to the new name.
+    const tracked: TrackedRequest[] = []
+    const reserve = (given: CardRequest | undefined, name: string): CardRequest => {
+      if (given) return given
+      const entry = { key: name, ...cards.reserve(name) }
+      tracked.push(entry)
+      return entry.request
     }
-    const others = linked(seen, replacement)
-    const planned = new Set(others.slice(1))
+    const removedRequest = reserve(target, key)
+    const replacementRequest = reserve(replacementTarget, replacedBy)
     try {
-      const value = await onCards(seen.key, others, async (locks) => {
-        const lock = locks.get(seen.key) as CardLock
-        const item = await currentItem(lock.key)
-        const fresh = fullItems.get(locks.get(replacedBy)?.key ?? replacedBy)
-        // A card that came to depend on it, started, or was renamed while the locks were taken: what moves is not what
-        // was read, so nothing is done.
-        const movesNow = fresh ? linked(item, fresh).slice(1) : []
-        const movesBefore = new Set([...planned].map((key) => locks.get(key)?.key ?? key))
-        if (!fresh || movesNow.length !== movesBefore.size || movesNow.some((key) => !movesBefore.has(key))) {
+      const seen = await currentItem(removedRequest)
+      const refused = removalBlocked(seen)
+      if (refused) throw codedError('invalid_params', refused)
+      if (notNeeded) throw codedError('invalid_params', 'A card removed with a replacement is not recorded in out-of-scope/: name no replacement, or leave "Not needed" unticked.')
+      const replacement = await requestedItem(replacementRequest)
+      if (!replacement) throw codedError('invalid_params', 'The card named to replace it is no longer on the board: pick another.')
+      const refusal = replacementRefused(seen, replacement)
+      if (refusal) throw codedError('invalid_params', refusal)
+      // The dependents whose links move. They are the board's plan, not cards the person named: a rename or start of
+      // one of them while the removal waits changes what moves, so the removal is refused below.
+      const movedOf = (removed: BoardItem, by: BoardItem) =>
+        replacementMoves(removed, by, [...fullItems.values()], teamState?.config.renamed).moved.map((move) => move.item.key)
+      const moved = movedOf(seen, replacement)
+      const targets: LockTarget[] = [
+        { target: removedRequest, label: 'remove' },
+        { target: replacementRequest, label: 'relink' },
+        ...moved.map((movedKey) => ({ target: movedKey, label: 'relink' as const }))
+      ]
+      const value = await onCards(targets, seen.title, async ({ removed, replacement: replacementLock }) => {
+        const item = await currentItem(removed.key)
+        // The replacement is read by its lock's current key: the request stops following a rename once it queues, but
+        // the lock it queued on moves with the card, so a rename by a job ahead in its queue is not a refusal.
+        const fresh = await itemAt(replacementLock.key)
+        // A rename of the removed card or the replacement is followed: both are read and locked by their current
+        // keys. A dependent that was renamed or started, or came to depend on the removed card, is a change.
+        const now = fresh ? movedOf(item, fresh) : []
+        if (!fresh || now.length !== moved.length || now.some((movedKey) => !moved.includes(movedKey))) {
           throw changedError(codedError('invalid_params', `The cards linked to "${item.title}" changed while the removal waited: open Remove card again to see what moves.`))
         }
-        return removeLocked(await requireFolder(), item, lock, fresh.key)
+        return removeLocked(await requireFolder(), item, removed, replacementLock.key)
       })
       await load(true)
       return value
     } catch (error) {
       throw asHostError(error)
+    } finally {
+      // A card that queued was dropped by CardQueue.run; one the removal refused ends here.
+      for (const entry of tracked) entry.end()
     }
   }
 
+  /** One replacement removal runs at a time: a rename between two removals' sorts could invert the order they share. */
+  let removalTurn: Promise<unknown> = Promise.resolve()
+
   /**
-   * Runs `job` holding the locks of `key` (labelled remove) and of each of `others` (relink). The locks are taken in
-   * the order of their keys, so two jobs that each hold several never wait for each other.
+   * Runs `job` for one replacement removal at a time, holding the locks of every target, taken in the order of the
+   * keys the targets have under the removal's turn (a rename that ends while it waits moves the request, and the lock
+   * it takes, with the card). Serialising whole removals keeps two that share a card from each holding one the other
+   * waits for; the removed card's and the replacement's locks are handed to the job by their current keys.
    */
-  function onCards<T>(key: string, others: string[], job: (locks: Map<string, CardLock>) => Promise<T>): Promise<T> {
-    const keys = [...new Set([key, ...others])].sort()
-    const locks = new Map<string, CardLock>()
-    const take = (index: number): Promise<T> =>
-      index === keys.length
-        ? (renaming ?? Promise.resolve()).then(() => job(locks))
-        : cards.run(keys[index], keys[index] === key ? 'remove' : 'relink', (lock) => {
-            locks.set(keys[index], lock)
-            return take(index + 1)
-          })
-    return take(0)
+  function onCards<T>(targets: readonly LockTarget[], removedTitle: string, job: (locks: { removed: CardLock; replacement: CardLock }) => Promise<T>): Promise<T> {
+    const outcome = removalTurn.catch(() => undefined).then(async () => {
+      const keyOf = (entry: LockTarget) => (typeof entry.target === 'string' ? entry.target : entry.target.key)
+      // targets[0] is the removed card and targets[1] the replacement. A plain removal of the replacement and an
+      // assign that renames the removed card into its freed name leave both requests on one name; locking one card
+      // twice would hang, so this is the change the person was not shown, refused before any lock is taken.
+      if (keyOf(targets[0]) === keyOf(targets[1])) {
+        throw changedError(codedError('invalid_params', `The cards linked to "${removedTitle}" changed while the removal waited: open Remove card again to see what moves.`))
+      }
+      // Keep the first entry for each name, so a later dependent whose name matches after a rename cannot take either
+      // named card's place.
+      const unique = new Map<string, LockTarget>()
+      for (const entry of targets) {
+        const key = keyOf(entry)
+        if (!unique.has(key)) unique.set(key, entry)
+      }
+      const ordered = [...unique.values()].sort((a, b) => (keyOf(a) < keyOf(b) ? -1 : keyOf(a) > keyOf(b) ? 1 : 0))
+      let resolveRemoved = (_: CardLock) => {}
+      let resolveReplacement = (_: CardLock) => {}
+      const removed = new Promise<CardLock>((resolve) => {
+        resolveRemoved = resolve
+      })
+      const replacement = new Promise<CardLock>((resolve) => {
+        resolveReplacement = resolve
+      })
+      const take = (index: number): Promise<T> =>
+        index === ordered.length
+          ? Promise.all([removed, replacement, renaming ?? Promise.resolve()]).then(([removedLock, replacementLock]) =>
+              job({ removed: removedLock, replacement: replacementLock })
+            )
+          : cards.run(ordered[index].target, ordered[index].label, (lock) => {
+              if (ordered[index].target === targets[0].target) resolveRemoved(lock)
+              if (ordered[index].target === targets[1].target) resolveReplacement(lock)
+              return take(index + 1)
+            })
+      return take(0)
+    })
+    removalTurn = outcome
+    return outcome
   }
 
   /** The removal under the card's lock (and its replacement's links', when `replacedBy` names one). */
@@ -5612,25 +5694,22 @@ ${section}` }
    * refused for the checkout's uncommitted work joins the person's queue under the card's name after the assign, and
    * waits there for a clean checkout (`checkout`).
    */
-  async function startPicked(key: string, agentId: string | null, kept?: PickHow): Promise<{ name: string } | { checkout: true }> {
-    return cards.request(key, async (request) => {
-      const seen = fullItems.get(request.key) ?? (request.key !== key ? await currentItem(request) : undefined)
-      if (!seen) throw changedError(codedError('invalid_params', `The card ${key} is no longer on the board.`))
-      if (cards.busy(request.key, 'start')) throw startedError(`"${seen.title}" is already starting.`)
-      return cardCall(request, seen, 'start', async (item, lock, folder) => {
-        const plan = startOnly(item)
-        if (plan.action === 'refuse') throw codedError('invalid_params', plan.reason)
-        // A card with an assignee starts with it, as Start on it does; the chosen worker is only for a card with none.
-        const chosen = item.persona === '-' ? agentId : null
-        const how = chosen ? kept : undefined
-        try {
-          return { name: (await personStart(folder, lock, item, chosen ?? undefined, how)).name }
-        } catch (error) {
-          if (!(error as PickFailure).uncommitted) throw error
-          await queueStart(folder, lock.key, chosen, how)
-          return { checkout: true as const }
-        }
-      })
+  async function startPicked(request: CardRequest, agentId: string | null, kept?: PickHow): Promise<{ name: string } | { checkout: true }> {
+    const seen = fullItems.get(request.key) ?? await currentItem(request)
+    if (cards.busy(request.key, 'start')) throw startedError(`"${seen.title}" is already starting.`)
+    return cardCall(request, seen, 'start', async (item, lock, folder) => {
+      const plan = startOnly(item)
+      if (plan.action === 'refuse') throw codedError('invalid_params', plan.reason)
+      // A card with an assignee starts with it, as Start on it does; the chosen worker is only for a card with none.
+      const chosen = item.persona === '-' ? agentId : null
+      const how = chosen ? kept : undefined
+      try {
+        return { name: (await personStart(folder, lock, item, chosen ?? undefined, how)).name }
+      } catch (error) {
+        if (!(error as PickFailure).uncommitted) throw error
+        await queueStart(folder, lock.key, chosen, how)
+        return { checkout: true as const }
+      }
     })
   }
 
@@ -5642,59 +5721,91 @@ ${section}` }
    * card's suggestion starts with it and keeps the suggestion's pick; a worker that is no longer the suggestion is the
    * person's own pick, as one changed in the row is.
    */
-  async function startNext(picks: NextPick[]): Promise<StartNextResult> {
-    const folder = await requireFolder()
-    const board = await freshLoad()
-    if (!board.ok) throw codedError('action_failed', 'The board could not be read, so nothing changed. The plugin log has the error.')
-    const config = await readConfig(folder)
-    const decisions = engine.current()
-    const list = await readyNow(folder, config, undefined, decisions)
-    const queued = await startQueue.entries(folder)
-    const chosen = new Map(picks.map((pick) => [pick.key, pick.agent]))
-    const kept = new Map(picks.map((pick) => [pick.key, pick.kept === true]))
-    const result: StartNextResult = { message: '', started: [], queued: [], checkout: [], notStarted: [] }
-    for (const pick of picks) {
-      if (!list.cards.some((card) => card.key === pick.key)) result.notStarted.push({ title: fullItems.get(pick.key)?.title ?? pick.key, why: 'it cannot start now: it started, closed or waits for a task' })
-    }
-    // `agent`: the worker chosen for a card with no assignee; null for a card with one, which starts with its assignee.
-    // `how`: the suggestion's pick when the row's suggested worker was kept and is still the suggestion at the press.
-    const ticked: Array<{ key: string; title: string; agent: string | null; how?: PickHow }> = []
-    for (const card of list.cards) {
-      if (!chosen.has(card.key)) continue
-      const item = fullItems.get(card.key)
-      if (!item || item.persona !== '-') {
-        ticked.push({ key: card.key, title: card.title, agent: null })
-        continue
-      }
-      const ref = chosen.get(card.key) || card.agent
-      const agent = ref ? resolveAgentRef(ref, config.agents, config.renamed) : null
-      if (!agent) {
-        result.notStarted.push({ title: card.title, why: ref ? `${ref} is not an active agent with a CLI` : 'pick a worker first' })
-        continue
-      }
-      const suggestion = card.suggested && card.agent === agent.id ? suggestedAssigneePick(item, config.agents, decisions[card.key], config.renamed) : null
-      // A card already queued keeps the pick its queue entry holds for the same worker, as starting from the queue does.
-      const stored = queued[card.key]
-      const fromQueue = stored?.agent === agent.id ? stored.how : undefined
-      ticked.push({ key: card.key, title: card.title, agent: agent.id, how: fromQueue ?? (kept.get(card.key) && suggestion?.agent === agent.id ? suggestion.how : undefined) })
-    }
-    const now = ticked.slice(0, list.free)
-    const later = ticked.slice(list.free)
-    const outcomes = await Promise.allSettled(now.map((card) => startPicked(card.key, card.agent, card.how)))
-    outcomes.forEach((outcome, index) => {
-      const card = now[index]
-      if (outcome.status === 'rejected') result.notStarted.push({ title: card.title, why: errorMessage(outcome.reason).replace(/\.$/, '') })
-      else if ('checkout' in outcome.value) result.checkout.push(card.title)
-      else result.started.push({ title: card.title, agent: outcome.value.name })
+  async function startNext(picks: NextPick[], reserved?: Map<string, TrackedRequest>): Promise<StartNextResult> {
+    // Every ticked card is tracked as the request arrives, before the reads below: an assign that renames one while
+    // they run moves the pick to the new name, as it moves every other request on the card. A CLI request reserves
+    // the cards its last board read showed before its own read; those requests are reused here.
+    const created = new Map<string, TrackedRequest>()
+    const reservedAt = (key: string): TrackedRequest | undefined =>
+      reserved?.get(key) ?? [...(reserved?.values() ?? [])].find((entry) => entry.request.key === key)
+    const tracked = picks.map((pick) => {
+      const entry = reservedAt(pick.key) ?? created.get(pick.key)
+      if (entry) return { pick, request: entry.request }
+      const made = { key: pick.key, ...cards.reserve(pick.key) }
+      created.set(pick.key, made)
+      return { pick, request: made.request }
     })
-    // Queued after the starts, in the list's order: each takes its place behind the cards ready before it.
-    for (const card of later) await queueStart(folder, card.key, card.agent, card.how)
-    const marks = later.length ? (await slotPicture(folder, config)).marks : new Map<string, WorkerSlot>()
-    for (const card of later) result.queued.push({ title: card.title, place: marks.get(card.key)?.place ?? 0 })
-    result.message = await startNextMessage(folder, result)
-    // The board's next pass starts a queued card that a slot is free for (a start that failed or waits left one).
-    void load(true)
-    return result
+    try {
+      const folder = await requireFolder()
+      const board = await freshLoad()
+      if (!board.ok) throw codedError('action_failed', 'The board could not be read, so nothing changed. The plugin log has the error.')
+      const config = await readConfig(folder)
+      const decisions = engine.current()
+      const list = await readyNow(folder, config, undefined, decisions)
+      const queued = await startQueue.entries(folder)
+      // The key the list shows for a pick: the request's current key, or the key it had when the pick arrived when
+      // an assign renamed the card after this read.
+      const shownKey = (entry: { pick: NextPick; request: CardRequest }): string | null => {
+        const key = entry.request.key
+        if (list.cards.some((card) => card.key === key)) return key
+        return list.cards.some((card) => card.key === entry.pick.key) ? entry.pick.key : null
+      }
+      const result: StartNextResult = { message: '', started: [], queued: [], checkout: [], notStarted: [] }
+      for (const entry of tracked) {
+        if (shownKey(entry) !== null) continue
+        const key = entry.request.key
+        result.notStarted.push({ title: fullItems.get(key)?.title ?? fullItems.get(entry.pick.key)?.title ?? entry.pick.key, why: 'it cannot start now: it started, closed or waits for a task' })
+      }
+      // `agent`: the worker chosen for a card with no assignee; null for a card with one, which starts with its assignee.
+      // `how`: the suggestion's pick when the row's suggested worker was kept and is still the suggestion at the press.
+      const ticked: Array<{ entry: { pick: NextPick; request: CardRequest }; title: string; agent: string | null; how?: PickHow }> = []
+      for (const card of list.cards) {
+        const entry = tracked.find((candidate) => shownKey(candidate) === card.key)
+        if (!entry) continue
+        const { pick, request } = entry
+        const item = fullItems.get(card.key)
+        if (!item || item.persona !== '-') {
+          ticked.push({ entry, title: card.title, agent: null })
+          continue
+        }
+        const ref = pick.agent || card.agent
+        const agent = ref ? resolveAgentRef(ref, config.agents, config.renamed) : null
+        if (!agent) {
+          result.notStarted.push({ title: card.title, why: ref ? `${ref} is not an active agent with a CLI` : 'pick a worker first' })
+          continue
+        }
+        const suggestion = card.suggested && card.agent === agent.id ? suggestedAssigneePick(item, config.agents, decisions[card.key], config.renamed) : null
+        // A card already queued keeps the pick its queue entry holds for the same worker, as starting from the queue does.
+        const stored = queued[request.key] ?? queued[card.key]
+        const fromQueue = stored?.agent === agent.id ? stored.how : undefined
+        ticked.push({ entry, title: card.title, agent: agent.id, how: fromQueue ?? (pick.kept && suggestion?.agent === agent.id ? suggestion.how : undefined) })
+      }
+      const now = ticked.slice(0, list.free)
+      const later = ticked.slice(list.free)
+      const outcomes = await Promise.allSettled(now.map((card) => startPicked(card.entry.request, card.agent, card.how)))
+      outcomes.forEach((outcome, index) => {
+        const card = now[index]
+        created.get(card.entry.pick.key)?.end()
+        if (outcome.status === 'rejected') result.notStarted.push({ title: card.title, why: errorMessage(outcome.reason).replace(/\.$/, '') })
+        else if ('checkout' in outcome.value) result.checkout.push(card.title)
+        else result.started.push({ title: card.title, agent: outcome.value.name })
+      })
+      // Queued after the starts, in the list's order: each takes its place behind the cards ready before it.
+      for (const card of later) {
+        await queueStart(folder, card.entry.request.key, card.agent, card.how)
+        created.get(card.entry.pick.key)?.end()
+      }
+      const marks = later.length ? (await slotPicture(folder, config)).marks : new Map<string, WorkerSlot>()
+      for (const card of later) result.queued.push({ title: card.title, place: marks.get(card.entry.request.key)?.place ?? marks.get(card.entry.pick.key)?.place ?? 0 })
+      result.message = await startNextMessage(folder, result)
+      // The board's next pass starts a queued card that a slot is free for (a start that failed or waits left one).
+      void load(true)
+      return result
+    } finally {
+      // A pick that started or queued ended its registration already; one that did not ends here. A CLI request's
+      // reserved requests belong to runRequest, which ends them after Start next returns.
+      for (const entry of created.values()) entry.end()
+    }
   }
 
   /** Start next…'s one toast: what started, what was queued, what waits for a clean checkout and what did not start. */
@@ -5820,31 +5931,50 @@ ${section}` }
     try {
       if (request.action === 'session') return { ok: true, ...(await startSession(request.agent, request.topic)) }
       const replacementRef = request.action === 'remove' ? request.replacedBy : undefined
-      const followsCard = request.action !== 'next' && request.action !== 'answer' && !replacementRef
+      // The CLI's requests on one card track it from before their first board read; a removal with a replacement
+      // tracks both cards it names, so a rename of either that ends while the request waits moves it to the new name.
+      const followsCard = request.action !== 'next' && request.action !== 'answer'
       const known = followsCard ? findRequestCard(request.task, [...fullItems.values()], request.action === 'remove') : undefined
-      const read = async (target?: CardRequest): Promise<RequestOutcome> => {
+      const knownKey = known && 'key' in known ? known.key : null
+      const knownReplacement = replacementRef ? findRequestCard(replacementRef, [...fullItems.values()]) : undefined
+      const knownReplacementKey = knownReplacement && 'key' in knownReplacement ? knownReplacement.key : null
+      const tracked = new Map(trackRequests([knownKey, knownReplacementKey].filter((key): key is string => key !== null)).map((entry) => [entry.key, entry]))
+      // start --next names a count, not cards: track the cards the board last showed before the request's read, so a
+      // rename that ends during that read or the ready list moves a pick with it. startNext reuses these requests.
+      const nextReserved = request.action === 'next' ? trackRequests([...fullItems.values()].map((item) => item.key)) : []
+      const nextTracked = new Map(nextReserved.map((entry) => [entry.key, entry]))
+      const read = async (target?: CardRequest, replacementTarget?: CardRequest): Promise<RequestOutcome> => {
         const board = await freshLoad()
         if (!board.ok) return { ok: false, message: 'The board could not be read, so nothing changed. The plugin log has the error.' }
-        if (request.action === 'next') return nextRequest(folder, request.count)
+        if (request.action === 'next') return nextRequest(folder, request.count, nextTracked)
         if (request.action === 'answer') {
           const card = await answerCard(folder, request.task)
           return 'error' in card ? { ok: false, message: card.error } : answerQuestionRequest(folder, request, card)
         }
-        if (target && known && 'key' in known && target.key !== known.key) {
-          const card = fullItems.get(target.key) ?? await currentItem(target)
-          return runSelectedRequest(folder, request, card, target)
-        }
-        const card = findRequestCard(request.task, [...fullItems.values()], request.action === 'remove')
+        const card = target && knownKey && target.key !== knownKey
+          ? fullItems.get(target.key) ?? await currentItem(target)
+          : findRequestCard(request.task, [...fullItems.values()], request.action === 'remove')
         if ('error' in card) return { ok: false, message: card.error }
         if (replacementRef) {
-          const replacement = findRequestCard(replacementRef, [...fullItems.values()])
+          const replacement = replacementTarget && knownReplacementKey
+            ? await requestedItem(replacementTarget)
+            : findRequestCard(replacementRef, [...fullItems.values()])
+          if (!replacement) return { ok: false, message: 'The card named to replace it is no longer on the board: pick another.' }
           if ('error' in replacement) return { ok: false, message: `--replaced-by: ${replacement.error}` }
-          return { ok: true, message: (await removeAction({ key: card.key, replacedBy: replacement.key })).message }
+          // A request whose card the read found under another name follows it; one the read resolved elsewhere acts on
+          // the card the read found, as it did before the request tracked a card.
+          const followed = target && (target.key !== knownKey || target.key === card.key) ? target : undefined
+          return { ok: true, message: (await removeAction({ key: card.key, replacedBy: replacement.key }, followed, replacementTarget ?? undefined)).message }
         }
         return withCardRequest(target?.key === card.key ? target : card.key, (current) => runSelectedRequest(folder, request, card, current))
       }
-      if (known && 'key' in known) return await cards.request(known.key, read)
-      return await read()
+      try {
+        return await read(knownKey ? tracked.get(knownKey)?.request : undefined, knownReplacementKey ? tracked.get(knownReplacementKey)?.request : undefined)
+      } finally {
+        // A card that queued was dropped by CardQueue.run; one the request refused ends here.
+        for (const entry of tracked.values()) entry.end()
+        for (const entry of nextReserved) entry.end()
+      }
     } catch (error) {
       return { ok: false, message: errorMessage(error) }
     }
@@ -5898,9 +6028,11 @@ ${section}` }
    * `orchestra-board start --next [n]`: Start next… with the first `n` cards of its list ticked (default: the free
    * slots). The list's worker is the suggestion for every card with no assignee, and every card counts as kept: the
    * person started the suggestion the list showed. A card with no worker and no suggestion on the way is skipped and
-   * named ("pick a worker first"). Done (exit 0) unless nothing started or was queued and something failed.
+   * named ("pick a worker first"). Done (exit 0) unless nothing started or was queued and something failed. `reserved`:
+   * the cards the request's last board read showed, tracked before its read, so a rename that ended meanwhile moves a
+   * pick with it.
    */
-  async function nextRequest(folder: string, count: number | null): Promise<RequestOutcome> {
+  async function nextRequest(folder: string, count: number | null, reserved?: Map<string, TrackedRequest>): Promise<RequestOutcome> {
     const list = await readyNow(folder, await readConfig(folder))
     const wanted = count ?? list.free
     if (!list.cards.length) return { ok: true, message: `${slotLine(list)}. No card can start now: nothing started.` }
@@ -5912,7 +6044,7 @@ ${section}` }
       picks.push({ key: card.key, agent: null, kept: true })
       if (card.agent) ticked += 1
     }
-    const result = await startNext(picks)
+    const result = await startNext(picks, reserved)
     const moved = result.started.length + result.queued.length + result.checkout.length
     return { ok: moved > 0 || !result.notStarted.length, message: result.message }
   }

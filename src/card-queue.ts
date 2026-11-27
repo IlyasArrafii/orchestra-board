@@ -53,14 +53,28 @@ export class CardQueue {
 
   /** Track a person's key until the request queues or exits. Only an active rename redirects a new request. */
   async request<T>(key: string, run: (request: CardRequest) => Promise<T>): Promise<T> {
+    const tracked = this.reserve(key)
+    try {
+      return await run(tracked.request)
+    } finally {
+      tracked.end()
+    }
+  }
+
+  /**
+   * Tracks a person's key from the request's arrival until `end`, before its first board read. A job that renames the
+   * card moves the request to the new key, so the caller reads and locks the card by `request.key`.
+   */
+  reserve(key: string): { readonly request: CardRequest; end(): void } {
     const card = this.cards.get(key)
     const renaming = card?.jobs.some((job) => job.renamedFrom?.has(key))
     const request = { key: card && renaming ? card.key : key }
     this.requests.add(request)
-    try {
-      return await run(request)
-    } finally {
-      this.requests.delete(request)
+    return {
+      request,
+      end: () => {
+        this.requests.delete(request)
+      }
     }
   }
 
