@@ -8202,6 +8202,8 @@ test('renaming a worker preserves the queue order and a manual card starts when 
       assert.match(readFileSync(join(dir, 'state', 'ready.md'), 'utf8'), /1\. P2 \| First \| New Worker[^\n]*\n2\. P2 \| Second \| Peer/)
 
       await worker.deactivate()
+      // Every check the first worker spawned must exit before the reloaded worker mounts and mail arrives.
+      await waitFor(() => (spawnedPids(bin).every((pid) => !alive(pid)) ? true : undefined))
       const reloaded = await mountWorker(workerModule, { host })
       try {
         assert.deepEqual((await queuedCards(reloaded)).map((item) => [item.key, item.slot?.place]), [['spec:new-worker-first', 1], ['spec:peer-second', 2]])
@@ -8557,6 +8559,8 @@ test('ticking five with three free slots starts the first three and queues two; 
 
       await worker.request('board.load', { force: true })
       await worker.deactivate()
+      // Every check the first worker spawned must exit before the reloaded worker mounts and mail arrives.
+      await waitFor(() => (spawnedPids(bin).every((pid) => !alive(pid)) ? true : undefined))
       const reloaded = await mountWorker(workerModule, { host })
       try {
         assert.deepEqual((await queuedCards(reloaded)).map((item) => [item.title, item.slot?.place]), [['M4', 1], ['M5', 2]], 'still queued after a reload')
