@@ -11,6 +11,7 @@ import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, removeCardSteps, setOrcaRunner, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
 import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca } from './board-read'
+import { CardQueue, type CardLock, type CardRequest } from './card-queue'
 import { setWaitSpawner, setWatchTiming, type AttentionEntry, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
 import { setCheckWorktreeRemovalGate, setMergeTiming } from './merge'
@@ -648,6 +649,186 @@ test('an assign and a start of one card at the same moment run one after the oth
       assert.deepEqual((await readRuns(dir)).map((run) => run.key), ['spec:bagas-write-docs', 'spec:bagas-write-tests'])
     }
   ))
+
+const renameRaceKey = 'spec:unassigned-write-guide'
+const renameRaceSpec = '---\n\n# Task: Write the guide\n\n**Priority:** P2\n\nWrite it.\n'
+const renameRaceAgent = { id: 'writer', name: 'Writer', role: 'Technical Writer', agent: 'claude', active: true }
+
+for (const order of ['assign first', 'start first', 'reused old name'] as const) {
+  nodeTest(`a request reaching the lock after a rename follows the card (${order})`, (t) =>
+    withBoard({ 'unassigned-write-guide.md': renameRaceSpec }, async ({ dir, fake, worker }) => {
+      const waiting = deferred()
+      const release = deferred()
+      const run = CardQueue.prototype.run
+      const startFirst = order === 'start first'
+      const laterLabel = startFirst ? 'assign' : 'start'
+      t.mock.method(CardQueue.prototype, 'run', async function <T>(this: CardQueue, key: Parameters<CardQueue['run']>[0], label: string, job: (lock: CardLock) => Promise<T>): Promise<T> {
+        if (label === laterLabel) {
+          waiting.resolve()
+          await release.promise
+        }
+        return run.call(this, key, label, job) as Promise<T>
+      })
+      fake.holds['orchestration task-list'] = waiting.promise
+      // Unassign in the Start-first case so a second rename would leave a visibly different filename.
+      const assign = () => worker.request('task.assign', { key: renameRaceKey, agent: startFirst ? null : renameRaceAgent.id })
+      const start = () => worker.request('task.move', { key: renameRaceKey, to: 'In Progress', agent: renameRaceAgent.id })
+      const [first, later] = startFirst ? [start(), assign()] : [assign(), start()]
+      const result = Promise.allSettled([first, later])
+      const replacement = renameRaceSpec.replace('Write the guide', 'Write another guide')
+      const missing = (error: unknown) => error instanceof Error && error.message === `The card ${renameRaceKey} is no longer on the board.`
+      try {
+        await Promise.race([waiting.promise, later.then(() => { throw new Error('The later request skipped the lock.') })])
+        await first
+        await assert.rejects(assign, missing)
+        if (order === 'reused old name') writeFileSync(join(dir, 'tasks', 'unassigned-write-guide.md'), replacement)
+      } finally {
+        waiting.resolve()
+        release.resolve()
+        await result
+      }
+      assert.deepEqual(reasons(await result), startFirst ? ['"Write the guide" is already started: Orca task task_1 (dispatched). Orca keeps its own copy of the spec.'] : [])
+      assert.deepEqual(fake.starts.map(specArg), ['writer-write-guide.md'])
+      const files = readdirSync(join(dir, 'tasks')).sort()
+      assert.deepEqual(files, order === 'reused old name' ? ['unassigned-write-guide.md', 'writer-write-guide.md'] : ['writer-write-guide.md'])
+      if (order === 'reused old name') {
+        const reusedFile = join(dir, 'tasks', 'unassigned-write-guide.md')
+        const renamedFile = join(dir, 'tasks', 'writer-write-guide.md')
+        assert.equal(readFileSync(reusedFile, 'utf8'), replacement)
+        const renamedSpec = readFileSync(renamedFile, 'utf8')
+        await worker.request('task.priority', { key: renameRaceKey, priority: 'P1' })
+        assert.equal(readFileSync(reusedFile, 'utf8'), replacement.replace('**Priority:** P2', '**Priority:** P1'))
+        assert.equal(readFileSync(renamedFile, 'utf8'), renamedSpec)
+      }
+    }, { agents: [renameRaceAgent] }))
+}
+
+nodeTest('a request follows a rename completed before its first board read', (t) =>
+  withBoard({ 'unassigned-write-guide.md': renameRaceSpec }, async ({ fake, worker }) => {
+    const waiting = deferred()
+    const release = deferred()
+    const request = CardQueue.prototype.request
+    let hold = true
+    t.mock.method(CardQueue.prototype, 'request', function <T>(this: CardQueue, key: string, run: (target: CardRequest) => Promise<T>): Promise<T> {
+      if (key !== renameRaceKey || !hold) return request.call(this, key, run) as Promise<T>
+      hold = false
+      return request.call(this, key, async (target) => {
+        waiting.resolve()
+        await release.promise
+        return run(target)
+      }) as Promise<T>
+    })
+    const start = worker.request('task.move', { key: renameRaceKey, to: 'In Progress', agent: renameRaceAgent.id })
+    try {
+      await Promise.race([waiting.promise, start.then(() => { throw new Error('Start skipped the first read.') })])
+      await worker.request('task.assign', { key: renameRaceKey, agent: renameRaceAgent.id })
+    } finally {
+      release.resolve()
+      await start
+    }
+    assert.deepEqual(fake.starts.map(specArg), ['writer-write-guide.md'])
+  }, { agents: [renameRaceAgent] }))
+
+nodeTest('Start next follows a rename that its selection read has not seen', (t) =>
+  withBoard({ 'unassigned-write-guide.md': renameRaceSpec }, async ({ dir, fake, worker }) => {
+    const assigning = deferred()
+    const picking = deferred()
+    const renamed = deferred()
+    const finishAssign = deferred()
+    const queuingStart = deferred()
+    const run = CardQueue.prototype.run
+    t.mock.method(CardQueue.prototype, 'run', function <T>(this: CardQueue, key: Parameters<CardQueue['run']>[0], label: string, job: (lock: CardLock) => Promise<T>): Promise<T> {
+      if (label === 'start') queuingStart.resolve()
+      if (label !== 'assign') return run.call(this, key, label, job) as Promise<T>
+      return run.call(this, key, label, async (lock) => {
+        assigning.resolve()
+        await picking.promise
+        const value = await job(lock)
+        renamed.resolve()
+        await finishAssign.promise
+        return value
+      }) as Promise<T>
+    })
+    const request = CardQueue.prototype.request
+    let holdPick = false
+    t.mock.method(CardQueue.prototype, 'request', async function <T>(this: CardQueue, key: string, job: (target: CardRequest) => Promise<T>): Promise<T> {
+      if (holdPick && key === renameRaceKey) {
+        holdPick = false
+        picking.resolve()
+        await renamed.promise
+      }
+      return request.call(this, key, job) as Promise<T>
+    })
+    const assign = worker.request('task.assign', { key: renameRaceKey, agent: renameRaceAgent.id })
+    let start: Promise<StartNextResult> | undefined
+    try {
+      await Promise.race([assigning.promise, assign])
+      holdPick = true
+      start = startNextOf(worker, [{ key: renameRaceKey, agent: renameRaceAgent.id }])
+      await Promise.race([queuingStart.promise, start, assign])
+    } finally {
+      picking.resolve()
+      renamed.resolve()
+      finishAssign.resolve()
+      await Promise.allSettled([assign, start])
+    }
+    await assign
+    const outcome = await start
+    assert.deepEqual(outcome?.notStarted, [])
+    assert.deepEqual(outcome?.started, [{ title: 'Write the guide', agent: 'Writer' }])
+    assert.deepEqual(fake.starts.map(specArg), ['writer-write-guide.md'])
+    assert.deepEqual(readdirSync(join(dir, 'tasks')), ['writer-write-guide.md'])
+  }, { agents: [renameRaceAgent] }))
+
+nodeTest('a CLI assign follows a rename completed before its first board read', (t) =>
+  withBoard({ 'unassigned-write-guide.md': renameRaceSpec }, async ({ dir, fake, worker }) => {
+    const starting = deferred()
+    const cliRead = deferred()
+    const startSettled = deferred()
+    const filename = 'assign-guide.json'
+    const claim = join(dir, 'requests', 'processing', filename)
+    const run = CardQueue.prototype.run
+    t.mock.method(CardQueue.prototype, 'run', async function <T>(this: CardQueue, key: Parameters<CardQueue['run']>[0], label: string, job: (lock: CardLock) => Promise<T>): Promise<T> {
+      if (label !== 'start') return run.call(this, key, label, job) as Promise<T>
+      try {
+        return await run.call(this, key, label, async (lock) => {
+          starting.resolve()
+          await cliRead.promise
+          return job(lock)
+        }) as T
+      } finally {
+        startSettled.resolve()
+      }
+    })
+    const read = BoardReader.prototype.read
+    let holdRead = true
+    t.mock.method(BoardReader.prototype, 'read', async function (this: BoardReader, folder: string) {
+      if (holdRead && existsSync(claim)) {
+        holdRead = false
+        cliRead.resolve()
+        await startSettled.promise
+      }
+      return read.call(this, folder)
+    })
+    const start = worker.request('task.move', { key: renameRaceKey, to: 'In Progress', agent: renameRaceAgent.id })
+    try {
+      await Promise.race([starting.promise, start])
+      writeRequest(dir, filename, { action: 'assign', task: 'tasks/unassigned-write-guide.md', agent: renameRaceAgent.id })
+      const old = new Date(Date.now() - 60_000)
+      utimesSync(join(dir, 'requests', filename), old, old)
+      await worker.request('board.load', { force: true })
+      await waitFor(() => !holdRead || undefined)
+    } finally {
+      cliRead.resolve()
+      await start
+    }
+    assert.deepEqual(await requestOutcome(worker, dir, filename), {
+      ok: false,
+      message: '"Write the guide" is already started: Orca task task_1 (dispatched). Orca keeps its own copy of the spec.'
+    })
+    assert.deepEqual(fake.starts.map(specArg), ['writer-write-guide.md'])
+    assert.deepEqual(readdirSync(join(dir, 'tasks')), ['writer-write-guide.md'])
+  }, { agents: [renameRaceAgent] }))
 
 test('a start cut off after Orca made the task is not started again, even by a reloaded worker', () =>
   withBoard({ 'bagas-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` }, async ({ dir, fake, worker }) => {

@@ -1,7 +1,8 @@
 // One lock per card for every action that changes it (start, assign, priority, review, a verdict, the picker's
 // choice for an inbox task). Jobs on one card run one after another in the order they came; jobs on different
 // cards run side by side. A job that renames the card's spec (an assign) moves the lock with it, so a job queued
-// under the old name or the new one waits for it and then works on the card's current name.
+// under the old name or the new one waits for it and then works on the card's current name. A person's request
+// also follows renames while it is still reading before it queues, even if the renaming job has settled.
 
 export type CardLock = {
   /** The card's key now (spec:<name>), after any rename an earlier job on it made. */
@@ -20,11 +21,14 @@ export type CardLock = {
   relabel(label: string): void
 }
 
-type Job = { label: string }
+export type CardRequest = { readonly key: string }
+
+type Job = { label: string; renamedFrom?: Set<string> }
 type Card = { key: string; names: string[]; tail: Promise<void>; jobs: Job[] }
 
 export class CardQueue {
   private readonly cards = new Map<string, Card>()
+  private readonly requests = new Set<{ key: string }>()
   // A read may still hold a card after its last job settled and its lock was dropped.
   private readonly lastSettled = new Map<string, number>()
   private settleCount = 0
@@ -47,9 +51,26 @@ export class CardQueue {
     return [...new Set(this.cards.values())].some((card) => card.jobs.length > 0 && match(card.key))
   }
 
+  /** Track a person's key until the request queues or exits. Only an active rename redirects a new request. */
+  async request<T>(key: string, run: (request: CardRequest) => Promise<T>): Promise<T> {
+    const card = this.cards.get(key)
+    const renaming = card?.jobs.some((job) => job.renamedFrom?.has(key))
+    const request = { key: card && renaming ? card.key : key }
+    this.requests.add(request)
+    try {
+      return await run(request)
+    } finally {
+      this.requests.delete(request)
+    }
+  }
+
   /** Runs `job` once every earlier job on the card has settled; its result or error is the caller's. */
-  run<T>(key: string, label: string, job: (lock: CardLock) => Promise<T>): Promise<T> {
+  run<T>(target: string | CardRequest, label: string, job: (lock: CardLock) => Promise<T>): Promise<T> {
+    const key = typeof target === 'string' ? target : target.key
+    if (typeof target !== 'string') this.requests.delete(target)
     let card = this.cards.get(key)
+    // A request that still targets a freed name can belong to a new card while old jobs drain.
+    if (typeof target !== 'string' && card?.key !== key) card = undefined
     if (!card) {
       card = { key, names: [key], tail: Promise.resolve(), jobs: [] }
       this.cards.set(key, card)
@@ -68,6 +89,12 @@ export class CardQueue {
       waited,
       renamed: (next) => {
         if (next === owner.key) return
+        const before = owner.key
+        const renamedFrom = (entry.renamedFrom ??= new Set())
+        renamedFrom.add(before)
+        for (const request of this.requests) {
+          if (request.key === before) request.key = next
+        }
         owner.key = next
         if (!owner.names.includes(next)) owner.names.push(next)
         this.cards.set(next, owner)
