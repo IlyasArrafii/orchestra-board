@@ -5984,13 +5984,21 @@ test("a report file is kept whole in the card's history, so Full report reads it
         })
         boardSees(bin, [round1])
         sendMail(bin, { type: 'worker_done', subject: 'Shipped it', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1', outcome: 'succeeded' } })
-        const kept = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_1' && round.report))
+        const kept = await refreshUntil(
+          worker,
+          () => historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_1' && round.report),
+          "the worker's full report to be saved in history"
+        )
         assert.deepEqual([kept.round, kept.report?.text, kept.report?.missing, kept.report?.path], [1, text, false, file])
         assert.equal(readFileSync(file, 'utf8'), text, "the agent's file is only read")
 
         // The review starts with the spec's Reviewer line, and its pick is kept under round 1.
-        await waitFor(() => (reviewStarted(worker).length ? true : undefined))
-        const review = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.linked?.find((entry) => entry.kind === 'review'))
+        await refreshUntil(worker, () => (reviewStarted(worker).length ? true : undefined), 'the round 1 review to start')
+        const review = await refreshUntil(
+          worker,
+          () => historyOf(dir, 'bagas-ship-it')?.linked?.find((entry) => entry.kind === 'review'),
+          'the round 1 review to be recorded in history'
+        )
         assert.deepEqual([review.key, review.round, review.picked?.agent, review.picked?.how], ['spec:tris-review-ship-it', 1, 'tris', { by: 'line', line: 'Reviewer' }])
 
         // The agent's folder is cleaned: Full report still reads the copy.
@@ -6007,7 +6015,11 @@ test("a report file is kept whole in the card's history, so Full report reads it
         })
         boardSees(bin, fake.tasks)
         sendMail(bin, { type: 'worker_done', subject: 'Approve: ship it', payload: { taskId: reviewTask.id, dispatchId: `ctx_${reviewTask.id}`, outcome: 'succeeded' } })
-        const gone = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.linked?.find((entry) => entry.kind === 'review' && entry.report)?.report)
+        const gone = await refreshUntil(
+          worker,
+          () => historyOf(dir, 'bagas-ship-it')?.linked?.find((entry) => entry.kind === 'review' && entry.report)?.report,
+          'the missing review report to be recorded in history'
+        )
         assert.deepEqual([gone.missing, gone.text], [true, null])
         assert.ok(worker.logs.some((line) => line.includes('was gone when the agent reported')))
         // The review's own card reads its report through the card it belongs to.
@@ -6021,6 +6033,12 @@ test("a report file is kept whole in the card's history, so Full report reads it
         assert.equal(detail.reviewTasks?.[0].rounds?.at(-1)?.fullReport?.missing, true)
         const steps = historySteps(detail, [{ id: 'bagas', name: 'Bagas' }, TRIS] as Agent[])
         assert.equal(steps.find((step) => step.title.startsWith('Review started'))?.by, 'Tris · Reviewer line')
+
+        assert.deepEqual(
+          [reviewStarted(worker).length, fake.tasks.slice(1).map((task) => task.id)],
+          [1, [review.taskId]],
+          'one review start notice and one started task for the recorded round 1 review'
+        )
       } finally {
         removeTempFolder(scratch)
       }
