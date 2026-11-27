@@ -6,7 +6,8 @@
 // The board writes this file into the team folder next to its launchers (board-terminal.cmd on Windows,
 // board-terminal.sh elsewhere). It never exits on its own: when it ended, the tab would be left to a shell, and the
 // shell would run Orca's wake-up lines. Plain JavaScript, no dependencies.
-import { createReadStream, openSync } from 'node:fs'
+import { createReadStream } from 'node:fs'
+import { openConsoleInput } from './console-input.mjs'
 
 const TITLE = 'Orchestra Board'
 const NOTE = 'Orchestra Board: agents it starts report here; the board answers them, nothing to do in this tab.'
@@ -16,17 +17,13 @@ const REREAD_MS = 200
 /**
  * Where typed lines come from, or null when nothing can be typed. On Windows, Orca's executable running as Node gets
  * the console for its output but not for its input: its stdin is NUL, which ends at once. So when stdin is no terminal
- * there, the console's input (CONIN$) is read instead. `console` says the input is a console, where more can be typed
+ * there, the console is read directly. `console` says the input is a console, where more can be typed
  * after a read came back empty.
  */
 function openInput() {
   if (process.platform !== 'win32' || process.stdin.isTTY) return { fd: 0, console: Boolean(process.stdin.isTTY) }
-  try {
-    return { fd: openSync('\\\\.\\CONIN$', 'r+'), console: true }
-  } catch {
-    // No console (a detached process): nothing can be typed here.
-    return null
-  }
+  const fd = openConsoleInput(process.platform)
+  return fd === null ? null : { fd, console: true }
 }
 
 /**

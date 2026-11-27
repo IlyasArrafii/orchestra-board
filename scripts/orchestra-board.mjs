@@ -12,6 +12,7 @@ import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, re
 import { basename, delimiter, dirname, extname, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { openConsoleInput } from './console-input.mjs'
 
 const BOARD = { flags: {}, noEffort: [], waitSeconds: 60 }
 
@@ -411,22 +412,6 @@ function windowsCommand(command) {
   return null
 }
 
-/**
- * The terminal's input for the agent's CLI, or null to pass on this process's own stdin. "In this terminal" means the
- * agent's CLI takes the keyboard, also when this process's stdin is not the terminal: a topic piped in with
- * --text-file - leaves stdin a pipe at its end, and on Windows Orca's executable running as Node gets NUL as its stdin.
- * So when stdin is no terminal, the CLI opens the terminal's input itself: the console's (CONIN$) on Windows, /dev/tty
- * on macOS and Linux. Without a terminal (a detached process), the agent's CLI gets whatever stdin there is.
- */
-function terminalInput(platform = process.platform, stdinIsTerminal = Boolean(process.stdin.isTTY), open = openSync) {
-  if (stdinIsTerminal) return null
-  try {
-    return open(platform === 'win32' ? '\\\\.\\CONIN$' : '/dev/tty', 'r+')
-  } catch {
-    return null
-  }
-}
-
 /** Runs the agent's CLI in this terminal and returns its exit code; a .cmd shim (an npm CLI) runs through cmd, escaped. */
 function run(command, args) {
   const env = { ...process.env }
@@ -443,7 +428,8 @@ function run(command, args) {
       verbatim = true
     } else if (found) file = found
   }
-  const input = terminalInput()
+  // A piped topic or Orca's null stdin may leave the terminal's keyboard on a separate device.
+  const input = process.stdin.isTTY ? null : openConsoleInput(process.platform)
   return new Promise((resolve) => {
     const child = spawn(file, fileArgs, { stdio: [input ?? 'inherit', 'inherit', 'inherit'], env, windowsVerbatimArguments: verbatim })
     if (input !== null) child.on('spawn', () => closeSync(input))

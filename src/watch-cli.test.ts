@@ -1,12 +1,12 @@
 // `orchestra-board watch` on a prepared team folder: the CLI as the board writes it, run on this Node, reading a
 // state/cards.json and a state/events.ndjson the test writes and appends to while the watch runs.
 import { spawn, type ChildProcess } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { removeTempFolder } from './test-temp-folder'
-import { CLI_SCRIPT, cliScriptText } from './board-cli'
+import { CLI_SCRIPT, cliScriptText, CONSOLE_INPUT_SCRIPT } from './board-cli'
 import type { CardRow, CardsState, LogLine, TaskRow } from './event-log'
 
 const WAIT_MS = 30_000
@@ -51,6 +51,7 @@ type Team = { dir: string; append: (...entries: LogLine[]) => void; cards: (stat
 function team(): Team {
   const dir = mkdtempSync(join(tmpdir(), 'watch-cli-'))
   mkdirSync(join(dir, 'state'), { recursive: true })
+  copyFileSync(new URL('../scripts/console-input.mjs', import.meta.url), join(dir, CONSOLE_INPUT_SCRIPT))
   writeFileSync(join(dir, CLI_SCRIPT), cliScriptText(), 'utf8')
   writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, agents: ['Agent A', 'Agent B', 'Agent C', 'Agent D'].map((name) => ({ id: name.toLowerCase().replace(' ', '-'), name })) }), 'utf8')
   const t: Team = {

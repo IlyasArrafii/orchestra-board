@@ -1,11 +1,12 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { test as nodeTest } from 'node:test'
 import { assert, test } from 'orca/testing'
 import { removeTempFolder, removeTempFolderWithRetry } from './test-temp-folder'
 import { BOARD_TERMINAL_SCRIPT, BOARD_TERMINAL_TITLE, boardTerminalCreateArgs, ensureBoardTerminal } from './board-terminal'
+import { CONSOLE_INPUT_SCRIPT } from './board-cli'
 import { launcherName, launcherText } from './node-launcher'
 
 const NOTE = 'Orchestra Board: agents it starts report here; the board answers them, nothing to do in this tab.'
@@ -97,7 +98,7 @@ test("the board's terminal program stays open when its stdin is the null device 
     typed.child.stdin?.write(`node -e "require('fs').writeFileSync('ran-node.txt', '')"\n`)
     typed.child.stdin?.end()
     await assertStaysOpen(typed, 'its stdin reached its end')
-    assert.deepEqual(readdirSync(dir).sort(), [BOARD_TERMINAL_SCRIPT, launcherName(BOARD_TERMINAL_SCRIPT)].sort(), 'no line was run')
+    assert.deepEqual(readdirSync(dir).sort(), [BOARD_TERMINAL_SCRIPT, CONSOLE_INPUT_SCRIPT, launcherName(BOARD_TERMINAL_SCRIPT)].sort(), 'no line was run')
     assert.equal(typed.output().trim(), NOTE, 'it prints its note and nothing else')
   } finally {
     await Promise.all(started.map(stop))
@@ -138,21 +139,24 @@ function openedPath(source: string): string {
   return literal.replace(/\\(.)/g, '$1')
 }
 
-test("on Windows the board's terminal program opens the console input device, the same one the CLI opens", () => {
-  const program = readFileSync(new URL('../scripts/board-terminal.mjs', import.meta.url), 'utf8')
-  const cli = readFileSync(new URL('../scripts/orchestra-board.mjs', import.meta.url), 'utf8')
-  assert.equal(openedPath(program), '\\\\.\\CONIN$', 'the device path \\\\.\\CONIN$, not a file at the drive root')
-  assert.equal(openedPath(program), openedPath(cli))
+test('on Windows the shared console input module opens the console input device', () => {
+  const source = readFileSync(new URL('../scripts/console-input.mjs', import.meta.url), 'utf8')
+  assert.equal(openedPath(source), '\\\\.\\CONIN$', 'the device path \\\\.\\CONIN$, not a file at the drive root')
 })
 
 test("the command the board passes to terminal create runs the Node launcher, and no PowerShell, on every platform", async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-terminal-'))
   try {
     const windows = await ensureBoardTerminal(dir, 'C:\\Program Files\\Orca\\Orca.exe', 'windows')
+    const input = join(dir, CONSOLE_INPUT_SCRIPT)
+    const inputSource = readFileSync(new URL('../scripts/console-input.mjs', import.meta.url), 'utf8')
+    assert.equal(readFileSync(input, 'utf8'), inputSource, "the team folder holds the plugin's console input module")
+    writeFileSync(input, 'old')
     assert.deepEqual(boardTerminalCreateArgs('C:\\code\\app', windows, 'windows'), [
       'terminal', 'create', '--worktree', 'path:C:/code/app', '--title', BOARD_TERMINAL_TITLE, '--shell', 'cmd.exe', '--command', `"${join(dir, 'board-terminal.cmd')}"`
     ], 'Windows: the .cmd, typed into a cmd terminal')
     const posix = await ensureBoardTerminal(dir, '/Applications/Orca.app/Contents/MacOS/Orca', 'posix')
+    assert.equal(readFileSync(input, 'utf8'), inputSource, 'writing the terminal program refreshes the console input module')
     assert.deepEqual(boardTerminalCreateArgs('/code/app', posix, 'posix'), [
       'terminal', 'create', '--worktree', 'path:/code/app', '--title', BOARD_TERMINAL_TITLE, '--command', `sh "${join(dir, 'board-terminal.sh')}"`
     ], 'macOS and Linux: the .sh through sh, in the login shell')

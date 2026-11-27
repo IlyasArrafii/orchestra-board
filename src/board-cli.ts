@@ -14,6 +14,7 @@ import { comparable } from './setup'
 import { linkOf, queuedPlace, slotLine, slotPlace } from './shared/model'
 
 export const CLI_SCRIPT = 'orchestra-board.mjs'
+export const CONSOLE_INPUT_SCRIPT = 'console-input.mjs'
 export const STATE_DIR = 'state'
 export const BOARD_STATE_FILE = 'board.md'
 export const TASKS_STATE_FILE = 'tasks.md'
@@ -23,6 +24,7 @@ export const REQUEST_WAIT_SECONDS = 60
 export const LEGACY_SCRIPTS = ['tasks.ps1', 'request.ps1', 'session.ps1']
 
 const CLI_SOURCE = fileURLToPath(new URL('../scripts/orchestra-board.mjs', import.meta.url))
+const CONSOLE_INPUT_SOURCE = fileURLToPath(new URL('../scripts/console-input.mjs', import.meta.url))
 const SETTINGS_LINE = /^const BOARD = .*$/m
 
 /**
@@ -59,14 +61,19 @@ export function cliCommand(teamFolder: string, platform: LauncherPlatform = laun
 }
 
 /**
- * Writes orchestra-board.mjs and this platform's launcher when they are missing or out of date, and removes the
- * PowerShell scripts earlier boards wrote.
+ * Writes the shared console input module, orchestra-board.mjs and this platform's launcher when missing or out of
+ * date, and removes the PowerShell scripts earlier boards wrote.
  */
 export async function ensureCli(teamFolder: string, executable: string = process.execPath, runtime: string | null = null): Promise<void> {
+  await ensureConsoleInput(teamFolder)
   await writeIfChanged(join(teamFolder, CLI_SCRIPT), cliScriptText(runtime))
   await ensureLauncher(teamFolder, CLI_SCRIPT, executable)
   // force: a team edit and a board pass may both keep these files, and the other one may have removed it already.
   for (const name of LEGACY_SCRIPTS) await rm(join(teamFolder, name), { force: true })
+}
+
+export async function ensureConsoleInput(teamFolder: string): Promise<void> {
+  await writeIfChanged(join(teamFolder, CONSOLE_INPUT_SCRIPT), await readFile(CONSOLE_INPUT_SOURCE, 'utf8'))
 }
 
 /** A folder as git and Windows may both write it, for comparing (setup.ts's comparable, on the full path). */

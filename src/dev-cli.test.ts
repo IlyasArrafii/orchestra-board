@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
 import { removeTempFolderWithRetry } from './test-temp-folder'
-import { CLI_SCRIPT, cliScriptText } from './board-cli'
+import { CLI_SCRIPT, cliScriptText, CONSOLE_INPUT_SCRIPT } from './board-cli'
 import type { LogLine } from './event-log'
 
 const WAIT_MS = 30_000
@@ -53,6 +53,7 @@ function bench(cli: BenchOptions = { runtime: true }): Bench {
   git(repo, 'commit', '-q', '-m', 'chore: start')
   git(repo, 'worktree', 'add', '-q', '--detach', runtime, 'main')
   mkdirSync(join(team, 'state'), { recursive: true })
+  copyFileSync(new URL('../scripts/console-input.mjs', import.meta.url), join(team, CONSOLE_INPUT_SCRIPT))
   writeFileSync(join(team, CLI_SCRIPT), cliScriptText(cli.runtime ? runtime : null), 'utf8')
   writeFileSync(join(team, 'state', 'events.ndjson'), '', 'utf8')
   return {
