@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { openConsoleInput } from '../scripts/console-input.mjs'
 import { removeTempFolder } from './test-temp-folder'
-import { BOARD_STATE_FILE, boardText, CLI_SCRIPT, cliCommand, cliScriptText, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, runtimeFolder, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState, writeReadyState } from './board-cli'
+import { BOARD_STATE_FILE, boardText, CLI_SCRIPT, cliCommand, cliScriptText, CONSOLE_INPUT_SCRIPT, ensureConsoleInput, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, runtimeFolder, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState, writeReadyState } from './board-cli'
 import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, commandsText, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, SESSION_NEW_TAB_RULE, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, skillText, START_RULE, TEXT_RULE } from './inbox'
 import { ensureLauncher, launcherName, launcherText } from './node-launcher'
 import type { Agent, BoardItem, ReadyList } from './protocol'
@@ -285,6 +286,17 @@ test("session starts the agent's CLI in this terminal with its model, effort and
     const recorded = JSON.parse(readFileSync(record, 'utf8')) as { args: string[]; console: boolean }
     assert.deepEqual(recorded.args, expected, 'every argument reached the CLI as it is')
     assert.deepEqual(readdirSync(cwd), [], 'no file appears in the folder the command ran in')
+
+    // Give the CLI a TTY indicator without requiring a real terminal in the test runner.
+    const preload = join(dir, 'stdin-tty.cjs')
+    writeFileSync(preload, 'process.stdin.isTTY = true\n')
+    writeFileSync(join(dir, CONSOLE_INPUT_SCRIPT), 'export function openConsoleInput() { throw new Error("stdin is already a terminal") }\n')
+    rmSync(record)
+    const withTty = await runProcess(orcaApp(), ['--require', preload, join(dir, CLI_SCRIPT), 'session', 'ana', '--text-file', topicFile], { cwd, env }).done
+    assert.equal(withTty.code, 0, withTty.stderr)
+    assert.deepEqual((JSON.parse(readFileSync(record, 'utf8')) as { args: string[] }).args, expected)
+    await ensureConsoleInput(dir)
+
     if (process.platform !== 'win32') return
     // In a console of its own, as a person's terminal: Orca as Node has no console input (its stdin is NUL), and the
     // agent's CLI still gets the keyboard. start opens the console minimized; cmd runs the launcher in it.
@@ -315,18 +327,7 @@ test("session starts the agent's CLI in this terminal with its model, effort and
   }
 })
 
-type TerminalInput = (platform: string, stdinIsTerminal: boolean, open: (path: string, flags: string) => number) => number | null
-
-/** The CLI's terminalInput, from its source: the script runs its command as soon as it is loaded, so it is not imported. */
-function terminalInputOfCli(): TerminalInput {
-  const source = readFileSync(new URL('../scripts/orchestra-board.mjs', import.meta.url), 'utf8')
-  const fn = /\nfunction terminalInput\([\s\S]*?\n}\n/.exec(source)?.[0]
-  assert.ok(fn !== undefined, 'the CLI has terminalInput')
-  return new Function('openSync', 'process', `${fn}\nreturn terminalInput`)(undefined, undefined) as TerminalInput
-}
-
-test("session gives the agent's CLI the terminal's input when its own stdin is not the terminal, on every platform", () => {
-  const terminalInput = terminalInputOfCli()
+test("session's console input module opens the keyboard device for each platform and returns null when unavailable", () => {
   const opened: string[] = []
   const open = (path: string, flags: string) => {
     opened.push(`${path} ${flags}`)
@@ -337,19 +338,14 @@ test("session gives the agent's CLI the terminal's input when its own stdin is n
   }
   for (const platform of ['linux', 'darwin']) {
     opened.length = 0
-    assert.equal(terminalInput(platform, false, open), 7, `${platform}: a piped or null stdin gives way to the terminal`)
+    assert.equal(openConsoleInput(platform, open), 7, `${platform}: opens the terminal`)
     assert.deepEqual(opened, ['/dev/tty r+'], `${platform}: the terminal is /dev/tty`)
-    assert.equal(terminalInput(platform, false, noTerminal), null, `${platform}: with no /dev/tty the agent's CLI gets the CLI's own stdin`)
+    assert.equal(openConsoleInput(platform, noTerminal), null, `${platform}: no terminal`)
   }
   opened.length = 0
-  assert.equal(terminalInput('win32', false, open), 7)
+  assert.equal(openConsoleInput('win32', open), 7)
   assert.deepEqual(opened, ['\\\\.\\CONIN$ r+'], "Windows: the console's input")
-  assert.equal(terminalInput('win32', false, noTerminal), null, "Windows: with no console the agent's CLI gets the CLI's own stdin")
-  opened.length = 0
-  for (const platform of ['linux', 'darwin', 'win32']) {
-    assert.equal(terminalInput(platform, true, open), null, `${platform}: a stdin that is the terminal is inherited`)
-  }
-  assert.deepEqual(opened, [], 'nothing is opened when stdin is the terminal')
+  assert.equal(openConsoleInput('win32', noTerminal), null, 'Windows: no console')
 })
 
 test('ORCHESTRA.md always, and the Claude Code skill in the repository while commands are on; never over a skill that is not ours', async () => {
@@ -485,6 +481,12 @@ test('the launchers run the CLI on Orca\'s executable with ELECTRON_RUN_AS_NODE,
     assert.equal(readFileSync(file, 'utf8'), launcherText(process.execPath, CLI_SCRIPT), 'a new Orca path is written in')
     await ensureGuide(dir, jevTeam)
     assert.equal(readFileSync(join(dir, CLI_SCRIPT), 'utf8'), cliScriptText(), 'the CLI with the board\'s settings')
+    const input = join(dir, CONSOLE_INPUT_SCRIPT)
+    const inputSource = readFileSync(new URL('../scripts/console-input.mjs', import.meta.url), 'utf8')
+    assert.equal(readFileSync(input, 'utf8'), inputSource, "the team folder holds the plugin's console input module")
+    writeFileSync(input, 'old')
+    await ensureGuide(dir, jevTeam)
+    assert.equal(readFileSync(input, 'utf8'), inputSource, 'writing the CLI refreshes the console input module')
     await ensureLauncher(dir, CLI_SCRIPT, orcaApp())
     assert.match(cliScriptText(), /^const BOARD = \{"flags":\{"claude":\{"model":\["--model","\{model\}"\],"effort":\["--model","\{model\}","--effort","\{effort\}"\]\}/m, 'the flags come from launchFlags')
     if (process.platform !== 'win32') return

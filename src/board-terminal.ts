@@ -4,7 +4,7 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { writeIfChanged } from './board-cli'
+import { ensureConsoleInput, writeIfChanged } from './board-cli'
 import { ensureLauncher, launcherCommand, launcherPlatform, type LauncherPlatform } from './node-launcher'
 
 export const BOARD_TERMINAL_SCRIPT = 'board-terminal.mjs'
@@ -15,11 +15,12 @@ export const BOARD_TERMINAL_TITLE = 'Orchestra Board'
 const SOURCE = fileURLToPath(new URL('../scripts/board-terminal.mjs', import.meta.url))
 
 /**
- * Writes board-terminal.mjs and this platform's launcher into the team folder when they are missing or out of date
+ * Writes the shared console input module, board-terminal.mjs and this platform's launcher when missing or out of date
  * (a new Orca path, say), and returns the command that runs the launcher. `executable` is Orca's: the worker runs
  * inside it, so process.execPath.
  */
 export async function ensureBoardTerminal(teamFolder: string, executable: string = process.execPath, platform: LauncherPlatform = launcherPlatform()): Promise<string> {
+  await ensureConsoleInput(teamFolder)
   await writeIfChanged(join(teamFolder, BOARD_TERMINAL_SCRIPT), await readFile(SOURCE, 'utf8'))
   const launcher = await ensureLauncher(teamFolder, BOARD_TERMINAL_SCRIPT, executable, platform, { args: false })
   return launcherCommand(launcher, platform)
