@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import type { BoardItem } from './protocol'
 import { claimRequest, findRequestCard, finishRequest, INTERRUPTED_MESSAGE, parseRequest, readyRequests, recoverRequests, REQUESTS_DIR } from './requests'
 
@@ -97,6 +98,6 @@ test('requests are claimed once, answered in done/, and one cut off by a restart
     assert.deepEqual(JSON.parse(readFileSync(join(requests, 'done', 'b.json'), 'utf8')), { ok: true, message: 'started' }, 'an outcome already written stays')
     assert.deepEqual((await readyRequests(dir, Date.now() + 60_000)).ready, ['half.json'], 'a file left half-written is answered once it is old, as not JSON')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })

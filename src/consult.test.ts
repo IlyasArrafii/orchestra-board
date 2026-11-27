@@ -2,10 +2,11 @@
 // a brokered consult's parsing, the board's pick of the teammate, the consult spec with the task's whole picture, the
 // review's Consults section, and the commits each round leaves on the card.
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import { cardConsults, cardDetail, cardHistoryFor, cardTaskIds, saveCardHistory } from './card-detail'
 import { buildConsultRequest, parseConsultPick, type JevRequest } from './jev'
 import type { Agent, BoardItem, Decision, TaskRound, TeamConfig } from './protocol'
@@ -69,7 +70,7 @@ function withTeam(run: (dir: string) => Promise<void>): Promise<void> {
   mkdirSync(join(dir, 'tasks'))
   mkdirSync(join(dir, 'agents'))
   for (const entry of agents) writeFileSync(join(dir, 'agents', `${entry.id}.md`), `# ${entry.name}\n`)
-  return run(dir).finally(() => rmSync(dir, { recursive: true, force: true }))
+  return run(dir).finally(() => removeTempFolder(dir))
 }
 
 test('every CLI consults through the board by default; the setting "in-session" lets Claude Code consult in its session', () => {
@@ -330,7 +331,7 @@ test("in a temporary repository, a consult spec holds the worker's text and the 
       assert.match(blindText, /git could not read the task's worktree \(Orca names no worktree\)/)
       assert.match(blindText, /### Earlier reports\n- None: this is the first round\./)
     } finally {
-      rmSync(repo, { recursive: true, force: true })
+      removeTempFolder(repo)
     }
   }))
 
@@ -538,6 +539,6 @@ test('a round 2 that amends round 1 leaves one commit on the branch, and the Rep
       ['feat: ship it with b: a.txt, b.txt']
     ])
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    removeTempFolder(repo)
   }
 })

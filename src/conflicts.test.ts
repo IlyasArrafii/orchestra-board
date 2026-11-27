@@ -1,10 +1,11 @@
 // View conflicts: the marker parser, the side numbering, the folded context, merge-tree's -z output, and the
 // conflict read from a temporary repository.
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import { foldContext, gitVersion, lineMap, parseConflicts, parseMergeTree, readConflicts, renumber } from './conflicts'
 import { LARGE_FILE_LINES } from './diff'
 import { runGit, type GitRunner } from './git-history'
@@ -257,7 +258,7 @@ test("the conflict read from git: content conflicts with lines, other kinds with
     const after = [git(repo, 'status', '--porcelain=v1', '--branch'), git(repo, 'for-each-ref', '--format=%(refname) %(objectname)'), git(repo, 'rev-parse', 'HEAD')]
     assert.deepEqual(after, before, 'no ref, index or worktree changed')
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    removeTempFolder(repo)
   }
 })
 
@@ -272,7 +273,7 @@ test("branches that merge cleanly now say so; an unknown branch gives git's mess
     const missing = await readConflicts(runGit, repo, 'main', 'feature/none')
     assert.ok(missing.state === 'failed' && /feature\/none/.test(missing.message), JSON.stringify(missing))
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    removeTempFolder(repo)
   }
   const old: GitRunner = async (args) => {
     if (args[0] === 'version') return 'git version 2.37.1\n'

@@ -1,9 +1,10 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { test as nodeTest } from 'node:test'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder, removeTempFolderWithRetry } from './test-temp-folder'
 import { BOARD_TERMINAL_SCRIPT, BOARD_TERMINAL_TITLE, boardTerminalCreateArgs, ensureBoardTerminal } from './board-terminal'
 import { launcherName, launcherText } from './node-launcher'
 
@@ -54,18 +55,6 @@ async function stop(running: Running): Promise<void> {
   await Promise.race([exited, sleep(10_000)])
 }
 
-/**
- * Removes a test folder, best effort: on Windows a process that was just killed can hold it a while longer (EPERM, which
- * rmSync does not retry), and a folder left in the temporary folder fails no test.
- */
-function removeFolder(dir: string): void {
-  try {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 })
-  } catch {
-    // Left for the system's temporary-folder cleanup.
-  }
-}
-
 /** Whether the process is stopped (Ctrl+Z) rather than running, as ps shows it on macOS and Linux. */
 function stopped(pid: number | undefined): boolean {
   if (process.platform === 'win32' || !pid) return false
@@ -112,7 +101,7 @@ test("the board's terminal program stays open when its stdin is the null device 
     assert.equal(typed.output().trim(), NOTE, 'it prints its note and nothing else')
   } finally {
     await Promise.all(started.map(stop))
-    removeFolder(dir)
+    await removeTempFolderWithRetry(dir)
   }
 })
 
@@ -137,7 +126,7 @@ nodeTest('on Windows the board terminal runs through board-terminal.cmd on Orca 
     assert.deepEqual(readdirSync(temp), [], 'nothing is left under %TEMP%')
   } finally {
     if (running) await stop(running)
-    removeFolder(dir)
+    await removeTempFolderWithRetry(dir)
   }
 })
 
@@ -174,6 +163,6 @@ test("the command the board passes to terminal create runs the Node launcher, an
     }
     assert.equal(readFileSync(join(dir, BOARD_TERMINAL_SCRIPT), 'utf8'), readFileSync(new URL('../scripts/board-terminal.mjs', import.meta.url), 'utf8'), "the team folder holds the plugin's program")
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })

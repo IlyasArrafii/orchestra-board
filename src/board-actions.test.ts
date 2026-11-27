@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { test as nodeTest } from 'node:test'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { removeTempFolder, removeTempFolderWithRetry } from './test-temp-folder'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, removeCardSteps, setOrcaRunner, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
@@ -521,20 +522,8 @@ async function withBoard(
     const end = Date.now() + WAIT_MS
     while (waitPids(bin).some(alive) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 100))
     process.env.PATH = savedPath
-    await removeDir(repo)
-    await removeDir(bin)
-  }
-}
-
-async function removeDir(path: string): Promise<void> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      rmSync(path, { recursive: true, force: true })
-      return
-    } catch (error) {
-      if (attempt >= 60) throw error
-      await new Promise((resolve) => setTimeout(resolve, 250))
-    }
+    await removeTempFolderWithRetry(repo)
+    await removeTempFolderWithRetry(bin)
   }
 }
 
@@ -2185,7 +2174,7 @@ test("Merged closes every session of the card (each round, the lead's session, t
       assert.deepEqual(await roundCommits(), before)
     },
     { git: true, agents: [TRIS], workers: [retained('task_1'), retained('task_2'), retained('task_3'), retained('task_4'), retained('task_other')] }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('a --no-ff merge made outside the board moves the Under Review card to Done · Merged on the next refresh and cleans it up', () => {
@@ -2220,7 +2209,7 @@ test('a --no-ff merge made outside the board moves the Under Review card to Done
       assert.deepEqual((detail.item.rounds ?? []).flatMap((round) => (round.commits ?? []).map((commit) => commit.subject)), ['ship it'], "the saved history holds the task's commit")
     },
     { git: true, workers: [retained('task_1')] }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 const SHIP_REVIEW_R1 = '# Tris\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/bagas-ship-it.md (round 1)\n\nReview it.\n'
@@ -2411,7 +2400,7 @@ function withMergeRetryBoard(command: string, run: (board: MergeRetryBoard) => P
     },
     { git: true, agents: [AGENT_A, AGENT_B], workers: [retained('task_1')], board: { checks: [{ name: 'Project check', command }] } }
   ).finally(async () => {
-    if (worktree) await removeDir(worktree)
+    if (worktree) await removeTempFolderWithRetry(worktree)
   })
 }
 
@@ -2604,7 +2593,7 @@ test('Approve & merge runs the checks on the merge in a temporary worktree, land
       )
     },
     { git: true, agents: [TRIS], workers: [retained('task_1'), retained('task_2')], board: { checks: [{ name: 'The merge has the change', command: readmeHas('shipped 3') }] } }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('a round its worker reported as failed starts no review by itself; once its review approves, Approve & merge runs the checks and merges it', () => {
@@ -2667,7 +2656,7 @@ test('a round its worker reported as failed starts no review by itself; once its
       workers: [retained('task_1'), retained('task_2')],
       board: { picker: 'lead', lead: 'bagas', checks: [{ name: 'The merge has the change', command: readmeHas('shipped 1') }] }
     }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test("Approve & merge removes the worktree and the branch when round 1's session continued in round 2's terminal", () => {
@@ -2707,7 +2696,7 @@ test("Approve & merge removes the worktree and the branch when round 1's session
       assert.equal(after.cleanupLeft, false)
     },
     { git: true, agents: [TRIS], workers }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test("a task with a commit in each of two rounds lands as one commit, and after the cleanup round 1 still shows its own commit", () => {
@@ -2760,7 +2749,7 @@ test("a task with a commit in each of two rounds lands as one commit, and after 
       assert.equal(detail.item.rounds?.[1].commits?.[0].hash, landed)
     },
     { git: true, agents: [TRIS], workers: [retained('task_1'), retained('task_2'), retained('task_3')] }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('Approve & merge merges nothing when a check fails, the checkout is dirty or on another branch, or the review asks for changes', () => {
@@ -2834,7 +2823,7 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       workers: [retained('task_1')],
       board: { checks: [{ name: 'Worker typecheck', command: `node -e "console.error('src/worker.ts(1,1): error TS2304'); process.exit(2)"` }] }
     }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('a file that appears while the checks run stops the merge with the same list, and the next click lands once it is gone', () => {
@@ -2890,8 +2879,8 @@ test('a file that appears while the checks run stops the merge with the same lis
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { checks: [{ name: 'Drop a stray file', command: `node "${script}"` }] } }
   ).finally(() => {
-    rmSync(wt, { recursive: true, force: true })
-    rmSync(scripts, { recursive: true, force: true })
+    removeTempFolder(wt)
+    removeTempFolder(scripts)
   })
 })
 
@@ -2945,8 +2934,8 @@ test("a failed check whose output holds the failing-tests block names the test i
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { checks: [{ name: 'Plugin tests', command: `node "${script}"` }] } }
   ).finally(() => {
-    rmSync(wt, { recursive: true, force: true })
-    rmSync(scripts, { recursive: true, force: true })
+    removeTempFolder(wt)
+    removeTempFolder(scripts)
   })
 })
 
@@ -3017,7 +3006,7 @@ test('a conflict merges nothing and goes to the resolver in the task worktree; a
       assert.equal(String(git(repo, 'log', '--merges', '--format=%s', 'main')), '', 'nothing was merged')
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 /** main moves on README.md after Ship it's branch left it; Approve & merge then finds the conflict. Returns the task's worktree. */
@@ -3120,7 +3109,7 @@ for (const reported of [true, false]) {
         }
       },
       { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id, checks: [{ name: 'Project check', command }] } }
-    ).finally(() => rmSync(wt, { recursive: true, force: true }))
+    ).finally(() => removeTempFolder(wt))
   })
 }
 
@@ -3169,7 +3158,7 @@ test("Stop, a failed report and a dead resolver each abort the rebase the resolv
       atReviewed(wt, reviewed)
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 for (const ending of ['Stop', 'a gone resolver', 'a failed report'] as const) {
@@ -3235,7 +3224,7 @@ for (const ending of ['Stop', 'a gone resolver', 'a failed report'] as const) {
         }
       },
       { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id } }
-    ).finally(() => rmSync(wt, { recursive: true, force: true }))
+    ).finally(() => removeTempFolder(wt))
   })
 }
 
@@ -3273,7 +3262,7 @@ test('Stop aborts an unfinished rebase after the resolver moved the branch and n
       assert.ok(!stopped.message.includes('back at the reviewed commit'))
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id } }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 for (const branchMissing of [false, true]) {
@@ -3296,7 +3285,7 @@ for (const branchMissing of [false, true]) {
         if (branchMissing) assert.ok(worker.logs.some((line) => line.includes(`Could not read the tip of ${view.branch}`)))
       },
       { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id } }
-    ).finally(() => rmSync(wt, { recursive: true, force: true }))
+    ).finally(() => removeTempFolder(wt))
   })
 }
 
@@ -3330,7 +3319,7 @@ test("View conflicts reads the conflict as it is now without touching the checko
       assert.equal((await read()).state, 'conflicts', 'still readable while the resolver works')
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test("a resolver whose task Orca shows blocked while its worker lives (a decision gate) still runs: its rebase is left alone until its worker stops", () => {
@@ -3358,7 +3347,7 @@ test("a resolver whose task Orca shows blocked while its worker lives (a decisio
       atReviewed(wt, reviewed)
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('a resolver that ends its turn without reporting shows paused with Continue and Stop; Continue writes on its dispatch from the board terminal; work clears it; 15 quiet minutes make the card need you', () =>
@@ -3417,7 +3406,7 @@ test('a resolver that ends its turn without reporting shows paused with Continue
         await waitForCard(worker, (item) => !item.attention)
       },
       { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
-    ).finally(() => rmSync(wt, { recursive: true, force: true }))
+    ).finally(() => removeTempFolder(wt))
   }))
 
 test("a task's worktree left mid-rebase by an earlier resolver is never touched while it runs and is restored when Resolve conflicts starts after it ended; a rebase with no resolver recorded is refused", () => {
@@ -3471,7 +3460,7 @@ test("a task's worktree left mid-rebase by an earlier resolver is never touched 
       atReviewed(wt, reviewed)
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' }, mergeViews: { [SHIP_KEY]: older } }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test("Resolve conflicts refuses, and leaves alone, a rebase in the task's worktree that no resolver of the card left", () => {
@@ -3486,7 +3475,7 @@ test("Resolve conflicts refuses, and leaves alone, a rebase in the task's worktr
       assert.equal(fake.starts.length, 0, 'no resolver started')
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('a card In Progress whose branch is merged is not marked Merged; a refresh only reads', () => {
@@ -3508,7 +3497,7 @@ test('a card In Progress whose branch is merged is not marked Merged; a refresh 
       assert.ok(hasShipBranch(repo) && existsSync(wt))
     },
     { git: true, workers: [retained('task_1')] }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('Closed closes the sessions of the card and keeps its worktree and branch', () => {
@@ -3530,7 +3519,7 @@ test('Closed closes the sessions of the card and keeps its worktree and branch',
       assert.ok(hasShipBranch(repo) && existsSync(wt))
     },
     { git: true, workers: [retained('task_1')] }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 function checkSavedLegacyMergeSteps(status: 'completed' | 'failed') {
@@ -3588,7 +3577,7 @@ function checkSavedLegacyMergeSteps(status: 'completed' | 'failed') {
       assert.deepEqual(detail.item.cleanup, { sessions: 1, worktree: wt, branch: null, inMergeSection: true })
     },
     { git: true, workers: [retained('task_1')] }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 }
 
 test('a card merged before the steps had kinds of their own shows its saved steps grouped by kind and its cleanup sentence; the side panel links to its Cleanup step', () => checkSavedLegacyMergeSteps('completed'))
@@ -3630,7 +3619,7 @@ test('a Merged card that still holds sessions or its worktree offers Clean up, w
       assert.equal(await left(), null)
     },
     { git: true, workers: [retained('task_1')] }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('a round that failed with no report reads Merged after the verdict, refuses removal, and cleans up its landed branch', () => {
@@ -3673,7 +3662,7 @@ test('a round that failed with no report reads Merged after the verdict, refuses
       assert.deepEqual(history.rounds.find((round) => round.taskId === task.id)?.commits.map(({ hash, subject }) => [hash, subject]), [[commit, 'ship it']])
     },
     { git: true, workers: [retained('task_1')] }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test("a Merged card left with sessions that moved to a later round shows only its worktree, and Clean up removes it once the branch landed", () => {
@@ -3708,7 +3697,7 @@ test("a Merged card left with sessions that moved to a later round shows only it
       assert.equal(await left(), null)
     },
     { git: true, workers }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('a Closed card with a session still open offers Clean up, which closes the sessions only and keeps the worktree', () => {
@@ -3738,7 +3727,7 @@ Closed — 2026-11-09 10:00 UTC (user via Orchestra Board).
       assert.equal(await left(), null)
     },
     { git: true, workers: [retained('task_1')] }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 // Reviews: a reported card of Bagas's whose spec names Tris as reviewer, on its own branch.
@@ -6033,7 +6022,7 @@ test("a report file is kept whole in the card's history, so Full report reads it
         const steps = historySteps(detail, [{ id: 'bagas', name: 'Bagas' }, TRIS] as Agent[])
         assert.equal(steps.find((step) => step.title.startsWith('Review started'))?.by, 'Tris · Reviewer line')
       } finally {
-        rmSync(scratch, { recursive: true, force: true })
+        removeTempFolder(scratch)
       }
     },
     { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
@@ -6118,7 +6107,7 @@ test("a report the mail did not save is saved by the next pass, a later round is
         const steps = historySteps(detail, [{ id: 'bagas', name: 'Bagas' }] as Agent[])
         assert.equal(steps.find((step) => step.title === 'Started (round 2)')?.by, "Bagas · the card's assignee")
       } finally {
-        rmSync(scratch, { recursive: true, force: true })
+        removeTempFolder(scratch)
       }
     },
     { board: { branch: 'new' } }
@@ -6453,7 +6442,7 @@ test('a triage leaves the task branch at the same commit and its worktree as git
       assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released', task_3: 'released' })
     },
     { git: true, agents: [AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 } }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('a report whose body is three sentences, with its Follow-ups in the saved full report, still starts the triage', () =>
@@ -6503,7 +6492,7 @@ test("a triage that changes the task's worktree is caught when it ends, though n
       assert.ok(!/Changes requested/.test(readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8')))
     },
     { git: true, agents: [AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 } }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 // Steer: an update to a running worker's task, on its dispatch, recorded as a Steer line; never a round.
@@ -6929,7 +6918,7 @@ test('Remove card stops the running work, closes the sessions, deletes the workt
       assert.match(started.message, /^Agent A started on it/)
     },
     { ...REMOVE_TEAM, runs: shipARuns(), workers: shipAWorkers('task_other') }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('a removal whose step fails says which step and what was done, and the card stays on the board', () => {
@@ -6954,7 +6943,7 @@ test('a removal whose step fails says which step and what was done, and the card
       assert.ok((await loadBoard(worker)).items.some((item) => item.key === SHIP_A_KEY), 'the card is still on the board')
     },
     { ...REMOVE_TEAM, runs: shipARuns(), workers: shipAWorkers() }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('when deleting the files fails halfway, the card comes back with its own rounds, and the linked tasks already deleted stay hidden', () => {
@@ -6984,7 +6973,7 @@ test('when deleting the files fails halfway, the card comes back with its own ro
       assert.ok(!after.items.some((item) => item.taskId === 'task_3' || item.taskId === 'task_4'), 'no inline card for the deleted review or consult')
     },
     { ...REMOVE_TEAM, runs: shipARuns(), workers: shipAWorkers() }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 // Windows refuses to replace a read-only file, which is how the write is made to fail here; elsewhere the test is
@@ -7011,7 +7000,7 @@ nodeTest("when the run records cannot be written, the card's own spec stays and 
       assert.ok(!after.items.some((item) => item.key !== SHIP_A_KEY && ['task_1', 'task_2', 'task_3', 'task_4'].includes(item.taskId ?? '')))
     },
     { ...REMOVE_TEAM, runs: shipARuns(), workers: shipAWorkers() }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('a card with no Orca task whose spec cannot be deleted reports the history file already deleted', async () => {
@@ -7043,7 +7032,7 @@ test('a card with no Orca task whose spec cannot be deleted reports the history 
     assert.ok(!/Nothing was changed/.test(outcome.message), 'the deleted history file is reported')
     assert.ok(!existsSync(join(dir, 'state', 'history', 'agent-a-ship-it.json')))
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -7071,7 +7060,7 @@ test("a session that is not the card's open in its worktree refuses the removal,
       assert.ok(existsSync(join(dir, 'tasks', 'agent-a-ship-it.md')) && !existsSync(join(dir, 'state', 'removed-tasks.json')))
     },
     { ...REMOVE_TEAM, runs: shipARuns(), workers: shipAWorkers() }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 for (const reviews of ['auto', 'ask'] as const) {
@@ -8742,7 +8731,7 @@ test("the event log holds a card's way from its start through its report, review
       assert.equal(lines.filter((line) => line.type === 'moved').at(-1)?.text.split(' · ')[0], 'Done', 'the move to Done comes last of the moves')
     },
     { git: true, agents: [AGENT_A, AGENT_B, AGENT_C], workers: [retained('task_1'), retained('task_2'), retained('task_3')], board: { picker: 'me', reviews: 'ask', reviewRounds: 1, lead: 'agent-c' } }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test("on a board with history and no event memory, a Done card's finished review is not written, on the first refresh or later ones", () =>
@@ -8910,14 +8899,14 @@ test('a removal that fails after the out-of-scope file was written deletes that 
     assert.equal(failed.ok, false)
     assert.deepEqual(readdirSync(join(dir, 'out-of-scope')), [], 'the card stays, so its out-of-scope record goes')
     assert.ok(!/out-of-scope\/drop-it\.md/.test(failed.message), 'the message does not claim the record')
-    rmSync(join(dir, 'tasks'), { recursive: true, force: true })
+    removeTempFolder(join(dir, 'tasks'))
     mkdirSync(join(dir, 'tasks'), { recursive: true })
     writeFileSync(join(dir, 'tasks', 'agent-a-drop-it.md'), 'Drop it.\n')
     const done = await removeCardSteps({ orca: untouched, git: untouched, stop: untouched }, input)
     assert.equal(done.ok, true)
     assert.deepEqual(readdirSync(join(dir, 'out-of-scope')), [], 'unticked: nothing in out-of-scope/')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -9382,8 +9371,8 @@ test('answer --text-file records an answer with > < | & ^ % ! as written, and le
       assert.equal(out.trim(), 'Your answer (relayed by Agent B) to question 1 of "Ship it" is recorded. Agent C acts on it in a read-only run.')
       assert.deepEqual([storedQuestions(dir)[0].answer?.text, storedQuestions(dir)[0].answer?.relayedBy], [text, 'agent-b'])
       assert.deepEqual(readdirSync(cwd), [], 'no stray file')
-      rmSync(scratch, { recursive: true, force: true })
-      rmSync(cwd, { recursive: true, force: true })
+      removeTempFolder(scratch)
+      removeTempFolder(cwd)
     },
     QUESTIONS_TEAM
   ))
@@ -9500,7 +9489,7 @@ test("renaming an agent keeps a merged card's cleanup waiting until the lead rep
       assert.equal(fake.calls.filter((call) => call === 'worktree rm').length, 1)
     },
     { ...QUESTIONS_TEAM, git: true }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test("renaming an agent moves a card's conflicting Merge section to its new key", () => {
@@ -9537,7 +9526,7 @@ test("renaming an agent moves a card's conflicting Merge section to its new key"
       assert.equal(await mergeStatus(worker, TASK_A_KEY), null)
     },
     { agents: [AGENT_A, AGENT_B], git: true }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('a waiting review follows a renamed agent and starts its existing spec once after reload', () =>
@@ -9652,7 +9641,7 @@ for (const abandoned of [false, true]) {
         assert.deepEqual([releases(fake), fake.calls.filter((call) => call === 'worktree rm').length], [3, 1])
       },
       { ...QUESTIONS_TEAM, git: true }
-    ).finally(() => rmSync(wt, { recursive: true, force: true }))
+    ).finally(() => removeTempFolder(wt))
   })
 }
 
@@ -9741,7 +9730,7 @@ test('an unconfirmed stop names the triage and keeps the wait, the worktree, the
       assert.deepEqual(workerState(fake), { task_1: 'retained', task_2: 'retained', task_3: 'retained' })
     },
     { ...QUESTIONS_TEAM, git: true }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test("a card merged by Approve & merge while the lead's triage works keeps its worktree, branch and the triage's session; the Cleanup step says it waits, and the board cleans up by itself when the triage reports", () => {
@@ -9811,7 +9800,7 @@ test("a card merged by Approve & merge while the lead's triage works keeps its w
       assert.deepEqual([releases(fake), fake.calls.filter((call) => call === 'worktree rm').length], [3, 1], 'the cleanup ran once')
     },
     { ...QUESTIONS_TEAM, git: true }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test("a card closed while the lead's triage works keeps the triage's session until it reports; the board then closes it by itself, and the triage's blocking items send nothing back", () =>
@@ -9871,7 +9860,7 @@ test("a card merged while the lead acts on an answer is cleaned up by itself onc
       assert.deepEqual([releases(fake), fake.calls.filter((call) => call === 'worktree rm').length], [4, 1])
     },
     { ...QUESTIONS_TEAM, git: true }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test("an agent rename while the lead acts on an answer keeps the merged card's cleanup waiting until that run reports", () => {
@@ -9909,7 +9898,7 @@ test("an agent rename while the lead acts on an answer keeps the merged card's c
       assert.deepEqual([releases(fake), fake.calls.filter((call) => call === 'worktree rm').length], [4, 1])
     },
     { ...QUESTIONS_TEAM, git: true }
-  ).finally(() => rmSync(wt, { recursive: true, force: true }))
+  ).finally(() => removeTempFolder(wt))
 })
 
 test('a failed answer run records its report subject and the question can be answered again', () =>
@@ -10083,7 +10072,7 @@ test("an answer run's report file is not kept as a round of the card, and a merg
         assert.deepEqual(await sendAnswer(ctx, 'a2.json', { question: 2, dismiss: true }), { ok: true, message: 'Dismissed question 2 of "Ship it": it is closed, and no lead acts on it.' })
         assert.equal(storedQuestions(dir)[1].status, 'dismissed')
       } finally {
-        rmSync(scratch, { recursive: true, force: true })
+        removeTempFolder(scratch)
       }
     },
     QUESTIONS_TEAM
@@ -10128,7 +10117,7 @@ function blockQuestionsFile(dir: string): void {
   for (let attempt = 0; ; attempt += 1) {
     try {
       // A pass may write the file again between these two calls.
-      rmSync(file, { recursive: true, force: true })
+      removeTempFolder(file)
       mkdirSync(file)
       return
     } catch (error) {
@@ -10191,7 +10180,7 @@ test("once a step stops failing, a later pass of the same worker runs it again: 
       assert.equal(answerStarts(fake).length, 0)
 
       // The questions file can be written again and the lead is active: no reload, the next pass starts the run.
-      rmSync(join(dir, 'state', 'questions.md'), { recursive: true })
+      removeTempFolder(join(dir, 'state', 'questions.md'))
       const config = JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8'))
       config.agents.find((agent: Agent) => agent.id === 'agent-c').active = true
       writeFileSync(join(dir, 'team.json'), JSON.stringify(config))

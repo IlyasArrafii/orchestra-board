@@ -1,7 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import { catalogFromRows, detectAgents, ORCA_AGENTS_TIMEOUT_MS, parseCatalog, readCatalog, userDataCandidates } from './agents-detect'
 import { OrcaError, setOrcaRunner, type OrcaRunner } from './task-actions'
 
@@ -53,7 +54,7 @@ async function withUserData(run: (dir: string) => Promise<void>): Promise<void> 
   try {
     await run(dir)
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 }
 
@@ -197,8 +198,8 @@ async function detectWith(answer: OrcaRunner) {
     return { ...result, asked }
   } finally {
     setOrcaRunner(null)
-    rmSync(userData, { recursive: true, force: true })
-    rmSync(emptyPath, { recursive: true, force: true })
+    removeTempFolder(userData)
+    removeTempFolder(emptyPath)
   }
 }
 

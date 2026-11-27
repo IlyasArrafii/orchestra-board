@@ -3,12 +3,13 @@
 // leaves the folder loaded but not running. A `plugin list` counts a reload only while the probe file exists in a team
 // folder that a loaded folder holds, so a probe that writes nothing, or deletes its file before the count is read,
 // cannot pass. It logs every call, so the tests check the calls and their order. Nothing here runs PowerShell.
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 
 const SCRIPT = fileURLToPath(new URL('../scripts/dev-runtime.mjs', import.meta.url))
 const FINGERPRINT = 'sha256-standin'
@@ -114,7 +115,7 @@ function withBench(body: (b: Bench) => void): void {
   try {
     body(b)
   } finally {
-    rmSync(b.root, { recursive: true, force: true })
+    removeTempFolder(b.root)
   }
 }
 

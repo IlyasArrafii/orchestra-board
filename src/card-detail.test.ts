@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import {
   cardDetail,
   cardTaskIds,
@@ -216,7 +217,7 @@ test('a report file is read as UTF-8, cut above the limit with a note, and missi
 
     assert.deepEqual(await readReportFile(join(dir, 'gone.md')), { text: null, missing: true, cut: false })
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    removeTempFolder(dir)
   }
 })
 
@@ -261,7 +262,7 @@ test("in a temporary repository, the card's history keeps each round's full repo
     assert.deepEqual(saved?.linked?.map((entry) => [entry.kind, entry.key, entry.round, entry.taskId, entry.picked?.agent, entry.report?.missing]), [['review', review.key, 1, 'r1', 'rizki', false]])
 
     // The agents' folders are cleaned and the branch is deleted (Merged, then the cleanup).
-    rmSync(scratch, { recursive: true, force: true })
+    removeTempFolder(scratch)
     git(repo, ['branch', '-q', '-D', 'orchestra/bagas-x'])
     const history = await readCardHistory(team, card.key)
     assert.equal(savedReport(history, 't1')?.text, '# Done\n\nEverything.\n')
@@ -278,8 +279,8 @@ test("in a temporary repository, the card's history keeps each round's full repo
     assert.equal(steps.find((step) => step.title === 'Started')?.by, 'Bagas · Jev 0.91, anyone fits 0.95')
     assert.equal(steps.find((step) => step.title.startsWith('Review started'))?.by, 'Rizki · Reviewer line')
   } finally {
-    rmSync(repo, { recursive: true, force: true })
-    rmSync(scratch, { recursive: true, force: true })
+    removeTempFolder(repo)
+    removeTempFolder(scratch)
   }
 })
 
@@ -298,7 +299,7 @@ test("a relative report path is read in the task's worktree; with none, the hist
     assert.deepEqual([unread.text, unread.missing, unread.relative, unread.path], [null, true, true, 'notes/r.md'])
     assert.equal(savedReport(await readCardHistory(team, 'spec:bagas-x'), 't2')?.relative, true)
   } finally {
-    rmSync(team, { recursive: true, force: true })
+    removeTempFolder(team)
   }
 })
 
@@ -314,7 +315,7 @@ test("an assign's pick waits in the history until the start, follows the spec's 
     assert.equal((await readCardHistory(team, 'spec:bagas-x'))?.assigned, undefined)
     await assert.rejects(() => recordAssignment(team, 'inline:x', picked), /not a spec card/)
   } finally {
-    rmSync(team, { recursive: true, force: true })
+    removeTempFolder(team)
   }
 })
 
@@ -365,7 +366,7 @@ test("a follow-up's Why line also comes from a triage that only its parent's his
     assert.deepEqual((await cardDetail(retry, [PARENT, kept, retry], { repoRoot: null, teamFolder: team, runs: [], agents })).followUpWhy, [{ item: 'Retry on timeout', reason: 'the upload hangs' }])
     assert.deepEqual((await cardDetail(PARENT, [PARENT, kept, retry], { repoRoot: null, teamFolder: team, runs: [], agents })).triageCounts, { questions: 0, wontfix: 1 })
   } finally {
-    rmSync(team, { recursive: true, force: true })
+    removeTempFolder(team)
   }
 })
 

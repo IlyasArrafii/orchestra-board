@@ -1,10 +1,11 @@
 // `orchestra-board watch` on a prepared team folder: the CLI as the board writes it, run on this Node, reading a
 // state/cards.json and a state/events.ndjson the test writes and appends to while the watch runs.
 import { spawn, type ChildProcess } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { removeTempFolder } from './test-temp-folder'
 import { CLI_SCRIPT, cliScriptText } from './board-cli'
 import type { CardRow, CardsState, LogLine, TaskRow } from './event-log'
 
@@ -101,7 +102,7 @@ async function withTeam(run: (t: Team, started: Watch[]) => Promise<void>): Prom
   } finally {
     for (const w of started) w.stop()
     await Promise.all(started.map((w) => Promise.race([w.exit, sleep(2000)])))
-    rmSync(t.dir, { recursive: true, force: true })
+    removeTempFolder(t.dir)
   }
 }
 
