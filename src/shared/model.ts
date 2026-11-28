@@ -34,7 +34,7 @@ export function stateTone(state: ItemState): Tone {
 }
 
 function matchesQuery(item: BoardItem, query: string): boolean {
-  return [item.title, item.name, item.key, item.taskId, item.label, item.runObjective, item.report?.subject].some(
+  return [item.title, item.name, item.key, item.taskId, ...(item.olderTaskIds ?? []), item.runId, item.label, item.runObjective, item.report?.subject].some(
     (field) => typeof field === 'string' && field.toLowerCase().includes(query)
   )
 }
@@ -63,7 +63,7 @@ export function isTaskCard(item: Pick<BoardItem, 'specFile' | 'reviews' | 'consu
 }
 
 /** Task cards by spec file: the cards a review or a consult can belong to (never a review or a consult itself). */
-function tasksBySpec(items: BoardItem[]): Map<string, BoardItem> {
+export function tasksBySpec(items: BoardItem[]): Map<string, BoardItem> {
   const map = new Map<string, BoardItem>()
   for (const item of items) {
     if (isTaskCard(item) && !map.has(item.specFile as string)) map.set(item.specFile as string, item)
@@ -1286,6 +1286,23 @@ export function triageVerdict(item: BoardItem, triages: BoardItem[] | undefined,
   return { running: false, stopped: false, blocks, note: blocks.length ? triageHandbackNote({ lead, round, blocks }) : null, changed, sentBefore }
 }
 
+/** Keep the live snapshot fields and fill in the report and history from board.item. */
+export function cardWithDetail(item: BoardItem, detail: BoardItem | null): BoardItem {
+  if (detail?.key !== item.key) return item
+  return {
+    ...item,
+    brief: detail.brief,
+    report: detail.report,
+    review: item.column === 'Done' && item.review && detail.review ? { ...item.review, lines: detail.review.lines } : item.review,
+    rounds: detail.rounds,
+    reviewTasks: detail.reviewTasks,
+    consultTasks: detail.consultTasks,
+    triageTasks: detail.triageTasks,
+    followUps: detail.followUps,
+    removedFollowUps: detail.removedFollowUps
+  }
+}
+
 /** The review status shared by the details' Reviewer row, Next step and Merge section. */
 export function cardReviewStatus(
   item: BoardItem,
@@ -1297,9 +1314,13 @@ export function cardReviewStatus(
   const triage = currentTriage(item, triages)
   const lead = triage ? personaName(triage.persona, agents) : ''
   const verdict = triage ? triageVerdict(item, triages, lead, agents, renamed) : null
+  const doneNotReviewed = item.column === 'Done' && !item.reviewer
+    ? roundsText.length > 0 ? `Round ${item.olderTaskIds.length + 1} not reviewed` : 'Not reviewed'
+    : null
   return {
     hold,
     roundsText,
+    doneNotReviewed,
     mergeHold: hold ? roundsHoldMergeText(hold) : null,
     triage: verdict ? { lead, ...verdict } : null
   }

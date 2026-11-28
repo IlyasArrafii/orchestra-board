@@ -709,6 +709,8 @@ export type BoardSnapshot = {
   teamFolder: string | null
   columns: Column[]
   items: BoardItem[]
+  /** Older Done cards omitted to fit the panel response, excluding their linked records. */
+  omittedDone: number
   agents: Agent[]
   teams: Team[]
   board: BoardPolicy

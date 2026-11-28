@@ -70,7 +70,7 @@ import {
 import { readConflicts } from './conflicts'
 import { diffRange, insideFolder, readDiff, readDiffFile, readLines, safeTreePath, sameRange, type DiffRange } from './diff'
 import { runGit } from './git-history'
-import { boardSignature, childEnv, countColumns, emptySnapshot, lightItem, resolveTeamFolder, statusBarView } from './board-source'
+import { boardSignature, childEnv, countColumns, emptySnapshot, lightDoneItem, lightItem, limitBoardLoad, resolveTeamFolder, statusBarView } from './board-source'
 import { BoardReader, readBoard, reviewLinesOf, SharedReads } from './board-read'
 import { awaitingPick, awaitingWorker, CheckoutWait, CleanupWait, PickWait, ReadySince, ReviewWait, reviewWaits, roundOf, startable, StartQueue, unstarted, type PendingReview, type QueuedStart } from './card-wait'
 import { busyCards, CHECKOUT_LABEL, readyList, SLOT_LABEL, slotMarks, slotPlan, startsNow, type SlotPlan } from './worker-slots'
@@ -472,9 +472,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     return {
       ...base,
       items: withQuestionCounts(withSlots(withResolverMarks(withAttention(items, attention.current(folder)), folder))).map((item) => ({
-        ...lightItem(item),
+        ...(item.column === 'Done' ? lightDoneItem(item) : lightItem(item)),
         cardReportAvailable: cardReportRefusal(item) === null
       })),
+      omittedDone: 0,
       agents: state.config.agents,
       teams: state.config.teams,
       board: state.config.board,
@@ -756,7 +757,12 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     }
   }
 
-  orca.panels.handle('board.load', (input) => (input?.force ? retryLoad() : load(false)))
+  let panelLoad: { source: BoardResult; answer: BoardResult } | null = null
+  orca.panels.handle('board.load', async (input) => {
+    const source = await (input?.force ? retryLoad() : load(false))
+    if (panelLoad?.source !== source) panelLoad = { source, answer: limitBoardLoad(source) }
+    return panelLoad.answer
+  })
 
   // The card with each round's agent and commits and its review tasks; the board view never loads these.
   orca.panels.handle('board.item', async (input) => {

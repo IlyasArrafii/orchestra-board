@@ -13,6 +13,7 @@ import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, removeCardSteps, setOrcaRunner, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
 import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca } from './board-read'
+import { BOARD_LOAD_BUDGET_BYTES, BOARD_LOAD_BUDGET_OBJECTS, panelCost } from './board-source'
 import { CardQueue, type CardLock, type CardRequest } from './card-queue'
 import { setWaitSpawner, setWatchTiming, type AttentionEntry, type WatchTiming } from './run-watch'
 import { setClock, setPauseTiming } from './notify'
@@ -21,7 +22,7 @@ import type { Agent, BoardItem, BoardResult, CleanupResult, Decision, MergeView,
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { CLI_SCRIPT, ensureCli, readyText } from './board-cli'
 import { answerRunning } from './questions'
-import { cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionStatusText, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
+import { boardCards, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionStatusText, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
 
@@ -616,6 +617,134 @@ function boardSees(bin: string, tasks: OrcaTaskRow[]): void {
   writeFileSync(join(bin, 'runs.json'), JSON.stringify({ ok: true, result: { runs: [{ id: 'run_board', objective: 'Orchestra Board' }] } }))
   writeFileSync(join(bin, 'tasks.json'), JSON.stringify({ ok: true, result: { tasks: tasks.map((task) => ({ run_id: 'run_board', ...task })) } }))
 }
+
+nodeTest('board.load fits 3000 Done cards by leaving out the oldest groups and board.item still serves their details', (t) => {
+  const total = 3000
+  const specs: Record<string, string> = {}
+  const tasks: Array<OrcaTaskRow & { result?: string; completed_at?: string; run_id?: string; deps?: string }> = []
+  const filesModified = ['src/storage/retention-policy.ts', 'src/storage/retention-policy.test.ts', 'docs/storage/configuration.md']
+  const subject = 'Retain recent storage records and cover the rollover boundary'
+  const body = 'Added a check for the rollover boundary.\n\n## Follow-ups\n- [follow-up] Document the override — Operators need a recovery path for delayed reconciliation.'
+  const specName = (name: string) => `worker-${name}.md`
+  const key = (name: string) => `spec:worker-${name}`
+  const doneTitle = (index: number) => `Retain storage records — ${index}`
+  const add = (name: string, title: string, status: string | null, lines = '', reportSubject = subject) => {
+    const spec = `# Task: ${title}\n\n**Priority:** P2\n${lines}\n`
+    specs[specName(name)] = spec
+    if (status) tasks.push({
+      id: `task_${name}`, task_title: title, status, spec, created_at: '2026-10-01 08:00:00',
+      result: status === 'completed' ? JSON.stringify({ outcome: 'succeeded', subject: reportSubject, body, filesModified }) : undefined
+    })
+  }
+  const linked = ['Reviews', 'Consults', 'Triages'] as const
+  const addLinks = (name: string) => {
+    for (const link of linked) {
+      add(`${name}-${link}`, `${link} for ${name}`, 'completed', `**${link}:** tasks/${specName(name)} (round 1)`, `${link} report for ${name}`)
+    }
+  }
+  const active = [['queued', 'Backlog', null], ['running', 'In Progress', 'dispatched'], ['reported', 'Under Review', 'completed']] as const
+  const activeLinks = new Map([
+    ['queued', `**Depends on:** tasks/${specName('done-0')}`],
+    ['reported', `**Follow-up of:** ${doneTitle(2)}`]
+  ])
+  for (const [name, , status] of active) {
+    add(name, `Work ${name}`, status, activeLinks.get(name))
+    if (name === 'running') tasks[tasks.length - 1].deps = JSON.stringify(['task_done-1'])
+    addLinks(name)
+  }
+  const addDone = (index: number) => {
+    const name = `done-${index}`
+    const date = new Date(Date.UTC(2026, 9, 2, 0, index)).toISOString().slice(0, 16).replace('T', ' ')
+    add(name, doneTitle(index), 'completed', [
+      `**Follow-up of:** ${index === 0 ? doneTitle(3) : 'Improve storage reconciliation'}`,
+      '**From:** Lead (lead), through inbox/',
+      '',
+      'Keep the recent records and verify that rollover leaves the active record available.',
+      '',
+      '## Review',
+      'Interim — 2026-10-01 09:00 UTC (Reviewer). Check the storage rollover with an interrupted write.',
+      `Closed — ${date} UTC (Reviewer). Verified the recovery path and the boundary case.`
+    ].join('\n'))
+    tasks[tasks.length - 1].completed_at = `${date}:00`
+    if (index === total - 1) tasks[tasks.length - 1].run_id = 'run_recent_storage'
+    if (index % 300 === 0 || index === total - 1) addLinks(name)
+  }
+  addDone(total - 1)
+
+  return withBoard(specs, async ({ dir, bin, worker }) => {
+    boardSees(bin, tasks)
+    const small = (await worker.request('board.load', { force: true })) as BoardResult
+    assert.ok(small.ok)
+    assert.equal(small.snapshot.omittedDone, 0)
+    assert.equal(small.snapshot.items.length, 16)
+
+    for (let index = total - 2; index >= 0; index--) addDone(index)
+    for (const [name, spec] of Object.entries(specs)) writeFileSync(join(dir, 'tasks', name), spec)
+    boardSees(bin, tasks)
+    const result = (await worker.request('board.load', { force: true })) as BoardResult
+    assert.ok(result.ok)
+    const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8')
+    const cost = panelCost(result)
+    const { items, omittedDone } = result.snapshot
+    assert.ok(BOARD_LOAD_BUDGET_BYTES < 1024 * 1024)
+    assert.ok(bytes < BOARD_LOAD_BUDGET_BYTES)
+    assert.ok(cost.bytes < BOARD_LOAD_BUDGET_BYTES)
+    assert.ok(cost.objects <= BOARD_LOAD_BUDGET_OBJECTS)
+    assert.ok(BOARD_LOAD_BUDGET_OBJECTS < 10_000)
+    assert.ok(omittedDone > 0 && omittedDone < total)
+    t.diagnostic(`board.load: ${bytes} JSON bytes, ${cost.bytes} Orca-measured bytes, ${cost.objects} objects, ${omittedDone} of ${total} Done cards left out`)
+
+    const byKey = new Map(items.map((item) => [item.key, item]))
+    for (const [name, column] of active) {
+      assert.equal(byKey.get(key(name))?.column, column)
+      for (const link of linked) assert.equal(byKey.get(key(`${name}-${link}`))?.column, 'Done')
+    }
+    const activeCardLinks = (name: string) => {
+      const card = byKey.get(key(name))
+      assert.ok(card)
+      return linkedCards(card, items, result.snapshot.renamed)
+    }
+    assert.deepEqual(activeCardLinks('queued').blockedBy.map(({ item }) => item.key), [key('done-0')])
+    assert.deepEqual(activeCardLinks('running').blockedBy.map(({ item }) => item.key), [key('done-1')])
+    assert.equal(activeCardLinks('reported').followUpOf?.item?.key, key('done-2'))
+    const pinned = 3
+    for (let index = 0; index < total; index++) {
+      const name = `done-${index}`
+      const kept = index < pinned || index >= omittedDone + pinned
+      assert.equal(byKey.has(key(name)), kept, name)
+      if (index % 300 === 0 || index === total - 1) {
+        for (const link of linked) assert.equal(byKey.has(key(`${name}-${link}`)), kept, `${name} ${link}`)
+      }
+    }
+
+    const newest = `done-${total - 1}`
+    const card = byKey.get(key(newest))
+    assert.deepEqual(
+      [card?.key, card?.title, card?.column, card?.label, card?.persona, card?.followUpOf, card?.followUpFrom, card?.taskId, card?.runId],
+      [key(newest), doneTitle(total - 1), 'Done', 'Closed', 'worker', 'Improve storage reconciliation', 'Lead (lead), through inbox/', `task_${newest}`, 'run_recent_storage']
+    )
+    assert.deepEqual(card?.report, { outcome: 'succeeded', subject, body: '', filesModified: [] })
+    assert.deepEqual(card.review, { verdict: 'Closed', lines: [] })
+    const review = byKey.get(key(`${newest}-Reviews`))
+    assert.deepEqual([review?.reviews, review?.reviewRound, review?.status, review?.report?.subject],
+      [`tasks/${specName(newest)}`, 1, 'completed', `Reviews report for ${newest}`])
+    for (const query of [`task_${newest}`, 'run_recent_storage', `Reviews report for ${newest}`]) {
+      const found = boardCards(items, { persona: 'all', priority: 'all', query })
+      assert.deepEqual(found.cards.map((item) => item.key), [card.key], query)
+      if (query.startsWith('Reviews')) assert.equal(found.foundBy[card.key], review?.key)
+    }
+
+    assert.equal(byKey.has(key('done-300')), false)
+    for (const name of [newest, 'done-300']) {
+      const { item } = (await worker.request('board.item', { key: key(name) })) as { item: BoardItem }
+      assert.match(item.brief ?? '', /verify that rollover leaves the active record available/)
+      assert.equal(item.rounds?.at(-1)?.report?.body, body)
+      assert.deepEqual(item.rounds?.at(-1)?.report?.filesModified, filesModified)
+      assert.equal(item.review?.lines.length, 2)
+      assert.equal(item.reviewTasks?.[0]?.key, key(`${name}-Reviews`))
+    }
+  }, { agents: [{ id: 'worker', name: 'Worker', role: 'Developer', agent: 'claude', active: true }], board: { reviews: 'ask' } })
+})
 
 /** What the reader reads from `worker-list` (the worker's own Orca calls answer from fake.workers). */
 function boardSeesWorkers(bin: string, workers: object[]): void {

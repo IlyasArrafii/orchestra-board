@@ -2,7 +2,8 @@ import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
 import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine } from './model'
 import { parseMarkdown } from './markdown'
-import { cardReviewStatus } from './model'
+import { cardReviewStatus, cardWithDetail } from './model'
+import { lightDoneItem } from '../board-source'
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
@@ -2112,6 +2113,23 @@ test('live review status names current hand-back signers and falls back to the s
   }
   assert.deepEqual(held.review?.lines, holdLines)
   assert.deepEqual(triaged.review?.lines, leadLines)
+})
+
+test('a compact Done card restores its history and review status when the full detail arrives', () => {
+  const lines = [...boardRound(1), 'Closed — 2026-11-10 10:00 UTC (Reviewer). Verified the recovered state.']
+  const full = reported(2, lines, { column: 'Done', state: 'closed', label: 'Closed', review: { verdict: 'Closed', lines }, reviewer: null })
+  const compact = lightDoneItem(full)
+  const context = { board: { reviewRounds: 2 }, agents: [], renamed: {} }
+  assert.deepEqual(compact.review?.lines, [])
+  assert.equal(cardReviewStatus(compact, undefined, context).doneNotReviewed, 'Not reviewed')
+  const opened = cardWithDetail(compact, full)
+  const status = cardReviewStatus({ ...compact, review: opened.review }, opened.triageTasks, context)
+  assert.deepEqual(historySteps(opened), historySteps(full))
+  assert.deepEqual(historySteps(opened).filter((step) => ['Changes requested', 'Rework', 'Closed'].includes(step.title)).map((step) => step.title),
+    ['Changes requested', 'Rework', 'Closed'])
+  assert.deepEqual(status, cardReviewStatus(full, full.triageTasks, context))
+  assert.equal(status.doneNotReviewed, 'Round 2 not reviewed')
+  assert.deepEqual(status.roundsText, ['Review rounds: 1 of 2 used'])
 })
 
 test("Next step says the board starts the worker when a review's send-back is already written", () => {
