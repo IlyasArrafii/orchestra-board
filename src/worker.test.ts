@@ -54,14 +54,14 @@ async function withWorker(
       roles: [],
       teams: [],
       agents: [
-        { id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', agent: 'claude', model: 'claude-opus-5-5', effort: 'high', active: true },
+        { id: 'agent-a', name: 'Agent A', role: 'Senior Software Engineer', agent: 'claude', model: 'claude-opus-5-5', effort: 'high', active: true },
         { id: 'lead', name: 'Lena', role: 'Lead', agent: null, active: true }
       ],
       board
     })
   )
   mkdirSync(join(dir, 'agents'))
-  writeFileSync(join(dir, 'agents', 'bagas.md'), '# Bagas\nYou build.\n')
+  writeFileSync(join(dir, 'agents', 'agent-a.md'), '# Agent A\nYou build.\n')
   mkdirSync(join(dir, 'inbox'))
   const old = new Date(Date.now() - 60_000)
   for (const [name, text] of Object.entries(files)) {
@@ -91,7 +91,7 @@ async function withWorker(
 }
 
 test('inbox files become cards; without a clear Jev pick they wait in Backlog, and the board says why', () =>
-  withWorker({ 'docs.md': '# Task: Write the setup docs\n\n**Priority:** P1\n**From:** bagas\n\nDescribe the setup.\n', 'notes.md': 'no title here\n' }, async ({ dir, worker }) => {
+  withWorker({ 'docs.md': '# Task: Write the setup docs\n\n**Priority:** P1\n**From:** agent-a\n\nDescribe the setup.\n', 'notes.md': 'no title here\n' }, async ({ dir, worker }) => {
     const post = await waitFor(() => worker.posts.find((entry) => entry.event === 'board.notice'))
     const payload = post.payload as { message: string; tone: string }
     assert.equal(payload.tone, 'warning')
@@ -100,7 +100,7 @@ test('inbox files become cards; without a clear Jev pick they wait in Backlog, a
     assert.match(payload.message, /Not imported: notes\.md \(It has no "# Task: <title>" line\.\)/)
     assert.deepEqual(readdirSync(join(dir, 'tasks')), ['unassigned-write-the-setup-docs.md'])
     const spec = readFileSync(join(dir, 'tasks', 'unassigned-write-the-setup-docs.md'), 'utf8')
-    assert.ok(spec.startsWith('---\n\n# Task: Write the setup docs\n\n**Priority:** P1\n\n**From:** Bagas (bagas), through inbox/\n\nDescribe the setup.'))
+    assert.ok(spec.startsWith('---\n\n# Task: Write the setup docs\n\n**Priority:** P1\n\n**From:** Agent A (agent-a), through inbox/\n\nDescribe the setup.'))
     assert.equal(readdirSync(join(dir, 'inbox', 'processed')).length, 1)
     assert.equal(readdirSync(join(dir, 'inbox', 'rejected')).length, 1)
     assert.ok(existsSync(join(dir, 'CREATING-TASKS.md')))
@@ -129,8 +129,8 @@ test('a session opens the agent CLI in the workspace that holds the team, on its
   withWorker({}, async ({ dir, worker }) => {
     const launches = captureLaunches()
     try {
-      const result = (await worker.request('session.start', { agent: 'bagas', topic: 'plan billing' })) as { message: string }
-      assert.match(result.message, /^Bagas started in a new claude terminal/)
+      const result = (await worker.request('session.start', { agent: 'agent-a', topic: 'plan billing' })) as { message: string }
+      assert.match(result.message, /^Agent A started in a new claude terminal/)
       assert.equal(launches.length, 1)
       const args = launches[0]
       const flag = (name: string) => args[args.indexOf(name) + 1]
@@ -169,12 +169,12 @@ test('a session start writes no file and asks Orca only for the workspaces; a fa
     const contextReads = worker.host.callsOf('workspace.readContext').length
     const launches = captureLaunches()
     try {
-      await worker.request('session.start', { agent: 'bagas', topic: '' })
+      await worker.request('session.start', { agent: 'agent-a', topic: '' })
       assert.deepEqual(filesWithTimes(repo), before)
       assert.equal(worker.host.callsOf('workspace.readContext').length, contextReads)
       assert.equal(launches.length, 1)
       captureLaunches({ failLaunch: 'claude is not installed' })
-      await assert.rejects(() => worker.request('session.start', { agent: 'bagas', topic: '' }), /claude is not installed/)
+      await assert.rejects(() => worker.request('session.start', { agent: 'agent-a', topic: '' }), /claude is not installed/)
     } finally {
       setOrcaRunner(null)
     }
@@ -182,27 +182,27 @@ test('a session start writes no file and asks Orca only for the workspaces; a fa
 
 test("with the lead as picker, the lead's **Assignee:** line assigns the task; a task with an open dependency waits", () =>
   withWorker(
-    { 'api.md': '# Task: Build the billing API\n\n**Priority:** P2\n**From:** lead\n**Assignee:** Bagas\n**Reviewer:** lead\n**Depends on:** Design the billing schema\n\nBuild it.\n' },
+    { 'api.md': '# Task: Build the billing API\n\n**Priority:** P2\n**From:** lead\n**Assignee:** Agent A\n**Reviewer:** lead\n**Depends on:** Design the billing schema\n\nBuild it.\n' },
     async ({ dir, worker }) => {
       const post = await waitFor(() => worker.posts.find((entry) => entry.event === 'board.notice'))
       const payload = post.payload as { message: string; tone: string }
-      assert.match(payload.message, /Assigned and waiting: "Build the billing API" for Bagas, after Design the billing schema \(no such task\)/)
+      assert.match(payload.message, /Assigned and waiting: "Build the billing API" for Agent A, after Design the billing schema \(no such task\)/)
       assert.equal(payload.tone, 'success')
-      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-build-the-billing-api.md'])
-      assert.ok(readFileSync(join(dir, 'tasks', 'bagas-build-the-billing-api.md'), 'utf8').startsWith('# Bagas\nYou build.\n\n---\n\n# Task: Build the billing API'))
+      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['agent-a-build-the-billing-api.md'])
+      assert.ok(readFileSync(join(dir, 'tasks', 'agent-a-build-the-billing-api.md'), 'utf8').startsWith('# Agent A\nYou build.\n\n---\n\n# Task: Build the billing API'))
       assert.equal(worker.host.callsOf('agent.launch').length, 0)
       const board = (await worker.request('board.load', { force: true })) as { snapshot: { board: { picker: string }; items: Array<Record<string, unknown>> } }
       assert.equal(board.snapshot.board.picker, 'lead')
-      const card = board.snapshot.items.find((item) => item.key === 'spec:bagas-build-the-billing-api')
-      assert.deepEqual(card && [card.column, card.state, card.persona, card.proposedReviewer, card.waitingFor], ['Backlog', 'waiting', 'bagas', 'lead', ['Design the billing schema (no such task)']])
-      await assert.rejects(() => worker.request('task.move', { key: 'spec:bagas-build-the-billing-api', to: 'In Progress' }), /It waits for Design the billing schema/)
+      const card = board.snapshot.items.find((item) => item.key === 'spec:agent-a-build-the-billing-api')
+      assert.deepEqual(card && [card.column, card.state, card.persona, card.proposedReviewer, card.waitingFor], ['Backlog', 'waiting', 'agent-a', 'lead', ['Design the billing schema (no such task)']])
+      await assert.rejects(() => worker.request('task.move', { key: 'spec:agent-a-build-the-billing-api', to: 'In Progress' }), /It waits for Design the billing schema/)
     },
     { picker: 'lead', lead: 'lead', branch: 'new' }
   ))
 
 test('with you as picker, a proposed assignee is only a suggestion; export and import round-trip the team', () =>
   withWorker(
-    { 'docs.md': '# Task: Write docs\n\n**Assignee:** bagas\n\nDocs.\n' },
+    { 'docs.md': '# Task: Write docs\n\n**Assignee:** agent-a\n\nDocs.\n' },
     async ({ dir, worker }) => {
       const post = await waitFor(() => worker.posts.find((entry) => entry.event === 'board.notice'))
       assert.match((post.payload as { message: string }).message, /Need an assignee: "Write docs" \(you pick the assignees/)
@@ -210,7 +210,7 @@ test('with you as picker, a proposed assignee is only a suggestion; export and i
       const exported = (await worker.request('team.export')) as { format: string; agents: Array<{ id: string; prompt: string }>; board: { picker: string } }
       assert.equal(exported.format, 'orchestra-board-team')
       assert.equal(exported.board.picker, 'me')
-      assert.equal(exported.agents.find((agent) => agent.id === 'bagas')?.prompt, '# Bagas\nYou build.\n')
+      assert.equal(exported.agents.find((agent) => agent.id === 'agent-a')?.prompt, '# Agent A\nYou build.\n')
       const incoming = { ...exported, agents: [...exported.agents, { id: 'rina', name: 'Rina', role: 'QA', team: null, agent: 'codex', model: null, effort: null, active: true, color: '#123456', note: '', prompt: '# Rina' }] }
       const result = (await worker.request('team.import', { data: incoming })) as { message: string; state: { config: { agents: Array<{ id: string }> } } }
       assert.match(result.message, /Imported 3 agents \(1 new, 2 updated\)/)

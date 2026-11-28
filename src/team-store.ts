@@ -347,7 +347,7 @@ export function renamePromptHeading(prompt: string, oldName: string, newName: st
   return lines.join('\n')
 }
 
-/** A line's agent after a rename (`rizki` → `tris`, `Rizki` → `Tris`, `Rizki (rizki)` → `Tris (tris)`); null when it names someone else. */
+/** A line's agent after a rename (`agent-archive` → `agent-b`, `Agent Archive` → `Agent B`, `Agent Archive (agent-archive)` → `Agent B (agent-b)`); null when it names someone else. */
 function renamedRef(value: string, from: FormerName, to: AgentName): string | null {
   const raw = value.trim()
   const inParens = /\(([a-z][a-z0-9-]*)\)$/i.exec(raw)?.[1]

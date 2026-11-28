@@ -36,8 +36,8 @@ test('the spec brief names who proposed the task', () => {
   assert.equal(inboxBrief({ ...task, from: null }, [ana]), 'Do it')
 })
 
-const bagas: Agent = { ...ana, id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer' }
-const jevTeam = { board: { picker: 'jev' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'board' as const, reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [ana, bagas] }
+const agentA: Agent = { ...ana, id: 'agent-a', name: 'Agent A', role: 'Senior Software Engineer' }
+const jevTeam = { board: { picker: 'jev' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'board' as const, reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [ana, agentA] }
 
 test('the guide names the inbox folder and is rewritten only when it changes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-inbox-'))
@@ -66,9 +66,9 @@ test("the guide uses the team's brief template, and says who picks the worker", 
     assert.match(guide, /Jev, the board's judge, picks/)
     assert.match(guide, /- \*\*Depends on:\*\* [^\n]*When a task named there is removed with a replacement \(`orchestra-board remove <old> --replaced-by <new>`\), the board rewrites the line of a card that has not started to name the replacement; a started card keeps its line\./)
     assert.ok(!guide.includes('## The team'), 'only a lead picker needs the roster')
-    const byLead = guideText(dir, { board: { picker: 'lead', lead: 'ana', branch: 'current', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [ana, bagas], template: null })
+    const byLead = guideText(dir, { board: { picker: 'lead', lead: 'ana', branch: 'current', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [ana, agentA], template: null })
     assert.match(byLead, /as the lead \(Ana\) picked/)
-    assert.ok(byLead.includes('| bagas | Bagas | Senior Software Engineer |'))
+    assert.ok(byLead.includes('| agent-a | Agent A | Senior Software Engineer |'))
     assert.match(byLead, /\*\*Assignee:\*\* <agent id>   \(required: who does it\)/)
     assert.match(byLead, /leave it out and the task runs in the current checkout/)
     assert.match(guideText(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [ana], template: null }), /a person picks who does it/)
@@ -87,7 +87,7 @@ test('the guide and the task command ask in rounds, look facts up, and give a br
       assert.match(text, /in rounds\. Each round holds only the questions whose prerequisites are settled, numbered, each with your recommended answer/)
       assert.match(text, /Look up whatever the repository or the board can answer .* yourself; never ask the person that/)
       assert.match(text, /until nothing in the brief is assumed/)
-      for (const name of ['Ana', 'Bagas', 'ana', 'bagas']) assert.ok(!new RegExp(`\\b${name}\\b`).test(text), `no team's agent is named: ${name}`)
+      for (const name of ['Ana', 'Agent A', 'ana', 'agent-a']) assert.ok(!new RegExp(`\\b${name}\\b`).test(text), `no team's agent is named: ${name}`)
     }
     assert.ok(manual.includes(`## task <title>\n\nWrite one task for the board as ${join(team, GUIDE_FILE)} describes:\n\n1. ${ASKING_RULES[0]}`))
     assert.ok(manual.includes(`${ASKING_RULES.length + 1}. Write the file to ${join(team, INBOX_DIR)}, and say which file you wrote.`))
@@ -196,12 +196,12 @@ test("sessions/<id>.md and the CLI's session start the same session in any termi
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-session-'))
   return runWithCleanup(async () => {
     const lead: Agent = { ...ana, id: 'lena', name: 'Lena', role: 'Lead', agent: null, team: null }
-    const team = { board: { picker: 'lead' as const, lead: 'ana', branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'board' as const, reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [{ ...ana, model: 'claude-opus-5-5', effort: 'high' }, bagas, lead] }
+    const team = { board: { picker: 'lead' as const, lead: 'ana', branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'board' as const, reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [{ ...ana, model: 'claude-opus-5-5', effort: 'high' }, agentA, lead] }
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, roles: [], teams: [], agents: team.agents, board: team.board }))
     mkdirSync(join(dir, 'sessions'))
     writeFileSync(join(dir, 'sessions', 'gone.md'), 'old agent')
     await ensureGuide(dir, team)
-    assert.deepEqual(readdirSync(join(dir, 'sessions')).sort(), ['ana.md', 'bagas.md', 'lena.md'], 'a brief per agent, none for agents that left')
+    assert.deepEqual(readdirSync(join(dir, 'sessions')).sort(), ['agent-a.md', 'ana.md', 'lena.md'], 'a brief per agent, none for agents that left')
     const brief = readFileSync(join(dir, 'sessions', 'ana.md'), 'utf8')
     assert.equal(brief, `${sessionBrief({ agent: team.agents[0], teamFolder: dir, hasTeamPrompt: false, picksAgents: true })}\n`)
     assert.match(brief, /You pick the worker and the reviewer/)
@@ -232,7 +232,7 @@ test("sessions/<id>.md and the CLI's session start the same session in any termi
     assert.deepEqual([noCli.code, noCli.stderr], [1, 'Lena has no Agent CLI. Pass one, for example --cli claude.'])
     assert.deepEqual((await printed('lena', '--cli', 'gemini')).slice(0, 2), ['gemini', '-i'])
     const nobody = await cli(dir, ['session', 'nobody', '--print-only']).done
-    assert.deepEqual([nobody.code, nobody.stderr], [1, "There is no agent 'nobody'. The agents are: ana, bagas, lena."])
+    assert.deepEqual([nobody.code, nobody.stderr], [1, "There is no agent 'nobody'. The agents are: ana, agent-a, lena."])
     const overrides = await cli(dir, ['session', 'ana', '--new-tab', '--model', 'x']).done
     assert.equal(overrides.code, 1)
     assert.match(overrides.stderr, /--new-tab starts the agent through the board, on the CLI, model and effort set for it/, 'a new tab runs on Settings, as Start session does')
@@ -488,20 +488,20 @@ test('the launchers run the CLI on Orca\'s executable with ELECTRON_RUN_AS_NODE,
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ agents: jevTeam.agents }))
     // cmd hands the launcher no>body&x|y: a launcher that passed it on with %* would write a file named body and run x.
     const ran = await viaLauncher(dir, 'session no^>body^&x^|y --print-only', options).done
-    assert.equal(ran.stderr, "There is no agent 'no>body&x|y'. The agents are: ana, bagas.")
+    assert.equal(ran.stderr, "There is no agent 'no>body&x|y'. The agents are: ana, agent-a.")
     assert.equal(ran.code, 1, 'the exit code comes back through the launcher')
     const help = await viaLauncher(dir, 'help', options).done
     assert.deepEqual([help.code, help.stdout.split('\n')[0]], [0, 'Usage: orchestra-board <command>'], 'the CLI runs on Orca with no other runtime')
     for (const name of ['100%about', 'x%ay', '%~fa']) {
       const percent = await viaLauncher(dir, `session ${name} --print-only`, options).done
-      assert.equal(percent.stderr, `There is no agent '${name}'. The agents are: ana, bagas.`, `${name} is not taken for a FOR variable`)
+      assert.equal(percent.stderr, `There is no agent '${name}'. The agents are: ana, agent-a.`, `${name} is not taken for a FOR variable`)
     }
     const asksHelp = await viaLauncher(dir, '/?', options).done
     assert.equal(asksHelp.code, 1)
     assert.match(asksHelp.stderr, /^There is no command '\/\?'\.\n\nUsage: orchestra-board <command>/, '/? reaches the CLI, not REM')
     // Launchers started in the same second each read their own arguments.
     const together = await Promise.all([0, 1, 2, 3, 4, 5].map((index) => viaLauncher(dir, `session mine-${index} --print-only`, options).done))
-    assert.deepEqual(together.map((each) => each.stderr), [0, 1, 2, 3, 4, 5].map((index) => `There is no agent 'mine-${index}'. The agents are: ana, bagas.`))
+    assert.deepEqual(together.map((each) => each.stderr), [0, 1, 2, 3, 4, 5].map((index) => `There is no agent 'mine-${index}'. The agents are: ana, agent-a.`))
     // Orca under a profile folder with a letter outside the old code page.
     const app = orcaApp()
     symlinkSync(dirname(app), link, 'junction')
@@ -679,7 +679,7 @@ test('the guides say that a start by the board waits for a free worker slot, and
   const byJev = guideText('team', { ...jevTeam, template: null })
   assert.match(byJev, new RegExp(`When Jev is sure, the board starts that agent at once; otherwise the card waits in Backlog until a person picks\\. ${slotRule.source}`))
   assert.match(byJev, /- \*\*Depends on:\*\* the card waits in Backlog and the board starts it once every task named there is Done and a worker slot is free; while every slot is taken it waits, "Queued for a worker slot", and starts by itself as slots free up\./)
-  const byLead = guideText('team', { board: { ...jevTeam.board, picker: 'lead', lead: 'ana' }, agents: [ana, bagas], template: null })
+  const byLead = guideText('team', { board: { ...jevTeam.board, picker: 'lead', lead: 'ana' }, agents: [ana, agentA], template: null })
   assert.match(byLead, new RegExp(`as the lead \\(Ana\\) picked, and starts it at once\\. ${slotRule.source} Without a valid`))
   assert.match(byLead, /- \*\*Depends on:\*\* [^\n]*once every task named there is Done and a worker slot is free/)
   const byPerson = guideText('team', { board: { ...jevTeam.board, picker: 'me' }, agents: [ana], template: null })
@@ -811,17 +811,17 @@ test('ready prints Start next…\'s list as the board wrote it; start --next [n]
       free: 2,
       cards: [
         { key: 'a', title: 'Groundwork', place: 1, priority: 'P1', ownPriority: 'P3', as: { priority: 'P1', title: 'Ship the release' }, waiting: 2, agent: 'ana', suggested: false, manual: true, slot: null },
-        { key: 'b', title: 'Write docs', place: 2, priority: 'P2', ownPriority: 'P2', as: null, waiting: 0, agent: 'bagas', suggested: true, manual: false, slot: { ...slot, byYou: { agent: 'bagas' } } },
+        { key: 'b', title: 'Write docs', place: 2, priority: 'P2', ownPriority: 'P2', as: null, waiting: 0, agent: 'agent-a', suggested: true, manual: false, slot: { ...slot, byYou: { agent: 'agent-a' } } },
         { key: 'c', title: 'Fix it', place: 3, priority: 'P2', ownPriority: 'P2', as: null, waiting: 1, agent: null, suggested: true, manual: false, slot: null }
       ],
       waiting: [{ key: 'd', title: 'Ship the release', priority: 'P1', agent: 'ana', waitsFor: ['Groundwork', 'Fix it'] }]
     }
-    const agents = [ana, { ...ana, id: 'bagas', name: 'Bagas' }]
+    const agents = [ana, { ...ana, id: 'agent-a', name: 'Agent A' }]
     const expected = [
       '1 of 3 workers busy: 2 free',
       '',
       '1. P1 (P3, as P1 for Ship the release) | Groundwork | Ana | manual | 2 cards wait for it',
-      '2. P2 | Write docs | Bagas (suggested) | queued by you, 1st in line',
+      '2. P2 | Write docs | Agent A (suggested) | queued by you, 1st in line',
       '3. P2 | Fix it | no worker: pick one first | 1 card waits for it',
       '',
       'Waiting:',
@@ -841,8 +841,8 @@ test('ready prints Start next…\'s list as the board wrote it; start --next [n]
     assert.equal(printed.code, 0)
     assert.equal(printed.stdout.replace(/^As the board wrote it at [^\n]+\n\n/, ''), expected.trimEnd())
 
-    const next = await runRequest(dir, ['start', '--next'], { ok: true, message: 'Started "Groundwork" by Ana, "Write docs" by Bagas.' })
-    assert.deepEqual([next.code, next.stdout, next.request], [0, 'Started "Groundwork" by Ana, "Write docs" by Bagas.', { action: 'next', count: null }])
+    const next = await runRequest(dir, ['start', '--next'], { ok: true, message: 'Started "Groundwork" by Ana, "Write docs" by Agent A.' })
+    assert.deepEqual([next.code, next.stdout, next.request], [0, 'Started "Groundwork" by Ana, "Write docs" by Agent A.', { action: 'next', count: null }])
     const four = await runRequest(dir, ['start', '--next', '4'], { ok: true, message: 'Started "A" by Ana. Queued "B" (1st in line).' })
     assert.deepEqual([four.code, four.request], [0, { action: 'next', count: 4 }])
     for (const bad of [['start', '--next', '0'], ['start', '--next', 'two'], ['start', '--next', '1', '2']]) {

@@ -13,7 +13,7 @@ function card(key: string, patch: Partial<BoardItem> = {}): BoardItem {
     state: 'not-started',
     label: 'Not started',
     priority: 'P2',
-    persona: 'bagas',
+    persona: 'agent-a',
     name: key,
     title: key,
     specFile: `tasks/${key}.md`,
@@ -45,9 +45,9 @@ const working = (key: string, taskId: string, patch: Partial<BoardItem> = {}) =>
 const NOW = Date.parse('2026-11-15T10:00:00Z')
 const busyOf = (items: BoardItem[], patch: { marks?: Record<string, AttentionEntry>; runs?: RecordedRun[]; starting?: string[]; resolving?: string[]; removing?: string[] } = {}) =>
   [...busyCards({ items, marks: patch.marks ?? {}, resolving: patch.resolving ?? [], runs: patch.runs ?? [], now: NOW, starting: patch.starting ?? [], removing: new Set(patch.removing ?? []) })].sort()
-const mark = (taskId: string, patch: Partial<AttentionEntry>): AttentionEntry => ({ kind: 'escalation', taskId, agent: 'Bagas', text: 'needs you', at: '2026-11-15T09:00:00Z', ...patch }) as AttentionEntry
+const mark = (taskId: string, patch: Partial<AttentionEntry>): AttentionEntry => ({ kind: 'escalation', taskId, agent: 'Agent A', text: 'needs you', at: '2026-11-15T09:00:00Z', ...patch }) as AttentionEntry
 const run = (key: string, taskId: string, minutesAgo: number, kind: RecordedRun['kind'] = 'work'): RecordedRun =>
-  ({ key, taskId, kind, agent: 'bagas', runId: 'run_board', dispatchId: `ctx_${taskId}`, terminal: 'term', startedAt: new Date(NOW - minutesAgo * 60_000).toISOString() }) as RecordedRun
+  ({ key, taskId, kind, agent: 'agent-a', runId: 'run_board', dispatchId: `ctx_${taskId}`, terminal: 'term', startedAt: new Date(NOW - minutesAgo * 60_000).toISOString() }) as RecordedRun
 
 test('max concurrent workers reads a whole number from 1 to 10, else 3', () => {
   assert.equal(maxWorkersOf(undefined), 3)
@@ -168,8 +168,8 @@ test('a card that waits for its dependencies says it starts once they are Done a
 // ---- Start next…: the cards that may start now, in the worker queue's order ----
 
 const AGENTS = [
-  { id: 'bagas', name: 'Bagas', role: 'Engineer', agent: 'claude', active: true },
-  { id: 'tris', name: 'Tris', role: 'Reviewer', agent: 'claude', active: true }
+  { id: 'agent-a', name: 'Agent A', role: 'Engineer', agent: 'claude', active: true },
+  { id: 'agent-b', name: 'Agent B', role: 'Reviewer', agent: 'claude', active: true }
 ] as ListInput['agents']
 const listOf = (items: BoardItem[], patch: Partial<ListInput> = {}) =>
   readyList({ items, startable: [], waiting: [], readySince: {}, slots: new Map(), queued: {}, busy: 1, max: 3, agents: AGENTS, decisions: {}, ...patch })
@@ -187,13 +187,13 @@ test('Start next lists the cards that may start in the queue order, the manual o
   assert.deepEqual(
     list.cards.map((entry) => [entry.place, entry.title, entry.manual, entry.agent, entry.suggested]),
     [
-      [1, 'Manual old', true, 'bagas', false],
-      [2, 'Plain', false, 'bagas', false],
-      [3, 'Manual new', true, 'bagas', false]
+      [1, 'Manual old', true, 'agent-a', false],
+      [2, 'Plain', false, 'agent-a', false],
+      [3, 'Manual new', true, 'agent-a', false]
     ],
     'oldest first among equals: a card no stamp says otherwise of is ready from its last change'
   )
-  assert.deepEqual(list.waiting, [{ key: 'later', title: 'Later', priority: 'P2', agent: 'bagas', waitsFor: ['Base'] }])
+  assert.deepEqual(list.waiting, [{ key: 'later', title: 'Later', priority: 'P2', agent: 'agent-a', waitsFor: ['Base'] }])
 })
 
 test('Start next: a P3 card a P1 card waits for comes above an older P2 card, as P1 for it; a card the board stamped keeps its place among the others', () => {
@@ -214,25 +214,25 @@ test('Start next: a P3 card a P1 card waits for comes above an older P2 card, as
 
 test("Start next: a card with no worker shows its Assignee line's agent, else Jev's pick, as a suggestion; with neither its worker is null; a queued card shows the chosen worker and its slot", () => {
   const items = [
-    card('named', { persona: '-', proposedAssignee: 'Tris' }),
+    card('named', { persona: '-', proposedAssignee: 'Agent B' }),
     card('jev', { persona: '-' }),
     card('nobody', { persona: '-' }),
     card('chosen', { persona: '-' })
   ]
-  const decision = { suggested: { agent: 'tris', probability: 0.9, anyFits: 0.95, probabilities: {} }, fits: {} } as unknown as ListInput['decisions'][string]
-  const slot = { place: 1, busy: 3, max: 3, as: null, waiting: 0, ahead: false, byYou: { agent: 'bagas' } }
-  const list = listOf(items, { startable: ['named', 'jev', 'nobody', 'chosen'], decisions: { jev: decision }, queued: { chosen: { agent: 'bagas' } }, slots: new Map([['chosen', slot]]) })
+  const decision = { suggested: { agent: 'agent-b', probability: 0.9, anyFits: 0.95, probabilities: {} }, fits: {} } as unknown as ListInput['decisions'][string]
+  const slot = { place: 1, busy: 3, max: 3, as: null, waiting: 0, ahead: false, byYou: { agent: 'agent-a' } }
+  const list = listOf(items, { startable: ['named', 'jev', 'nobody', 'chosen'], decisions: { jev: decision }, queued: { chosen: { agent: 'agent-a' } }, slots: new Map([['chosen', slot]]) })
   const byKey = Object.fromEntries(list.cards.map((entry) => [entry.key, entry]))
-  assert.deepEqual([byKey.named.agent, byKey.named.suggested], ['tris', true])
-  assert.deepEqual([byKey.jev.agent, byKey.jev.suggested], ['tris', true])
+  assert.deepEqual([byKey.named.agent, byKey.named.suggested], ['agent-b', true])
+  assert.deepEqual([byKey.jev.agent, byKey.jev.suggested], ['agent-b', true])
   assert.deepEqual([byKey.nobody.agent, byKey.nobody.suggested], [null, true])
-  assert.deepEqual([byKey.chosen.agent, byKey.chosen.suggested, byKey.chosen.slot], ['bagas', false, slot])
+  assert.deepEqual([byKey.chosen.agent, byKey.chosen.suggested, byKey.chosen.slot], ['agent-a', false, slot])
 })
 
 test('slotMarks marks the cards the person queued with their worker', () => {
   const items = [card('a'), card('b')]
   const plan = slotPlan({ items, candidates: ['a', 'b'], readySince: { a: { at: 1 }, b: { at: 2 } }, busy: 3, max: 3 })
-  const marks = slotMarks(plan, { b: { agent: 'tris' } })
+  const marks = slotMarks(plan, { b: { agent: 'agent-b' } })
   assert.equal(marks.get('a')?.byYou, undefined)
-  assert.deepEqual(marks.get('b')?.byYou, { agent: 'tris' })
+  assert.deepEqual(marks.get('b')?.byYou, { agent: 'agent-b' })
 })

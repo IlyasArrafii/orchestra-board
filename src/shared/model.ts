@@ -1543,7 +1543,7 @@ export function nameFromId(id: string): string {
     .join(' ')
 }
 
-/** What a spec line's value looks for: the ID in `Bagas (bagas)`, else the whole value, lower case; '' when empty. */
+/** What a spec line's value looks for: the ID in `Agent A (agent-a)`, else the whole value, lower case; '' when empty. */
 function wantedRef(ref: string | null | undefined): string {
   const raw = (ref ?? '').trim()
   const inParens = /\(([a-z][a-z0-9-]*)\)\s*$/i.exec(raw)?.[1]
@@ -1553,7 +1553,7 @@ function wantedRef(ref: string | null | undefined): string {
 const startable = (agent: Agent) => agent.active && Boolean(agent.agent)
 
 /**
- * The agent a spec line names (`**Assignee:** bagas`, `Bagas`, or `Bagas (bagas)`), matched by ID, then name, then
+ * The agent a spec line names (`**Assignee:** agent-a`, `Agent A`, or `Agent A (agent-a)`), matched by ID, then name, then
  * the name's ID form ("Dewi Lestari" → dewi-lestari, which still names the agent after a rename that kept the ID),
  * active or not. An ID or name no agent has any more follows `renamed` (an old name by its ID form).
  */
@@ -2962,7 +2962,7 @@ const VERDICT_TONE: Record<ReviewVerdict, StepTone> = { approve: 'done', 'approv
 const DAY_MS = 86_400_000
 const dayStart = (date: string) => Date.parse(`${date}T00:00:00Z`)
 
-/** The name in a `**From:**` line's value ("Budi (budi), through inbox/" → Budi). */
+/** The name in a `**From:**` line's value ("Agent Lead (agent-lead), through inbox/" → Agent Lead). */
 export function fromName(from: string): string {
   return from.split(/,| through /)[0].replace(/\s*\([^)]*\)\s*$/, '').trim() || from
 }
@@ -2979,7 +2979,7 @@ export function followUpLabel(item: Pick<BoardItem, 'followUpOf' | 'followUpFrom
   return `Follow-up from ${item.followUpFrom ? fromName(item.followUpFrom) : 'the lead'}'s triage of "${item.followUpOf}"`
 }
 
-/** Who wrote the spec: its `**From:**` line ("Budi (budi), through inbox/" → Budi), the board for a review, else you. */
+/** Who wrote the spec: its `**From:**` line ("Agent Lead (agent-lead), through inbox/" → Agent Lead), the board for a review, else you. */
 function specAuthor(item: BoardItem): string | null {
   const from = specFrom(item.brief)
   if (from) return from

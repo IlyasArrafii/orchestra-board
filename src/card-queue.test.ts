@@ -51,7 +51,7 @@ test('a rename moves the lock: jobs under the old and the new name wait, and see
   const renamed = deferred()
   const seen: string[] = []
   const assign = queue.run('spec:unassigned-x', 'assign', async (lock) => {
-    lock.renamed('spec:bagas-x')
+    lock.renamed('spec:agent-a-x')
     renamed.resolve()
     await gate.promise
   })
@@ -59,18 +59,18 @@ test('a rename moves the lock: jobs under the old and the new name wait, and see
     seen.push(`old:${lock.key}:${lock.names.join(',')}`)
   })
   await renamed.promise
-  const viaNew = queue.run('spec:bagas-x', 'priority', async (lock) => {
+  const viaNew = queue.run('spec:agent-a-x', 'priority', async (lock) => {
     seen.push(`new:${lock.key}:${lock.waited}`)
   })
-  assert.ok(queue.busy('spec:bagas-x', 'start'))
+  assert.ok(queue.busy('spec:agent-a-x', 'start'))
   gate.resolve()
   await Promise.all([assign, viaOld, viaNew])
-  assert.deepEqual(seen, ['old:spec:bagas-x:spec:unassigned-x,spec:bagas-x', 'new:spec:bagas-x:true'])
+  assert.deepEqual(seen, ['old:spec:agent-a-x:spec:unassigned-x,spec:agent-a-x', 'new:spec:agent-a-x:true'])
 })
 
 test('an idle card forgets its old names, so a new card may take a freed name', async () => {
   const queue = new CardQueue()
-  await queue.run('spec:unassigned-x', 'assign', async (lock) => lock.renamed('spec:bagas-x'))
+  await queue.run('spec:unassigned-x', 'assign', async (lock) => lock.renamed('spec:agent-a-x'))
   const key = await queue.run('spec:unassigned-x', 'create', async (lock) => {
     assert.equal(lock.waited, false)
     return lock.key
@@ -146,14 +146,14 @@ test('busyWhere sees a job on any card by its current key, and nothing once the 
   const gate = deferred()
   const renamed = deferred()
   const job = queue.run('spec:unassigned-x', 'start', async (lock) => {
-    lock.renamed('spec:bagas-x')
+    lock.renamed('spec:agent-a-x')
     renamed.resolve()
     await gate.promise
   })
   await renamed.promise
-  assert.ok(queue.busyWhere((key) => key.startsWith('spec:bagas-')))
+  assert.ok(queue.busyWhere((key) => key.startsWith('spec:agent-a-')))
   assert.ok(!queue.busyWhere((key) => key.startsWith('spec:unassigned-')))
-  assert.ok(!queue.busyWhere((key) => key.startsWith('spec:rizki-')))
+  assert.ok(!queue.busyWhere((key) => key.startsWith('spec:agent-archive-')))
   gate.resolve()
   await job
   assert.ok(!queue.busyWhere(() => true))

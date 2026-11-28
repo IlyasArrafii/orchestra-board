@@ -7,8 +7,8 @@ import type { BoardItem } from './protocol'
 import { claimRequest, findRequestCard, finishRequest, INTERRUPTED_MESSAGE, parseRequest, readyRequests, recoverRequests, REQUESTS_DIR } from './requests'
 
 test('a request names an action, a task and, except for start, an agent', () => {
-  assert.deepEqual(parseRequest('{"action":"assign","task":" Build the API ","agent":"Bagas"}'), { action: 'assign', task: 'Build the API', agent: 'Bagas' })
-  assert.deepEqual(parseRequest('﻿{"action":"start","task":"tasks/bagas-build-the-api.md","agent":null}'), { action: 'start', task: 'tasks/bagas-build-the-api.md', agent: null })
+  assert.deepEqual(parseRequest('{"action":"assign","task":" Build the API ","agent":"Agent A"}'), { action: 'assign', task: 'Build the API', agent: 'Agent A' })
+  assert.deepEqual(parseRequest('﻿{"action":"start","task":"tasks/agent-a-build-the-api.md","agent":null}'), { action: 'start', task: 'tasks/agent-a-build-the-api.md', agent: null })
   assert.deepEqual(parseRequest('{"action":"start","task":"x"}'), { action: 'start', task: 'x', agent: null })
   assert.deepEqual(parseRequest('{"action":"review","task":"x","agent":""}'), { error: 'review needs an agent: orchestra-board review <task> <agent>.' })
   assert.deepEqual(parseRequest('{"action":"merge","task":"x"}'), { error: '"action" must be one of assign, start, review, steer, remove, session, next, answer.' })
@@ -43,18 +43,18 @@ test('start --next asks for the first n cards of Start next, or as many as there
 const card = (fields: Partial<BoardItem>): BoardItem => ({ column: 'Backlog', reviews: null, consults: null, ...fields }) as BoardItem
 
 test('a request finds its card by spec file or title; reviews and consults are not cards; a shared title is an error', () => {
-  const api = card({ key: 'spec:bagas-build-the-api', title: 'Build the API', specFile: 'tasks/bagas-build-the-api.md' })
-  const review = card({ key: 'spec:tris-review-build-the-api', title: 'Build the API', specFile: 'tasks/tris-review-build-the-api.md', reviews: 'tasks/bagas-build-the-api.md' })
-  const oldDocs = card({ key: 'spec:bagas-docs', title: 'Write docs', specFile: 'tasks/bagas-docs.md', column: 'Done' })
-  const docs = card({ key: 'spec:tris-docs', title: 'Write docs', specFile: 'tasks/tris-docs.md' })
+  const api = card({ key: 'spec:agent-a-build-the-api', title: 'Build the API', specFile: 'tasks/agent-a-build-the-api.md' })
+  const review = card({ key: 'spec:agent-b-review-build-the-api', title: 'Build the API', specFile: 'tasks/agent-b-review-build-the-api.md', reviews: 'tasks/agent-a-build-the-api.md' })
+  const oldDocs = card({ key: 'spec:agent-a-docs', title: 'Write docs', specFile: 'tasks/agent-a-docs.md', column: 'Done' })
+  const docs = card({ key: 'spec:agent-b-docs', title: 'Write docs', specFile: 'tasks/agent-b-docs.md' })
   const items = [api, review, oldDocs, docs]
   assert.equal(findRequestCard('build  the api', items), api)
-  assert.equal(findRequestCard('tasks/bagas-build-the-api.md', items), api)
-  assert.equal(findRequestCard('bagas-build-the-api', items), api)
-  assert.equal(findRequestCard('C:\\repo\\.orca-team\\tasks\\bagas-build-the-api.md', items), api)
-  assert.ok('error' in findRequestCard('tris-review-build-the-api', items), 'a review task is not a card')
+  assert.equal(findRequestCard('tasks/agent-a-build-the-api.md', items), api)
+  assert.equal(findRequestCard('agent-a-build-the-api', items), api)
+  assert.equal(findRequestCard('C:\\repo\\.orca-team\\tasks\\agent-a-build-the-api.md', items), api)
+  assert.ok('error' in findRequestCard('agent-b-review-build-the-api', items), 'a review task is not a card')
   assert.equal(findRequestCard('Write docs', items), docs, 'the open card of two with one title')
-  assert.match((findRequestCard('Write docs', [oldDocs, docs, card({ ...docs, key: 'spec:x', specFile: 'tasks/x.md' })]) as { error: string }).error, /^2 cards are titled "Write docs": tasks\/tris-docs\.md, tasks\/x\.md\. Name the spec file instead\.$/)
+  assert.match((findRequestCard('Write docs', [oldDocs, docs, card({ ...docs, key: 'spec:x', specFile: 'tasks/x.md' })]) as { error: string }).error, /^2 cards are titled "Write docs": tasks\/agent-b-docs\.md, tasks\/x\.md\. Name the spec file instead\.$/)
   assert.match((findRequestCard('Nothing like it', items) as { error: string }).error, /^No card on the board is titled "Nothing like it"/)
 })
 

@@ -203,10 +203,10 @@ test('after a failed worker-stop, the stop counts only once the worker is stoppe
 })
 
 test('a retry starts the agent again on the same task after the stopped dispatch, in the worktree named again', () => {
-  const agent: Agent = { id: 'bagas', name: 'Bagas', role: 'Engineer', team: null, agent: 'claude', model: 'claude-opus-5-5', effort: 'high', active: true, color: '#000', note: '' }
-  const args = retryWorkerArgs({ agent, taskId: 'task_1', retryOf: 'ctx_1', worktree: 'branch:orchestra/bagas-x', home: HOME })
+  const agent: Agent = { id: 'agent-a', name: 'Agent A', role: 'Engineer', team: null, agent: 'claude', model: 'claude-opus-5-5', effort: 'high', active: true, color: '#000', note: '' }
+  const args = retryWorkerArgs({ agent, taskId: 'task_1', retryOf: 'ctx_1', worktree: 'branch:orchestra/agent-a-x', home: HOME })
   assert.deepEqual(args.slice(0, 6), ['orchestration', 'worker-start', '--task', 'task_1', '--retry-of', 'ctx_1'])
-  for (const [flag, value] of [['--agent', 'claude'], ['--model', 'claude-opus-5-5'], ['--effort', 'high'], ['--worktree', 'branch:orchestra/bagas-x'], ['--run', 'run_board'], ['--from', 'term_board']]) {
+  for (const [flag, value] of [['--agent', 'claude'], ['--model', 'claude-opus-5-5'], ['--effort', 'high'], ['--worktree', 'branch:orchestra/agent-a-x'], ['--run', 'run_board'], ['--from', 'term_board']]) {
     assert.equal(args[args.indexOf(flag) + 1], value, flag)
   }
   assert.ok(args.includes('--keep-open'))
@@ -216,21 +216,21 @@ test('a retry starts the agent again on the same task after the stopped dispatch
 const card = (key: string, extra: Partial<BoardItem>): BoardItem =>
   ({ key, column: 'In Progress', state: 'working', label: 'Working', status: 'dispatched', taskId: null, olderTaskIds: [], reviewer: null, ...extra }) as BoardItem
 
-const mark = (taskId: string, kind: AttentionEntry['kind']): AttentionEntry => ({ kind, taskId, agent: 'Bagas', text: `${kind} text`, at: '2026-11-10T08:00:00.000Z' })
+const mark = (taskId: string, kind: AttentionEntry['kind']): AttentionEntry => ({ kind, taskId, agent: 'Agent A', text: `${kind} text`, at: '2026-11-10T08:00:00.000Z' })
 
 test("a card shows its task's mark or its current review's; a stopped or silent worker's mark replaces the label", () => {
   const items = [
     card('spec:a', { taskId: 'task_1' }),
-    card('spec:b', { taskId: 'task_2', column: 'Under Review', state: 'reviewing', label: 'In review: Tris', reviewer: { key: 'spec:tris-review-b', persona: 'tris', round: 1, status: 'dispatched' } }),
-    card('spec:tris-review-b', { taskId: 'task_3' }),
+    card('spec:b', { taskId: 'task_2', column: 'Under Review', state: 'reviewing', label: 'In review: Agent B', reviewer: { key: 'spec:agent-b-review-b', persona: 'agent-b', round: 1, status: 'dispatched' } }),
+    card('spec:agent-b-review-b', { taskId: 'task_3' }),
     card('spec:c', { taskId: 'task_4' })
   ]
   const shown = withAttention(items, { task_1: mark('task_1', 'escalation'), task_3: mark('task_3', 'stopped'), task_4: mark('task_4', 'silent') })
   assert.equal(shown[0].label, 'Working')
   assert.equal(shown[0].attention?.kind, 'escalation')
-  assert.equal(shown[1].label, 'Worker stopped: Bagas left no report')
+  assert.equal(shown[1].label, 'Worker stopped: Agent A left no report')
   assert.equal(shown[1].attention?.kind, 'stopped')
-  assert.equal(shown[3].label, 'Worker not answering: Bagas')
+  assert.equal(shown[3].label, 'Worker not answering: Agent A')
   assert.equal(shown[3].attention?.kind, 'silent')
   assert.equal(withAttention(items, { task_1: mark('task_1', 'escalation') })[3].attention, undefined)
   assert.equal(withAttention(items, {}), items)

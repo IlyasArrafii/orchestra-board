@@ -30,11 +30,11 @@ import type { RecordedRun } from './task-actions'
 import { reviewHandbackNote, roundsOf } from './shared/model'
 
 const agent = (id: string, name: string): Agent => ({ id, name, role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000', note: '' })
-const agents = [agent('bagas', 'Bagas'), agent('dewi-lestari', 'Dewi Lestari'), agent('rizki', 'Rizki')]
+const agents = [agent('agent-a', 'Agent A'), agent('dewi-lestari', 'Dewi Lestari'), agent('agent-archive', 'Agent Archive')]
 
 function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
   return {
-    column: 'Under Review', state: 'not-reviewed', label: '', priority: 'P2', persona: 'bagas', name: patch.key, title: patch.key, specFile: null, specModified: null,
+    column: 'Under Review', state: 'not-reviewed', label: '', priority: 'P2', persona: 'agent-a', name: patch.key, title: patch.key, specFile: null, specModified: null,
     taskId: null, olderTaskIds: [], runId: null, runObjective: null, status: 'completed', deps: [], createdAt: null, completedAt: null, time: '', report: null,
     review: null, proposedAssignee: null, proposedReviewer: null, dependsOn: [], waitingFor: [], branch: null, reviews: null, reviewRound: null, reviewer: null,
     ...patch
@@ -45,21 +45,21 @@ const round = (n: number, title: string, createdAt: string): TaskRound => ({ rou
 const run = (taskId: string, agentId: string): RecordedRun => ({ runId: 'r', taskId, dispatchId: '', key: 'spec:x', agent: agentId, kind: 'work', startedAt: '' })
 
 test("a round's agent: the board's run record, else the agent its Orca title names, else the card's", () => {
-  assert.equal(roundPersona(round(1, 'Bagas: x', ''), [run('t1', 'rizki')], agents, 'bagas'), 'rizki')
-  assert.equal(roundPersona(round(1, 'Dewi Lestari: x', ''), [], agents, 'bagas'), 'dewi-lestari')
-  assert.equal(roundPersona(round(1, 'Somebody: x', ''), [], agents, 'bagas'), 'bagas')
-  assert.equal(roundPersona(round(1, 'no prefix', ''), [], agents, 'bagas'), 'bagas')
+  assert.equal(roundPersona(round(1, 'Agent A: x', ''), [run('t1', 'agent-archive')], agents, 'agent-a'), 'agent-archive')
+  assert.equal(roundPersona(round(1, 'Dewi Lestari: x', ''), [], agents, 'agent-a'), 'dewi-lestari')
+  assert.equal(roundPersona(round(1, 'Somebody: x', ''), [], agents, 'agent-a'), 'agent-a')
+  assert.equal(roundPersona(round(1, 'no prefix', ''), [], agents, 'agent-a'), 'agent-a')
 })
 
 test('a round shows the model and effort its run record kept; an older record or no record shows none', async () => {
-  const kept: RecordedRun = { ...run('t1', 'bagas'), model: 'claude-opus-5-5', effort: 'high' }
-  assert.deepEqual(roundLaunch(round(1, 'Bagas: x', ''), [kept]), { model: 'claude-opus-5-5', effort: 'high' })
-  assert.deepEqual(roundLaunch(round(1, 'Bagas: x', ''), [{ ...run('t1', 'bagas'), model: null, effort: null }]), { model: null, effort: null })
-  assert.deepEqual(roundLaunch(round(1, 'Bagas: x', ''), [run('t1', 'bagas')]), {}, 'a record from before the board kept them')
-  assert.deepEqual(roundLaunch(round(1, 'Bagas: x', ''), []), {})
-  const card = item({ key: 'spec:bagas-x', specFile: 'tasks/bagas-x.md', rounds: [round(1, 'Bagas: X', '')] })
-  const review = item({ key: 'spec:rizki-review-x', persona: 'rizki', reviews: 'tasks/bagas-x.md', reviewRound: 1, rounds: [{ ...round(1, 'Rizki: Review — X', ''), taskId: 'r1' }] })
-  const detail = await cardDetail(card, [card, review], { repoRoot: null, runs: [kept, { ...run('r1', 'rizki'), kind: 'review', model: 'gpt-6', effort: 'xhigh' }], agents })
+  const kept: RecordedRun = { ...run('t1', 'agent-a'), model: 'claude-opus-5-5', effort: 'high' }
+  assert.deepEqual(roundLaunch(round(1, 'Agent A: x', ''), [kept]), { model: 'claude-opus-5-5', effort: 'high' })
+  assert.deepEqual(roundLaunch(round(1, 'Agent A: x', ''), [{ ...run('t1', 'agent-a'), model: null, effort: null }]), { model: null, effort: null })
+  assert.deepEqual(roundLaunch(round(1, 'Agent A: x', ''), [run('t1', 'agent-a')]), {}, 'a record from before the board kept them')
+  assert.deepEqual(roundLaunch(round(1, 'Agent A: x', ''), []), {})
+  const card = item({ key: 'spec:agent-a-x', specFile: 'tasks/agent-a-x.md', rounds: [round(1, 'Agent A: X', '')] })
+  const review = item({ key: 'spec:agent-archive-review-x', persona: 'agent-archive', reviews: 'tasks/agent-a-x.md', reviewRound: 1, rounds: [{ ...round(1, 'Agent Archive: Review — X', ''), taskId: 'r1' }] })
+  const detail = await cardDetail(card, [card, review], { repoRoot: null, runs: [kept, { ...run('r1', 'agent-archive'), kind: 'review', model: 'gpt-6', effort: 'xhigh' }], agents })
   assert.deepEqual([detail.rounds?.[0].model, detail.rounds?.[0].effort], ['claude-opus-5-5', 'high'])
   assert.deepEqual([detail.reviewTasks?.[0].rounds?.[0].model, detail.reviewTasks?.[0].rounds?.[0].effort], ['gpt-6', 'xhigh'])
 })
@@ -74,20 +74,20 @@ test('board.item adds who did each round, the commits of each round and every re
     throw new Error(`unexpected git ${args.join(' ')}`)
   }
   const card = item({
-    key: 'spec:bagas-x',
-    specFile: 'tasks/bagas-x.md',
-    branch: 'orchestra/bagas-x',
-    rounds: [round(1, 'Bagas: X', '2026-11-09T08:00:00Z'), round(2, 'Bagas: X', '2026-11-09T10:00:00Z')]
+    key: 'spec:agent-a-x',
+    specFile: 'tasks/agent-a-x.md',
+    branch: 'orchestra/agent-a-x',
+    rounds: [round(1, 'Agent A: X', '2026-11-09T08:00:00Z'), round(2, 'Agent A: X', '2026-11-09T10:00:00Z')]
   })
-  const second = item({ key: 'spec:rizki-review-x-r2', persona: 'rizki', reviews: 'tasks/bagas-x.md', reviewRound: 2, rounds: [round(1, 'Rizki: Review — X', '2026-11-09T11:00:00Z')] })
-  const first = item({ key: 'spec:rizki-review-x', persona: 'rizki', reviews: 'tasks/bagas-x.md', reviewRound: 1 })
-  const other = item({ key: 'spec:rizki-review-y', persona: 'rizki', reviews: 'tasks/bagas-y.md', reviewRound: 1 })
+  const second = item({ key: 'spec:agent-archive-review-x-r2', persona: 'agent-archive', reviews: 'tasks/agent-a-x.md', reviewRound: 2, rounds: [round(1, 'Agent Archive: Review — X', '2026-11-09T11:00:00Z')] })
+  const first = item({ key: 'spec:agent-archive-review-x', persona: 'agent-archive', reviews: 'tasks/agent-a-x.md', reviewRound: 1 })
+  const other = item({ key: 'spec:agent-archive-review-y', persona: 'agent-archive', reviews: 'tasks/agent-a-y.md', reviewRound: 1 })
   const detail = await cardDetail(card, [card, second, other, first], { repoRoot: 'C:/repo', runs: [], agents, git: fakeGit })
 
-  assert.deepEqual(detail.rounds?.map((entry) => [entry.persona, entry.commits?.map((c) => c.hash)]), [['bagas', ['c1']], ['bagas', ['c2']]])
+  assert.deepEqual(detail.rounds?.map((entry) => [entry.persona, entry.commits?.map((c) => c.hash)]), [['agent-a', ['c1']], ['agent-a', ['c2']]])
   assert.ok(calls.some((args) => args[0] === 'log' && args.includes('base..tip')), 'the log reads from the fork point to the tip')
-  assert.deepEqual(detail.reviewTasks?.map((entry) => entry.key), ['spec:rizki-review-x', 'spec:rizki-review-x-r2'])
-  assert.equal(detail.reviewTasks?.[1].rounds?.[0].persona, 'rizki')
+  assert.deepEqual(detail.reviewTasks?.map((entry) => entry.key), ['spec:agent-archive-review-x', 'spec:agent-archive-review-x-r2'])
+  assert.equal(detail.reviewTasks?.[1].rounds?.[0].persona, 'agent-archive')
 
   // A review is read-only: no git for it, and it has no reviews of its own.
   const calledBefore = calls.length
@@ -102,37 +102,37 @@ test('board.item adds who did each round, the commits of each round and every re
 })
 
 test("after its agent's rename, a card still lists every review round that names its spec by the old ID", async () => {
-  // Bagas became Bagus: tasks/bagas-x.md moved to tasks/bagus-x.md, the reviews in Orca kept their **Reviews:** line.
+  // Agent A became Bagus: tasks/agent-a-x.md moved to tasks/bagus-x.md, the reviews in Orca kept their **Reviews:** line.
   const card = item({ key: 'spec:bagus-x', persona: 'bagus', specFile: 'tasks/bagus-x.md' })
-  const review = (round: number) => item({ key: `spec:rizki-review-x-r${round}`, persona: 'rizki', specFile: `tasks/rizki-review-x-r${round}.md`, reviews: 'tasks/bagas-x.md', reviewRound: round })
-  const other = item({ key: 'spec:rizki-review-y', persona: 'rizki', specFile: 'tasks/rizki-review-y.md', reviews: 'tasks/bagas-y.md', reviewRound: 1 })
+  const review = (round: number) => item({ key: `spec:agent-archive-review-x-r${round}`, persona: 'agent-archive', specFile: `tasks/agent-archive-review-x-r${round}.md`, reviews: 'tasks/agent-a-x.md', reviewRound: round })
+  const other = item({ key: 'spec:agent-archive-review-y', persona: 'agent-archive', specFile: 'tasks/agent-archive-review-y.md', reviews: 'tasks/agent-a-y.md', reviewRound: 1 })
   const all = [card, review(3), other, review(1), review(2)]
-  const detail = await cardDetail(card, all, { repoRoot: null, runs: [], agents, renamed: { bagas: 'bagus' } })
-  assert.deepEqual(detail.reviewTasks?.map((entry) => [entry.key, entry.reviewRound]), [['spec:rizki-review-x-r1', 1], ['spec:rizki-review-x-r2', 2], ['spec:rizki-review-x-r3', 3]])
+  const detail = await cardDetail(card, all, { repoRoot: null, runs: [], agents, renamed: { 'agent-a': 'bagus' } })
+  assert.deepEqual(detail.reviewTasks?.map((entry) => [entry.key, entry.reviewRound]), [['spec:agent-archive-review-x-r1', 1], ['spec:agent-archive-review-x-r2', 2], ['spec:agent-archive-review-x-r3', 3]])
   assert.deepEqual((await cardDetail(card, all, { repoRoot: null, runs: [], agents })).reviewTasks, [], 'without the map the old link reaches nothing')
   // A spec still at the old name keeps its own reviews.
-  const kept = item({ key: 'spec:bagas-y', specFile: 'tasks/bagas-y.md' })
-  assert.deepEqual((await cardDetail(kept, [...all, kept], { repoRoot: null, runs: [], agents, renamed: { bagas: 'bagus' } })).reviewTasks?.map((entry) => entry.key), ['spec:rizki-review-y'])
+  const kept = item({ key: 'spec:agent-a-y', specFile: 'tasks/agent-a-y.md' })
+  assert.deepEqual((await cardDetail(kept, [...all, kept], { repoRoot: null, runs: [], agents, renamed: { 'agent-a': 'bagus' } })).reviewTasks?.map((entry) => entry.key), ['spec:agent-archive-review-y'])
 })
 
 test("Send back with the review's note, read from board.item's review through its latest round, is the board's automatic note", async () => {
   const findings = { outcome: 'succeeded', subject: 'Request changes: the header wraps', body: '1. Wrap it.\n2. Test it.', filesModified: [] }
-  const card = item({ key: 'spec:bagas-x', specFile: 'tasks/bagas-x.md', taskId: 't1', rounds: [round(1, 'Bagas: X', '')] })
-  const review = item({ key: 'spec:rizki-review-x', persona: 'rizki', reviews: 'tasks/bagas-x.md', reviewRound: 1, taskId: 't1', report: findings, rounds: [{ ...round(1, 'Rizki: review X', ''), report: findings }] })
+  const card = item({ key: 'spec:agent-a-x', specFile: 'tasks/agent-a-x.md', taskId: 't1', rounds: [round(1, 'Agent A: X', '')] })
+  const review = item({ key: 'spec:agent-archive-review-x', persona: 'agent-archive', reviews: 'tasks/agent-a-x.md', reviewRound: 1, taskId: 't1', report: findings, rounds: [{ ...round(1, 'Agent Archive: review X', ''), report: findings }] })
   const shown = (await cardDetail(card, [card, review], { repoRoot: null, runs: [], agents })).reviewTasks?.[0]
   assert.ok(shown)
   assert.equal(shown.report?.body, '', "the review's own copy has no body")
   const report = roundsOf(shown).at(-1)?.report ?? shown.report
-  const automatic = reviewHandbackNote({ reviewer: 'Rizki', round: 1, subject: review.report?.subject, body: review.report?.body })
-  assert.equal(reviewHandbackNote({ reviewer: 'Rizki', round: 1, subject: report?.subject, body: report?.body }), automatic)
+  const automatic = reviewHandbackNote({ reviewer: 'Agent Archive', round: 1, subject: review.report?.subject, body: review.report?.body })
+  assert.equal(reviewHandbackNote({ reviewer: 'Agent Archive', round: 1, subject: report?.subject, body: report?.body }), automatic)
   assert.match(automatic, /1\. Wrap it\.\n2\. Test it\./)
 })
 
 test('board.item sends each report body once and refuses an answer too large for Orca with a clear message', async () => {
   const report = (body: string) => ({ outcome: 'succeeded', subject: 'Done', body, filesModified: ['a.ts'] })
-  const withReport = (n: number, body: string): TaskRound => ({ ...round(n, 'Bagas: X', '2026-11-09T08:00:00Z'), report: report(body) })
-  const card = item({ key: 'spec:bagas-x', specFile: 'tasks/bagas-x.md', taskId: 't2', report: report('latest'), rounds: [withReport(1, 'first'), withReport(2, 'latest')] })
-  const review = item({ key: 'spec:rizki-review-x', persona: 'rizki', reviews: 'tasks/bagas-x.md', reviewRound: 1, taskId: 't1', report: report('review'), rounds: [withReport(1, 'review')] })
+  const withReport = (n: number, body: string): TaskRound => ({ ...round(n, 'Agent A: X', '2026-11-09T08:00:00Z'), report: report(body) })
+  const card = item({ key: 'spec:agent-a-x', specFile: 'tasks/agent-a-x.md', taskId: 't2', report: report('latest'), rounds: [withReport(1, 'first'), withReport(2, 'latest')] })
+  const review = item({ key: 'spec:agent-archive-review-x', persona: 'agent-archive', reviews: 'tasks/agent-a-x.md', reviewRound: 1, taskId: 't1', report: report('review'), rounds: [withReport(1, 'review')] })
   const detail = await cardDetail(card, [card, review], { repoRoot: null, runs: [], agents })
   assert.deepEqual([detail.report?.subject, detail.report?.body], ['Done', ''], 'the latest round holds the body')
   assert.deepEqual(detail.rounds?.map((entry) => entry.report?.body), ['first', 'latest'])
@@ -147,13 +147,13 @@ test('board.item sends each report body once and refuses an answer too large for
 })
 
 test("a card's task IDs: every round of its work and of its reviews, a review linked by its agent's old ID, and the board's recorded starts", () => {
-  // Rizki became Tris; a review started before that keeps **Reviews:** tasks/rizki-x.md.
-  const card = item({ key: 'spec:tris-x', persona: 'tris', specFile: 'tasks/tris-x.md', taskId: 't_w2', olderTaskIds: ['t_w1'] })
-  const review = item({ key: 'spec:bagas-review-x', persona: 'bagas', specFile: 'tasks/bagas-review-x.md', reviews: 'tasks/rizki-x.md', reviewRound: 1, taskId: 't_r1' })
-  const other = item({ key: 'spec:bagas-review-y', persona: 'bagas', specFile: 'tasks/bagas-review-y.md', reviews: 'tasks/tris-y.md', reviewRound: 1, taskId: 't_other' })
-  const runs: RecordedRun[] = [{ ...run('t_w3', 'tris'), key: 'spec:tris-x' }, { ...run('t_y', 'tris'), key: 'spec:tris-y' }]
+  // Agent Archive became Agent B; a review started before that keeps **Reviews:** tasks/agent-archive-x.md.
+  const card = item({ key: 'spec:agent-b-x', persona: 'agent-b', specFile: 'tasks/agent-b-x.md', taskId: 't_w2', olderTaskIds: ['t_w1'] })
+  const review = item({ key: 'spec:agent-a-review-x', persona: 'agent-a', specFile: 'tasks/agent-a-review-x.md', reviews: 'tasks/agent-archive-x.md', reviewRound: 1, taskId: 't_r1' })
+  const other = item({ key: 'spec:agent-a-review-y', persona: 'agent-a', specFile: 'tasks/agent-a-review-y.md', reviews: 'tasks/agent-b-y.md', reviewRound: 1, taskId: 't_other' })
+  const runs: RecordedRun[] = [{ ...run('t_w3', 'agent-b'), key: 'spec:agent-b-x' }, { ...run('t_y', 'agent-b'), key: 'spec:agent-b-y' }]
   const all = [card, review, other]
-  assert.deepEqual(cardTaskIds(card, all, runs, { rizki: 'tris' }), ['t_w2', 't_w1', 't_r1', 't_w3'])
+  assert.deepEqual(cardTaskIds(card, all, runs, { 'agent-archive': 'agent-b' }), ['t_w2', 't_w1', 't_r1', 't_w3'])
   assert.deepEqual(cardTaskIds(card, all, runs), ['t_w2', 't_w1', 't_w3'], 'without the map the old link reaches nothing')
 })
 
@@ -229,15 +229,15 @@ test("in a temporary repository, the card's history keeps each round's full repo
     writeFileSync(join(repo, '.gitignore'), '.orca-team/\n')
     git(repo, ['add', '.'])
     git(repo, ['commit', '-q', '-m', 'Base'], '2026-11-09T07:00:00Z')
-    git(repo, ['checkout', '-q', '-b', 'orchestra/bagas-x'])
+    git(repo, ['checkout', '-q', '-b', 'orchestra/agent-a-x'])
     writeFileSync(join(repo, 'a.txt'), 'a\n')
     git(repo, ['add', 'a.txt'])
     git(repo, ['commit', '-q', '-m', 'feat: x'], '2026-11-09T08:30:00Z')
     git(repo, ['checkout', '-q', 'main'])
 
-    const rounds: TaskRound[] = [{ ...round(1, 'Bagas: X', '2026-11-09T08:00:00Z'), completedAt: '2026-11-09T09:00:00Z' }]
-    const card = item({ key: 'spec:bagas-x', specFile: 'tasks/bagas-x.md', branch: 'orchestra/bagas-x', taskId: 't1', rounds })
-    const review = item({ key: 'spec:rizki-review-x', persona: 'rizki', specFile: 'tasks/rizki-review-x.md', reviews: 'tasks/bagas-x.md', reviewRound: 1, taskId: 'r1', createdAt: '2026-11-09T09:01:00Z', rounds: [{ ...round(1, 'Rizki: Review — X', '2026-11-09T09:01:00Z'), taskId: 'r1' }] })
+    const rounds: TaskRound[] = [{ ...round(1, 'Agent A: X', '2026-11-09T08:00:00Z'), completedAt: '2026-11-09T09:00:00Z' }]
+    const card = item({ key: 'spec:agent-a-x', specFile: 'tasks/agent-a-x.md', branch: 'orchestra/agent-a-x', taskId: 't1', rounds })
+    const review = item({ key: 'spec:agent-archive-review-x', persona: 'agent-archive', specFile: 'tasks/agent-archive-review-x.md', reviews: 'tasks/agent-a-x.md', reviewRound: 1, taskId: 'r1', createdAt: '2026-11-09T09:01:00Z', rounds: [{ ...round(1, 'Agent Archive: Review — X', '2026-11-09T09:01:00Z'), taskId: 'r1' }] })
     const all = [card, review]
     const work = join(scratch, 'report.md')
     const findings = join(scratch, 'review.md')
@@ -245,8 +245,8 @@ test("in a temporary repository, the card's history keeps each round's full repo
     writeFileSync(findings, '# Review\n\n| Severity | Finding |\n|---|---|\n| low | a name |\n')
 
     // The start's pick, the report and the review land at once: none overwrites another.
-    const jev = { agent: 'bagas', how: { by: 'jev' as const, probability: 0.91, anyFits: 0.95 }, at: '2026-11-09T08:00:00Z' }
-    const line = { agent: 'rizki', how: { by: 'line' as const, line: 'Reviewer' as const }, at: '2026-11-09T09:01:00Z' }
+    const jev = { agent: 'agent-a', how: { by: 'jev' as const, probability: 0.91, anyFits: 0.95 }, at: '2026-11-09T08:00:00Z' }
+    const line = { agent: 'agent-archive', how: { by: 'line' as const, line: 'Reviewer' as const }, at: '2026-11-09T09:01:00Z' }
     await Promise.all([
       recordPick(team, card.key, { kind: 'work', round: 1, taskId: 't1' }, jev),
       saveFullReport(team, card.key, { kind: 'work', round: 1, taskId: 't1' }, work, null),
@@ -254,14 +254,14 @@ test("in a temporary repository, the card's history keeps each round's full repo
       saveFullReport(team, card.key, { kind: 'review', key: review.key, round: 1, taskId: 'r1' }, findings, null)
     ])
     // Saving the round's commits keeps them, as a cleanup does just before it deletes the branch.
-    await saveCardHistory(team, card, { repoRoot: repo, branch: 'orchestra/bagas-x' })
+    await saveCardHistory(team, card, { repoRoot: repo, branch: 'orchestra/agent-a-x' })
     const saved = await readCardHistory(team, card.key)
     assert.deepEqual(saved?.rounds.map((entry) => [entry.taskId, entry.commits.map((commit) => commit.subject), entry.picked?.how.by, entry.report?.text]), [['t1', ['feat: x'], 'jev', '# Done\n\nEverything.\n']])
-    assert.deepEqual(saved?.linked?.map((entry) => [entry.kind, entry.key, entry.round, entry.taskId, entry.picked?.agent, entry.report?.missing]), [['review', review.key, 1, 'r1', 'rizki', false]])
+    assert.deepEqual(saved?.linked?.map((entry) => [entry.kind, entry.key, entry.round, entry.taskId, entry.picked?.agent, entry.report?.missing]), [['review', review.key, 1, 'r1', 'agent-archive', false]])
 
     // The agents' folders are cleaned and the branch is deleted (Merged, then the cleanup).
     removeTempFolder(scratch)
-    git(repo, ['branch', '-q', '-D', 'orchestra/bagas-x'])
+    git(repo, ['branch', '-q', '-D', 'orchestra/agent-a-x'])
     const history = await readCardHistory(team, card.key)
     assert.equal(savedReport(history, 't1')?.text, '# Done\n\nEverything.\n')
     assert.match(savedReport(history, 'r1')?.text ?? '', /\| low \| a name \|/)
@@ -274,8 +274,8 @@ test("in a temporary repository, the card's history keeps each round's full repo
     assert.equal(alone.rounds?.[0].fullReport?.path, findings)
     // History says how each was picked.
     const steps = historySteps(detail, agents)
-    assert.equal(steps.find((step) => step.title === 'Started')?.by, 'Bagas · Jev 0.91, anyone fits 0.95')
-    assert.equal(steps.find((step) => step.title.startsWith('Review started'))?.by, 'Rizki · Reviewer line')
+    assert.equal(steps.find((step) => step.title === 'Started')?.by, 'Agent A · Jev 0.91, anyone fits 0.95')
+    assert.equal(steps.find((step) => step.title.startsWith('Review started'))?.by, 'Agent Archive · Reviewer line')
   }, () => removeTempFolder(repo), () => removeTempFolder(scratch))
 })
 
@@ -288,24 +288,24 @@ test("a relative report path is read in the task's worktree; with none, the hist
     assert.equal(reportFilePath('notes/r.md', worktree), join(worktree, 'notes', 'r.md'))
     assert.equal(reportFilePath('notes/r.md', null), null)
     assert.equal(reportFilePath(join(team, 'x.md'), worktree), join(team, 'x.md'), 'an absolute path stays')
-    const read = await saveFullReport(team, 'spec:bagas-x', { kind: 'work', round: 1, taskId: 't1' }, 'notes/r.md', worktree)
+    const read = await saveFullReport(team, 'spec:agent-a-x', { kind: 'work', round: 1, taskId: 't1' }, 'notes/r.md', worktree)
     assert.deepEqual([read.text, read.missing, read.relative, read.path], ['# R\n', false, undefined, join(worktree, 'notes', 'r.md')])
-    const unread = await saveFullReport(team, 'spec:bagas-x', { kind: 'work', round: 2, taskId: 't2' }, 'notes/r.md', null)
+    const unread = await saveFullReport(team, 'spec:agent-a-x', { kind: 'work', round: 2, taskId: 't2' }, 'notes/r.md', null)
     assert.deepEqual([unread.text, unread.missing, unread.relative, unread.path], [null, true, true, 'notes/r.md'])
-    assert.equal(savedReport(await readCardHistory(team, 'spec:bagas-x'), 't2')?.relative, true)
+    assert.equal(savedReport(await readCardHistory(team, 'spec:agent-a-x'), 't2')?.relative, true)
   }, () => removeTempFolder(team))
 })
 
 test("an assign's pick waits in the history until the start, follows the spec's rename, and is forgotten when the card is unassigned", async () => {
   const team = mkdtempSync(join(tmpdir(), 'orchestra-assign-'))
   return runWithCleanup(async () => {
-    const picked = { agent: 'bagas', how: { by: 'person' as const }, at: '2026-11-09T08:00:00Z' }
+    const picked = { agent: 'agent-a', how: { by: 'person' as const }, at: '2026-11-09T08:00:00Z' }
     await recordAssignment(team, 'spec:unassigned-x', picked)
-    await moveCardHistory(team, 'spec:unassigned-x', 'spec:bagas-x')
+    await moveCardHistory(team, 'spec:unassigned-x', 'spec:agent-a-x')
     assert.equal(existsSync(join(team, 'state', 'history', 'unassigned-x.json')), false)
-    assert.deepEqual((await readCardHistory(team, 'spec:bagas-x'))?.assigned, picked)
-    await recordAssignment(team, 'spec:bagas-x', null)
-    assert.equal((await readCardHistory(team, 'spec:bagas-x'))?.assigned, undefined)
+    assert.deepEqual((await readCardHistory(team, 'spec:agent-a-x'))?.assigned, picked)
+    await recordAssignment(team, 'spec:agent-a-x', null)
+    assert.equal((await readCardHistory(team, 'spec:agent-a-x'))?.assigned, undefined)
     await assert.rejects(() => recordAssignment(team, 'inline:x', picked), /not a spec card/)
   }, () => removeTempFolder(team))
 })

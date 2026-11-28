@@ -31,7 +31,7 @@ export type MergeProps = {
   roundsUsed: string | null
   /**
    * The latest round's worker reported it as failed (reportedFailed), and its review approves: the line the section
-   * shows above the steps ("Bagas reported round 1 as failed: …"), else null. The merge checks still decide the merge.
+   * shows above the steps ("Agent A reported round 1 as failed: …"), else null. The merge checks still decide the merge.
    */
   reportedFailed: string | null
   /** The task's worker, for Send back. */
