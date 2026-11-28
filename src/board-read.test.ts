@@ -45,9 +45,9 @@ function standInOrca(bin: string, answers: Answers): void {
     ].join('\n')
   )
   if (process.platform === 'win32') {
-    writeFileSync(join(bin, 'orca.cmd'), '@echo off\r\nnode "%~dp0orca.cjs" %*\r\n')
+    writeFileSync(join(bin, 'orca.cmd'), `@echo off\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"${process.execPath}" "%~dp0orca.cjs" %*\r\n`)
   } else {
-    writeFileSync(join(bin, 'orca'), '#!/bin/sh\nexec node "$(dirname "$0")/orca.cjs" "$@"\n')
+    writeFileSync(join(bin, 'orca'), `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec '${process.execPath.replace(/'/g, `'\\''`)}' "$(dirname "$0")/orca.cjs" "$@"\n`)
     chmodSync(join(bin, 'orca'), 0o755)
   }
 }
