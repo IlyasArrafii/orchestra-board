@@ -6,8 +6,11 @@ function ignoreMissing(error: unknown): void {
   if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
 }
 
+/** Tests pass a stand-in so they can cover a link that cannot be removed. */
+type RemoveLink = (path: string) => void
+
 /** Recursive rm in Orca's Node can follow junctions and fail at read-only Git objects. */
-export function removeTempFolder(folder: string): void {
+export function removeTempFolder(folder: string, removeLink: RemoveLink = unlinkSync): void {
   const entries: { path: string; directory: boolean; readOnly: boolean }[] = []
 
   function collect(path: string): void {
@@ -16,7 +19,7 @@ export function removeTempFolder(folder: string): void {
     if (stat.isSymbolicLink()) {
       const message = `The link ${path} could not be removed, so ${folder} stays.`
       try {
-        unlinkSync(path)
+        removeLink(path)
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
           throw new Error(message, { cause: error })
@@ -61,10 +64,10 @@ export function removeTempFolder(folder: string): void {
 }
 
 /** A child process may still hold its working directory briefly after it is stopped. */
-export async function removeTempFolderWithRetry(folder: string): Promise<void> {
+export async function removeTempFolderWithRetry(folder: string, removeLink: RemoveLink = unlinkSync): Promise<void> {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      removeTempFolder(folder)
+      removeTempFolder(folder, removeLink)
       return
     } catch (error) {
       const { code } = error as NodeJS.ErrnoException
