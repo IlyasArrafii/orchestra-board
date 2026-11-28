@@ -324,17 +324,22 @@ test("a plugin's repository writes its gitignored types before the first check, 
   }
 })
 
+// Check commands run through cmd.exe on Windows and sh elsewhere.
+const nodeCommand = process.platform === 'win32'
+  ? `set "ELECTRON_RUN_AS_NODE=1" && "${process.execPath}"`
+  : `ELECTRON_RUN_AS_NODE=1 exec '${process.execPath.replace(/'/g, `'\\''`)}'`
+
 test('a check runs through the shell: its exit code and the end of its output', async () => {
   const cwd = tmpdir()
-  const passed = await runCheck('node -e "console.log(42)"', cwd, process.env, 30_000)
+  const passed = await runCheck(`${nodeCommand} -e "console.log(42)"`, cwd, process.env, 30_000)
   assert.equal(passed.code, 0)
   assert.match(passed.output, /42/)
   assert.equal(passed.failing, null)
-  const failed = await runCheck('node -e "console.error(\'broken\'); process.exit(3)"', cwd, process.env, 30_000)
+  const failed = await runCheck(`${nodeCommand} -e "console.error('broken'); process.exit(3)"`, cwd, process.env, 30_000)
   assert.equal(failed.code, 3)
   assert.match(failed.output, /broken/)
   assert.equal(failed.failing, null, 'no failing-tests block: the tail alone, as before')
-  const slow = await runCheck('node -e "setTimeout(() => {}, 20000)"', cwd, process.env, 300)
+  const slow = await runCheck(`${nodeCommand} -e "setTimeout(() => {}, 20000)"`, cwd, process.env, 300)
   assert.ok(slow.timedOut)
   assert.notEqual(slow.code, 0)
 })

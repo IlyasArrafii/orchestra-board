@@ -2713,8 +2713,13 @@ const checkWorktreesOf = (repo: string) => String(git(repo, 'worktree', 'list'))
  * phase (the finally around the checks), so a test that saw that phase waits for the removal.
  */
 const checksCleanedUp = (repo: string) => waitFor(() => checkWorktreesOf(repo).length === 0 || undefined)
+// Check commands run through cmd.exe on Windows and sh elsewhere.
+const nodeCommand = process.platform === 'win32'
+  ? `set "ELECTRON_RUN_AS_NODE=1" && "${process.execPath}"`
+  : `ELECTRON_RUN_AS_NODE=1 exec '${process.execPath.replace(/'/g, `'\\''`)}'`
+
 /** A check that passes only when the merged README.md holds `text`; it runs from the temporary worktree's root. */
-const readmeHas = (text: string) => `node -e "process.exit(require('fs').readFileSync('README.md','utf8').includes('${text}')?0:1)"`
+const readmeHas = (text: string) => `${nodeCommand} -e "process.exit(require('fs').readFileSync('README.md','utf8').includes('${text}')?0:1)"`
 
 function withHeldRework(run: Parameters<typeof withBoard>[1], merge = false): Promise<void> {
   return withBoard(
@@ -2873,7 +2878,7 @@ const mergeRunningAlready = /Approve & merge of "Ship it" is running already\./
 
 for (const phase of ['failed', 'conflict'] as const) {
   test(`Approve & merge retries after temporary worktree removal following a ${phase} phase`, () =>
-    withMergeRetryBoard('node -e "process.exit(1)"', async ({ repo, worker, approve }) => {
+    withMergeRetryBoard(`${nodeCommand} -e "process.exit(1)"`, async ({ repo, worker, approve }) => {
       const removal = holdCheckWorktreeRemoval()
       const requests: Promise<{ view: MergeView }>[] = []
       try {
@@ -2918,7 +2923,7 @@ for (const phase of ['failed', 'conflict'] as const) {
 
 test('Approve & merge still refuses a second click while a check runs', () => {
   const releaseFile = '.orca-team/state/release-check'
-  const command = `node -e "setInterval(() => { if (require('node:fs').existsSync(require('node:path').join(process.env.ORCHESTRA_CHECKOUT, '${releaseFile}'))) process.exit(1) }, 50)"`
+  const command = `${nodeCommand} -e "setInterval(() => { if (require('node:fs').existsSync(require('node:path').join(process.env.ORCHESTRA_CHECKOUT, '${releaseFile}'))) process.exit(1) }, 50)"`
   return withMergeRetryBoard(command, async ({ repo, worker, approve }) => {
     await approve()
     try {
@@ -2933,7 +2938,7 @@ test('Approve & merge still refuses a second click while a check runs', () => {
 })
 
 test('Approve & merge refuses a retry at the temporary worktree removal cap and accepts the next click', () =>
-  withMergeRetryBoard('node -e "process.exit(1)"', async ({ repo, worker, approve }) => {
+  withMergeRetryBoard(`${nodeCommand} -e "process.exit(1)"`, async ({ repo, worker, approve }) => {
     setMergeTiming({ cleanupWaitMs: 250 })
     const removal = holdCheckWorktreeRemoval()
     try {
@@ -3208,6 +3213,7 @@ test("a task with a commit in each of two rounds lands as one commit, and after 
 })
 
 test('Approve & merge merges nothing when a check fails, the checkout is dirty or on another branch, or the review asks for changes', () => {
+  const command = `${nodeCommand} -e "console.error('src/worker.ts(1,1): error TS2304'); process.exit(2)"`
   let wt = ''
   return withBoard(
     { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
@@ -3232,7 +3238,7 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       const step = failed.steps.find((entry) => entry.state === 'failed')
       assert.deepEqual([step?.name, step?.detail], ['Worker typecheck', 'Exit code 2.'])
       assert.match(step?.output ?? '', /src\/worker\.ts\(1,1\): error TS2304/)
-      assert.match(failed.message ?? '', /^Worker typecheck failed \(`node -e .*`\), so nothing was merged\.$/)
+      assert.equal(failed.message ?? '', `Worker typecheck failed (\`${command}\`), so nothing was merged.`)
       await unmerged()
 
       // A dirty checkout: the landing shape says which, before any check runs.
@@ -3276,7 +3282,7 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       git: true,
       agents: [TRIS],
       workers: [retained('task_1')],
-      board: { checks: [{ name: 'Worker typecheck', command: `node -e "console.error('src/worker.ts(1,1): error TS2304'); process.exit(2)"` }] }
+      board: { checks: [{ name: 'Worker typecheck', command }] }
     }
   ).finally(() => removeTempFolder(wt))
 })
@@ -3332,7 +3338,7 @@ test('a file that appears while the checks run stops the merge with the same lis
       const merged = await mergeEnd(worker, before)
       assert.equal(merged.phase, 'merged', merged.message ?? '')
     },
-    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { checks: [{ name: 'Drop a stray file', command: `node "${script}"` }] } }
+    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { checks: [{ name: 'Drop a stray file', command: `${nodeCommand} "${script}"` }] } }
   ).finally(() => {
     removeTempFolder(wt)
     removeTempFolder(scripts)
@@ -3387,7 +3393,7 @@ test("a failed check whose output holds the failing-tests block names the test i
       const saved = ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
       assert.equal(saved.steps.find((entry) => entry.state === 'failed')?.failing, step?.failing, 'kept with the Merge section')
     },
-    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { checks: [{ name: 'Plugin tests', command: `node "${script}"` }] } }
+    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { checks: [{ name: 'Plugin tests', command: `${nodeCommand} "${script}"` }] } }
   ).finally(() => {
     removeTempFolder(wt)
     removeTempFolder(scripts)
@@ -3500,7 +3506,7 @@ for (const reported of [true, false]) {
   test(`Approve & merge answers JSON after a resolver ${reported ? 'reports success' : 'exits without reporting'}`, () => {
     let wt = ''
     const releaseFile = '.orca-team/state/release-check'
-    const command = `node -e "setInterval(() => { if (require('node:fs').existsSync(require('node:path').join(process.env.ORCHESTRA_CHECKOUT, '${releaseFile}'))) process.exit(1) }, 50)"`
+    const command = `${nodeCommand} -e "setInterval(() => { if (require('node:fs').existsSync(require('node:path').join(process.env.ORCHESTRA_CHECKOUT, '${releaseFile}'))) process.exit(1) }, 50)"`
     return withBoard(
       resolverSpecs,
       async ({ dir, bin, fake, worker }) => {
