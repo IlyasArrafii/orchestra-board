@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { AlertTriangle, Bot, Gauge, Loader2, Minus, Plus, Sparkles, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { NOTIFY_SETTINGS, type Agent, type BoardPolicy, type DetectedAgent, type JevStatus, type MergeCheckConfig, type NotifyKind, type Team, type TeamState, type WatchStatus } from '@protocol'
-import { detectChange, MAX_MAX_WORKERS, MAX_REVIEW_ROUNDS, MIN_MAX_WORKERS, MIN_REVIEW_ROUNDS, nameFromId, relativeTime, renamedFrom, reviewRoundsFlow, triageLeadProblem, watchStatusLine } from '@shared/model'
+import { detectChange, MAX_MAX_WORKERS, MAX_REVIEW_ROUNDS, mergeCheckRowsAfterSave, MIN_MAX_WORKERS, MIN_REVIEW_ROUNDS, nameFromId, relativeTime, renamedFrom, reviewRoundsFlow, sameMergeChecks, triageLeadProblem, watchStatusLine } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -67,8 +67,10 @@ function useBoardPolicy(state: TeamState | null, onState: (state: TeamState) => 
     if (!state) return
     setBusy(true)
     try {
-      onState(await request('team.saveBoard', { board: patch }))
+      const next = await request('team.saveBoard', { board: patch })
+      onState(next)
       toast.success('Saved.')
+      return next
     } catch (error) {
       toast.error(messageOf(error))
     } finally {
@@ -126,8 +128,19 @@ const WORKER = '__worker'
 function MergeSettings({ state, policy }: { state: TeamState; policy: ReturnType<typeof useBoardPolicy> }) {
   const saved = state.config.board.checks
   const [rows, setRows] = useState<MergeCheckConfig[]>(saved)
-  useEffect(() => setRows(saved), [saved])
-  const changed = JSON.stringify(rows) !== JSON.stringify(saved)
+  const previousSaved = useRef(saved)
+  useEffect(() => {
+    const previous = previousSaved.current
+    previousSaved.current = saved
+    if (!sameMergeChecks(previous, saved)) {
+      setRows((current) => mergeCheckRowsAfterSave(current, previous, saved))
+    }
+  }, [saved])
+  const changed = !sameMergeChecks(rows, saved)
+  const saveChecks = async () => {
+    const next = await policy.save({ checks: rows.filter((row) => row.command.trim()) })
+    if (next) setRows(next.config.board.checks)
+  }
   const set = (index: number, patch: Partial<MergeCheckConfig>) => setRows(rows.map((row, at) => (at === index ? { ...row, ...patch } : row)))
   const resolvers = state.config.agents.filter((agent) => agent.agent && (agent.active || agent.id === state.config.board.resolver))
   return (
@@ -156,7 +169,7 @@ function MergeSettings({ state, policy }: { state: TeamState; policy: ReturnType
           </Button>
           {changed && (
             <>
-              <Button size="sm" disabled={policy.busy} onClick={() => void policy.save({ checks: rows.filter((row) => row.command.trim()) })}>
+              <Button size="sm" disabled={policy.busy} onClick={() => void saveChecks()}>
                 Save checks
               </Button>
               <Button variant="ghost" size="sm" onClick={() => setRows(saved)}>
