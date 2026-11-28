@@ -176,9 +176,9 @@ export class RunWatcher {
   /** The running check: its request ID and home. */
   private request: KilledCheck | null = null
   /**
-   * A check the board killed (deactivate, a new home, no keepalive). The next check asks for that request again
-   * (--retry-request) unless the running watcher handles its answer. A stopped watcher keeps the request for
-   * the next activation even if the check answers before closing.
+   * A check the board killed. The next check asks for that request again (--retry-request) because Orca may
+   * have handed it a batch and marked the mail handled. The stop's save is the watcher's last. The stored
+   * check belongs to the next activation from then on, even if the stopped check answers.
    */
   private killed: KilledCheck | null = null
   /** A check the watch killed because Orca said its terminal was closed (and why): the next check moves. */
@@ -211,7 +211,7 @@ export class RunWatcher {
   stop(): void {
     if (this.stopped) return
     this.stopped = true
-    this.kill()
+    this.kill(true)
     this.wakeUp?.()
     this.update({ state: 'stopped' })
   }
@@ -239,9 +239,10 @@ export class RunWatcher {
     this.deps.status(this.status)
   }
 
-  private kill(): void {
+  private kill(stopping = false): void {
     if (!this.child) return
-    if (this.request) this.remember(this.request)
+    // After the stop's save, the stored check belongs to the next activation.
+    if (this.request && (stopping || !this.stopped)) this.remember(this.request)
     killTree(this.child)
   }
 
@@ -317,9 +318,10 @@ export class RunWatcher {
   /**
    * Asks Orca for a killed check's request again, on the Run and terminal it waited on (on the board's new terminal
    * when that one was closed): Orca replays the batch it handed that check, or answers it now. A replay that fails
-   * had nothing to recover, so it counts as no failure. If the watcher stops during the replay, the request stays
-   * for the next activation even if the check answers. A replay killed while still running can be asked again
-   * unless the watcher handles its answer.
+   * had nothing to recover, so it counts as no failure. While the watcher runs, the next check asks again if the
+   * replay is killed before it answers (no keepalive, a moved home, or a closed terminal). If the replay answers,
+   * the watcher handles it and the next check uses a fresh request. If the watcher stops during the replay, the
+   * request stays for the next activation even if the check answers.
    */
   private async replay(check: KilledCheck): Promise<void> {
     this.moved = false
@@ -444,7 +446,8 @@ export class RunWatcher {
         finish(() => {
           try {
             const messages = parseCheckOutput(stdout, stderr, code)
-            // The running watcher handles this answer. After stop, the next activation must replay it instead.
+            // A running watcher hands the batch to the board, so replaying it would handle it twice.
+            // A stopped watcher leaves the stored check for the next activation.
             if (!this.stopped && this.killed?.requestId === requestId) this.remember(null)
             resolve(messages)
           } catch (error) {
