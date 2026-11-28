@@ -844,8 +844,11 @@ declare module 'orca' {
     'team.deleteAgent': { input: { id: string }; output: TeamState }
     'team.saveTeam': { input: { team: Team; prompt: string; create: boolean }; output: TeamState }
     'team.deleteTeam': { input: { id: string }; output: TeamState }
-    /** Who picks agents (Jev, a lead agent, or you) and where new tasks run. */
-    'team.saveBoard': { input: { board: BoardPolicy }; output: TeamState }
+    /**
+     * Saves the board settings the request carries; the fields it leaves out keep their saved values, so a Settings
+     * save sends only what its control changed.
+     */
+    'team.saveBoard': { input: { board: Partial<BoardPolicy> }; output: TeamState }
     'team.export': { output: TeamExport }
     /** Adds the agents and teams of an export, and updates the ones with the same ID; nothing is deleted. */
     'team.import': { input: { data: unknown }; output: { state: TeamState; message: string } }
