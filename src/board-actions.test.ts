@@ -578,12 +578,12 @@ function holdAssign(
 const WAIT_MS = 120_000
 
 /** Reads until `read` has a value (it may read a file), at most `ms`; one last read when the time is up. */
-async function waitFor<T>(read: () => T | undefined | Promise<T | undefined>, ms = WAIT_MS): Promise<T> {
+async function waitFor<T>(read: () => T | undefined | Promise<T | undefined>, ms = WAIT_MS, what = 'the worker'): Promise<T> {
   const end = Date.now() + ms
   for (;;) {
     const value = await read()
     if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for the worker after ${ms / 1000} seconds`)
+    if (Date.now() > end) throw new Error(`Timed out waiting for ${what} after ${ms / 1000} seconds`)
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
 }
@@ -5359,9 +5359,13 @@ test('an open tab is never replaced, and a terminal show that fails replaces not
       await waitFor(() => (callCount(fake, 'terminal show') >= 4 ? true : undefined))
       // Orca cannot be asked (busy or restarting): that proves nothing, so the tab is kept.
       fake.terminalErrors.term_board = 'runtime_unavailable'
+      // The count is of checks, and each check is a process of its own: on a loaded machine one starts after several
+      // probes pass, so wait for the checks themselves, only the ones made after the first show failed.
       const shows = callCount(fake, 'terminal show')
-      await waitFor(() => (callCount(fake, 'terminal show') >= shows + 6 ? true : undefined))
-      assert.ok(waitCalls(bin).length >= 3)
+      await waitFor(() => (callCount(fake, 'terminal show') > shows ? true : undefined))
+      const checks = waitCalls(bin).length
+      await waitFor(() => (waitCalls(bin).length >= checks + 3 ? true : undefined), WAIT_MS, 'three checks made after a terminal show failed')
+      assert.ok(waitCalls(bin).length >= checks + 3)
       assert.ok(waitCalls(bin).every((args) => argOf(args, '--terminal') === 'term_board'))
       assert.equal(callCount(fake, 'terminal create'), 0)
       assert.equal(callCount(fake, 'orchestration run-use'), 0)
