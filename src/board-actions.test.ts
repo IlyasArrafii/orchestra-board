@@ -22,7 +22,7 @@ import { setClock, setPauseTiming } from './notify'
 import { setCheckWorktreeRemovalGate, setMergeTiming } from './merge'
 import type { Agent, BoardItem, BoardResult, CleanupResult, Decision, MergeView, NextPick, QuestionRecord, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
-import { CLI_SCRIPT, ensureCli, readyText } from './board-cli'
+import { CLI_MODULES, CLI_SCRIPT, cliScriptText, ensureCli, readyText } from './board-cli'
 import { answerRunning } from './questions'
 import { boardCards, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionStatusText, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
@@ -5904,14 +5904,36 @@ async function requestOutcome(worker: MountedWorker, dir: string, name: string):
   return refreshUntil(worker, () => (existsSync(file) && !existsSync(claim) ? (JSON.parse(readFileSync(file, 'utf8')) as { ok: boolean; message: string }) : undefined))
 }
 
-/** Runs `orchestra-board <args>` in the team folder as an agent does, and answers its exit code and what it printed. */
-async function runBoardCli(worker: MountedWorker, dir: string, args: string[]): Promise<{ exitCode: number | null; printed: string }> {
-  const cli = spawn(process.execPath, [join(dir, 'orchestra-board.mjs'), ...args], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true })
+/** Runs the CLI after the board writes it, and returns its exit code and output. */
+async function runBoardCli(worker: MountedWorker, dir: string, args: string[]): Promise<{ exitCode: number | null; printed: string; diagnostics: string }> {
+  const files = [
+    ...CLI_MODULES.map(({ name, source }) => ({ name, contents: readFileSync(source, 'utf8') })),
+    { name: CLI_SCRIPT, contents: cliScriptText() }
+  ]
+  // The board writes in place, so a file can exist before its contents are complete.
+  await waitFor(
+    () => files.every(({ name, contents }) => {
+      const file = join(dir, name)
+      return existsSync(file) && readFileSync(file, 'utf8') === contents
+    }),
+    WAIT_MS,
+    `the board to finish writing ${files.map(({ name }) => name).join(', ')}`
+  )
+
+  const cli = spawn(process.execPath, [join(dir, CLI_SCRIPT), ...args], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true })
   let printed = ''
+  let stderr = ''
   cli.stdout.on('data', (chunk) => (printed += String(chunk)))
-  const exited = new Promise<number | null>((resolve) => cli.on('close', resolve))
-  await refreshUntil(worker, () => (cli.exitCode !== null ? true : undefined))
-  return { exitCode: await exited, printed: printed.trim() }
+  cli.stderr.on('data', (chunk) => (stderr += String(chunk)))
+  let result: { exitCode: number | null } | undefined
+  cli.once('close', (exitCode) => {
+    result = { exitCode }
+  })
+  const diagnostics = () => `CLI stdout: ${printed.trim() || '(empty)'}\nCLI stderr: ${stderr.trim() || '(empty)'}`
+  const { exitCode } = await refreshUntil(worker, () => result, 'the board CLI to exit').catch((cause) => {
+    throw new Error(`${String(cause)}\n${diagnostics()}`, { cause })
+  })
+  return { exitCode, printed: printed.trim(), diagnostics: diagnostics() }
 }
 
 test('assign and start through request files do what the buttons do and say what happened; an unknown task or agent is refused with the reason', () =>
@@ -7304,9 +7326,9 @@ test('orchestra-board steer steers a card that reads Blocked with no decision ga
       taskAWith(fake, bin, 'blocked')
       const card = await taskACard(worker)
       assert.deepEqual([card?.state, card?.label, card?.attention ?? null], ['blocked-no-gate', 'Blocked', null], 'Blocked, with no gate and no mark')
-      const { exitCode, printed } = await runBoardCli(worker, dir, ['steer', 'Ship it', 'Also log the version.'])
-      assert.equal(exitCode, 0)
-      assert.equal(printed, '"Ship it": Agent A got the update on "Ship it" in its session (dispatch ctx_task_1). It is recorded in the spec as a Steer line.')
+      const { exitCode, printed, diagnostics } = await runBoardCli(worker, dir, ['steer', 'Ship it', 'Also log the version.'])
+      assert.equal(exitCode, 0, diagnostics)
+      assert.equal(printed, '"Ship it": Agent A got the update on "Ship it" in its session (dispatch ctx_task_1). It is recorded in the spec as a Steer line.', diagnostics)
       assert.match(taskASpec(dir), /\n## Review\nSteer — \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \(user via Orchestra Board\)\. Also log the version\.\n$/)
       assert.equal(steerNotes(fake).length, 1)
       assert.equal(argOf(steerNotes(fake)[0], '--to'), 'dispatch:ctx_task_1')
@@ -7328,9 +7350,9 @@ test('orchestra-board steer never reports an update Orca did not confirm as deli
       assert.match(taskASpec(dir), /\n## Review\nSteer — .+ UTC \(agent-b via Orchestra Board\)\. Also log the version\.\n$/, 'the line stays, signed with the agent')
 
       // The command itself, as an agent runs it: the board's outcome is printed as it is, with the exit code of a refusal.
-      const { exitCode, printed } = await runBoardCli(worker, dir, ['steer', 'Ship it', 'Also log the version.', 'agent-b'])
-      assert.equal(exitCode, 1)
-      assert.equal(printed, unconfirmed)
+      const { exitCode, printed, diagnostics } = await runBoardCli(worker, dir, ['steer', 'Ship it', 'Also log the version.', 'agent-b'])
+      assert.equal(exitCode, 1, diagnostics)
+      assert.equal(printed, unconfirmed, diagnostics)
       assert.ok(!/in its session/.test(printed), 'never said delivered')
     },
     STEER_TEAM
