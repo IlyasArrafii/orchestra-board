@@ -5320,6 +5320,9 @@ for (const replay of [false, true]) {
           child.emit('close', 0)
         }
 
+        // Let any storage write from the close handler reach the host before reloading.
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        assert.deepEqual(host.data().storage.watchKilledCheck, { requestId, home }, 'the stopped check stays stored after its late answer closes')
         const reloaded = await mountCheckedWorker(workerModule, { host })
         try {
           const notice = 'Bagas asked: Which port?'
