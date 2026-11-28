@@ -155,16 +155,23 @@ function MergeSettings({ state, policy }: { state: TeamState; policy: ReturnType
         <ul className="grid gap-2" aria-labelledby="checks-label">
           {rows.map((row, index) => (
             <li key={index} className="grid gap-2 sm:grid-cols-[minmax(0,180px)_minmax(0,1fr)_auto]">
-              <Input aria-label="Check name" placeholder="Name" value={row.name} onChange={(event) => set(index, { name: event.target.value })} />
-              <Input aria-label="Command" placeholder="Command, run from the repository root" className="font-mono text-xs" value={row.command} onChange={(event) => set(index, { command: event.target.value })} />
-              <Button variant="ghost" size="sm" onClick={() => setRows(rows.filter((_, at) => at !== index))}>
+              <Input aria-label="Check name" placeholder="Name" value={row.name} disabled={policy.busy} onChange={(event) => set(index, { name: event.target.value })} />
+              <Input
+                aria-label="Command"
+                placeholder="Command, run from the repository root"
+                className="font-mono text-xs"
+                value={row.command}
+                disabled={policy.busy}
+                onChange={(event) => set(index, { command: event.target.value })}
+              />
+              <Button variant="ghost" size="sm" disabled={policy.busy} onClick={() => setRows(rows.filter((_, at) => at !== index))}>
                 Remove
               </Button>
             </li>
           ))}
         </ul>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" onClick={() => setRows([...rows, { name: '', command: '' }])}>
+          <Button variant="outline" size="sm" disabled={policy.busy} onClick={() => setRows([...rows, { name: '', command: '' }])}>
             <Plus /> Add a check
           </Button>
           {changed && (
@@ -172,7 +179,7 @@ function MergeSettings({ state, policy }: { state: TeamState; policy: ReturnType
               <Button size="sm" disabled={policy.busy} onClick={() => void saveChecks()}>
                 Save checks
               </Button>
-              <Button variant="ghost" size="sm" onClick={() => setRows(saved)}>
+              <Button variant="ghost" size="sm" disabled={policy.busy} onClick={() => setRows(saved)}>
                 Cancel
               </Button>
             </>
