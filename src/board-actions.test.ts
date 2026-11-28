@@ -1,10 +1,12 @@
 // Card actions end to end on the mock host: two at once on one card, and a start repeated after it was cut off.
 // The Node reader reads the board through a stand-in `orca` that shows no tasks, as the board does right after a start,
 // before it sees the new Orca task. The worker's own orca calls go to an in-memory Orca (setOrcaRunner).
-import { execFileSync, spawn } from 'node:child_process'
+import { ChildProcess, execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { test as nodeTest, type TestContext } from 'node:test'
 import { assert, mockHost, test } from 'orca/testing'
 import { assertJsonAnswer, mountCheckedWorker, type MountedWorker } from './test-worker'
@@ -242,6 +244,8 @@ type BoardOptions = {
   reviewWait?: Record<string, { round: number; reviewer: string; since?: string }>
   /** The watcher's timing for the test (see setWatchTiming). */
   timing?: Partial<WatchTiming>
+  /** Overrides selected checks when a test needs to control exactly when their close event arrives. */
+  waitChild?: (args: string[]) => ChildProcess | undefined
   /** Merge sections the plugin's storage holds from the start, by card key. */
   mergeViews?: Record<string, MergeView>
   /** state/orchestra-runs.json from the start: the starts the board recorded. */
@@ -262,6 +266,8 @@ type BoardOptions = {
  * takes the mail, keeps it under its --retry-request as Orca does, then hangs without a keepalive. A check whose
  * --retry-request has a kept batch answers it at once, as Orca replays a request. Each process adds its pid to
  * wait-pids.txt and its arguments to wait-calls.txt.
+ * A test can replace selected checks through `waitChild` and deliver their stdout and close events itself.
+ * It writes requests/<id>.json in Orca's place so the next real check can replay that batch.
  */
 const WAIT_SCRIPT = `
 const { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs')
@@ -438,6 +444,8 @@ async function withBoard(
   setMergeTiming(null)
   setCheckWorktreeRemovalGate(null)
   setWaitSpawner((args, env) => {
+    const controlled = options.waitChild?.(args)
+    if (controlled) return controlled
     const child = spawn(process.execPath, [join(bin, 'orca-wait.cjs'), ...args], { env: { ...env, ELECTRON_RUN_AS_NODE: '1', FAKE_ORCA_DIR: bin }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
     // Kept at spawn, before the script writes wait-pids.txt: a check started just before a deactivate counts too.
     appendFileSync(join(bin, 'spawned-pids.txt'), `${child.pid}\n`)
@@ -5271,6 +5279,68 @@ test('a batch Orca handed a check the board killed is not lost: the next check a
     },
     { timing: { waitMs: 300, keepaliveMs: 1000, backoffMs: 100, maxBackoffMs: 200 } }
   ))
+
+for (const replay of [false, true]) {
+  test(`a ${replay ? 'replay' : 'new check'} that answers after deactivate is replayed once by the next activation`, () => {
+    const home = { runId: 'run_board', terminal: 'term_board' }
+    const previous = { requestId: 'previous-check', home }
+    const stdout = new PassThrough()
+    // A kill can return before the check closes. Keep the answer and close under the test's control.
+    const child = Object.assign(new ChildProcess(), { stdout, kill: () => true })
+    let firstCheck: string[] | undefined
+    return withBoard(
+      { 'bagas-ship-it.md': SHIPPED },
+      async ({ bin, fake, worker, host }) => {
+        let requestId: string
+        try {
+          const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+          fake.tasks.push(round1)
+          boardSees(bin, [round1])
+          await shipItCard(worker)
+          requestId = argOf(await waitFor(() => firstCheck), '--retry-request')
+          if (replay) assert.equal(requestId, previous.requestId)
+          await worker.deactivate()
+          assert.deepEqual(host.data().storage.watchKilledCheck, { requestId, home })
+
+          const message = { id: 'late-message', from: 'term_worker', to: 'run:run_board', handled: false, type: 'question', body: 'Which port?', payload: { taskId: 'task_1' } }
+          const answer = JSON.stringify({ ok: true, result: { messages: [message] } })
+          // Orca records the batch under its request before the old check hands over the answer.
+          mkdirSync(join(bin, 'requests'))
+          writeFileSync(join(bin, 'requests', `${requestId}.json`), answer)
+          const ended = once(stdout, 'end')
+          stdout.end(answer)
+          await ended
+        } finally {
+          child.emit('close', 0)
+        }
+
+        const reloaded = await mountCheckedWorker(workerModule, { host })
+        try {
+          const notice = 'Bagas asked: Which port?'
+          await waitFor(() => notices(reloaded).find((message) => message === notice), 10_000, 'the reloaded worker to show the late question')
+          await waitFor(() => waitCalls(bin)[1])
+          assert.equal(argOf(waitCalls(bin)[0], '--retry-request'), requestId)
+          assert.equal(waitCalls(bin).filter((args) => argOf(args, '--retry-request') === requestId).length, 1)
+          assert.deepEqual(notices(worker), [])
+          assert.deepEqual(notices(reloaded).filter((message) => message === notice), [notice])
+          assert.deepEqual(fake.replies.map((args) => argOf(args, '--id')), ['late-message'])
+          assert.equal(host.data().storage.watchKilledCheck ?? null, null)
+        } finally {
+          await reloaded.request('board.load', { force: true }).catch(() => undefined)
+          await reloaded.deactivate()
+        }
+      },
+      {
+        storage: replay ? { watchKilledCheck: previous } : undefined,
+        waitChild: (args) => {
+          if (firstCheck) return undefined
+          firstCheck = args
+          return child
+        }
+      }
+    )
+  })
+}
 
 /** The person closes a terminal's tab: Orca keeps its record as closed, and a check bound to it still gets keepalives. */
 function closeTab(fake: FakeOrca, handle: string): void {

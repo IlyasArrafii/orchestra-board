@@ -1,10 +1,59 @@
 // The watch's parts that need no Orca: reading a check's answer, whether a worker is gone, and the marks on cards.
+import { ChildProcess } from 'node:child_process'
+import { once } from 'node:events'
+import { PassThrough } from 'node:stream'
 import { assert, test } from 'orca/testing'
-import { AttentionStore, checkWaitArgs, settleFailedStop, dispatchHealth, parseCheckOutput, readKilledCheck, terminalClosed, withAttention, type AttentionEntry } from './run-watch'
+import { AttentionStore, RunWatcher, checkWaitArgs, settleFailedStop, dispatchHealth, parseCheckOutput, readKilledCheck, setWaitSpawner, terminalClosed, withAttention, type AttentionEntry, type KilledCheck } from './run-watch'
 import { messagePayload, retryWorkerArgs, type OrcaCall } from './task-actions'
 import type { Agent, BoardItem } from './protocol'
 
 const HOME = { terminal: 'term_board', runId: 'run_board' }
+
+test('a restart that kills an answered check handles its batch without replaying the request', async () => {
+  const stdout = new PassThrough()
+  const first = Object.assign(new ChildProcess(), { stdout, kill: () => true })
+  const next = Object.assign(new ChildProcess(), { kill: () => true })
+  const message = { id: 'msg_1', type: 'question', body: 'Which port?' }
+  const batches: unknown[] = []
+  const requests: (string | undefined)[] = []
+  const saved: (KilledCheck | null)[] = []
+  const watcher = new RunWatcher({
+    home: async () => HOME,
+    terminalClosed: async () => null,
+    env: () => ({}),
+    status: () => {},
+    log: () => {},
+    onMessages: (messages) => batches.push(messages),
+    killed: { load: async () => null, save: (check) => saved.push(check) }
+  })
+  setWaitSpawner((args) => {
+    requests.push(args.at(-1))
+    return requests.length === 1 ? first : next
+  })
+  try {
+    watcher.start()
+    // Let the watcher reach the spawner after loading its saved check and home.
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    const [requestId] = requests
+    assert.ok(requestId)
+    const ended = once(stdout, 'end')
+    stdout.end(JSON.stringify({ ok: true, result: { messages: [message] } }))
+    await ended
+    watcher.restart()
+    assert.deepEqual(saved, [{ requestId, home: HOME }])
+    first.emit('close', 0)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(requests.length, 2)
+    assert.notEqual(requests[1], requestId)
+    assert.deepEqual(batches, [[message]])
+    assert.deepEqual(saved, [{ requestId, home: HOME }, null])
+  } finally {
+    watcher.stop()
+    first.emit('close', 1)
+    next.emit('close', 1)
+    setWaitSpawner(null)
+  }
+})
 
 test('a check waits on the board Run as its terminal, and its answer gives the messages, none on a timeout, or the error', () => {
   const id = '0b9f3c1e-6a3d-4f7e-9a51-2c8e5d7f1a20'
