@@ -208,7 +208,10 @@ export function validateBoard(board: BoardPolicy, config: TeamConfig): string[] 
   return errors
 }
 
-/** Who picks agents and where tasks run (team.json `board`). */
+/**
+ * Who picks agents and where tasks run (team.json `board`): the fields `input` leaves out keep the values team.json
+ * holds, and the merged board is checked before it is written.
+ */
 export async function saveBoard(teamFolder: string, input: Partial<BoardPolicy>): Promise<TeamState> {
   const config = await readConfig(teamFolder)
   const board = normalizeBoard({ ...config.board, ...input })

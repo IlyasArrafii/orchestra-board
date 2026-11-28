@@ -375,3 +375,49 @@ test('max concurrent workers is a whole number from 1 to 10, 3 by default; anyth
     assert.equal(state.config.board.maxWorkers, 5)
     assert.equal(JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8')).board.maxWorkers, 5, 'saved as board.maxWorkers')
   }))
+
+test('a board save of one setting keeps the merge checks, the resolver and every other board setting team.json holds', () =>
+  withFolder(async (dir) => {
+    const checks = [{ name: 'Worker typecheck', command: 'bun run typecheck' }]
+    const saved = { picker: 'me', branch: 'current', commands: false, reviews: 'ask', consults: 'in-session', reviewRounds: 2, leadTriage: false, checks, resolver: 'bagas' } as const
+    writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, agents: [agent({ id: 'bagas', name: 'Bagas' })], board: { ...DEFAULT_BOARD, ...saved } }))
+    const state = await saveBoard(dir, { maxWorkers: 4 })
+    const expected = { ...DEFAULT_BOARD, ...saved, maxWorkers: 4 }
+    assert.deepEqual(state.config.board, expected, 'the answer holds the saved board with the one field changed')
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8')).board, expected, 'team.json holds the merge check, the resolver and every other setting')
+  }))
+
+test('a board save of one setting keeps a merge check another save wrote after the caller read the team', () =>
+  withFolder(async (dir) => {
+    const file = join(dir, 'team.json')
+    const first = [{ name: 'Typecheck', command: 'bun run typecheck' }]
+    const newer = [{ name: 'Lint', command: 'bun run lint' }]
+    writeFileSync(file, JSON.stringify({ version: 1, agents: [agent({ id: 'bagas', name: 'Bagas' })], board: { ...DEFAULT_BOARD, checks: first } }))
+    const read = await readConfig(dir)
+    assert.deepEqual(read.board.checks, first, 'the caller holds the checks it read')
+    // Another Settings view saves the checks while this caller still holds the team it read.
+    const changed = JSON.parse(readFileSync(file, 'utf8'))
+    changed.board.checks = newer
+    writeFileSync(file, JSON.stringify(changed))
+    const state = await saveBoard(dir, { maxWorkers: 5 })
+    assert.equal(state.config.board.maxWorkers, 5)
+    assert.deepEqual(state.config.board.checks, newer, 'the answer keeps the newer checks')
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).board.checks, newer, 'team.json keeps the newer checks')
+  }))
+
+test('a partial board save is checked as merged: an invalid merged board is refused and team.json is unchanged', () =>
+  withFolder(async (dir) => {
+    const file = join(dir, 'team.json')
+    const agents = [agent({ id: 'bagas', name: 'Bagas' }), agent({ id: 'budi', name: 'Budi', agent: null })]
+    writeFileSync(file, JSON.stringify({ version: 1, agents, board: { ...DEFAULT_BOARD, picker: 'me' } }))
+    const before = readFileSync(file, 'utf8')
+    await assert.rejects(() => saveBoard(dir, { picker: 'lead' }), /Choose the lead agent who names the assignee and the reviewer\./)
+    assert.equal(readFileSync(file, 'utf8'), before, 'a refused save writes nothing')
+
+    // The merged board is checked, not the patch alone: team.json's resolver is a lead with no agent CLI, so a save
+    // of another setting is refused too, which a save that wrote the patch as the whole board would not catch.
+    writeFileSync(file, JSON.stringify({ version: 1, agents, board: { ...DEFAULT_BOARD, picker: 'me', resolver: 'budi' } }))
+    const withLeadResolver = readFileSync(file, 'utf8')
+    await assert.rejects(() => saveBoard(dir, { maxWorkers: 4 }), /Budi is the lead, with no agent CLI, so it cannot resolve merge conflicts\./)
+    assert.equal(readFileSync(file, 'utf8'), withLeadResolver, 'the second refused save writes nothing')
+  }))

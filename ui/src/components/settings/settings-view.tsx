@@ -60,14 +60,14 @@ function Choice({ name, value, checked, onPick, title, detail, disabled, childre
   )
 }
 
-/** Saves team.json `board` (who picks agents, where tasks run) and hands back the new team. */
+/** Saves the team.json `board` fields a setting changed; the ones the patch leaves out keep their saved values. */
 function useBoardPolicy(state: TeamState | null, onState: (state: TeamState) => void) {
   const [busy, setBusy] = useState(false)
   const save = async (patch: Partial<BoardPolicy>) => {
     if (!state) return
     setBusy(true)
     try {
-      onState(await request('team.saveBoard', { board: { ...state.config.board, ...patch } }))
+      onState(await request('team.saveBoard', { board: patch }))
       toast.success('Saved.')
     } catch (error) {
       toast.error(messageOf(error))
