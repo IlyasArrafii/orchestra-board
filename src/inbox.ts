@@ -4,7 +4,7 @@
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
-import { CLI_SCRIPT, cliCommand, ensureCli, REQUEST_WAIT_SECONDS, writeIfChanged } from './board-cli'
+import { CLI_MODULES, CLI_SCRIPT, cliCommand, ensureCli, REQUEST_WAIT_SECONDS, writeIfChanged } from './board-cli'
 import { launcherName } from './node-launcher'
 import type { Agent, BoardPolicy, Priority } from './protocol'
 import { DEFAULT_BRIEF } from './shared/brief'
@@ -245,7 +245,7 @@ Check each item without changing anything, then answer with a checklist (done or
 2. The team: ${join(teamFolder, 'team.json')} has at least one active agent with an Agent CLI ("agent" not null). Fix: Orchestra Board → Settings → Agents → Add agent.
 3. Who picks the agents (team.json "board.picker"): jev needs a TypeSafe key, which only the board can see (Settings → Decisions says whether one is saved); lead needs "board.lead"; me needs nothing.
 4. Where tasks run (team.json "board.branch"): for "new", \`orca worktree list\` must show ${repo}. Fix: add the repository to Orca, or choose "The current checkout" in Settings → Board.
-5. The board's files: ${join(teamFolder, GUIDE_FILE)}, ${join(teamFolder, SESSIONS_DIR)}, ${join(teamFolder, CLI_SCRIPT)} and ${join(teamFolder, launcherName(CLI_SCRIPT))} exist (the board writes them when it opens), and \`${cli} help\` prints the commands.
+5. The board's files: ${join(teamFolder, GUIDE_FILE)}, ${join(teamFolder, SESSIONS_DIR)}, ${join(teamFolder, CLI_SCRIPT)}, ${CLI_MODULES.map((module) => join(teamFolder, module.name)).join(', ')} and ${join(teamFolder, launcherName(CLI_SCRIPT))} exist (the board writes them when it opens), and \`${cli} help\` prints the commands.
 
 ## agents
 

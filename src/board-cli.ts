@@ -30,6 +30,16 @@ const CONSOLE_INPUT_SOURCE = fileURLToPath(new URL('../scripts/console-input.mjs
 const SETTINGS_LINE = /^const BOARD = .*$/m
 
 /**
+ * The modules the command line imports from next to itself in the team folder: each file's name there and the plugin
+ * script it is written from. `scripts/orchestra-board.mjs` imports each of these; a test checks the two lists agree, both
+ * ways, so a new import is one entry here.
+ */
+export const CLI_MODULES = [
+  { name: WINDOWS_COMMAND_SCRIPT, source: WINDOWS_COMMAND_SOURCE },
+  { name: CONSOLE_INPUT_SCRIPT, source: CONSOLE_INPUT_SOURCE }
+] as const
+
+/**
  * The flags the CLI's `session` passes to each CLI it starts, built by launchFlags (the one source of every start's
  * flags) with {model} and {effort} in place of the values, which the CLI fills in from team.json when it runs. So a
  * change in Settings → Agents applies to the next session at once, before the board rewrites any file.
@@ -63,19 +73,24 @@ export function cliCommand(teamFolder: string, platform: LauncherPlatform = laun
 }
 
 /**
- * Writes its shared Windows command module, its shared console input module, orchestra-board.mjs and this platform's
- * launcher when missing or out of date, and removes the PowerShell scripts earlier boards wrote.
+ * Writes the modules the command line imports, orchestra-board.mjs and this platform's launcher when missing or out of
+ * date, and removes the PowerShell scripts earlier boards wrote.
  */
 export async function ensureCli(teamFolder: string, executable: string = process.execPath, runtime: string | null = null): Promise<void> {
-  // The command line imports this module: it is written before the command line, never after.
-  await writeIfChanged(join(teamFolder, WINDOWS_COMMAND_SCRIPT), await readFile(WINDOWS_COMMAND_SOURCE, 'utf8'))
-  await ensureConsoleInput(teamFolder)
+  // The command line's imports come first: never write a command line that imports a module that is not there yet.
+  await ensureCliModules(teamFolder)
   await writeIfChanged(join(teamFolder, CLI_SCRIPT), cliScriptText(runtime))
   await ensureLauncher(teamFolder, CLI_SCRIPT, executable)
   // force: a team edit and a board pass may both keep these files, and the other one may have removed it already.
   for (const name of LEGACY_SCRIPTS) await rm(join(teamFolder, name), { force: true })
 }
 
+/** Writes each module the command line imports next to it in the team folder, when it is missing or out of date. */
+export async function ensureCliModules(teamFolder: string): Promise<void> {
+  for (const module of CLI_MODULES) await writeIfChanged(join(teamFolder, module.name), await readFile(module.source, 'utf8'))
+}
+
+/** Writes the console input module the board's terminal program imports next to it (ensureBoardTerminal). */
 export async function ensureConsoleInput(teamFolder: string): Promise<void> {
   await writeIfChanged(join(teamFolder, CONSOLE_INPUT_SCRIPT), await readFile(CONSOLE_INPUT_SOURCE, 'utf8'))
 }

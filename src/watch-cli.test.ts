@@ -1,12 +1,12 @@
 // `orchestra-board watch` on a prepared team folder: the CLI as the board writes it, run on this Node, reading a
 // state/cards.json and a state/events.ndjson the test writes and appends to while the watch runs.
 import { spawn, type ChildProcess } from 'node:child_process'
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { removeTempFolder } from './test-temp-folder'
-import { CLI_SCRIPT, cliScriptText, CONSOLE_INPUT_SCRIPT, WINDOWS_COMMAND_SCRIPT } from './board-cli'
+import { CLI_SCRIPT, cliScriptText, ensureCliModules } from './board-cli'
 import type { CardRow, CardsState, LogLine, TaskRow } from './event-log'
 
 const WAIT_MS = 30_000
@@ -48,11 +48,10 @@ const line = (entry: LogLine) => `${JSON.stringify(entry)}\n`
 
 type Team = { dir: string; append: (...entries: LogLine[]) => void; cards: (state: CardsState | string) => void; alive: (at: Date) => void }
 
-function team(): Team {
+async function team(): Promise<Team> {
   const dir = mkdtempSync(join(tmpdir(), 'watch-cli-'))
   mkdirSync(join(dir, 'state'), { recursive: true })
-  copyFileSync(new URL('../scripts/console-input.mjs', import.meta.url), join(dir, CONSOLE_INPUT_SCRIPT))
-  copyFileSync(new URL('../scripts/windows-command.mjs', import.meta.url), join(dir, WINDOWS_COMMAND_SCRIPT))
+  await ensureCliModules(dir)
   writeFileSync(join(dir, CLI_SCRIPT), cliScriptText(), 'utf8')
   writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, agents: ['Agent A', 'Agent B', 'Agent C', 'Agent D'].map((name) => ({ id: name.toLowerCase().replace(' ', '-'), name })) }), 'utf8')
   const t: Team = {
@@ -97,7 +96,7 @@ const shown = (w: Watch) => w.lines.map((text) => text.replace(/^\[\d\d:\d\d:\d\
 const has = (w: Watch, text: string) => shown(w).includes(text)
 
 async function withTeam(run: (t: Team, started: Watch[]) => Promise<void>): Promise<void> {
-  const t = team()
+  const t = await team()
   const started: Watch[] = []
   try {
     await run(t, started)

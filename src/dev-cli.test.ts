@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
 import { removeTempFolderWithRetry } from './test-temp-folder'
-import { CLI_SCRIPT, cliScriptText, CONSOLE_INPUT_SCRIPT, WINDOWS_COMMAND_SCRIPT } from './board-cli'
+import { CLI_SCRIPT, cliScriptText, ensureCliModules, WINDOWS_COMMAND_SCRIPT } from './board-cli'
 import type { LogLine } from './event-log'
 
 const WAIT_MS = 30_000
@@ -39,7 +39,7 @@ type Bench = { root: string; repo: string; runtime: string; team: string; append
 type BenchOptions = { runtime: boolean; team?: string }
 
 /** A checkout on main holding scripts/dev-runtime.mjs and its team folder, and a runtime worktree at main. */
-function bench(cli: BenchOptions = { runtime: true }): Bench {
+async function bench(cli: BenchOptions = { runtime: true }): Promise<Bench> {
   const root = mkdtempSync(join(tmpdir(), 'dev-cli-'))
   const repo = join(root, 'board')
   const runtime = join(root, 'board-runtime')
@@ -54,8 +54,7 @@ function bench(cli: BenchOptions = { runtime: true }): Bench {
   git(repo, 'commit', '-q', '-m', 'chore: start')
   git(repo, 'worktree', 'add', '-q', '--detach', runtime, 'main')
   mkdirSync(join(team, 'state'), { recursive: true })
-  copyFileSync(new URL('../scripts/console-input.mjs', import.meta.url), join(team, CONSOLE_INPUT_SCRIPT))
-  copyFileSync(new URL('../scripts/windows-command.mjs', import.meta.url), join(team, WINDOWS_COMMAND_SCRIPT))
+  await ensureCliModules(team)
   writeFileSync(join(team, CLI_SCRIPT), cliScriptText(cli.runtime ? runtime : null), 'utf8')
   writeFileSync(join(team, 'state', 'events.ndjson'), '', 'utf8')
   return {
@@ -107,7 +106,7 @@ const head = (b: Bench) => git(b.runtime, 'rev-parse', 'HEAD')
 const samePath = (a: string, b: string) => resolve(a).toLowerCase() === resolve(b).toLowerCase()
 
 async function withBench(run: (b: Bench, started: Dev[]) => Promise<void>, cli?: BenchOptions): Promise<void> {
-  const b = bench(cli)
+  const b = await bench(cli)
   const started: Dev[] = []
   try {
     await run(b, started)
