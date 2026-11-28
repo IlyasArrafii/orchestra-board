@@ -2,11 +2,11 @@
 // The board writes this file into the team folder with its settings on the BOARD line, next to the launchers that
 // run it (orchestra-board.cmd on Windows, orchestra-board.sh elsewhere), and rewrites them when they change.
 // It reads only the team folder: the board files the worker keeps current (state/board.md, state/tasks.md, state/ready.md,
-// state/questions.md, state/cards.json, the event log state/events.ndjson, state/alive, team.json, sessions/<id>.md) and the requests/ the
-// worker serves. Plain JavaScript, no dependencies. ORCHESTRA_WATCH_POLL_MS and ORCHESTRA_WATCH_QUIET_SECONDS set how
-// often `watch` reads the log and how long a board without a sign of life stays unremarked (tests shorten both);
-// ORCHESTRA_DEV_POLL_MS, ORCHESTRA_DEV_GIT_MS and ORCHESTRA_DEV_BACK_SECONDS do the same for `dev`, which also runs git and, for a board run
-// from a runtime folder (BOARD.runtime), the checkout's scripts/dev-runtime.mjs.
+// state/questions.md, state/cards.json, the event log state/events.ndjson, state/alive, team.json, sessions/<id>.md)
+// and the requests/ the worker serves. Plain JavaScript, no dependencies. ORCHESTRA_WATCH_POLL_MS and
+// ORCHESTRA_WATCH_QUIET_SECONDS set how often `watch` reads the log and how long it waits for a sign of life;
+// ORCHESTRA_DEV_POLL_MS, ORCHESTRA_DEV_GIT_MS and ORCHESTRA_DEV_BACK_SECONDS do the same for `dev`, which also runs
+// git and, for a board run from a runtime folder (BOARD.runtime), the checkout's scripts/dev-runtime.mjs.
 import { spawn, spawnSync } from 'node:child_process'
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
@@ -821,6 +821,21 @@ function gitIn(folder, args) {
   return result.status === 0 ? result.stdout.trim() : null
 }
 
+/** The newest recorded move to commit, ignoring reflog entries that kept the same commit. */
+function lastRefMove(folder, ref, commit) {
+  const log = gitIn(folder, ['reflog', 'show', '--date=unix', '--format=%H%x09%gD', ref])
+  if (!log) return null
+  let time = null
+  for (const line of log.split(/\r?\n/)) {
+    const [hash, selector] = line.split('\t')
+    const seconds = selector?.match(/@\{(\d+)\}$/)?.[1]
+    if (!seconds) return null
+    if (hash !== commit) return time === null ? null : { time, from: hash }
+    time = Number(seconds)
+  }
+  return { time, from: null }
+}
+
 /**
  * dev: for a board that runs from a runtime folder (BOARD.runtime, README "Developing the board"), moves the runtime to
  * the checkout's branch after each merge: once the merge's cleanup is logged (an update reloads the board, and a reload
@@ -838,10 +853,11 @@ async function dev(args) {
   const repo = dirname(TEAM_FOLDER)
   const script = join(repo, 'scripts', 'dev-runtime.mjs')
   // dev-runtime.mjs takes <repo>/.orca-team as the team folder unless told another.
-  const teamFolder = basename(TEAM_FOLDER) === '.orca-team' ? [] : ['--team-folder', TEAM_FOLDER]
+  const teamFolderArgs = basename(TEAM_FOLDER) === '.orca-team' ? [] : ['--team-folder', TEAM_FOLDER]
+  const teamFolderText = teamFolderArgs.map((arg, index) => index === 0 ? ` ${arg}` : ` "${arg}"`).join('')
   const say = (text) => process.stdout.write(`[${clockTime()}] Dev · ${text}\n`)
   const short = (hash) => hash.slice(0, 7)
-  const scriptCommand = (action) => `node "${script}" ${action} --repo "${repo}" --runtime "${runtime}"${teamFolder.length ? ` --team-folder "${TEAM_FOLDER}"` : ''}`
+  const scriptCommand = (action) => `node "${script}" ${action} --repo "${repo}" --runtime "${runtime}"${teamFolderText}`
   process.stdout.on('error', () => process.exit(0))
 
   /** The checkout's branch and its commit; null while the checkout is on no branch. */
@@ -852,6 +868,53 @@ async function dev(args) {
   }
   /** The runtime's commit; null when its folder is gone or is no worktree. */
   const runtimeHead = () => (existsSync(runtime) ? gitIn(runtime, ['rev-parse', '--verify', 'HEAD']) : null)
+
+  let lastRuntimeBranch = null
+  /** Report changes to the runtime's branch. An empty result means detached, and null means Git could not tell. */
+  const checkRuntimeBranch = () => {
+    const branch = gitIn(runtime, ['branch', '--show-current'])
+    if (branch !== null && branch !== lastRuntimeBranch) {
+      if (branch) say(`runtime ${runtime} is on branch ${branch}: left as it is until detached again.`)
+      else if (lastRuntimeBranch) say(`runtime ${runtime} is detached again.`)
+      lastRuntimeBranch = branch
+    }
+    return branch
+  }
+
+  /** The commit a runtime behind the branch was sent back from after the branch last moved, or null. */
+  const sentBackFrom = (head, branch) => {
+    if (head === branch.commit) return null
+    const runtimeMove = lastRefMove(runtime, 'HEAD', head)
+    if (!runtimeMove?.from) return null
+    const branchMove = lastRefMove(repo, `refs/heads/${branch.ref}`, branch.commit)
+    // Reflog timestamps have second precision. Equal times cannot establish which ref moved last.
+    if (!branchMove || runtimeMove.time <= branchMove.time) return null
+    if (gitIn(repo, ['merge-base', '--is-ancestor', head, branch.commit]) === null) return null
+    return gitIn(repo, ['merge-base', '--is-ancestor', head, runtimeMove.from]) !== null ? runtimeMove.from : null
+  }
+  const reportSentBack = (head, from, ref) =>
+    say(`runtime ${runtime} at ${short(head)} was sent back from ${short(from)}: left as it is until ${ref} moves.`)
+
+  /** Report where the runtime stands and whether it qualifies for startup catch-up. */
+  const reportStartupStatus = (head, branch, detached) => {
+    const { ref, commit } = branch
+    if (head === commit) {
+      say(`runtime ${runtime} at ${short(head)}, up to date with ${ref}.`)
+      return false
+    }
+    if (gitIn(repo, ['merge-base', '--is-ancestor', head, commit]) === null) {
+      say(`runtime ${runtime} at ${short(head)}, ahead of or apart from ${ref} (${short(commit)}): left as it is until ${ref} moves.`)
+      return false
+    }
+    const from = detached ? sentBackFrom(head, branch) : null
+    if (from) {
+      reportSentBack(head, from, ref)
+      return false
+    }
+    const behind = gitIn(repo, ['rev-list', '--count', `${head}..${commit}`]) ?? '?'
+    say(`runtime ${runtime} at ${short(head)}, behind ${ref} (${short(commit)}) by ${behind} commit(s).`)
+    return true
+  }
 
   // The merges the log shows running (by card: title and last event's time) and the merge commits it names. A failed
   // step, a refusal (a merge-step that failed) or a conflict ends a merge without a cleanup.
@@ -897,7 +960,7 @@ async function dev(args) {
 
   /** dev-runtime.mjs update, from the checkout, on this Node; the runtime's new commit, or null when it did not move. */
   const update = (ref, from) => {
-    const result = spawnSync(process.execPath, [script, 'update', '--repo', repo, '--runtime', runtime, ...teamFolder, '--ref', ref], { cwd: repo, encoding: 'utf8', windowsHide: true })
+    const result = spawnSync(process.execPath, [script, 'update', '--repo', repo, '--runtime', runtime, ...teamFolderArgs, '--ref', ref], { cwd: repo, encoding: 'utf8', windowsHide: true })
     if (result.status !== 0) {
       const message = `${result.stderr ?? ''}${result.stdout ?? ''}`.replace(/\s+/g, ' ').trim() || result.error?.message || 'no message'
       say(`the update to ${ref} failed: dev-runtime.mjs exited ${result.status ?? 'without a code'}: ${message} The next move of ${ref} tries again; to try now, run ${scriptCommand('update')}`)
@@ -910,12 +973,15 @@ async function dev(args) {
     return to
   }
 
-  // Where the runtime stands at the start. One behind the branch follows it at once (once no merge runs); one ahead of
-  // it or apart from it (another line of history) is left as it is until the branch moves.
+  // A runtime behind the branch can catch up once no merge runs. A rollback, or a runtime ahead of or apart from the
+  // branch, waits for the branch to move.
   const first = target()
   const startHead = runtimeHead()
+  const startBranch = startHead ? checkRuntimeBranch() : null
+  // Startup catch-up must be decided again if the runtime changes while it waits or was on a branch.
+  let checkedStartupHead = startBranch === '' ? startHead : null
   let followed = null
-  let pending = false
+  let pending = null
   let gone = false
   if (!first) say(`${repo} is on no branch: the runtime follows once it is on one.`)
   if (!startHead) {
@@ -923,12 +989,7 @@ async function dev(args) {
     say(`the runtime folder ${runtime} is gone: recreate it with ${scriptCommand('setup')}`)
   } else if (first) {
     followed = first.commit
-    if (startHead === first.commit) say(`runtime ${runtime} at ${short(startHead)}, up to date with ${first.ref}.`)
-    else if (gitIn(repo, ['merge-base', '--is-ancestor', startHead, first.commit]) !== null) {
-      const behind = gitIn(repo, ['rev-list', '--count', `${startHead}..${first.commit}`]) ?? '?'
-      say(`runtime ${runtime} at ${short(startHead)}, behind ${first.ref} (${short(first.commit)}) by ${behind} commit(s).`)
-      pending = true
-    } else say(`runtime ${runtime} at ${short(startHead)}, ahead of or apart from ${first.ref} (${short(first.commit)}): left as it is until ${first.ref} moves.`)
+    if (reportStartupStatus(startHead, first, startBranch === '')) pending = 'startup'
   }
 
   // After an update: when the board shows its first sign of life, or how long it has not.
@@ -956,15 +1017,33 @@ async function dev(args) {
       if (now && now.commit !== followed) {
         // The branch moved (a merge, or a commit made outside the board): follow it once no merge is running.
         followed = now.commit
-        pending = true
+        pending = 'branch'
       }
-      if (pending && at && now) {
-        if (mergeRunning()) {
+      const wasOnBranch = Boolean(lastRuntimeBranch)
+      const branch = at ? checkRuntimeBranch() : null
+      const detached = branch === ''
+      if (pending === 'startup') {
+        if (branch) checkedStartupHead = null
+        if (detached && now && at !== checkedStartupHead) {
+          checkedStartupHead = at
+          if (!reportStartupStatus(at, now, true)) {
+            pending = null
+            waits = false
+          }
+        }
+      }
+      if (pending && detached && now) {
+        const from = pending === 'branch' && wasOnBranch ? sentBackFrom(at, now) : null
+        if (from) {
+          reportSentBack(at, from, now.ref)
+          pending = null
+          waits = false
+        } else if (mergeRunning()) {
           if (!waits) say(`waits for the merge of ${[...running.values()].map((merge) => merge.title).join(', ')} to finish.`)
           waits = true
         } else {
           waits = false
-          pending = false
+          pending = null
           if (at !== now.commit) {
             const to = update(now.ref, at)
             if (to) waitBack = { since: Date.now(), from: at, to }

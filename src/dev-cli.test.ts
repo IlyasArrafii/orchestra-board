@@ -277,3 +277,139 @@ test('dev on a board that does not run from a runtime folder exits 1 and names "
     },
     { runtime: false }
   ))
+
+function updateRuntime(b: Bench, ref: string, date: string): void {
+  const result = spawnSync(process.execPath, [DEV_RUNTIME, 'update', '--repo', b.repo, '--runtime', b.runtime, '--ref', ref], {
+    encoding: 'utf8',
+    env: { ...process.env, ...GIT_ENV, ELECTRON_RUN_AS_NODE: '1', GIT_COMMITTER_DATE: date },
+    windowsHide: true
+  })
+  assert.equal(result.status, 0, result.stderr || result.error?.message)
+  assert.equal(head(b), ref)
+}
+
+function rollBackRuntime(b: Bench) {
+  const ref = git(b.repo, 'branch', '--show-current')
+  const previous = head(b)
+  const broken = b.commit('feat: update to roll back')
+  // Reflog dates have one-second precision. Set the rollback date after the checkout branch's move.
+  const movedAt = Number(git(b.repo, 'reflog', 'show', '-1', '--date=unix', '--format=%gD', `refs/heads/${ref}`).match(/@\{(\d+)\}$/)?.[1])
+  const rollbackDate = new Date((movedAt + 1) * 1000).toISOString()
+  updateRuntime(b, broken, rollbackDate)
+  updateRuntime(b, previous, rollbackDate)
+  return { ref, previous, broken }
+}
+
+test('a runtime sent back before dev starts stays there until the checkout branch moves', () =>
+  withBench(async (b, started) => {
+    const { ref, previous, broken } = rollBackRuntime(b)
+    const d = dev(b)
+    started.push(d)
+    await waitFor(() => line(d, (text) => text.includes(`sent back from ${broken.slice(0, 7)}`) && text.endsWith(`left as it is until ${ref} moves.`)), 'the sent-back line')
+    assert.equal(head(b), previous)
+
+    const subject = 'fix: the checkout branch moves forward'
+    const moved = b.commit(subject)
+    await waitFor(() => line(d, (text) => text === `live: ${subject} (${moved.slice(0, 7)})`), 'the live commit')
+    assert.equal(head(b), moved)
+    assert.equal(shown(d).filter((text) => text.startsWith('runtime updated from')).length, 1)
+  }))
+
+test('a runtime sent back before dev starts on a branch preserves the rollback after detaching', () =>
+  withBench(async (b, started) => {
+    const { ref, previous, broken } = rollBackRuntime(b)
+    const runtimeBranch = `runtime-${previous.slice(0, 12)}`
+    git(b.runtime, 'switch', '-c', runtimeBranch)
+
+    const d = dev(b)
+    started.push(d)
+    await waitFor(() => line(d, (text) => text.includes(`on branch ${runtimeBranch}`)), 'the runtime branch line')
+    git(b.runtime, 'switch', '--detach')
+    await waitFor(() => line(d, (text) => text.endsWith(' is detached again.')), 'the detached line')
+    await waitFor(() => line(d, (text) => text.includes(`sent back from ${broken.slice(0, 7)}`) && text.endsWith(`left as it is until ${ref} moves.`)), 'the sent-back line')
+    assert.equal(head(b), previous)
+
+    const subject = 'fix: the checkout branch moves after detaching'
+    const moved = b.commit(subject)
+    await waitFor(() => line(d, (text) => text === `live: ${subject} (${moved.slice(0, 7)})`), 'the live commit')
+    assert.equal(head(b), moved)
+    assert.equal(shown(d).filter((text) => text.startsWith('runtime updated from')).length, 1)
+  }))
+
+test('a runtime that last moved forward catches up at startup', () =>
+  withBench(async (b, started) => {
+    const intermediate = b.commit('feat: first update')
+    updateRuntime(b, intermediate, new Date(Date.now() - 5000).toISOString())
+    const subject = 'feat: second update'
+    const moved = b.commit(subject)
+
+    const d = dev(b)
+    started.push(d)
+    await waitFor(() => line(d, (text) => text === `live: ${subject} (${moved.slice(0, 7)})`), 'the startup update')
+    assert.equal(head(b), moved)
+  }))
+
+test('startup catch-up leaves a personal commit alone when the runtime detaches before the checkout branch moves', () =>
+  withBench(async (b, started) => {
+    const ref = git(b.repo, 'branch', '--show-current')
+    const checkout = b.commit('feat: checkout advances before dev starts')
+    const runtimeBranch = `runtime-${head(b).slice(0, 12)}`
+    git(b.runtime, 'switch', '-c', runtimeBranch)
+
+    const d = dev(b)
+    started.push(d)
+    await waitFor(() => line(d, (text) => text.includes(`behind ${ref} (${checkout.slice(0, 7)}) by 1 commit(s).`)), 'the startup catch-up line')
+    git(b.runtime, 'commit', '-q', '--allow-empty', '-m', 'wip: personal runtime commit')
+    const personal = head(b)
+    git(b.runtime, 'switch', '--detach')
+    await waitFor(() => line(d, (text) => text.endsWith(' is detached again.')), 'the detached line')
+    await waitFor(
+      () => line(d, (text) => text === `runtime ${b.runtime} at ${personal.slice(0, 7)}, ahead of or apart from ${ref} (${checkout.slice(0, 7)}): left as it is until ${ref} moves.`),
+      'the personal commit left in place'
+    )
+    assert.equal(head(b), personal)
+
+    const subject = 'fix: checkout advances after detaching'
+    const moved = b.commit(subject)
+    await waitFor(() => line(d, (text) => text === `live: ${subject} (${moved.slice(0, 7)})`), 'the update after the checkout branch moves')
+    assert.equal(head(b), moved)
+    assert.deepEqual(
+      shown(d).filter((text) => text.startsWith('runtime updated from')),
+      [`runtime updated from ${personal.slice(0, 7)} to ${moved.slice(0, 7)}; the board reloads.`]
+    )
+  }))
+
+test('dev leaves the runtime on its branch through cleanup and catches it up after detaching', () =>
+  withBench(async (b, started) => {
+    const d = dev(b)
+    started.push(d)
+    await waitFor(() => line(d, (text) => text.includes('up to date with')), 'the start line')
+
+    const runtimeBranch = `runtime-${head(b).slice(0, 12)}`
+    git(b.runtime, 'switch', '-c', runtimeBranch)
+    const onBranch = (text: string) => text.includes(`on branch ${runtimeBranch}`)
+    await waitFor(() => line(d, onBranch), 'the runtime branch line')
+    const subject = 'feat: land a change during runtime work'
+    b.append(event('merge-started', 'spec:land', subject, 'Approve & merge started'))
+    const moved = b.commit(subject)
+    b.append(event('merged', 'spec:land', subject, 'merged', { commit: moved }), event('cleanup', 'spec:land', subject, 'cleanup: done'))
+    await waitFor(() => line(d, (text) => text.startsWith(`merge seen: ${subject}`)), 'the merge seen')
+    // The merge event makes the next poll read the new branch tip before it reads this second pair of events.
+    const marker = 'Another cleanup'
+    b.append(event('merged', 'spec:marker', marker, 'merged'), event('cleanup', 'spec:marker', marker, 'cleanup: done'))
+    await waitFor(() => line(d, (text) => text.startsWith(`merge seen: ${marker}`)), 'the poll after cleanup')
+    assert.equal(git(b.runtime, 'branch', '--show-current'), runtimeBranch)
+    assert.ok(!line(d, (text) => text.startsWith('runtime updated from')))
+
+    git(b.runtime, 'switch', '--detach')
+    const detached = (text: string) => text.endsWith(' is detached again.')
+    await waitFor(() => line(d, detached), 'the detached line')
+    await waitFor(() => line(d, (text) => text === `live: ${subject} (${moved.slice(0, 7)})`), 'the update after detaching')
+    assert.equal(head(b), moved)
+    const lines = shown(d)
+    const updated = (text: string) => text.startsWith('runtime updated from')
+    assert.equal(lines.filter(onBranch).length, 1)
+    assert.equal(lines.filter(detached).length, 1)
+    assert.equal(lines.filter(updated).length, 1)
+    assert.ok(lines.findIndex(updated) > lines.findIndex(detached), 'the only update follows detaching')
+  }))
