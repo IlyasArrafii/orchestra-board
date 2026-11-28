@@ -2,8 +2,32 @@ import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
 import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine } from './model'
 import { parseMarkdown } from './markdown'
-import { cardReviewStatus, cardWithDetail } from './model'
+import { cardReviewStatus, cardWithDetail, mergeCheckRowsAfterSave } from './model'
 import { lightDoneItem } from '../board-source'
+
+test('merge check edits survive a save that returns the same saved checks in a new array', () => {
+  const previousSaved = [{ name: 'Tests', command: 'bun test' }]
+  const saved = [{ ...previousSaved[0] }]
+  const rows = [{ name: 'Tests', command: 'bun test src' }]
+
+  assert.equal(mergeCheckRowsAfterSave(rows, previousSaved, saved), rows)
+})
+
+test('clean merge check rows follow a changed saved list', () => {
+  const previousSaved = [{ name: 'Tests', command: 'bun test' }]
+  const rows = [{ command: 'bun test', name: 'Tests' }]
+  const saved = [{ name: 'Unit tests', command: 'bun test' }]
+
+  assert.equal(mergeCheckRowsAfterSave(rows, previousSaved, saved), saved)
+})
+
+test('merge check edits survive a changed saved list', () => {
+  const previousSaved = [{ name: 'Tests', command: 'bun test' }]
+  const rows: typeof previousSaved = []
+  const saved = [{ name: 'Tests', command: 'bun test src' }]
+
+  assert.equal(mergeCheckRowsAfterSave(rows, previousSaved, saved), rows)
+})
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
   assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')

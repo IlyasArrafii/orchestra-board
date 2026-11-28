@@ -1,7 +1,17 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
 import type { Agent, BoardItem, FollowUpWhy, QuestionRecord, TriageCounts, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, DetectedAgent, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, TriageListed, Verdict, WorkerSlot, WatchStatus } from '../protocol'
+import type { MergeCheckConfig } from '../protocol'
 import { withSentenceStop } from './sentence'
+
+export function sameMergeChecks(left: MergeCheckConfig[], right: MergeCheckConfig[]): boolean {
+  return left.length === right.length && left.every((row, index) => row.name === right[index].name && row.command === right[index].command)
+}
+
+/** Keep the draft when it differs from the saved checks it was edited from. */
+export function mergeCheckRowsAfterSave(rows: MergeCheckConfig[], previousSaved: MergeCheckConfig[], saved: MergeCheckConfig[]): MergeCheckConfig[] {
+  return sameMergeChecks(rows, previousSaved) ? saved : rows
+}
 
 export const COLUMNS: Column[] = ['Backlog', 'In Progress', 'Under Review', 'Done']
 export const DONE_SHOWN = 5
