@@ -1,14 +1,14 @@
 // The orchestra-board command for any terminal, on the Node runtime that ships with Orca (ELECTRON_RUN_AS_NODE=1).
 // The board writes this file into the team folder with its settings on the BOARD line, next to the launchers that
 // run it (orchestra-board.cmd on Windows, orchestra-board.sh elsewhere), and rewrites them when they change.
-// It reads only the team folder: the board files the worker keeps current (state/board.md, state/tasks.md, state/ready.md,
+// It reads the board files the worker keeps current in the team folder (state/board.md, state/tasks.md, state/ready.md,
 // state/questions.md, state/cards.json, the event log state/events.ndjson, state/alive, team.json, sessions/<id>.md)
 // and the requests/ the worker serves. Plain JavaScript, no dependencies. ORCHESTRA_WATCH_POLL_MS and
 // ORCHESTRA_WATCH_QUIET_SECONDS set how often `watch` reads the log and how long it waits for a sign of life;
 // ORCHESTRA_DEV_POLL_MS, ORCHESTRA_DEV_GIT_MS and ORCHESTRA_DEV_BACK_SECONDS do the same for `dev`, which also runs
 // git and, for a board run from a runtime folder (BOARD.runtime), the checkout's scripts/dev-runtime.mjs.
 import { spawn, spawnSync } from 'node:child_process'
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
@@ -88,14 +88,39 @@ function commandLine() {
   const file = process.env.ORCHESTRA_ARGS_FILE
   if (!file) return process.argv.slice(2)
   const text = readFileSync(file, 'utf8')
-  // Read once: removed now, so a launcher that is killed leaves no arguments behind (it removes its folder at its end).
+  // Remove the arguments as soon as they're read. The launcher removes its folder when it exits normally.
   rmSync(file, { force: true })
+  removeOldArgsFolders(dirname(file))
   // cmd echoed `rem * #<arguments>#`, after its prompt.
   const marker = 'rem * #'
   const start = text.indexOf(marker)
   const end = text.lastIndexOf('#')
   if (start < 0 || end < start + marker.length) throw new Error(`The launcher's arguments file ${file} is not as expected.`)
   return splitWindowsArgs(text.slice(start + marker.length, end))
+}
+
+/** A later launch clears the old empty folders left when a launcher was stopped before its own cleanup. */
+function removeOldArgsFolders(ownFolder) {
+  const temp = dirname(ownFolder)
+  const ownName = basename(ownFolder)
+  const cutoff = Date.now() - 60 * 60 * 1000
+  let names
+  try {
+    names = readdirSync(temp)
+  } catch {
+    return // The command still runs if the temp folder cannot be listed.
+  }
+  for (const name of names) {
+    if (name === ownName || !/^orchestra-board-[0-9]+$/.test(name)) continue
+    const folder = join(temp, name)
+    try {
+      const info = lstatSync(folder)
+      // A launcher can still be writing its arguments. Let rmdir check emptiness when it removes the folder.
+      if (info.isDirectory() && info.mtimeMs < cutoff) rmdirSync(folder)
+    } catch {
+      // The folder may have contents, already be gone, or be held open. Cleanup is best effort.
+    }
+  }
 }
 
 /** A Windows command line split into arguments, as the C runtime does (quotes, `""` and backslashes before a quote). */

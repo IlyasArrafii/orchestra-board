@@ -25,8 +25,8 @@ export function launcherName(script: string, platform: LauncherPlatform = launch
  * and the script reads and splits them itself (ARGS_FILE_ENV). The code page is restored before the script runs.
  *
  * - Each run makes a folder of its own for that file: %RANDOM% is seeded by the second, so launchers started in the
- *   same second would share a file name. `md` fails on a folder that exists, so the folder is the run's lock; only the
- *   launcher removes it, at its end, so no other run can take the name while this one still uses it.
+ *   same second would share a file name. `md` fails on a folder that exists, so the folder is the run's lock.
+ *   The launcher releases it when it exits normally. The command-line script clears old empty folders on later runs.
  * - The FOR loop variable is U+0001, which typed text never holds: cmd expands FOR variables in the DO command after
  *   %* is in it, so `%%a` would turn an argument's `%a` (or `%~fa`) into the loop's value.
  * - `rem *` keeps a first argument of `/?` from asking REM for its help.
@@ -82,7 +82,7 @@ const RESTORE_CODE_PAGE = ['if not defined ORCHESTRA_CP goto run', 'set "ORCHEST
 
 /**
  * The .cmd of a script that takes no arguments, such as the board's terminal: it hands none over, so it makes no
- * folder under %TEMP% for them, which a program that runs until its tab closes would leave behind.
+ * folder under %TEMP% for them and needs no cleanup when its tab closes.
  */
 function windowsLauncherWithoutArgs(executable: string, script: string): string {
   return [

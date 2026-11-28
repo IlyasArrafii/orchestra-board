@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { basename, delimiter, dirname, join } from 'node:path'
@@ -7,7 +7,7 @@ import { openConsoleInput } from '../scripts/console-input.mjs'
 import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { BOARD_STATE_FILE, boardText, CLI_MODULES, CLI_SCRIPT, cliCommand, cliScriptText, CONSOLE_INPUT_SCRIPT, ensureCliModules, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, runtimeFolder, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState, writeReadyState } from './board-cli'
 import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, commandsText, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, SESSION_NEW_TAB_RULE, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, skillText, START_RULE, TEXT_RULE } from './inbox'
-import { ensureLauncher, launcherName, launcherText } from './node-launcher'
+import { ARGS_FILE_ENV, ensureLauncher, launcherName, launcherText } from './node-launcher'
 import type { Agent, BoardItem, ReadyList } from './protocol'
 
 const ana: Agent = { id: 'ana', name: 'Ana', role: 'Project Manager', team: 'core', agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' }
@@ -293,10 +293,13 @@ test("session starts the agent's CLI in this terminal with its model, effort and
     // agent's CLI still gets the keyboard. start opens the console minimized; cmd runs the launcher in it.
     rmSync(record)
     const comspec = process.env.ComSpec || 'cmd.exe'
+    const temp = join(dir, 'temp')
+    mkdirSync(temp)
+    const consoleEnv = { ...process.env, TEMP: temp, TMP: temp }
     const script = join(dir, 'in-console.cmd')
     writeFileSync(script, `@echo off\r\nset "PATH=${bin};%PATH%"\r\ncall "${join(dir, launcherName(CLI_SCRIPT, 'windows'))}" session ana\r\n`)
     await ensureLauncher(dir, CLI_SCRIPT, orcaApp())
-    const inConsole = runProcess(comspec, ['/d', '/s', '/c', `"start "" /wait /min "${comspec}" /d /c "${script}""`], { cwd, verbatim: true })
+    const inConsole = runProcess(comspec, ['/d', '/s', '/c', `"start "" /wait /min "${comspec}" /d /c "${script}""`], { cwd, env: consoleEnv, verbatim: true })
     const guard = setTimeout(() => inConsole.child.kill(), 60_000)
     await inConsole.done
     clearTimeout(guard)
@@ -305,7 +308,7 @@ test("session starts the agent's CLI in this terminal with its model, effort and
     // The topic piped in with --text-file -: the CLI reads it from the pipe, and the agent's CLI still gets the console.
     rmSync(record)
     writeFileSync(script, `@echo off\r\nset "PATH=${bin};%PATH%"\r\necho plan the billing page| call "${join(dir, launcherName(CLI_SCRIPT, 'windows'))}" session ana --text-file -\r\n`)
-    const piped = runProcess(comspec, ['/d', '/s', '/c', `"start "" /wait /min "${comspec}" /d /c "${script}""`], { cwd, verbatim: true })
+    const piped = runProcess(comspec, ['/d', '/s', '/c', `"start "" /wait /min "${comspec}" /d /c "${script}""`], { cwd, env: consoleEnv, verbatim: true })
     const pipedGuard = setTimeout(() => piped.child.kill(), 60_000)
     await piped.done
     clearTimeout(pipedGuard)
@@ -516,6 +519,53 @@ test('the launchers run the CLI on Orca\'s executable with ELECTRON_RUN_AS_NODE,
   })
 })
 
+test('the Windows launcher clears old empty arguments folders from its temp folder', async () => {
+  if (process.platform !== 'win32') return
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-launcher-cleanup-'))
+  try {
+    await ensureGuide(dir, { ...jevTeam, agents: [] })
+    await ensureLauncher(dir, CLI_SCRIPT, orcaApp())
+    const temp = join(dir, 'temp')
+    mkdirSync(temp)
+    const env: NodeJS.ProcessEnv = { ...nodeEnv(), TEMP: temp, TMP: temp }
+    delete env[ARGS_FILE_ENV]
+    const baseline = await viaLauncher(dir, 'help', { env }).done
+    assert.equal(baseline.code, 0)
+    assert.equal(baseline.stderr, '')
+    assert.match(baseline.stdout, /^Usage: orchestra-board <command>/)
+    assert.deepEqual(readdirSync(temp), [], 'the launcher removes its own arguments folder')
+
+    const oldEmpty = 'orchestra-board-100'
+    const recent = 'orchestra-board-200'
+    const occupied = 'orchestra-board-300'
+    const unrelated = 'unrelated'
+    const keptFolders = [recent, occupied, 'orchestra-board-400x', unrelated]
+    const contents = join(temp, occupied, 'keep.txt')
+    const file = 'orchestra-board-500'
+    const link = 'orchestra-board-600'
+    const now = Date.now()
+    const old = new Date(now - 7_200_000)
+    const fresh = new Date(now - 60_000)
+    for (const name of [oldEmpty, ...keptFolders]) mkdirSync(join(temp, name))
+    writeFileSync(contents, 'keep')
+    writeFileSync(join(temp, file), 'keep this too')
+    symlinkSync(join(temp, unrelated), join(temp, link), 'junction')
+    const kept = [...keptFolders, file, link]
+    for (const name of [oldEmpty, ...kept]) lutimesSync(join(temp, name), old, old)
+    utimesSync(join(temp, recent), fresh, fresh)
+
+    assert.deepEqual(await runProcess(process.execPath, [join(dir, CLI_SCRIPT), 'help'], { env }).done, baseline)
+    assert.deepEqual(readdirSync(temp).sort(), [oldEmpty, ...kept].sort(), 'direct Node runs leave the temp folder alone')
+
+    assert.deepEqual(await viaLauncher(dir, 'help', { env }).done, baseline, 'cleanup leaves command output and exit code alone')
+    assert.deepEqual(readdirSync(temp).sort(), kept.sort(), 'only the old empty arguments folder is removed')
+    assert.equal(readFileSync(contents, 'utf8'), 'keep')
+    assert.equal(readFileSync(join(temp, file), 'utf8'), 'keep this too')
+  } finally {
+    removeTempFolder(dir)
+  }
+})
+
 /**
  * Runs a request command and answers its request with `outcome` as the worker does: null claims it and never
  * answers, 'unclaimed' leaves it where it is (no board running).
@@ -610,11 +660,14 @@ test('a steer update and a topic with shell characters and a line break reach th
     assert.deepEqual((await answer(dir, cli(dir, ['session', 'ana', '--new-tab', '--text-file', file], { cwd }), ok)).request, topic, 'a topic through --text-file')
     assert.deepEqual((await answer(dir, cli(dir, ['session', 'ana', '--new-tab', '--text-file', '-'], { cwd, input: text }), ok)).request, topic, 'a topic through stdin')
     if (process.platform === 'win32') {
-      const viaFile = await answer(dir, viaLauncher(dir, `steer "Ship it" --text-file "${file}" agent-c`, { cwd }), ok)
+      const temp = join(dir, 'temp')
+      mkdirSync(temp)
+      const options = { cwd, env: { ...process.env, TEMP: temp, TMP: temp } }
+      const viaFile = await answer(dir, viaLauncher(dir, `steer "Ship it" --text-file "${file}" agent-c`, options), ok)
       assert.deepEqual([viaFile.code, viaFile.stdout, viaFile.request], [0, 'Done.', steer], 'through the launcher and --text-file')
-      assert.deepEqual((await answer(dir, viaLauncher(dir, 'steer "Ship it" --text-file - agent-c', { cwd, input: text }), ok)).request, steer, 'through the launcher and stdin')
-      assert.deepEqual((await answer(dir, viaLauncher(dir, `session ana --new-tab --text-file "${file}"`, { cwd }), ok)).request, topic, 'a topic through the launcher')
-      const quoted = await answer(dir, viaLauncher(dir, `steer "a > b" "${SPECIAL.replace(/"/g, '')}" agent^>c`, { cwd }), ok)
+      assert.deepEqual((await answer(dir, viaLauncher(dir, 'steer "Ship it" --text-file - agent-c', { ...options, input: text }), ok)).request, steer, 'through the launcher and stdin')
+      assert.deepEqual((await answer(dir, viaLauncher(dir, `session ana --new-tab --text-file "${file}"`, options), ok)).request, topic, 'a topic through the launcher')
+      const quoted = await answer(dir, viaLauncher(dir, `steer "a > b" "${SPECIAL.replace(/"/g, '')}" agent^>c`, options), ok)
       assert.deepEqual(quoted.request, { action: 'steer', task: 'a > b', agent: 'agent>c', update: SPECIAL.replace(/"/g, '') }, 'arguments the shell handed over reach the board as they are')
     }
     assert.deepEqual(readdirSync(cwd), [], 'no file appears in the folder the command ran in')
