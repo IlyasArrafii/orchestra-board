@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { CLI_MODULES, ensureCli } from './board-cli'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 
 test('the list names the modules the command line imports from its folder, and no others', () => {
   const source = readFileSync(new URL('../scripts/orchestra-board.mjs', import.meta.url), 'utf8')
@@ -16,7 +16,7 @@ test('the list names the modules the command line imports from its folder, and n
 
 test('the board writes every module the command line imports, and rewrites one that is out of date', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-cli-'))
-  try {
+  return runWithCleanup(async () => {
     await ensureCli(dir)
     for (const module of CLI_MODULES) {
       assert.equal(readFileSync(join(dir, module.name), 'utf8'), readFileSync(module.source, 'utf8'), `${module.name} holds the plugin's module`)
@@ -26,7 +26,5 @@ test('the board writes every module the command line imports, and rewrites one t
     for (const module of CLI_MODULES) {
       assert.equal(readFileSync(join(dir, module.name), 'utf8'), readFileSync(module.source, 'utf8'), `${module.name} is rewritten when out of date`)
     }
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })

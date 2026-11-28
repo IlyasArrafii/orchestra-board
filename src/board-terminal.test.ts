@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { test as nodeTest } from 'node:test'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder, removeTempFolderWithRetry } from './test-temp-folder'
+import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup } from './test-temp-folder'
 import { BOARD_TERMINAL_SCRIPT, BOARD_TERMINAL_TITLE, boardTerminalCreateArgs, ensureBoardTerminal } from './board-terminal'
 import { CONSOLE_INPUT_SCRIPT } from './board-cli'
 import { launcherName, launcherText } from './node-launcher'
@@ -74,7 +74,7 @@ async function assertStaysOpen(running: Running, why: string): Promise<void> {
 test("the board's terminal program stays open when its stdin is the null device or ends, and runs nothing typed into it", async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-terminal-'))
   const started: Running[] = []
-  try {
+  return runWithCleanup(async () => {
     await ensureBoardTerminal(dir, orcaApp())
     const script = join(dir, BOARD_TERMINAL_SCRIPT)
     const nul = start(orcaApp(), [script], 'ignore', { cwd: dir })
@@ -100,19 +100,18 @@ test("the board's terminal program stays open when its stdin is the null device 
     await assertStaysOpen(typed, 'its stdin reached its end')
     assert.deepEqual(readdirSync(dir).sort(), [BOARD_TERMINAL_SCRIPT, CONSOLE_INPUT_SCRIPT, launcherName(BOARD_TERMINAL_SCRIPT)].sort(), 'no line was run')
     assert.equal(typed.output().trim(), NOTE, 'it prints its note and nothing else')
-  } finally {
+  }, async () => {
     await Promise.all(started.map(stop))
-    await removeTempFolderWithRetry(dir)
-  }
+  }, () => removeTempFolderWithRetry(dir))
 })
 
 nodeTest('on Windows the board terminal runs through board-terminal.cmd on Orca as Node, with no arguments folder under %TEMP%', { skip: process.platform !== 'win32' && 'a .cmd launcher is a Windows matter: skipped' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-terminal-'))
   // A %TEMP% of its own: the machine's is shared with every other process running the CLI's launcher.
   const temp = join(dir, 'temp')
-  mkdirSync(temp)
   let running: Running | null = null
-  try {
+  return runWithCleanup(async () => {
+    mkdirSync(temp)
     const command = await ensureBoardTerminal(dir, orcaApp(), 'windows')
     const launcher = join(dir, 'board-terminal.cmd')
     assert.equal(command, `"${launcher}"`, 'the command is the quoted path of the .cmd')
@@ -125,10 +124,9 @@ nodeTest('on Windows the board terminal runs through board-terminal.cmd on Orca 
     running = start(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${command}"`], 'ignore', { cwd: tmpdir(), verbatim: true, env: { TEMP: temp, TMP: temp } })
     await assertStaysOpen(running, 'run through the launcher')
     assert.deepEqual(readdirSync(temp), [], 'nothing is left under %TEMP%')
-  } finally {
+  }, async () => {
     if (running) await stop(running)
-    await removeTempFolderWithRetry(dir)
-  }
+  }, () => removeTempFolderWithRetry(dir))
 })
 
 /** The console input path a script passes to openSync, as JavaScript reads its string literal. */
@@ -146,7 +144,7 @@ test('on Windows the shared console input module opens the console input device'
 
 test("the command the board passes to terminal create runs the Node launcher, and no PowerShell, on every platform", async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-terminal-'))
-  try {
+  return runWithCleanup(async () => {
     const windows = await ensureBoardTerminal(dir, 'C:\\Program Files\\Orca\\Orca.exe', 'windows')
     const input = join(dir, CONSOLE_INPUT_SCRIPT)
     const inputSource = readFileSync(new URL('../scripts/console-input.mjs', import.meta.url), 'utf8')
@@ -166,7 +164,5 @@ test("the command the board passes to terminal create runs the Node launcher, an
       assert.ok(!args.some((arg) => /pwsh|powershell|\.ps1/i.test(arg)), `no PowerShell: ${args.join(' ')}`)
     }
     assert.equal(readFileSync(join(dir, BOARD_TERMINAL_SCRIPT), 'utf8'), readFileSync(new URL('../scripts/board-terminal.mjs', import.meta.url), 'utf8'), "the team folder holds the plugin's program")
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })

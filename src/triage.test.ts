@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { cardDetail, cardTaskIds, readCardHistory, recordTriageItems, recordTriageWorktree, triageRounds, updateCardHistory } from './card-detail'
 import { boardEvents } from './notify'
 import { guideText, inboxBrief, parseInboxTask, startsManually } from './inbox'
@@ -26,7 +26,7 @@ function withTeam(run: (dir: string) => Promise<void>): Promise<void> {
   mkdirSync(join(dir, 'tasks'))
   mkdirSync(join(dir, 'agents'))
   for (const entry of agents) writeFileSync(join(dir, 'agents', `${entry.id}.md`), `# ${entry.name}\n`)
-  return run(dir).finally(() => removeTempFolder(dir))
+  return runWithCleanup(() => run(dir), () => removeTempFolder(dir))
 }
 
 const target = { name: 'agent-a-ship-it', specFile: 'tasks/agent-a-ship-it.md', title: 'Ship it', priority: 'P1' as const, worker: 'agent-a', taskId: 'task_1', round: 1 }

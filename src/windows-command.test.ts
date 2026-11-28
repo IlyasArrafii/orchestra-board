@@ -6,11 +6,11 @@ import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { commandSpawn, windowsCommand } from '../scripts/windows-command.mjs'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 
 test('the Windows lookup takes a command given as a path, a quoted PATH entry, and PATHEXT order', () => {
   const root = mkdtempSync(join(tmpdir(), 'orchestra-windows-command-'))
-  try {
+  return runWithCleanup(() => {
     const bin = join(root, 'bin dir')
     const other = join(root, 'other')
     mkdirSync(bin)
@@ -24,16 +24,14 @@ test('the Windows lookup takes a command given as a path, a quoted PATH entry, a
     assert.equal(windowsCommand('tool', { ...env, PATHEXT: '.BAT;.CMD' }), join(bin, 'tool.BAT'), 'PATHEXT in order: .BAT first')
     assert.equal(windowsCommand('tool.CMD', env), join(bin, 'tool.CMD'), 'a command that already names its extension is not given another')
     assert.equal(windowsCommand('default', { PATH: bin }), join(bin, 'default.CMD'), 'the default PATHEXT when the environment names none')
-  } finally {
-    removeTempFolder(root)
-  }
+  }, () => removeTempFolder(root))
 })
 
 test('a .cmd stand-in gets spaces, double quotes, trailing backslashes, % ^ & and ! unchanged through the shared quoting', () => {
   // cmd.exe is the program under test in the quoting: only Windows has it.
   if (process.platform !== 'win32') return
   const root = mkdtempSync(join(tmpdir(), 'orchestra-cmd-argument-'))
-  try {
+  return runWithCleanup(() => {
     const dir = join(root, 'shim folder')
     mkdirSync(dir)
     const record = join(root, 'args.json')
@@ -49,7 +47,5 @@ test('a .cmd stand-in gets spaces, double quotes, trailing backslashes, % ^ & an
     assert.equal(ran.status, 0, ran.stderr)
     assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')), args, 'every argument reached the .cmd as it is')
     assert.equal(commandSpawn(join(dir, 'missing.cmd'), []), null, 'a path Windows has no file for is null')
-  } finally {
-    removeTempFolder(root)
-  }
+  }, () => removeTempFolder(root))
 })

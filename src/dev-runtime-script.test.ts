@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 
 const SCRIPT = fileURLToPath(new URL('../scripts/dev-runtime.mjs', import.meta.url))
 const FINGERPRINT = 'sha256-standin'
@@ -110,13 +110,11 @@ function loaded(b: Bench): string[] {
   return (JSON.parse(readFileSync(join(b.bin, 'state.json'), 'utf8')) as { loaded: string[] }).loaded
 }
 
-function withBench(body: (b: Bench) => void): void {
+function withBench(body: (b: Bench) => void): Promise<void> {
   const b = bench()
-  try {
+  return runWithCleanup(() => {
     body(b)
-  } finally {
-    removeTempFolder(b.root)
-  }
+  }, () => removeTempFolder(b.root))
 }
 
 test('setup creates the runtime, unloads the checkout, loads the runtime after a yes, and probes the reload count', () =>

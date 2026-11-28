@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { foldContext, gitVersion, lineMap, parseConflicts, parseMergeTree, readConflicts, renumber } from './conflicts'
 import { LARGE_FILE_LINES } from './diff'
 import { runGit, type GitRunner } from './git-history'
@@ -213,7 +213,7 @@ function conflictRepo(): string {
 
 test("the conflict read from git: content conflicts with lines, other kinds with git's message, folding by conflicting lines, nothing changed", async () => {
   const repo = conflictRepo()
-  try {
+  return runWithCleanup(async () => {
     const before = [git(repo, 'status', '--porcelain=v1', '--branch'), git(repo, 'for-each-ref', '--format=%(refname) %(objectname)'), git(repo, 'rev-parse', 'HEAD')]
     const answer = await readConflicts(runGit, repo, 'main', 'feature/task')
     assert.equal(answer.state, 'conflicts', JSON.stringify(answer).slice(0, 500))
@@ -257,14 +257,12 @@ test("the conflict read from git: content conflicts with lines, other kinds with
 
     const after = [git(repo, 'status', '--porcelain=v1', '--branch'), git(repo, 'for-each-ref', '--format=%(refname) %(objectname)'), git(repo, 'rev-parse', 'HEAD')]
     assert.deepEqual(after, before, 'no ref, index or worktree changed')
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
 })
 
 test("branches that merge cleanly now say so; an unknown branch gives git's message; an old git names its version", async () => {
   const repo = conflictRepo()
-  try {
+  await runWithCleanup(async () => {
     git(repo, 'branch', 'feature/calm', 'main')
     git(repo, 'checkout', '-q', 'feature/calm')
     writeFileSync(join(repo, 'calm.txt'), 'calmer\n')
@@ -272,9 +270,7 @@ test("branches that merge cleanly now say so; an unknown branch gives git's mess
     assert.deepEqual(await readConflicts(runGit, repo, 'main', 'feature/calm'), { state: 'clean', base: 'main', branch: 'feature/calm' })
     const missing = await readConflicts(runGit, repo, 'main', 'feature/none')
     assert.ok(missing.state === 'failed' && /feature\/none/.test(missing.message), JSON.stringify(missing))
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
   const old: GitRunner = async (args) => {
     if (args[0] === 'version') return 'git version 2.37.1\n'
     throw new Error('merge-tree must not run on an old git')

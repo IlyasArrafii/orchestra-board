@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
-import { removeTempFolderWithRetry } from './test-temp-folder'
+import { removeTempFolderWithRetry, runWithCleanup } from './test-temp-folder'
 import { CLI_SCRIPT, cliScriptText, ensureCliModules, WINDOWS_COMMAND_SCRIPT } from './board-cli'
 import type { LogLine } from './event-log'
 
@@ -108,13 +108,10 @@ const samePath = (a: string, b: string) => resolve(a).toLowerCase() === resolve(
 async function withBench(run: (b: Bench, started: Dev[]) => Promise<void>, cli?: BenchOptions): Promise<void> {
   const b = await bench(cli)
   const started: Dev[] = []
-  try {
-    await run(b, started)
-  } finally {
+  return runWithCleanup(() => run(b, started), async () => {
     for (const d of started) d.stop()
     await Promise.all(started.map((d) => Promise.race([d.exit, sleep(2000)])))
-    await removeTempFolderWithRetry(b.root)
-  }
+  }, () => removeTempFolderWithRetry(b.root))
 }
 
 test('removing a test folder waits for a process that still works in it and ends within a second', async () => {
@@ -130,16 +127,15 @@ test('removing a test folder waits for a process that still works in it and ends
   let said = ''
   holder.stdout?.on('data', (chunk: Buffer) => (said += chunk.toString('utf8')))
   const exit = new Promise<void>((done) => holder.on('exit', () => done()))
-  try {
+  return runWithCleanup(async () => {
     await waitFor(() => said.includes('running'), 'the process in the folder')
     assert.equal(holder.exitCode, null, 'the process still works in the folder when the removal starts')
     await removeTempFolderWithRetry(folder)
     assert.ok(!existsSync(folder), 'the folder is gone')
-  } finally {
+  }, async () => {
     holder.kill()
     await Promise.race([exit, sleep(2000)])
-    await removeTempFolderWithRetry(folder)
-  }
+  }, () => removeTempFolderWithRetry(folder))
 })
 
 test('a merged card moves the runtime only once its cleanup is logged, and the output names the card; the merge events make dev ask git at once', () =>

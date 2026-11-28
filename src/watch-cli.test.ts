@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeF
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolderWithRetry, runWithCleanup } from './test-temp-folder'
 import { CLI_SCRIPT, cliScriptText, ensureCliModules } from './board-cli'
 import type { CardRow, CardsState, LogLine, TaskRow } from './event-log'
 
@@ -98,13 +98,12 @@ const has = (w: Watch, text: string) => shown(w).includes(text)
 async function withTeam(run: (t: Team, started: Watch[]) => Promise<void>): Promise<void> {
   const t = await team()
   const started: Watch[] = []
-  try {
+  return runWithCleanup(async () => {
     await run(t, started)
-  } finally {
+  }, async () => {
     for (const w of started) w.stop()
     await Promise.all(started.map((w) => Promise.race([w.exit, sleep(2000)])))
-    removeTempFolder(t.dir)
-  }
+  }, () => removeTempFolderWithRetry(t.dir))
 }
 
 test("watch shows the events of cards not Done and leaves out a Done card's later lines; watch <task> shows that card only; --agent the events naming the agent", () =>

@@ -2,6 +2,34 @@ import { chmodSync, lstatSync, readdirSync, rmdirSync, unlinkSync } from 'node:f
 import { join } from 'node:path'
 import { setTimeout } from 'node:timers/promises'
 
+/** Run every cleanup and keep the test body's failure first. */
+export async function runWithCleanup<T>(
+  body: () => T | Promise<T>,
+  ...cleanups: Array<() => void | Promise<void>>
+): Promise<T> {
+  const failures: unknown[] = []
+  try {
+    return await body()
+  } catch (error) {
+    failures.push(error)
+    throw error
+  } finally {
+    for (const cleanup of cleanups) {
+      try {
+        await cleanup()
+      } catch (error) {
+        failures.push(error)
+      }
+    }
+    if (failures.length > 1) {
+      const [first, ...rest] = failures.map((error) => error instanceof Error ? error.message : String(error))
+      // Node's TAP reporter prints the aggregate message without its nested errors.
+      throw new AggregateError(failures, `${first}; cleanup also failed: ${rest.join('; ')}`)
+    }
+    if (failures.length === 1) throw failures[0]
+  }
+}
+
 function ignoreMissing(error: unknown): void {
   if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
 }

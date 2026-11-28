@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { readCardHistory, saveCardHistory, writeLanding } from './card-detail'
 import {
   CHECK_PREFIX,
@@ -74,7 +74,7 @@ test('numstat totals count files and lines; a binary file counts as a file', () 
 
 test('the task commit is read against its base: tip, fork, its own commits, the latest message and the totals', async () => {
   const { repo, cleanup } = repoWithTask(3)
-  try {
+  return runWithCleanup(async () => {
     const commit = await readTaskCommit(gitCall, repo, BRANCH, 'main')
     assert.equal(commit.count, 3)
     assert.equal(commit.subject, 'feat: ship it')
@@ -83,14 +83,12 @@ test('the task commit is read against its base: tip, fork, its own commits, the 
     assert.equal(commit.baseTip, commit.fork)
     assert.deepEqual(commit.totals, { files: 1, added: 1, removed: 1 })
     await assert.rejects(() => readTaskCommit(gitCall, repo, 'orchestra/none', 'main'), /git has no branch orchestra\/none/)
-  } finally {
-    cleanup()
-  }
+  }, () => cleanup())
 })
 
 test('the landing shape passes on a clean task and checkout, and says which check fails otherwise', async () => {
   const { repo, wt, cleanup } = repoWithTask(1)
-  try {
+  return runWithCleanup(async () => {
     const team = join(repo, '.orca-team')
     const shape = async () =>
       shapeSteps(gitCall, { commit: await readTaskCommit(gitCall, repo, BRANCH, 'main'), base: 'main', worktree: wt, checkout: { root: repo, uncommitted: () => uncommittedEntries(repo, team) } })
@@ -132,25 +130,21 @@ test('the landing shape passes on a clean task and checkout, and says which chec
       ],
       more: 0
     })
-  } finally {
-    cleanup()
-  }
+  }, () => cleanup())
 })
 
 test('a branch with no commits of its own fails the shape', async () => {
   const { repo, wt, cleanup } = repoWithTask(1)
-  try {
+  return runWithCleanup(async () => {
     git(repo, 'merge', '-q', '--ff-only', BRANCH)
     const steps = await shapeSteps(gitCall, { commit: await readTaskCommit(gitCall, repo, BRANCH, 'main'), base: 'main', worktree: wt, checkout: { root: repo, uncommitted: async () => [] } })
     assert.equal(steps[0].state, 'failed')
-  } finally {
-    cleanup()
-  }
+  }, () => cleanup())
 })
 
 test('a failed checkout check names each file with its kind, an empty untracked one, and ten at most', async () => {
   const root = mkdtempSync(join(tmpdir(), 'orchestra-checkout-'))
-  try {
+  return runWithCleanup(async () => {
     writeFileSync(join(root, 'Board'), '')
     const problem = await checkoutProblem(root, 'main', 'main', [
       { path: 'Board', kind: 'untracked' },
@@ -180,14 +174,12 @@ test('a failed checkout check names each file with its kind, an empty untracked 
     assert.equal(capped?.checkout.files.length, 10)
     assert.equal(capped?.checkout.more, 1)
     assert.equal(capped?.detail, '11 uncommitted files.')
-  } finally {
-    removeTempFolder(root)
-  }
+  }, () => removeTempFolder(root))
 })
 
 test('a checkout on another branch, or a detached HEAD, says which apart from the files', async () => {
   const root = mkdtempSync(join(tmpdir(), 'orchestra-checkout-'))
-  try {
+  return runWithCleanup(async () => {
     const detached = await checkoutProblem(root, 'main', null, [])
     assert.equal(detached?.detail, 'it is on a detached HEAD, not main.')
     assert.deepEqual(detached?.checkout, { root, base: 'main', branch: null, files: [], more: 0 })
@@ -195,14 +187,12 @@ test('a checkout on another branch, or a detached HEAD, says which apart from th
     assert.equal(other?.detail, 'it is on other, not main.')
     assert.deepEqual(other?.checkout.files, [])
     assert.equal(await checkoutProblem(root, 'main', 'main', []), null)
-  } finally {
-    removeTempFolder(root)
-  }
+  }, () => removeTempFolder(root))
 })
 
 test('a file left in a conflict is named as conflicted', async () => {
   const { repo, wt, cleanup } = repoWithTask(1)
-  try {
+  return runWithCleanup(async () => {
     // Both branches change the same line, so merging them leaves it conflicted in the checkout.
     git(repo, 'checkout', '-q', '-b', 'side')
     writeFileSync(join(repo, 'README.md'), '# Repo, side\n')
@@ -218,14 +208,12 @@ test('a file left in a conflict is named as conflicted', async () => {
       checkout: { root: repo, uncommitted: () => uncommittedEntries(repo, join(repo, '.orca-team')) }
     })
     assert.deepEqual(shape[3].checkout?.files, [{ path: 'README.md', kind: 'conflicted', empty: false }])
-  } finally {
-    cleanup()
-  }
+  }, () => cleanup())
 })
 
 test('the merge in a temporary worktree finds the conflicting files, links the dependencies and is removed after, sparing node_modules', async () => {
   const { parent, repo, cleanup } = repoWithTask(1)
-  try {
+  return runWithCleanup(async () => {
     mkdirSync(join(repo, 'node_modules', 'dep'), { recursive: true })
     writeFileSync(join(repo, 'node_modules', 'dep', 'index.js'), 'module.exports = 1\n')
     const commit = await readTaskCommit(gitCall, repo, BRANCH, 'main')
@@ -247,14 +235,12 @@ test('the merge in a temporary worktree finds the conflicting files, links the d
     assert.deepEqual(await trialMerge(gitCall, conflicted.path, moved.tip), { conflicts: ['README.md'] })
     assert.equal(await closeCheckWorktree(gitCall, repo, conflicted), null)
     assert.ok(!git(repo, 'worktree', 'list').includes(CHECK_PREFIX), 'git forgets the temporary worktrees')
-  } finally {
-    cleanup()
-  }
+  }, () => cleanup())
 })
 
 test('the sweep removes the temporary worktrees a stopped board left, and no other', async () => {
   const { repo, wt, cleanup } = repoWithTask(1)
-  try {
+  return runWithCleanup(async () => {
     const commit = await readTaskCommit(gitCall, repo, BRANCH, 'main')
     const left = await openCheckWorktree(gitCall, { repoRoot: repo, specName: 'bagas-ship-it', baseTip: commit.baseTip })
     const running = await openCheckWorktree(gitCall, { repoRoot: repo, specName: 'bagas-other', baseTip: commit.baseTip })
@@ -273,14 +259,12 @@ test('the sweep removes the temporary worktrees a stopped board left, and no oth
     assert.ok(existsSync(running.path), 'checks running now keep theirs')
     assert.ok(existsSync(wt), "the task's own worktree stays")
     await closeCheckWorktree(gitCall, repo, running)
-  } finally {
-    cleanup()
-  }
+  }, () => cleanup())
 })
 
 test('the checks come from the repository: package.json scripts with their package manager, the plugin tests, then the team', async () => {
   const root = mkdtempSync(join(tmpdir(), 'orchestra-checks-'))
-  try {
+  return runWithCleanup(async () => {
     execFileSync('git', ['-C', root, 'init', '-q'])
     writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: { test: 'node t.js', build: 'x', dev: 'serve' } }))
     writeFileSync(join(root, 'package-lock.json'), '{}')
@@ -301,14 +285,12 @@ test('the checks come from the repository: package.json scripts with their packa
       { name: 'Plugin tests', command: '"C:\\Program Files\\Orca\\orca.exe" plugin test .', cwd: '' },
       { name: 'Worker typecheck', command: 'tsc -p .orca/tsconfig.worker.json', cwd: '' }
     ])
-  } finally {
-    removeTempFolder(root)
-  }
+  }, () => removeTempFolder(root))
 })
 
 test("a plugin's repository writes its gitignored types before the first check, which a fresh worktree lacks", async () => {
   const root = mkdtempSync(join(tmpdir(), 'orchestra-checks-'))
-  try {
+  return runWithCleanup(async () => {
     execFileSync('git', ['-C', root, 'init', '-q'])
     writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: { typecheck: 'tsc' } }))
     writeFileSync(join(root, 'bun.lock'), '')
@@ -319,9 +301,7 @@ test("a plugin's repository writes its gitignored types before the first check, 
     const checks = await discoverChecks(gitCall, root, [{ name: 'Worker typecheck', command: 'tsc -p .orca/tsconfig.worker.json' }], 'orca')
     assert.deepEqual(checks[0], { name: 'Plugin types', command: 'orca plugin types .', cwd: '', worker: false })
     assert.deepEqual(checks.map((check) => check.name), ['Plugin types', 'typecheck', 'Plugin tests', 'Worker typecheck'])
-  } finally {
-    removeTempFolder(root)
-  }
+  }, () => removeTempFolder(root))
 })
 
 // Check commands run through cmd.exe on Windows and sh elsewhere.
@@ -432,7 +412,7 @@ test('a failure the runner names without a `test at` line counts, by its name al
 
 test('three commits land as one with the latest message and author, and --no-ff keeps one merge commit with the why', async () => {
   const { repo, wt, cleanup } = repoWithTask(3, ['-c', 'user.name=Agent A', '-c', 'user.email=agent-a@example.com'])
-  try {
+  return runWithCleanup(async () => {
     const scratchDir = join(repo, '.scratch')
     const commit = await readTaskCommit(gitCall, repo, BRANCH, 'main')
     const message = mergeMessage(BRANCH, {
@@ -454,14 +434,12 @@ test('three commits land as one with the latest message and author, and --no-ff 
     assert.equal(git(wt, 'status', '--porcelain'), '', "the task's worktree stays clean")
     git(repo, 'merge-base', '--is-ancestor', BRANCH, 'main')
     assert.ok(!existsSync(join(scratchDir, 'merge-')), 'the message files are removed')
-  } finally {
-    cleanup()
-  }
+  }, () => cleanup())
 })
 
 test('the landing refuses when the checkout is elsewhere, the base or the branch moved since the checks', async () => {
   const { repo, wt, cleanup } = repoWithTask(1)
-  try {
+  return runWithCleanup(async () => {
     const scratchDir = join(repo, '.scratch')
     const commit = await readTaskCommit(gitCall, repo, BRANCH, 'main')
     const land = () => landBranch(gitCall, { repoRoot: repo, scratchDir, branch: BRANCH, base: 'main', commit, message: "Merge branch 'x'\n" })
@@ -476,9 +454,7 @@ test('the landing refuses when the checkout is elsewhere, the base or the branch
     git(wt, 'commit', '-q', '-am', 'feat: again')
     await assert.rejects(() => landBranch(gitCall, { repoRoot: repo, scratchDir, branch: BRANCH, base: 'main', commit: now, message: 'm\n' }), /orchestra\/bagas-ship-it moved while the checks ran/)
     assert.equal(git(repo, 'log', '--merges', '--format=%s', 'main'), '', 'nothing was merged')
-  } finally {
-    cleanup()
-  }
+  }, () => cleanup())
 })
 
 test("the resolve brief embeds the procedure, names the conflict and the checks, and is never taken for the card's round", () => {
@@ -547,7 +523,7 @@ test('an empty note writes the same resolve brief as none, and a note over 4,000
 
 test("a rebase or merge left half done in the task's worktree is found and aborted, back at the branch's commit; a clean worktree is left alone", async () => {
   const { repo, wt, cleanup } = repoWithTask()
-  try {
+  return runWithCleanup(async () => {
     const reviewed = git(wt, 'rev-parse', 'HEAD').trim()
     writeFileSync(join(repo, 'README.md'), '# Repo, elsewhere\n')
     git(repo, 'commit', '-q', '-am', 'feat: elsewhere')
@@ -566,9 +542,7 @@ test("a rebase or merge left half done in the task's worktree is found and abort
     assert.equal(git(wt, 'rev-parse', 'HEAD').trim(), reviewed)
     assert.equal(git(wt, 'status', '--porcelain'), '')
     assert.equal(await worktreeOperation(gitCall, wt), null)
-  } finally {
-    cleanup()
-  }
+  }, () => cleanup())
 })
 
 test('a run the board stopped while its checks ran reads as failed after a reload', () => {
@@ -695,14 +669,12 @@ test('Settings keeps the merge checks and the conflict resolver; an unknown reso
 
 test("the Merge section saved with the card's history stays when the cleanup saves the commits", async () => {
   const { repo, cleanup } = repoWithTask(1)
-  try {
+  return runWithCleanup(async () => {
     const folder = join(repo, '.orca-team')
     const item = { key: 'spec:bagas-ship-it', title: 'Ship it', rounds: [] } as unknown as BoardItem
     const landing = { key: item.key, phase: 'merged' } as MergeView
     await writeLanding(folder, item, BRANCH, landing)
     await saveCardHistory(folder, item, { repoRoot: repo, branch: BRANCH })
     assert.deepEqual((await readCardHistory(folder, item.key))?.landing, landing)
-  } finally {
-    cleanup()
-  }
+  }, () => cleanup())
 })

@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { cardConsults, cardDetail, cardHistoryFor, cardTaskIds, saveCardHistory } from './card-detail'
 import { buildConsultRequest, parseConsultPick, type JevRequest } from './jev'
 import type { Agent, BoardItem, Decision, TaskRound, TeamConfig } from './protocol'
@@ -70,7 +70,7 @@ function withTeam(run: (dir: string) => Promise<void>): Promise<void> {
   mkdirSync(join(dir, 'tasks'))
   mkdirSync(join(dir, 'agents'))
   for (const entry of agents) writeFileSync(join(dir, 'agents', `${entry.id}.md`), `# ${entry.name}\n`)
-  return run(dir).finally(() => removeTempFolder(dir))
+  return runWithCleanup(() => run(dir), () => removeTempFolder(dir))
 }
 
 test('every CLI consults through the board by default; the setting "in-session" lets Claude Code consult in its session', () => {
@@ -263,7 +263,7 @@ const SPEC = '# Bagas\n\n---\n\n# Task: Ship it\n\n## Goal\nShip it.\n\n## Accep
 test("in a temporary repository, a consult spec holds the worker's text and the task's whole picture, and points at the diff in the worktree", () =>
   withTeam(async (dir) => {
     const repo = mkdtempSync(join(tmpdir(), 'orchestra-consult-repo-'))
-    try {
+    return runWithCleanup(async () => {
       git(repo, ['init', '-q', '-b', 'main'])
       writeFileSync(join(repo, 'README.md'), '# Repo\n')
       git(repo, ['add', '.'])
@@ -330,9 +330,7 @@ test("in a temporary repository, a consult spec holds the worker's text and the 
       const blindText = readFileSync(blind.specPath, 'utf8')
       assert.match(blindText, /git could not read the task's worktree \(Orca names no worktree\)/)
       assert.match(blindText, /### Earlier reports\n- None: this is the first round\./)
-    } finally {
-      removeTempFolder(repo)
-    }
+    }, () => removeTempFolder(repo))
   }))
 
 test("the asker gets the consultant's whole report; one too long for a reply ends with the file that keeps it", () => {
@@ -506,7 +504,7 @@ test('a round 2 that amends round 1 leaves one commit on the branch, and the Rep
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-amend-'))
   const team = join(repo, '.orca-team')
   mkdirSync(team)
-  try {
+  return runWithCleanup(async () => {
     git(repo, ['init', '-q', '-b', 'main'])
     writeFileSync(join(repo, '.gitignore'), '.orca-team/\n')
     writeFileSync(join(repo, 'a.txt'), 'one\n')
@@ -538,7 +536,5 @@ test('a round 2 that amends round 1 leaves one commit on the branch, and the Rep
       ['feat: ship it: a.txt'],
       ['feat: ship it with b: a.txt, b.txt']
     ])
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
 })
