@@ -3161,8 +3161,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * Sends a card under review back to its worker: a Changes requested line with the note (the person's, or by
    * the board's author for an automatic review or triage), the Rework line, then the worker in its open session
    * when it has one. For a board hand-back, the plan or the current spec can show an existing pair for the named
-   * round. For the person's Send back, the last pair must be theirs, match the note and have been written after
-   * the current round started. Only the start is left in either case. The result says if it was the person's start.
+   * round. For the person's retry, personSendBackPending checks that the last pair is theirs and matches the note,
+   * both lines are at or after the minute the current round's worker started, and the card has more Changes requested
+   * entries than the launch copy. Only the start is left in either case. The result says if it was the person's start.
    */
   async function reworkCard(
     folder: string,
