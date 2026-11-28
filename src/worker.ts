@@ -255,7 +255,20 @@ function asHostError(error: unknown): Error {
   return codedError(typeof code === 'string' ? code : 'action_failed', errorMessage(error))
 }
 
+let boardWorkObserverForTests: ((work: Promise<unknown>) => void) | null = null
+
+/** Tests observe work that may finish after deactivation, before removing their fixture. */
+export function setBoardWorkObserverForTests(observer: typeof boardWorkObserverForTests): void {
+  boardWorkObserverForTests = observer
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
+  const observeWorkForTests = boardWorkObserverForTests
+  function detached<T>(work: Promise<T>): Promise<T> {
+    observeWorkForTests?.(work)
+    return work
+  }
+
   const pluginRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
   let cache: BoardResult | null = null
   /**
@@ -592,6 +605,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     if (stopped) return cache ?? { ok: false, error: 'The board stopped.', teamFolder: null, loadedAt: Date.now() }
     const current = refresh()
     current.then(afterRefresh, () => undefined)
+    detached(current)
     return current
   })
 
@@ -705,6 +719,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         automatic = null
         passRead = null
       })
+    void detached(automatic)
   }
 
   async function startInterval(): Promise<void> {
@@ -1159,8 +1174,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * runs its next step at once, a question gets its reply and a notice, an escalation a notice and a mark.
    */
   const watcher = new RunWatcher({
-    home: watchHome,
-    onMessages: (messages, home) => void handleMail(messages, home),
+    home: (recover) => detached(watchHome(recover)),
+    onMessages: (messages, home) => void detached(handleMail(messages, home)),
     log: (message) => orca.log(message),
     status: (status) => orca.panels.post('watch.changed', status),
     env: () => childEnv(process.env),
@@ -1185,9 +1200,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     await events.alive(folder).catch((error) => orca.log(`state/alive was not written: ${errorMessage(error)}`))
     if (!aliveTick && !stopped) {
       aliveTick = setInterval(() => {
-        void teamFolder()
+        void detached(teamFolder()
           .then((current) => (current && !stopped ? events.alive(current) : undefined))
-          .catch(() => undefined)
+          .catch(() => undefined))
       }, ALIVE_MS)
     }
   }
@@ -2242,7 +2257,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     // What changed in the section goes to the event log, against the section as it was.
     const before = mergeViews.current(folder).find((entry) => entry.key === view.key) ?? null
     const drafts = mergeDrafts(before, copy, mergeCard(view.key, fullItems.get(view.key)), copy.updatedAt)
-    if (drafts.length) void events.write(folder, drafts)
+    if (drafts.length) void detached(events.write(folder, drafts))
     void mergeViews.set(folder, copy)
     orca.panels.post('merge.changed', copy)
   }
@@ -2372,6 +2387,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         .finally(() => {
           if (merging.get(id) === run) merging.delete(id)
         })
+      void detached(run.done)
       return { view }
     }
   })
@@ -5903,7 +5919,7 @@ ${section}` }
         for (const name of ready) {
           if (stopped) return
           const request = await claimRequest(folder, name)
-          if (request) void answerRequest(folder, name, request)
+          if (request) void detached(answerRequest(folder, name, request))
         }
       } while (serveAgain && !stopped)
     })()
@@ -5911,6 +5927,7 @@ ${section}` }
       .finally(() => {
         serving = null
       })
+    void detached(serving)
   }
 
   /** Runs one claimed request and writes its outcome; the board shows it as a notice too. */
@@ -6100,8 +6117,8 @@ ${section}` }
   void load(true)
   // Mail that came in while the plugin was down is read by the first check.
   watcher.start()
-  workerCheck = setInterval(() => void checkWorkers(), watchTiming.deadCheckMs)
-  pauseCheck = setInterval(() => void checkPauses(), pauseTiming.checkMs)
+  workerCheck = setInterval(() => void detached(checkWorkers()), watchTiming.deadCheckMs)
+  pauseCheck = setInterval(() => void detached(checkPauses()), pauseTiming.checkMs)
 }
 
 export function deactivate(): void {

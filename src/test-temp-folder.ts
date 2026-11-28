@@ -30,6 +30,34 @@ export async function runWithCleanup<T>(
   }
 }
 
+const BOARD_WORK_TIMEOUT_MS = 20_000
+
+/** Tracks writes across worker reloads, including work started by an already tracked promise. */
+export function trackBoardWork() {
+  const pending = new Set<Promise<unknown>>()
+
+  return {
+    observe(work: Promise<unknown>): void {
+      pending.add(work)
+      const forget = () => pending.delete(work)
+      void work.then(forget, forget)
+    },
+    async wait(): Promise<void> {
+      if (!pending.size) return
+      const timeout = new AbortController()
+      const expired = setTimeout(BOARD_WORK_TIMEOUT_MS, undefined, { signal: timeout.signal })
+      try {
+        while (pending.size) {
+          const settled = await Promise.race([Promise.allSettled(pending), expired])
+          if (!settled) return
+        }
+      } finally {
+        timeout.abort()
+      }
+    }
+  }
+}
+
 function ignoreMissing(error: unknown): void {
   if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
 }

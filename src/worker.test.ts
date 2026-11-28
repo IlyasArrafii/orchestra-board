@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { assert, mockHost, test } from 'orca/testing'
 import { mountCheckedWorker, type MountedWorker } from './test-worker'
-import { removeTempFolderWithRetry, runWithCleanup } from './test-temp-folder'
+import { removeTempFolderWithRetry, runWithCleanup, trackBoardWork } from './test-temp-folder'
 import * as workerModule from './worker'
 import { SKILL_MARKER } from './inbox'
 import { OrcaError, setOrcaRunner } from './task-actions'
@@ -77,12 +77,14 @@ async function withWorker(
       'agent.launch': { terminalId: 'term-1' }
     }
   })
+  const folderWork = trackBoardWork()
+  workerModule.setBoardWorkObserverForTests(folderWork.observe)
   const worker = await mountCheckedWorker(workerModule, { host })
   return runWithCleanup(() => run({ dir, worker }), async () => {
     // A refresh still running may have a file open in the repository, which Windows will not delete under it.
     await worker.request('board.load', { force: true }).catch(() => undefined)
     await worker.deactivate()
-  }, () => {
+  }, () => folderWork.wait(), () => workerModule.setBoardWorkObserverForTests(null), () => {
     setBoardOrca(null)
     process.env.PATH = savedPath
   }, () => removeTempFolderWithRetry(repo), () => removeTempFolderWithRetry(bin))
