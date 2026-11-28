@@ -176,8 +176,9 @@ export class RunWatcher {
   /** The running check: its request ID and home. */
   private request: KilledCheck | null = null
   /**
-   * A check the board killed (deactivate, a new home, no keepalive). Orca may have handed it a batch just then and
-   * marked it handled, so the next check is that request again (--retry-request), and Orca replays the batch.
+   * A check the board killed (deactivate, a new home, no keepalive). The next check asks for that request again
+   * (--retry-request) unless the running watcher handles its answer. A stopped watcher keeps the request for
+   * the next activation even if the check answers before closing.
    */
   private killed: KilledCheck | null = null
   /** A check the watch killed because Orca said its terminal was closed (and why): the next check moves. */
@@ -316,8 +317,9 @@ export class RunWatcher {
   /**
    * Asks Orca for a killed check's request again, on the Run and terminal it waited on (on the board's new terminal
    * when that one was closed): Orca replays the batch it handed that check, or answers it now. A replay that fails
-   * had nothing to recover, so it counts as no failure. Killed again (deactivate, no keepalive), it stays for the
-   * next replay.
+   * had nothing to recover, so it counts as no failure. If the watcher stops during the replay, the request stays
+   * for the next activation even if the check answers. A replay killed while still running can be asked again
+   * unless the watcher handles its answer.
    */
   private async replay(check: KilledCheck): Promise<void> {
     this.moved = false
@@ -442,8 +444,8 @@ export class RunWatcher {
         finish(() => {
           try {
             const messages = parseCheckOutput(stdout, stderr, code)
-            // Killed after it answered (a restart at that moment): its batch is handled here, so no replay asks again.
-            if (this.killed?.requestId === requestId) this.remember(null)
+            // The running watcher handles this answer. After stop, the next activation must replay it instead.
+            if (!this.stopped && this.killed?.requestId === requestId) this.remember(null)
             resolve(messages)
           } catch (error) {
             reject(error)
