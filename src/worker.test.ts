@@ -3,7 +3,8 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, mockHost, test } from 'orca/testing'
+import { mountCheckedWorker, type MountedWorker } from './test-worker'
 import { removeTempFolderWithRetry } from './test-temp-folder'
 import * as workerModule from './worker'
 import { SKILL_MARKER } from './inbox'
@@ -28,7 +29,7 @@ async function waitFor<T>(read: () => T | undefined, ms = WAIT_MS): Promise<T> {
 /** A repository with a .orca-team of two agents, a stand-in `orca` on PATH, and the worker on a mock host. */
 async function withWorker(
   files: Record<string, string>,
-  run: (ctx: { dir: string; worker: Awaited<ReturnType<typeof mountWorker>> }) => Promise<void>,
+  run: (ctx: { dir: string; worker: MountedWorker }) => Promise<void>,
   board: Record<string, unknown> = {}
 ): Promise<void> {
   // The team sits inside a repository of its own, because the board writes a skill into the repository root.
@@ -76,7 +77,7 @@ async function withWorker(
       'agent.launch': { terminalId: 'term-1' }
     }
   })
-  const worker = await mountWorker(workerModule, { host })
+  const worker = await mountCheckedWorker(workerModule, { host })
   try {
     await run({ dir, worker })
   } finally {

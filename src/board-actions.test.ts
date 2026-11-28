@@ -6,7 +6,8 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirS
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { test as nodeTest, type TestContext } from 'node:test'
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, mockHost, test } from 'orca/testing'
+import { assertJsonAnswer, mountCheckedWorker, type MountedWorker } from './test-worker'
 import { removeTempFolder, removeTempFolderWithRetry } from './test-temp-folder'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
@@ -381,7 +382,7 @@ function boardHost(dir: string, options: BoardOptions = {}) {
 /** A repository whose .orca-team holds `specs` in tasks/ and the board's Run in state/, with the worker mounted. */
 async function withBoard(
   specs: Record<string, string>,
-  run: (ctx: { dir: string; bin: string; fake: FakeOrca; worker: Awaited<ReturnType<typeof mountWorker>>; host: ReturnType<typeof boardHost> }) => Promise<void>,
+  run: (ctx: { dir: string; bin: string; fake: FakeOrca; worker: MountedWorker; host: ReturnType<typeof boardHost> }) => Promise<void>,
   options: BoardOptions = {}
 ): Promise<void> {
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-repo-'))
@@ -503,7 +504,7 @@ async function withBoard(
   }
   setOrcaRunner(fakeOrca(fake))
   const host = boardHost(dir, options)
-  const worker = await mountWorker(workerModule, { host })
+  const worker = await mountCheckedWorker(workerModule, { host })
   try {
     await run({ dir, bin, fake, worker, host })
   } finally {
@@ -590,7 +591,7 @@ async function waitFor<T>(read: () => T | undefined | Promise<T | undefined>, ms
  * Refreshes the board until `read` has a value, at most `ms`; the `what` names the condition in a timeout. An inbox
  * card whose pick a pass tried waits for a pass that a later refresh starts (in Orca, the board's timer).
  */
-async function refreshUntil<T>(worker: Awaited<ReturnType<typeof mountWorker>>, read: () => T | undefined | Promise<T | undefined>, what = 'the board', ms = WAIT_MS): Promise<T> {
+async function refreshUntil<T>(worker: MountedWorker, read: () => T | undefined | Promise<T | undefined>, what = 'the board', ms = WAIT_MS): Promise<T> {
   const end = Date.now() + ms
   for (;;) {
     const value = await read()
@@ -974,7 +975,7 @@ test('a start cut off after Orca made the task is not started again, even by a r
     assert.deepEqual(await readRuns(dir), [])
     await assert.rejects(() => worker.request('task.move', move), /"Build the API" is already started: Orca task task_1 \(dispatched\)/)
     // A reload loses everything in memory; Orca's task list still says no.
-    const reloaded = await mountWorker(workerModule, { host: boardHost(dir) })
+    const reloaded = await mountCheckedWorker(workerModule, { host: boardHost(dir) })
     try {
       await assert.rejects(() => reloaded.request('task.move', move), /already started: Orca task task_1/)
       await assert.rejects(() => reloaded.request('task.assign', { key: 'spec:bagas-build-the-api', agent: null }), /already started: Orca task task_1.*own copy of the spec/)
@@ -1267,7 +1268,7 @@ const openShow = (taskId: string, terminal: string) => ({ taskId, terminal, term
 /** A worker finishes its Orca task with a report (what the reader reads as the task's result). */
 const finish = (task: OrcaTaskRow, subject = 'Done', body = 'All done.') => Object.assign(task, { status: 'completed', result: JSON.stringify({ outcome: 'succeeded', subject, body, filesModified: [] }) })
 const flagOf = (args: string[], name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
-const taskACard = async (worker: Awaited<ReturnType<typeof mountWorker>>) => {
+const taskACard = async (worker: MountedWorker) => {
   const result = (await worker.request('board.load', { force: true })) as BoardResult
   assert.ok(result.ok)
   return result.snapshot.items.find((item) => item.key === TASK_A_KEY)
@@ -1789,7 +1790,7 @@ test("the person's Send back with the review whose start Orca could not make is 
 
 /** The board sees the finished review or triage from a read made before the person's failed Send back wrote its pair. */
 async function startsPersonsSendBackFromOlderRead(
-  { dir, bin, fake, worker }: { dir: string; bin: string; fake: FakeOrca; worker: Awaited<ReturnType<typeof mountWorker>> },
+  { dir, bin, fake, worker }: { dir: string; bin: string; fake: FakeOrca; worker: MountedWorker },
   handbackTaskId: string,
   note: string,
   boardNotice: string
@@ -1908,7 +1909,7 @@ test('an inbox card waiting for a clean checkout starts once after a reload betw
 
       git(repo, 'add', '.')
       git(repo, 'commit', '-q', '-m', 'the timing work')
-      const reloaded = await mountWorker(workerModule, { host })
+      const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         assert.equal(
           await waitFor(() => notices(reloaded).find((message) => message.startsWith("The team's checkout is ready."))),
@@ -2087,7 +2088,7 @@ function clearJev(pick: string): { asked: () => number; restore: () => void } {
 }
 
 /** Once Jev was asked and has nothing left to assess: a refresh, and time for the pass it runs. */
-async function afterJev(worker: Awaited<ReturnType<typeof mountWorker>>, asked: () => number): Promise<void> {
+async function afterJev(worker: MountedWorker, asked: () => number): Promise<void> {
   await waitFor(() => asked() > 0 || undefined)
   const end = Date.now() + WAIT_MS
   while (((await worker.request('jev.status')) as { pending: number }).pending > 0) {
@@ -2240,7 +2241,7 @@ test('a reload during the retry assigns nothing more; the reloaded worker starts
       assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
       assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'unassigned-write-tests.md'])
       assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:unassigned-write-tests'] })
-      const reloaded = await mountWorker(workerModule, { host })
+      const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         await refreshUntil(reloaded, () => notices(reloaded).find((message) => message === 'Tasks from inbox/ have their worker. Started "Write tests" by Bagas.'))
         await reloaded.request('board.load', { force: true })
@@ -2686,7 +2687,7 @@ test('a reload during the start of a held rework’s extra review recovers the s
     assert.deepEqual(waitingReviews(host, dir), { [TASK_A_KEY]: { round: 2, reviewer: 'agent-b' } })
     delete fake.holds['orchestration worker-start']
     fake.failStart = undefined
-    const reloaded = await mountWorker(workerModule, { host })
+    const reloaded = await mountCheckedWorker(workerModule, { host })
     try {
       await waitFor(() => reviewStarted(reloaded).includes('Review started: Agent B reviews "Ship it".') || undefined)
       boardSees(bin, fake.tasks)
@@ -2703,7 +2704,7 @@ test('a reload during the start of a held rework’s extra review recovers the s
 
 type MergeRetryBoard = {
   repo: string
-  worker: Awaited<ReturnType<typeof mountWorker>>
+  worker: MountedWorker
   approve: () => Promise<{ view: MergeView }>
 }
 
@@ -3335,7 +3336,7 @@ test('a conflict merges nothing and goes to the resolver in the task worktree; a
 })
 
 /** main moves on README.md after Ship it's branch left it; Approve & merge then finds the conflict. Returns the task's worktree. */
-async function shipConflict(repo: string, bin: string, fake: FakeOrca, worker: Awaited<ReturnType<typeof mountWorker>>): Promise<string> {
+async function shipConflict(repo: string, bin: string, fake: FakeOrca, worker: MountedWorker): Promise<string> {
   const wt = shipCommits(repo, fake, 1)
   writeFileSync(join(repo, 'README.md'), '# Repo, elsewhere\n')
   git(repo, 'commit', '-q', '-am', 'feat: elsewhere')
@@ -3363,28 +3364,8 @@ function atReviewed(wt: string, reviewed: string): void {
   assert.ok(!/rebase in progress/.test(String(git(wt, 'status'))), 'no rebase in progress')
 }
 
-const resolveStatus = async (worker: Awaited<ReturnType<typeof mountWorker>>) => ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
+const resolveStatus = async (worker: MountedWorker) => ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
 const resolverSpecs = { [`${SHIP_KEY.slice('spec:'.length)}.md`]: SHIP, [`${TRIS.id}-review-ship-it.md`]: SHIP_REVIEW_R1 }
-
-// The mock host returns the handler's raw answer, so check it before any JSON serialization.
-function assertJsonAnswer(value: unknown, path = 'answer'): void {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) return
-  if (Array.isArray(value)) {
-    for (const [index, entry] of value.entries()) assertJsonAnswer(entry, `${path}[${index}]`)
-    return
-  }
-  assert.ok(value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype, `${path} is not a JSON value`)
-  for (const [key, entry] of Object.entries(value)) assertJsonAnswer(entry, `${path}.${key}`)
-}
-
-test('the JSON answer assertion checks nested values and rejects non-JSON types', () => {
-  assertJsonAnswer([null, 'text', 0, false, [1.5], { nested: { value: true } }])
-  assert.throws(() => assertJsonAnswer({ nested: { value: undefined } }), /answer\.nested\.value/)
-  assert.throws(() => assertJsonAnswer([undefined]), /answer\[0\]/)
-  for (const value of [() => {}, NaN, Infinity, Symbol(), BigInt(1), new Date()]) {
-    assert.throws(() => assertJsonAnswer({ value }), /answer\.value/)
-  }
-})
 
 for (const reported of [true, false]) {
   test(`Approve & merge answers JSON after a resolver ${reported ? 'reports success' : 'exits without reporting'}`, () => {
@@ -4074,7 +4055,7 @@ const waitingReviews = (host: ReturnType<typeof boardHost>, dir: string) => {
     })
   )
 }
-const shipItCard = async (worker: Awaited<ReturnType<typeof mountWorker>>) => {
+const shipItCard = async (worker: MountedWorker) => {
   const result = (await worker.request('board.load', { force: true })) as BoardResult
   assert.ok(result.ok)
   return result.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')
@@ -4179,7 +4160,7 @@ test('a restart after the review spec is written and before the reviewer starts 
       delete fake.holds['orchestration worker-start']
       fake.failStart = undefined
 
-      const reloaded = await mountWorker(workerModule, { host })
+      const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         assert.deepEqual(await waitFor(() => (reviewStarted(reloaded).length ? reviewStarted(reloaded) : undefined)), ['Review started: Tris reviews "Ship it".'])
         assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md', 'tris-review-ship-it.md'])
@@ -4320,7 +4301,7 @@ function reviewCutOff(reviewStatus: 'completed' | 'failed', reviewer: string, sp
       fake.failStart = undefined
       assert.equal(fake.tasks.length, 2, 'no review task yet')
 
-      const reloaded = await mountWorker(workerModule, { host })
+      const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         assert.deepEqual(await waitFor(() => (reviewStarted(reloaded).length ? reviewStarted(reloaded) : undefined)), [`Review started: ${name} reviews "Ship it".`])
         for (let pass = 0; pass < 2; pass += 1) {
@@ -4638,7 +4619,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const argOf = (args: string[], name: string) => args[args.indexOf(name) + 1]
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-async function watchState(worker: Awaited<ReturnType<typeof mountWorker>>, state: WatchStatus['state'], ms = WAIT_MS): Promise<WatchStatus> {
+async function watchState(worker: MountedWorker, state: WatchStatus['state'], ms = WAIT_MS): Promise<WatchStatus> {
   const end = Date.now() + ms
   for (;;) {
     const status = (await worker.request('watch.status')) as WatchStatus
@@ -4799,7 +4780,7 @@ test('a question gets its reply and a notice; an escalation a notice and a mark 
     // Every check the worker spawned, also one it started just before deactivate, is gone before the mail is sent.
     await waitFor(() => (spawnedPids(bin).every((pid) => !alive(pid)) ? true : undefined))
     sendMail(bin, { type: 'question', body: 'Is main the base branch?', payload: { taskId: 'task_1' } })
-    const reloaded = await mountWorker(workerModule, { host: boardHost(dir) })
+    const reloaded = await mountCheckedWorker(workerModule, { host: boardHost(dir) })
     try {
       assert.equal(await waitFor(() => notices(reloaded).find((message) => message.startsWith('Bagas asked:'))), 'Bagas asked: Is main the base branch?')
       assert.equal(fake.replies.length, 2)
@@ -4827,7 +4808,7 @@ const boardRun = (taskId: string, key: string): RecordedRun => ({
 const FIX = `${HEAD}# Task: Fix it\n\n**Priority:** P2\n\nFix it.\n`
 
 /** The board's card for `key`, read again. */
-async function cardIn(worker: Awaited<ReturnType<typeof mountWorker>>, key: string): Promise<BoardItem | undefined> {
+async function cardIn(worker: MountedWorker, key: string): Promise<BoardItem | undefined> {
   const result = (await worker.request('board.load', { force: true })) as BoardResult
   assert.ok(result.ok)
   return result.snapshot.items.find((item) => item.key === key)
@@ -4838,7 +4819,7 @@ async function cardIn(worker: Awaited<ReturnType<typeof mountWorker>>, key: stri
  * (the dead check on its timer, a Retry's cleanup), which may not have reached the card yet. `what` names what is
  * waited for, so a timeout says it.
  */
-async function cardWhen(worker: Awaited<ReturnType<typeof mountWorker>>, key: string, what: string, ok: (card: BoardItem | undefined) => boolean, ms = WAIT_MS): Promise<BoardItem | undefined> {
+async function cardWhen(worker: MountedWorker, key: string, what: string, ok: (card: BoardItem | undefined) => boolean, ms = WAIT_MS): Promise<BoardItem | undefined> {
   const end = Date.now() + ms
   for (;;) {
     const card = await cardIn(worker, key)
@@ -5147,7 +5128,7 @@ test('a batch Orca handed a check the board killed is not lost: the next check a
       await worker.deactivate()
       assert.deepEqual(host.data().storage.watchKilledCheck, { requestId: argOf(taken, '--retry-request'), home: { runId: 'run_board', terminal: 'term_board' } })
       assert.ok(!notices(worker).some((message) => message.includes('base branch')))
-      const reloaded = await mountWorker(workerModule, { host })
+      const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         assert.equal(await waitFor(() => notices(reloaded).find((message) => message.includes('base branch'))), 'Bagas asked: Is main the base branch?')
         const after = waitCalls(bin)
@@ -5168,7 +5149,7 @@ function closeTab(fake: FakeOrca, handle: string): void {
 }
 
 const checksOn = (bin: string, terminal: string) => waitCalls(bin).filter((args) => argOf(args, '--terminal') === terminal)
-const reopenLogs = (worker: Awaited<ReturnType<typeof mountWorker>>) => worker.logs.filter((line) => line.startsWith("The board's terminal") && line.includes('is closed or gone'))
+const reopenLogs = (worker: MountedWorker) => worker.logs.filter((line) => line.startsWith("The board's terminal") && line.includes('is closed or gone'))
 const callCount = (fake: FakeOrca, command: string) => fake.calls.filter((call) => call === command).length
 
 test("the board's terminal tab closed while a check waits: within the probe interval the check moves to a new tab, asks its request again, and nothing shows as an error", () =>
@@ -5707,7 +5688,7 @@ function writeRequest(dir: string, name: string, request: Record<string, unknown
 }
 
 /** The outcome the worker writes to requests/done/<name>, refreshing the board until it is there. */
-async function requestOutcome(worker: Awaited<ReturnType<typeof mountWorker>>, dir: string, name: string): Promise<{ ok: boolean; message: string }> {
+async function requestOutcome(worker: MountedWorker, dir: string, name: string): Promise<{ ok: boolean; message: string }> {
   const file = join(dir, 'requests', 'done', name)
   // The board writes the outcome, then lets go of its claim in processing/: both are done once the claim is gone.
   const claim = join(dir, 'requests', 'processing', name)
@@ -5715,7 +5696,7 @@ async function requestOutcome(worker: Awaited<ReturnType<typeof mountWorker>>, d
 }
 
 /** Runs `orchestra-board <args>` in the team folder as an agent does, and answers its exit code and what it printed. */
-async function runBoardCli(worker: Awaited<ReturnType<typeof mountWorker>>, dir: string, args: string[]): Promise<{ exitCode: number | null; printed: string }> {
+async function runBoardCli(worker: MountedWorker, dir: string, args: string[]): Promise<{ exitCode: number | null; printed: string }> {
   const cli = spawn(process.execPath, [join(dir, 'orchestra-board.mjs'), ...args], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true })
   let printed = ''
   cli.stdout.on('data', (chunk) => (printed += String(chunk)))
@@ -5789,7 +5770,7 @@ test('a request cut off by a restart is marked interrupted by the next worker an
         await refreshUntil(worker, () => fake.starts.length === 1 || undefined)
         assert.ok(existsSync(join(dir, 'requests', 'processing', 'start.json')), 'claimed and running')
         await worker.deactivate()
-        const reloaded = await mountWorker(workerModule, { host: boardHost(dir) })
+        const reloaded = await mountCheckedWorker(workerModule, { host: boardHost(dir) })
         try {
           const outcome = await requestOutcome(reloaded, dir, 'start.json')
           assert.deepEqual(outcome, { ok: false, message: 'The board restarted while it ran this request, so it was not run again. Check the card with `orchestra-board tasks`, and send the request again if it did not happen.' })
@@ -5862,7 +5843,7 @@ test('a report, a verdict, a card that waits for you and a Done card each give o
 
       // Nor does a reload: the sent keys are in the plugin's storage.
       await worker.deactivate()
-      const reloaded = await mountWorker(workerModule, { host })
+      const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         await reloaded.request('board.load', { force: true })
         await sleep(1500)
@@ -5947,7 +5928,7 @@ async function withPauseClock(start: string, run: (clock: { set: (iso: string) =
 }
 
 /** Ship it's card, read again until `ok` holds. */
-async function waitForCard(worker: Awaited<ReturnType<typeof mountWorker>>, ok: (item: BoardItem) => boolean, ms = WAIT_MS): Promise<BoardItem> {
+async function waitForCard(worker: MountedWorker, ok: (item: BoardItem) => boolean, ms = WAIT_MS): Promise<BoardItem> {
   const end = Date.now() + ms
   for (;;) {
     const card = await shipItCard(worker)
@@ -6498,7 +6479,7 @@ const NO_FOLLOW_UPS = 'Shipped.\n\nFollow-ups: None.'
 const triageStarts = (fake: FakeOrca) => fake.starts.filter((args) => /-triage-/.test(specArg(args)))
 
 /** Agent A reported round 1 with `report`; Agent B's review of it finished with `verdict` and `review`. */
-async function approvedRound(ctx: { bin: string; fake: FakeOrca; worker: Awaited<ReturnType<typeof mountWorker>> }, report: string, verdict = 'Approve: clean', review = NO_FOLLOW_UPS): Promise<void> {
+async function approvedRound(ctx: { bin: string; fake: FakeOrca; worker: MountedWorker }, report: string, verdict = 'Approve: clean', review = NO_FOLLOW_UPS): Promise<void> {
   const { bin, fake, worker } = ctx
   // Orca names when a task completed; History places each step by it.
   fake.tasks.push(Object.assign(finish(taskA('task_1'), 'feat: ship it', report), { completed_at: '2026-11-09 08:30:00' }))
@@ -6510,7 +6491,7 @@ async function approvedRound(ctx: { bin: string; fake: FakeOrca; worker: Awaited
 }
 
 /** A few refreshes, each with time for the board's pass after it. */
-async function settle(worker: Awaited<ReturnType<typeof mountWorker>>, passes = 3): Promise<void> {
+async function settle(worker: MountedWorker, passes = 3): Promise<void> {
   for (let pass = 0; pass < passes; pass += 1) {
     await worker.request('board.load', { force: true })
     await new Promise((resolve) => setTimeout(resolve, 700))
@@ -6856,7 +6837,7 @@ const taskAWith = (fake: FakeOrca, bin: string, status: string) => {
   boardSees(bin, fake.tasks)
 }
 /** Agent A's card, read again until `ok` holds. */
-async function waitForTaskA(worker: Awaited<ReturnType<typeof mountWorker>>, ok: (item: BoardItem) => boolean, ms = WAIT_MS): Promise<BoardItem> {
+async function waitForTaskA(worker: MountedWorker, ok: (item: BoardItem) => boolean, ms = WAIT_MS): Promise<BoardItem> {
   const end = Date.now() + ms
   for (;;) {
     const card = await taskACard(worker)
@@ -7195,13 +7176,13 @@ function shipAOnDisk(dir: string, fake: FakeOrca): string {
   return wt
 }
 
-const loadBoard = async (worker: Awaited<ReturnType<typeof mountWorker>>) => {
+const loadBoard = async (worker: MountedWorker) => {
   const result = (await worker.request('board.load', { force: true })) as BoardResult
   assert.ok(result.ok)
   return result.snapshot
 }
 
-const removeError = (worker: Awaited<ReturnType<typeof mountWorker>>, key: string) =>
+const removeError = (worker: MountedWorker, key: string) =>
   worker.request('task.remove', { key }).then(
     () => null,
     (error: Error) => error.message
@@ -7547,7 +7528,7 @@ const specText = (dir: string, name: string) => readFileSync(join(dir, 'tasks', 
 const dependsLine = (text: string) => /^\*\*Depends on:\*\*.*$/m.exec(text)?.[0] ?? null
 const briefOf = (text: string) => text.split(/^## Review\s*$/m)[0].trimEnd()
 const REMOVE_AGENTS = { agents: [AGENT_A, AGENT_B] }
-const replaceError = (worker: Awaited<ReturnType<typeof mountWorker>>, replacedBy: string) =>
+const replaceError = (worker: MountedWorker, replacedBy: string) =>
   worker.request('task.remove', { key: OLD_API_KEY, replacedBy }).then(
     () => null,
     (error: Error) => error.message
@@ -7976,13 +7957,13 @@ function dropInbox(dir: string, files: Record<string, string>): void {
 }
 
 /** The board's cards as a refresh reads them. */
-async function boardItems(worker: Awaited<ReturnType<typeof mountWorker>>): Promise<BoardItem[]> {
+async function boardItems(worker: MountedWorker): Promise<BoardItem[]> {
   const result = (await worker.request('board.load', { force: true })) as BoardResult
   return result.ok ? result.snapshot.items : []
 }
 
 /** The cards that wait for a worker slot, first in line first. */
-async function queuedCards(worker: Awaited<ReturnType<typeof mountWorker>>): Promise<BoardItem[]> {
+async function queuedCards(worker: MountedWorker): Promise<BoardItem[]> {
   return (await boardItems(worker)).filter((item) => item.slot).sort((a, b) => (a.slot?.place ?? 0) - (b.slot?.place ?? 0))
 }
 
@@ -8076,7 +8057,7 @@ test('a queued P1 card starts before a P2 card that waited longer; of two P2 car
       await refreshUntil(worker, () => notices(worker).find((message) => message === 'New tasks from inbox/. Assigned and queued (1 of 1 workers busy): "Newer" for Bagas.'))
       await worker.request('board.load', { force: true })
       await worker.deactivate()
-      const reloaded = await mountWorker(workerModule, { host })
+      const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         // A pass the old worker had under way when it stopped reads inbox/ no more.
         await settle(reloaded, 2)
@@ -8595,15 +8576,15 @@ test('an inbox card refused for uncommitted work, held back once the checkout is
 /** A card of Bagas's that waits for the person's Start. */
 const manualSpec = (title: string, priority = 'P2', more = '') => slotSpec(title, priority, `**Start:** manual\n${more}`)
 const pick = (key: string, agent: string | null = null) => ({ key, agent })
-const readyOf = async (worker: Awaited<ReturnType<typeof mountWorker>>) => (await worker.request('board.ready')) as ReadyList
-const startNextOf = async (worker: Awaited<ReturnType<typeof mountWorker>>, cards: NextPick[]) => (await worker.request('board.startNext', { cards })) as StartNextResult
+const readyOf = async (worker: MountedWorker) => (await worker.request('board.ready')) as ReadyList
+const startNextOf = async (worker: MountedWorker, cards: NextPick[]) => (await worker.request('board.startNext', { cards })) as StartNextResult
 const startStep = (item: BoardItem) => nextStep({ item, board: { picker: 'me', reviews: 'auto', reviewRounds: 1 }, agents: [], decision: undefined })
 
 const SLOT_WORKER = { id: 'worker', name: 'Worker', role: 'Developer', agent: 'claude', active: true }
 const SLOT_PEER = { ...SLOT_WORKER, id: 'peer', name: 'Peer' }
 const renameSpec = (title: string, fields = '', priority = 'P2') => `---\n\n# Task: ${title}\n\n**Priority:** ${priority}\n${fields}\nWork.\n`
 
-const saveWorkerName = (worker: Awaited<ReturnType<typeof mountWorker>>, name: string, id = SLOT_WORKER.id) =>
+const saveWorkerName = (worker: MountedWorker, name: string, id = SLOT_WORKER.id) =>
   worker.request('team.saveAgent', { agent: { ...SLOT_WORKER, id, name, team: null, model: null, effort: null, color: '#3b82f6', note: '' }, prompt: '# Worker', create: false })
 
 test('renaming a worker preserves the queue order and a manual card starts when a slot frees after reload', () =>
@@ -8634,7 +8615,7 @@ test('renaming a worker preserves the queue order and a manual card starts when 
       await worker.deactivate()
       // Every check the first worker spawned must exit before the reloaded worker mounts and mail arrives.
       await waitFor(() => (spawnedPids(bin).every((pid) => !alive(pid)) ? true : undefined))
-      const reloaded = await mountWorker(workerModule, { host })
+      const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         assert.deepEqual((await queuedCards(reloaded)).map((item) => [item.key, item.slot?.place]), [['spec:new-worker-first', 1], ['spec:peer-second', 2]])
         const busy = taskOf(fake, 'Busy')
@@ -8845,7 +8826,7 @@ test('a current agent keeps a spec whose name also starts with a longer old ID',
   ))
 
 /** The spec files changed last a minute apart, oldest first, so Start next lists cards of one priority in that order; a refresh reads them. */
-async function agedSpecs(worker: Awaited<ReturnType<typeof mountWorker>>, dir: string, names: string[]): Promise<void> {
+async function agedSpecs(worker: MountedWorker, dir: string, names: string[]): Promise<void> {
   names.forEach((name, index) => {
     const at = new Date(Date.now() - (names.length - index) * 60_000)
     utimesSync(join(dir, 'tasks', name), at, at)
@@ -8991,7 +8972,7 @@ test('ticking five with three free slots starts the first three and queues two; 
       await worker.deactivate()
       // Every check the first worker spawned must exit before the reloaded worker mounts and mail arrives.
       await waitFor(() => (spawnedPids(bin).every((pid) => !alive(pid)) ? true : undefined))
-      const reloaded = await mountWorker(workerModule, { host })
+      const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         assert.deepEqual((await queuedCards(reloaded)).map((item) => [item.title, item.slot?.place]), [['M4', 1], ['M5', 2]], 'still queued after a reload')
         for (const n of [4, 5]) assert.match(readFileSync(join(dir, 'tasks', `bagas-m${n}.md`), 'utf8'), /\*\*Start:\*\* manual/, 'the spec is not edited')
@@ -9116,7 +9097,7 @@ test('a ticked card refused for uncommitted work waits for a clean checkout out 
 
       await worker.request('board.load', { force: true })
       await worker.deactivate()
-      const reloaded = await mountWorker(workerModule, { host })
+      const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         assert.equal((await boardItems(reloaded)).find((item) => item.title === 'Alpha')?.slot?.checkout, true, 'still queued under its new name after a reload')
         git(repo, 'add', '.')
@@ -9214,7 +9195,7 @@ test('a kept suggestion queued beyond the free slots keeps its pick across a rel
 
       await worker.request('board.load', { force: true })
       await worker.deactivate()
-      const reloaded = await mountWorker(workerModule, { host })
+      const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         assert.equal((await queuedCards(reloaded))[0]?.slot?.byYou?.agent, 'bagas', 'still queued, with its worker, after a reload')
         reported(fake, bin, 'Busy')
@@ -9323,7 +9304,7 @@ test("the event log holds a card's way from its start through its report, review
 
       // The board reloads in the middle; the reloaded board reads the same cards and writes none of it again.
       await worker.deactivate()
-      const reloaded = await mountWorker(workerModule, { host: boardHost(dir) })
+      const reloaded = await mountCheckedWorker(workerModule, { host: boardHost(dir) })
       try {
         await settle(reloaded, 2)
         await reloaded.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
@@ -9545,7 +9526,7 @@ test('a removal that fails after the out-of-scope file was written deletes that 
 })
 
 // The lead's questions: Agent C's triage of Ship it asks the person, and the person's answers go back to Agent C.
-type Ctx = { dir: string; bin: string; fake: FakeOrca; worker: Awaited<ReturnType<typeof mountWorker>> }
+type Ctx = { dir: string; bin: string; fake: FakeOrca; worker: MountedWorker }
 const QUESTIONS_TEAM = { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me' as const, lead: 'agent-c', reviews: 'ask' as const, reviewRounds: 1 }, runs: [ROUND_1_RUN] }
 const OTHER_SPEC = '# Agent A\nYou build.\n\n---\n\n# Task: Other\n\n**Priority:** P3\n\nOther.\n'
 const ASKS = [
@@ -10195,7 +10176,7 @@ test('a waiting review follows a renamed agent and starts its existing spec once
       await worker.deactivate()
       fake.failStart = undefined
 
-      const reloaded = await mountWorker(workerModule, { host })
+      const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         await waitFor(() => reviewStarted(reloaded)[0])
         boardSees(bin, fake.tasks)
@@ -10611,7 +10592,7 @@ test("a plugin reload between the start of the wait and the lead's report does n
       assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [TASK_A_KEY] })
       await worker.deactivate()
       // The reloaded worker holds nothing in memory: the wait comes from the plugin's storage.
-      const reloaded = await mountWorker(workerModule, { host: boardHost(dir, { storage: host.data().storage }) })
+      const reloaded = await mountCheckedWorker(workerModule, { host: boardHost(dir, { storage: host.data().storage }) })
       try {
         await settle(reloaded, 2)
         assert.deepEqual(cleanupCalls(fake), [], 'the triage still works after the reload')
@@ -10765,7 +10746,7 @@ const holdQuestions = (dir: string, ...questions: QuestionRecord[]) =>
  * Refreshes until startAnswers has failed once, and returns the log line. The answer is written again at each
  * refresh: a pass that read the questions file while it was written may write it back without the answer.
  */
-const untilAnswersFail = (worker: Awaited<ReturnType<typeof mountWorker>>, dir: string) =>
+const untilAnswersFail = (worker: MountedWorker, dir: string) =>
   refreshUntil(worker, () => {
     holdQuestions(dir, answeredQuestion(SHIP_IT))
     return failedStep(worker, 'startAnswers')[0]
