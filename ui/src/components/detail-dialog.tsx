@@ -10,6 +10,7 @@ import {
   briefBody,
   briefSection,
   cardReviewStatus,
+  cardWithDetail,
   cleanupText,
   countsAsFailed,
   editableBeforeStart,
@@ -363,10 +364,7 @@ export function DetailDialog({
   const editable = editableBeforeStart(item)
   const links = linkedCards(item, snapshot.items, snapshot.renamed)
   const brief = briefBody(detail?.brief ?? '')
-  // The board's card is the fresher one; the details add the brief, the full reports, the rounds and the reviews.
-  const card: BoardItem = detail
-    ? { ...item, brief: detail.brief, report: detail.report, rounds: detail.rounds, reviewTasks: detail.reviewTasks, consultTasks: detail.consultTasks, triageTasks: detail.triageTasks, followUps: detail.followUps, removedFollowUps: detail.removedFollowUps }
-    : item
+  const card = cardWithDetail(item, detail)
   // A review from the Reviewer tab, or a consult from History: both open in the left column until Back.
   const openReview = openReviewKey ? [...(detail?.reviewTasks ?? []), ...(detail?.consultTasks ?? []), ...(detail?.triageTasks ?? [])].find((entry) => entry.key === openReviewKey) : undefined
   const branch = item.branch && item.branch !== 'new' && item.branch !== 'current' ? item.branch : null
@@ -398,7 +396,7 @@ export function DetailDialog({
   // Jev's Noul saying nobody can review leaves the choice to you: nothing is prefilled.
   const nobodyReviews = jevNobodyFits(decision?.reviewer)
   const chosenReviewer = reviewerChoice ?? prefilledBy ?? (nobodyReviews ? undefined : reviewers[0]?.id)
-  const { hold, roundsText, mergeHold, triage: triageNow } = cardReviewStatus(item, detail?.triageTasks, snapshot)
+  const { hold, roundsText, doneNotReviewed, mergeHold, triage: triageNow } = cardReviewStatus({ ...item, review: card.review }, detail?.triageTasks, snapshot)
   const step = nextStep({
     item, board: snapshot.board, agents, decision, renamed: snapshot.renamed, items: snapshot.items, review: reviewCard,
     reviewFailed: snapshot.reviewFailed.includes(item.key), sendBackPending: snapshot.pendingSendBacks.includes(item.key),
@@ -432,14 +430,6 @@ export function DetailDialog({
     setTab('reviewer')
   }
   const lockedReason = editable.ok ? null : editable.reason
-  // A Done card with no review of its current round: one never reviewed reads "Not reviewed"; one whose earlier
-  // rounds were reviewed names the last round, which the review did not reach.
-  const doneNotReviewed =
-    item.column === 'Done' && !item.reviewer
-      ? roundsText.length > 0
-        ? `Round ${item.olderTaskIds.length + 1} not reviewed`
-        : 'Not reviewed'
-      : null
   // The Merge section at the end of the Report tab: on a final card (its review approves), and on a Merged one.
   const merge = {
     shown: !isReview && (item.state === 'merged' || mergeBlocker(item, reviewCard, snapshot.board.reviewRounds) === null),

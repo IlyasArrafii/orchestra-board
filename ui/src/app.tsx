@@ -256,7 +256,7 @@ export function App() {
         ) : prefs.view === 'flow' ? (
           <FlowView items={items} snapshot={snapshot} now={now} selectedKey={selectedKey} positions={positions} onPositions={savePositions} onOpen={openFound} />
         ) : (
-          <BoardView items={items} snapshot={snapshot} now={now} selectedKey={selectedKey} showAllDone={prefs.showAllDone} onShowAllDone={(showAllDone) => setPrefs({ showAllDone })} onOpen={openFound} onMove={requestMove} />
+          <BoardView items={items} snapshot={snapshot} now={now} selectedKey={selectedKey} filtered={persona !== 'all' || prefs.priority !== 'all' || Boolean(query.trim())} showAllDone={prefs.showAllDone} onShowAllDone={(showAllDone) => setPrefs({ showAllDone })} onOpen={openFound} onMove={requestMove} />
         )}
       </main>
       {snapshot && selected && (

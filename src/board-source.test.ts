@@ -1,9 +1,10 @@
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { childEnv, countColumns, emptySnapshot, isTeamFolder, lightItem, resolveTeamFolder, statusBarView } from './board-source'
+import { BOARD_LOAD_BUDGET_BYTES, BOARD_LOAD_BUDGET_OBJECTS, childEnv, countColumns, emptySnapshot, isTeamFolder, lightItem, limitBoardLoad, panelCost, resolveTeamFolder, statusBarView } from './board-source'
 import type { BoardItem, BoardPolicy, BoardResult } from './protocol'
 
 const BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }
+const PANEL_FIELDS = { omittedDone: 0 }
 
 const items = (columns: BoardItem['column'][]) => columns.map((column, index) => ({ key: `k${index}`, column }) as BoardItem)
 
@@ -38,7 +39,7 @@ test('counts and the status bar view', () => {
     { key: 'r3', column: 'Done', specFile: 'tasks/r3.md', reviews: 'tasks/gone.md' }
   ] as BoardItem[]
   assert.deepEqual(countColumns(reviewed), { Backlog: 0, 'In Progress': 0, 'Under Review': 1, Done: 1 })
-  const ok: BoardResult = { ok: true, loadedAt: 1, snapshot: { generatedAt: '', teamFolder: '', columns: [], items: list, agents: [], teams: [], board: BOARD, renamed: {}, problems: [], decisions: {}, reviewFailed: [], pendingSendBacks: [] } }
+  const ok: BoardResult = { ok: true, loadedAt: 1, snapshot: { ...PANEL_FIELDS, generatedAt: '', teamFolder: '', columns: [], items: list, agents: [], teams: [], board: BOARD, renamed: {}, problems: [], decisions: {}, reviewFailed: [], pendingSendBacks: [] } }
   assert.deepEqual(statusBarView(ok).text, 'Orchestra 1 · 0 · 2')
   assert.equal(statusBarView(ok).tone, 'warning')
   const busy: BoardResult = { ...ok, snapshot: { ...ok.snapshot, items: items(['In Progress']) } }
@@ -48,7 +49,7 @@ test('counts and the status bar view', () => {
 })
 
 test('before a team exists the status bar asks for setup instead of an error', () => {
-  const base = { ...emptySnapshot(null, new Date(0)), agents: [], teams: [], board: BOARD, renamed: {}, problems: [], decisions: {}, reviewFailed: [], pendingSendBacks: [] }
+  const base = { ...emptySnapshot(null, new Date(0)), ...PANEL_FIELDS, agents: [], teams: [], board: BOARD, renamed: {}, problems: [], decisions: {}, reviewFailed: [], pendingSendBacks: [] }
   assert.equal(base.generatedAt, '1970-01-01T00:00:00.000Z')
   assert.deepEqual(base.items, [])
   const noFolder: BoardResult = { ok: true, loadedAt: 1, snapshot: base }
@@ -62,7 +63,7 @@ test('before a team exists the status bar asks for setup instead of an error', (
 })
 
 test('while cards wait for the person the status bar says how many, in the warning tone, with the cards in its tooltip; a paused worker does not count', () => {
-  const base = { generatedAt: '', teamFolder: 'C:/team', columns: [], agents: [], teams: [], board: { ...BOARD, reviews: 'ask' as const }, renamed: {}, problems: [], decisions: {}, reviewFailed: [], pendingSendBacks: [] }
+  const base = { ...PANEL_FIELDS, generatedAt: '', teamFolder: 'C:/team', columns: [], agents: [], teams: [], board: { ...BOARD, reviews: 'ask' as const }, renamed: {}, problems: [], decisions: {}, reviewFailed: [], pendingSendBacks: [] }
   const card = (patch: Partial<BoardItem>) => ({ column: 'In Progress', state: 'working', status: 'dispatched', persona: 'a', specFile: null, reviews: null, consults: null, taskId: null, olderTaskIds: [], reviewer: null, ...patch }) as BoardItem
   const escalated = card({ key: 'k1', title: 'Build it', attention: { kind: 'escalation', agent: 'Ana', text: 'Blocked: the schema is missing', at: '' } })
   const reported = card({ key: 'k2', title: 'Ship it', column: 'Under Review', state: 'not-reviewed', status: 'completed', specFile: 'tasks/a-ship-it.md', taskId: 'task_2' })
@@ -100,7 +101,7 @@ test("the status bar counts a review left with changes after the rounds, and the
   const result: BoardResult = {
     ok: true,
     loadedAt: 1,
-    snapshot: { generatedAt: '', teamFolder: 'C:/team', columns: [], items: [card, review, done], agents: [], teams: [], board: { ...BOARD, reviewRounds: 1, reviews: 'ask' }, renamed: {}, problems: [], decisions: {}, reviewFailed: [], pendingSendBacks: [] }
+    snapshot: { ...PANEL_FIELDS, generatedAt: '', teamFolder: 'C:/team', columns: [], items: [card, review, done], agents: [], teams: [], board: { ...BOARD, reviewRounds: 1, reviews: 'ask' }, renamed: {}, problems: [], decisions: {}, reviewFailed: [], pendingSendBacks: [] }
   }
   const view = statusBarView(result)
   assert.equal(view.text, 'Orchestra · 2 need you')
@@ -120,4 +121,48 @@ test('board.load leaves out the brief and the report body', () => {
   assert.equal(light.report?.body, '')
   assert.equal(light.report?.subject, 's')
   assert.equal(full.report?.body, 'long body')
+})
+
+test('an oversized load with no removable Done cards returns a bounded error', () => {
+  const [active] = items(['In Progress'])
+  const result = limitBoardLoad({
+    ok: true,
+    loadedAt: 1,
+    snapshot: {
+      ...emptySnapshot(null), ...PANEL_FIELDS, items: [{ ...active, dependsOn: [], deps: [], title: '界'.repeat(BOARD_LOAD_BUDGET_BYTES / 2) }],
+      agents: [], teams: [], board: BOARD, renamed: {}, problems: [], decisions: {}, reviewFailed: [], pendingSendBacks: []
+    }
+  })
+  assert.equal(result.ok, false)
+  assert.ok(Buffer.byteLength(JSON.stringify(result), 'utf8') < BOARD_LOAD_BUDGET_BYTES)
+})
+
+test('the object limit trims even a small JSON answer and retains Done cards that need attention', () => {
+  const history = Array.from({ length: 2500 }, (_, index) => ({
+    key: `done-${index}`, column: 'Done', time: String(index).padStart(4, '0'),
+    olderTaskIds: [], deps: [], dependsOn: [], waitingFor: []
+  })) as unknown as BoardItem[]
+  history[0].openQuestions = 1
+  history[1].attention = { kind: 'escalation', at: '', agent: 'worker', text: 'Needs input' }
+  const snapshot = {
+    ...emptySnapshot(null), ...PANEL_FIELDS, items: history, agents: [], teams: [], board: BOARD,
+    renamed: {}, problems: [], decisions: {}, reviewFailed: [history[2].key], pendingSendBacks: [history[3].key]
+  }
+  const full: BoardResult = { ok: true, loadedAt: 1, snapshot }
+  assert.ok(Buffer.byteLength(JSON.stringify(full), 'utf8') < BOARD_LOAD_BUDGET_BYTES)
+  assert.ok(panelCost(full).bytes < BOARD_LOAD_BUDGET_BYTES)
+  assert.ok(panelCost(full).objects > 10_000)
+  const answer = limitBoardLoad(full)
+  assert.ok(answer.ok)
+  assert.ok(panelCost(answer).objects <= BOARD_LOAD_BUDGET_OBJECTS)
+  assert.ok(answer.snapshot.omittedDone > 0)
+  assert.deepEqual(answer.snapshot.items.slice(0, 4), history.slice(0, 4))
+  assert.equal(answer.snapshot.items[4].key, history[answer.snapshot.omittedDone + 4].key)
+})
+
+test('Orca panel cost counts UTF-8 property keys, array slots and shared objects', () => {
+  const shared = [null, 1, true]
+  assert.deepEqual(panelCost({ 'é': shared, a: shared }), {
+    bytes: 49, objects: 2, depth: 1
+  })
 })
