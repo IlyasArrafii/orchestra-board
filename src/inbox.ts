@@ -431,6 +431,9 @@ For a person who develops the board on this repository: the board runs from the 
 
 It runs until stopped and prints \`[HH:MM:SS] Dev · <what happened>\` lines: first where the runtime stands against the checkout's branch (up to date, behind by how many commits, or ahead of it or apart from it, left as it is until the branch moves). After each Approve & merge, once the board logged its cleanup, it moves the runtime to the branch with \`node scripts/dev-runtime.mjs update\` (from the checkout), and the board reloads once; a commit or merge made outside the board is followed too, once no merge is running. It then names the old and the new commit, each card now live (the title of each card the board merged, or the commit's subject), and whether the board is back. When the board gives no sign of life after the update, when the update fails, or when the runtime folder is gone, it prints one line with the command that fixes it, and goes on.
 
+If you send the runtime back with \`update --ref\`, dev leaves it there until the checkout's branch moves, even if dev restarts.
+If you switch the runtime onto a branch, dev leaves it there until you detach it again.
+
 Report each line to the person as it comes, in one sentence. The fixes it names (going back to the previous commit, \`setup\` to recreate the runtime or to approve it in Orca) are the person's: ask before running one. Stop it when the person no longer needs it.
 `
 }
