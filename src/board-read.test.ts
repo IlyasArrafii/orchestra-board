@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { test as nodeTest } from 'node:test'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { BoardReader, cliOrca, orcaOnPath, pathOrca, printedFolder, readBoard, SharedReads, sortLikePowerShell, type OrcaCall, type OrcaFileRun } from './board-read'
 import { orcaCandidates } from './task-actions'
 import { childEnv, type ScriptSnapshot } from './board-source'
@@ -60,14 +60,14 @@ async function withFolder(run: (paths: { team: string; bin: string }) => Promise
   const team = join(root, '.orca-team')
   const bin = join(root, 'bin')
   const savedPath = process.env.PATH
-  try {
+  return runWithCleanup(async () => {
     for (const dir of [join(team, 'tasks'), join(team, 'agents'), bin]) mkdirSync(dir, { recursive: true })
     process.env.PATH = `${bin}${delimiter}${savedPath ?? ''}`
     await run({ team, bin })
-  } finally {
+  }, () => {
     process.env.PATH = savedPath
     removeTempFolder(root)
-  }
+  })
 }
 
 /** Times on or after this one came from the clock while the tests ran (the fixtures' own times are older). */
@@ -457,25 +457,21 @@ test('the Node reader asks for the task-lists of all Runs at once and keeps thei
     return { tasks: [{ id: `task_${runId}`, run_id: runId, status: 'dispatched', spec: `Inline ${runId}`, task_title: runId, created_at: '2026-11-09 08:00:00', deps: '[]', result: 'null' }] }
   }
   const root = mkdtempSync(join(tmpdir(), 'orchestra-read-'))
-  try {
+  return runWithCleanup(async () => {
     mkdirSync(join(root, 'tasks'))
     const snapshot = await readBoard(root, orca)
     assert.equal(most, runs.length, 'every task-list was open at once')
     assert.deepEqual(snapshot.items.map((item) => item.taskId), runs.map((runId) => `task_${runId}`))
     assert.deepEqual(seen.filter((call) => call.includes('task-list')).length, runs.length)
-  } finally {
-    removeTempFolder(root)
-  }
+  }, () => removeTempFolder(root))
 })
 
 test("the Node reader of a folder with no team yet is an empty board and asks Orca nothing", async () => {
   const root = mkdtempSync(join(tmpdir(), 'orchestra-read-'))
-  try {
+  return runWithCleanup(async () => {
     const snapshot = await readBoard(root, async () => assert.fail('no orca call'))
     assert.deepEqual([snapshot.items, snapshot.columns], [[], ['Backlog', 'In Progress', 'Under Review', 'Done']])
-  } finally {
-    removeTempFolder(root)
-  }
+  }, () => removeTempFolder(root))
 })
 
 test('sortLikePowerShell leaves equal keys where Sort-Object (.NET introsort) leaves them', () => {
@@ -510,7 +506,7 @@ function withApp(bundled: boolean, run: (paths: { exec: string; cli: string }) =
     mkdirSync(join(root, 'resources', 'bin'), { recursive: true })
     writeFileSync(cli, '')
   }
-  return run({ exec: join(root, 'Orca.exe'), cli }).finally(() => removeTempFolder(root))
+  return runWithCleanup(() => run({ exec: join(root, 'Orca.exe'), cli }), () => removeTempFolder(root))
 }
 
 /** Every file the runner was asked to run, each answering run-list with no Runs. */
@@ -555,13 +551,11 @@ test('cliOrca with no orca CLI fails the call, and the board read fails with its
     const none = cliOrca({ ...childEnv(process.env), PATH: '', Path: '' }, orcaCandidates(exec))
     await assert.rejects(() => none(['orchestration', 'run-list']), /The orca CLI was not found\.$/)
     const root = mkdtempSync(join(tmpdir(), 'orchestra-read-'))
-    try {
+    return runWithCleanup(async () => {
       mkdirSync(join(root, 'tasks'))
       const reader = new BoardReader({ log: () => undefined, read: (folder) => readBoard(folder, none) })
       await assert.rejects(() => reader.read(root), /^Error: The orca CLI was not found\.$/)
-    } finally {
-      removeTempFolder(root)
-    }
+    }, () => removeTempFolder(root))
   })
 )
 

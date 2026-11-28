@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import type { Agent, BoardItem, MergeStep, MergeView } from './protocol'
 import { boardEvents, type BoardEvent } from './notify'
 import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeDrafts, resolverAsks, SEEN_FILE, setEventLogLimit, type LogDraft, type LogLine } from './event-log'
@@ -63,7 +63,7 @@ const SHIP_CARD = { key: 'spec:agent-a-ship-it', title: 'Ship it', spec: 'tasks/
 
 test('a review reported as failed logs the notice text and waits for you', async () => {
   const folder = tempFolder()
-  try {
+  return runWithCleanup(async () => {
     const observe = observer(new EventLog(() => undefined), folder)
     const parent = ship()
     const running = review()
@@ -74,14 +74,12 @@ test('a review reported as failed logs the notice text and waits for you', async
     const line = lines(folder).find((entry) => entry.type === 'failed')
     assert.equal(line?.text, 'Agent B reported the review as failed: Could not run the checks')
     assert.equal(line?.waitsForYou, true)
-  } finally {
-    removeTempFolder(folder)
-  }
+  }, () => removeTempFolder(folder))
 })
 
 test('each event is written once with its fields, and a reload in the middle writes none of them again', async () => {
   const folder = tempFolder()
-  try {
+  return runWithCleanup(async () => {
     const log = new EventLog(() => undefined)
     const observe = observer(log, folder)
     // The first read of a board is not news.
@@ -213,14 +211,12 @@ test('each event is written once with its fields, and a reload in the middle wri
     await again([done, followUp, dependent, reviewed, triaged, failedReview], [triageEvent, told('review:task_2', 'Ship it: Agent B approves with changes', reviewed)])
     await reloaded.write(folder, [cardDraft(ship(), 'round-started', 'round:task_1', 'Agent A starts round 1, started by you')])
     assert.equal(lines(folder).length, written.length, 'nothing again after the reload')
-  } finally {
-    removeTempFolder(folder)
-  }
+  }, () => removeTempFolder(folder))
 })
 
 test('consults log the asking card and round, agent IDs, and one answer per task across reads and reloads', async () => {
   const folder = tempFolder()
-  try {
+  return runWithCleanup(async () => {
     const card = ship({ persona: 'Agent A', taskId: 'task_2', olderTaskIds: ['task_1'], column: 'In Progress' })
     const observe = observer(new EventLog(() => undefined), folder)
     const started = consult('task_3')
@@ -264,14 +260,12 @@ test('consults log the asking card and round, agent IDs, and one answer per task
     await observe(next)
     await observer(new EventLog(() => undefined), folder)(next)
     assert.deepEqual(lines(folder), written)
-  } finally {
-    removeTempFolder(folder)
-  }
+  }, () => removeTempFolder(folder))
 })
 
 test('a consult names the worker from the asking round’s title', async () => {
   const folder = tempFolder()
-  try {
+  return runWithCleanup(async () => {
     const card = ship({
       persona: 'Agent A', taskId: 'task_2', olderTaskIds: ['task_1'], column: 'In Progress',
       rounds: [{ round: 1, taskId: 'task_1', title: 'Agent C: Ship it', status: 'completed', createdAt: null, completedAt: null, report: null }]
@@ -283,14 +277,12 @@ test('a consult names the worker from the asking round’s title', async () => {
       ['consult-started', 1, { worker: 'agent-c', consultant: 'agent-b' }],
       ['consulted', 1, { worker: 'agent-c', consultant: 'agent-b' }]
     ])
-  } finally {
-    removeTempFolder(folder)
-  }
+  }, () => removeTempFolder(folder))
 })
 
 test('existing event memory seeds historical consults once and logs later changes', async () => {
   const folder = tempFolder()
-  try {
+  return runWithCleanup(async () => {
     const card = ship({ taskId: 'task_1', column: 'In Progress', label: 'Running' })
     await observer(new EventLog(() => undefined), folder)([card])
 
@@ -319,14 +311,12 @@ test('existing event memory seeds historical consults once and logs later change
     await reloaded(next)
     await observer(new EventLog(() => undefined), folder)(next)
     assert.deepEqual(lines(folder), written)
-  } finally {
-    removeTempFolder(folder)
-  }
+  }, () => removeTempFolder(folder))
 })
 
 test('a failed, cancelled or ended consult without a report logs one failure for the worker', async () => {
   const folder = tempFolder()
-  try {
+  return runWithCleanup(async () => {
     const card = ship({ taskId: 'task_1', column: 'In Progress' })
     const observe = observer(new EventLog(() => undefined), folder)
     await observe([card])
@@ -351,14 +341,12 @@ test('a failed, cancelled or ended consult without a report logs one failure for
     await observe(stopped)
     await observer(new EventLog(() => undefined), folder)(stopped)
     assert.deepEqual(lines(folder), written)
-  } finally {
-    removeTempFolder(folder)
-  }
+  }, () => removeTempFolder(folder))
 })
 
 test('with no memory on a board with history nothing is written; one new report after that is one line', async () => {
   const folder = tempFolder()
-  try {
+  return runWithCleanup(async () => {
     const log = new EventLog(() => undefined)
     const observe = observer(log, folder)
     const merged = item({ key: 'spec:old', title: 'Old work', specFile: 'tasks/old.md', column: 'Done', label: 'Merged', taskId: 'task_1', status: 'completed' })
@@ -376,15 +364,13 @@ test('with no memory on a board with history nothing is written; one new report 
     // A Done card's review keeps coming from the read: never written again, also after a reload.
     for (let pass = 0; pass < 3; pass += 1) await observer(new EventLog(() => undefined), folder)([merged, oldReview, reported, working], oldTold)
     assert.equal(lines(folder).length, 2)
-  } finally {
-    removeTempFolder(folder)
-  }
+  }, () => removeTempFolder(folder))
 })
 
 test("a Done card's past review is never written: not on the first read with no memory, not on later reads, not after its line left both log files", async () => {
   const folder = tempFolder()
   setEventLogLimit(700)
-  try {
+  return runWithCleanup(async () => {
     const cardOf = (task: BoardItem, items: BoardItem[]) => items.find((entry) => entry.specFile && entry.specFile === (task.reviews ?? task.triages)) ?? null
     /** One refresh as the worker runs it: notifyBoard hands the read and every told event to observe, and only to it. */
     const refresh = (log: EventLog, items: BoardItem[], events: BoardEvent[]) =>
@@ -415,16 +401,16 @@ test("a Done card's past review is never written: not on the first read with no 
     log = new EventLog(() => undefined)
     for (let pass = 0; pass < 2; pass += 1) await refresh(log, [merged, doneReview, otherDone, otherReview], [reviewTold, otherTold])
     assert.ok(![...lines(folder), ...lines(folder, 'events.1.ndjson')].some((line) => line.type === 'reviewed'), 'no review of a Done card comes back')
-  } finally {
+  }, () => {
     setEventLogLimit(null)
     removeTempFolder(folder)
-  }
+  })
 })
 
 test('past the size limit the log moves to events.1.ndjson, and the next event starts a new events.ndjson', async () => {
   const folder = tempFolder()
   setEventLogLimit(600)
-  try {
+  return runWithCleanup(async () => {
     const log = new EventLog(() => undefined)
     const draft = (n: number): LogDraft => cardDraft(ship(), 'round-started', `round:task_${n}`, `Agent A starts round ${n}, started by the board`, { round: n })
     await log.write(folder, [draft(1), draft(2)])
@@ -440,10 +426,10 @@ test('past the size limit the log moves to events.1.ndjson, and the next event s
     // An event in the moved log is still written once.
     await new EventLog(() => undefined).write(folder, [draft(4)])
     assert.equal(lines(folder).length, 2)
-  } finally {
+  }, () => {
     setEventLogLimit(null)
     removeTempFolder(folder)
-  }
+  })
 })
 
 test("cards.json lists each card with its links as card keys, and each review, triage and consult with whether it is open", () => {
@@ -544,7 +530,7 @@ test('the log marks the lines that wait for you, and no others', () => {
 
 test('a stopped worker writes one marked wait: its failed task line, not its attention line too', async () => {
   const folder = tempFolder()
-  try {
+  return runWithCleanup(async () => {
     const log = new EventLog(() => undefined)
     const observe = observer(log, folder)
     await observe([ship({ column: 'In Progress', label: 'Running', taskId: 'task_1', status: 'dispatched' })])
@@ -561,14 +547,12 @@ test('a stopped worker writes one marked wait: its failed task line, not its att
     assert.equal(written.filter((line) => line.waitsForYou === true).length, 1, 'one wait, one line')
     assert.equal(written.find((line) => line.waitsForYou)?.role, 'work', "the task's failed line keeps the mark")
     assert.equal(written.filter((line) => line.id.startsWith('attention:')).length, 1, 'the stop is still written')
-  } finally {
-    removeTempFolder(folder)
-  }
+  }, () => removeTempFolder(folder))
 })
 
 test('a consult failure leaves the card’s stopped-worker mark intact across reads', async () => {
   const folder = tempFolder()
-  try {
+  return runWithCleanup(async () => {
     const log = new EventLog(() => undefined)
     const observe = observer(log, folder)
     const running = ship({ column: 'In Progress', label: 'Running', taskId: 'task_1', status: 'dispatched' })
@@ -587,14 +571,12 @@ test('a consult failure leaves the card’s stopped-worker mark intact across re
     assert.equal(marked.length, 1, 'one wait, one line')
     assert.ok(marked[0].id.startsWith('attention:'), 'the stop mark was written first and keeps the mark')
     assert.equal(written.find((line) => line.id === 'failed:task_1')?.waitsForYou, undefined, "the task's failed line is the second line")
-  } finally {
-    removeTempFolder(folder)
-  }
+  }, () => removeTempFolder(folder))
 })
 
 test("a task Retry starts again that fails again is written again, once, also after a reload", async () => {
   const folder = tempFolder()
-  try {
+  return runWithCleanup(async () => {
     const log = new EventLog(() => undefined)
     const observe = observer(log, folder)
     const running = ship({ column: 'In Progress', label: 'Running', taskId: 'task_1', status: 'dispatched' })
@@ -609,9 +591,7 @@ test("a task Retry starts again that fails again is written again, once, also af
     await observe([failed], [failure])
     await observer(new EventLog(() => undefined), folder)([failed], [failure])
     assert.deepEqual(lines(folder).filter((line) => line.type === 'failed').map((line) => line.id), ['failed:task_1', 'failed:task_1#1'])
-  } finally {
-    removeTempFolder(folder)
-  }
+  }, () => removeTempFolder(folder))
 })
 
 test('cards.json lists a work card with no spec file, each round oldest first with spec null, and a follow-up links to its later round; a spec-less review is a task of none', () => {

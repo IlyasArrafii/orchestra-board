@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import type { BoardItem } from './protocol'
 import { claimRequest, findRequestCard, finishRequest, INTERRUPTED_MESSAGE, parseRequest, readyRequests, recoverRequests, REQUESTS_DIR } from './requests'
 
@@ -70,7 +70,7 @@ test('remove also finds a card an Orca task with no spec file makes, by its titl
 
 test('requests are claimed once, answered in done/, and one cut off by a restart is marked interrupted, never run again', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-requests-'))
-  try {
+  return runWithCleanup(async () => {
     const requests = join(dir, REQUESTS_DIR)
     mkdirSync(requests)
     const now = Date.now()
@@ -97,7 +97,5 @@ test('requests are claimed once, answered in done/, and one cut off by a restart
     assert.deepEqual(JSON.parse(readFileSync(join(requests, 'done', 'a.json'), 'utf8')), { ok: false, message: INTERRUPTED_MESSAGE })
     assert.deepEqual(JSON.parse(readFileSync(join(requests, 'done', 'b.json'), 'utf8')), { ok: true, message: 'started' }, 'an outcome already written stays')
     assert.deepEqual((await readyRequests(dir, Date.now() + 60_000)).ready, ['half.json'], 'a file left half-written is answered once it is old, as not JSON')
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })

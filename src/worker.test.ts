@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { assert, mockHost, test } from 'orca/testing'
 import { mountCheckedWorker, type MountedWorker } from './test-worker'
-import { removeTempFolderWithRetry } from './test-temp-folder'
+import { removeTempFolderWithRetry, runWithCleanup } from './test-temp-folder'
 import * as workerModule from './worker'
 import { SKILL_MARKER } from './inbox'
 import { OrcaError, setOrcaRunner } from './task-actions'
@@ -78,17 +78,14 @@ async function withWorker(
     }
   })
   const worker = await mountCheckedWorker(workerModule, { host })
-  try {
-    await run({ dir, worker })
-  } finally {
+  return runWithCleanup(() => run({ dir, worker }), async () => {
     // A refresh still running may have a file open in the repository, which Windows will not delete under it.
     await worker.request('board.load', { force: true }).catch(() => undefined)
     await worker.deactivate()
+  }, () => {
     setBoardOrca(null)
     process.env.PATH = savedPath
-    await removeTempFolderWithRetry(repo)
-    await removeTempFolderWithRetry(bin)
-  }
+  }, () => removeTempFolderWithRetry(repo), () => removeTempFolderWithRetry(bin))
 }
 
 test('inbox files become cards; without a clear Jev pick they wait in Backlog, and the board says why', () =>
@@ -229,7 +226,7 @@ test('agents.detect returns when it read the agents: a cached result keeps its t
     const userData = mkdtempSync(join(tmpdir(), 'orchestra-userdata-'))
     const saved = process.env.ORCA_USER_DATA_PATH
     process.env.ORCA_USER_DATA_PATH = userData
-    try {
+    return runWithCleanup(async () => {
       type Detect = { agents: Array<{ id: string; installed: boolean }>; error: string | null; catalogError: string | null; fallbackReason: string | null; detectedAt: number | null }
       let answer: () => Promise<unknown> = async () => ({ agents: [{ id: 'claude', name: 'Claude', default: true }] })
       setOrcaRunner(() => answer())
@@ -249,10 +246,10 @@ test('agents.detect returns when it read the agents: a cached result keeps its t
       }
       const older = (await worker.request('agents.detect', { refresh: true })) as Detect
       assert.equal(older.fallbackReason, 'this Orca has no "orca agent installed"', "an older Orca: the agents come from Orca's files, and the output says why")
-    } finally {
+    }, async () => {
       setOrcaRunner(null)
       if (saved === undefined) delete process.env.ORCA_USER_DATA_PATH
       else process.env.ORCA_USER_DATA_PATH = saved
       await removeTempFolderWithRetry(userData)
-    }
+    })
   }))

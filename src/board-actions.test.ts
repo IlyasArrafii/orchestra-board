@@ -10,7 +10,7 @@ import { PassThrough } from 'node:stream'
 import { test as nodeTest, type TestContext } from 'node:test'
 import { assert, mockHost, test } from 'orca/testing'
 import { assertJsonAnswer, mountCheckedWorker, type MountedWorker } from './test-worker'
-import { removeTempFolder, removeTempFolderWithRetry } from './test-temp-folder'
+import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup } from './test-temp-folder'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, removeCardSteps, setOrcaRunner, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
@@ -514,28 +514,33 @@ async function withBoard(
   setOrcaRunner(fakeOrca(fake))
   const host = boardHost(dir, options)
   const worker = await mountCheckedWorker(workerModule, { host })
-  try {
-    await run({ dir, bin, fake, worker, host })
-  } finally {
-    rmSync(join(bin, 'fail.flag'), { force: true })
-    rmSync(join(bin, 'slow.flag'), { force: true })
-    // A refresh still running may have a file open in the repository, which Windows will not delete under it.
-    await worker.request('board.load', { force: true }).catch(() => undefined)
-    // A test may have stopped the worker itself (a reload).
-    await worker.deactivate().catch(() => undefined)
-    setOrcaRunner(null)
-    setBoardOrca(null)
-    setWaitSpawner(null)
-    setWatchTiming(null)
-    setMergeTiming(null)
-    setCheckWorktreeRemovalGate(null)
-    // The watcher's last check process ends with the worker; wait for it before removing its folder.
-    const end = Date.now() + WAIT_MS
-    while (waitPids(bin).some(alive) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 100))
-    process.env.PATH = savedPath
-    await removeTempFolderWithRetry(repo)
-    await removeTempFolderWithRetry(bin)
-  }
+  return runWithCleanup(
+    () => run({ dir, bin, fake, worker, host }),
+    () => rmSync(join(bin, 'fail.flag'), { force: true }),
+    () => rmSync(join(bin, 'slow.flag'), { force: true }),
+    async () => {
+      // A refresh still running may have a file open in the repository, which Windows will not delete under it.
+      await worker.request('board.load', { force: true }).catch(() => undefined)
+      // A test may have stopped the worker itself (a reload).
+      await worker.deactivate().catch(() => undefined)
+    },
+    () => {
+      setOrcaRunner(null)
+      setBoardOrca(null)
+      setWaitSpawner(null)
+      setWatchTiming(null)
+      setMergeTiming(null)
+      setCheckWorktreeRemovalGate(null)
+    },
+    async () => {
+      // The watcher's last check process ends with the worker; wait for it before removing its folder.
+      const end = Date.now() + WAIT_MS
+      while (waitPids(bin).some(alive) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 100))
+    },
+    () => { process.env.PATH = savedPath },
+    () => removeTempFolderWithRetry(repo),
+    () => removeTempFolderWithRetry(bin)
+  )
 }
 
 type Gate = { promise: Promise<void>; resolve: () => void }
@@ -2593,7 +2598,7 @@ test("Merged closes every session of the card (each round, the lead's session, t
     { id: 'task_4', spec: `${HEAD}# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n`, status: 'completed', task_title: 'Bagas: Write docs', created_at: '2026-11-09 08:30:00' }
   ]
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP_REWORKED, 'tris-review-ship-it.md': SHIP_REVIEW, 'bagas-write-docs.md': tasks[3].spec as string },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -2637,13 +2642,13 @@ test("Merged closes every session of the card (each round, the lead's session, t
       assert.deepEqual(await roundCommits(), before)
     },
     { git: true, agents: [TRIS], workers: [retained('task_1'), retained('task_2'), retained('task_3'), retained('task_4'), retained('task_other')] }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('a --no-ff merge made outside the board moves the Under Review card to Done · Merged on the next refresh and cleans it up', () => {
   const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -2672,7 +2677,7 @@ test('a --no-ff merge made outside the board moves the Under Review card to Done
       assert.deepEqual((detail.item.rounds ?? []).flatMap((round) => (round.commits ?? []).map((commit) => commit.subject)), ['ship it'], "the saved history holds the task's commit")
     },
     { git: true, workers: [retained('task_1')] }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 const SHIP_REVIEW_R1 = '# Tris\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/bagas-ship-it.md (round 1)\n\nReview it.\n'
@@ -2852,7 +2857,7 @@ type MergeRetryBoard = {
 
 function withMergeRetryBoard(command: string, run: (board: MergeRetryBoard) => Promise<void>, conflict = false): Promise<void> {
   let worktree = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'agent-a-ship-it.md': TASK_A },
     async (ctx) => {
       const { dir, fake, worker } = ctx
@@ -2867,7 +2872,7 @@ function withMergeRetryBoard(command: string, run: (board: MergeRetryBoard) => P
       await run({ repo, worker, approve })
     },
     { git: true, agents: [AGENT_A, AGENT_B], workers: [retained('task_1')], board: { checks: [{ name: 'Project check', command }] } }
-  ).finally(async () => {
+  ), async () => {
     if (worktree) await removeTempFolderWithRetry(worktree)
   })
 }
@@ -2971,7 +2976,7 @@ test('Approve & merge refuses a retry at the temporary worktree removal cap and 
 
 test('Approve & merge runs the checks on the merge in a temporary worktree, lands the task as one commit with --no-ff, marks it Merged, cleans up and tells Done once', () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker, host }) => {
       const repo = dirname(dir)
@@ -3061,12 +3066,12 @@ test('Approve & merge runs the checks on the merge in a temporary worktree, land
       )
     },
     { git: true, agents: [TRIS], workers: [retained('task_1'), retained('task_2')], board: { checks: [{ name: 'The merge has the change', command: readmeHas('shipped 3') }] } }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('a round its worker reported as failed starts no review by itself; once its review approves, Approve & merge runs the checks and merges it', () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     // The spec names its reviewer, and reviews start by themselves: a completed round's review would start at once.
     { 'bagas-ship-it.md': SHIPPED },
     async ({ dir, bin, fake, worker }) => {
@@ -3124,7 +3129,7 @@ test('a round its worker reported as failed starts no review by itself; once its
       workers: [retained('task_1'), retained('task_2')],
       board: { picker: 'lead', lead: 'bagas', checks: [{ name: 'The merge has the change', command: readmeHas('shipped 1') }] }
     }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test("Approve & merge removes the worktree and the branch when round 1's session continued in round 2's terminal", () => {
@@ -3142,7 +3147,7 @@ test("Approve & merge removes the worktree and the branch when round 1's session
     { dispatchId: 'ctx_task_3', taskId: 'task_3', terminal: 'term_review', terminalState: 'reclaimable' }
   ]
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP_REWORKED, 'tris-review-ship-it.md': review },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -3164,7 +3169,7 @@ test("Approve & merge removes the worktree and the branch when round 1's session
       assert.equal(after.cleanupLeft, false)
     },
     { git: true, agents: [TRIS], workers }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test("a task with a commit in each of two rounds lands as one commit, and after the cleanup round 1 still shows its own commit", () => {
@@ -3176,7 +3181,7 @@ test("a task with a commit in each of two rounds lands as one commit, and after 
     { id: 'task_3', spec: review, status: 'completed', task_title: 'Tris: Review — Ship it', created_at: '2026-11-09 10:00:00', result: JSON.stringify({ outcome: 'succeeded', subject: 'Approve: looks good', body: 'Read it all.' }) } as OrcaTaskRow
   ]
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP_REWORKED, 'tris-review-ship-it.md': review },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -3217,13 +3222,13 @@ test("a task with a commit in each of two rounds lands as one commit, and after 
       assert.equal(detail.item.rounds?.[1].commits?.[0].hash, landed)
     },
     { git: true, agents: [TRIS], workers: [retained('task_1'), retained('task_2'), retained('task_3')] }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('Approve & merge merges nothing when a check fails, the checkout is dirty or on another branch, or the review asks for changes', () => {
   const command = `${nodeCommand} -e "console.error('src/worker.ts(1,1): error TS2304'); process.exit(2)"`
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -3292,7 +3297,7 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       workers: [retained('task_1')],
       board: { checks: [{ name: 'Worker typecheck', command }] }
     }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('a file that appears while the checks run stops the merge with the same list, and the next click lands once it is gone', () => {
@@ -3312,7 +3317,7 @@ test('a file that appears while the checks run stops the merge with the same lis
       ''
     ].join('\n')
   )
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -3347,10 +3352,7 @@ test('a file that appears while the checks run stops the merge with the same lis
       assert.equal(merged.phase, 'merged', merged.message ?? '')
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { checks: [{ name: 'Drop a stray file', command: `${nodeCommand} "${script}"` }] } }
-  ).finally(() => {
-    removeTempFolder(wt)
-    removeTempFolder(scripts)
-  })
+  ), () => removeTempFolder(wt), () => removeTempFolder(scripts))
 })
 
 /** The end of `orca plugin test .` with one failing test, as the node test runner prints it on Windows. */
@@ -3383,7 +3385,7 @@ test("a failed check whose output holds the failing-tests block names the test i
   const scripts = mkdtempSync(join(tmpdir(), 'orchestra-failing-'))
   const script = join(scripts, 'plugin-tests.cjs')
   writeFileSync(script, `process.stdout.write(${JSON.stringify(ONE_FAILING_TEST)}); process.exit(1)\n`)
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       wt = shipCommits(dirname(dir), fake, 1)
@@ -3402,15 +3404,12 @@ test("a failed check whose output holds the failing-tests block names the test i
       assert.equal(saved.steps.find((entry) => entry.state === 'failed')?.failing, step?.failing, 'kept with the Merge section')
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { checks: [{ name: 'Plugin tests', command: `${nodeCommand} "${script}"` }] } }
-  ).finally(() => {
-    removeTempFolder(wt)
-    removeTempFolder(scripts)
-  })
+  ), () => removeTempFolder(wt), () => removeTempFolder(scripts))
 })
 
 test('a conflict merges nothing and goes to the resolver in the task worktree; after its report a new click checks the moved base again', () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -3475,7 +3474,7 @@ test('a conflict merges nothing and goes to the resolver in the task worktree; a
       assert.equal(String(git(repo, 'log', '--merges', '--format=%s', 'main')), '', 'nothing was merged')
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 /** main moves on README.md after Ship it's branch left it; Approve & merge then finds the conflict. Returns the task's worktree. */
@@ -3515,7 +3514,7 @@ for (const reported of [true, false]) {
     let wt = ''
     const releaseFile = '.orca-team/state/release-check'
     const command = `${nodeCommand} -e "setInterval(() => { if (require('node:fs').existsSync(require('node:path').join(process.env.ORCHESTRA_CHECKOUT, '${releaseFile}'))) process.exit(1) }, 50)"`
-    return withBoard(
+    return runWithCleanup(() => withBoard(
       resolverSpecs,
       async ({ dir, bin, fake, worker }) => {
         const repo = dirname(dir)
@@ -3558,13 +3557,13 @@ for (const reported of [true, false]) {
         }
       },
       { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id, checks: [{ name: 'Project check', command }] } }
-    ).finally(() => removeTempFolder(wt))
+    ), () => removeTempFolder(wt))
   })
 }
 
 test("Stop, a failed report and a dead resolver each abort the rebase the resolver left in the task's worktree, back at the reviewed commit, and say so", () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     resolverSpecs,
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -3607,13 +3606,13 @@ test("Stop, a failed report and a dead resolver each abort the rebase the resolv
       atReviewed(wt, reviewed)
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 for (const ending of ['Stop', 'a gone resolver', 'a failed report'] as const) {
   test(`${ending} names the unreported branch tip and the checked commit when the resolver finished its rebase`, () => {
     let wt = ''
-    return withBoard(
+    return runWithCleanup(() => withBoard(
       resolverSpecs,
       async ({ dir, bin, fake, worker }) => {
         const repo = dirname(dir)
@@ -3673,13 +3672,13 @@ for (const ending of ['Stop', 'a gone resolver', 'a failed report'] as const) {
         }
       },
       { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id } }
-    ).finally(() => removeTempFolder(wt))
+    ), () => removeTempFolder(wt))
   })
 }
 
 test('Stop aborts an unfinished rebase after the resolver moved the branch and names the new commit', () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     resolverSpecs,
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -3711,13 +3710,13 @@ test('Stop aborts an unfinished rebase after the resolver moved the branch and n
       assert.ok(!stopped.message.includes('back at the reviewed commit'))
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id } }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 for (const branchMissing of [false, true]) {
   test(`Stop keeps its existing message when ${branchMissing ? 'the branch tip cannot be read' : 'the branch tip is still the checked commit'}`, () => {
     let wt = ''
-    return withBoard(
+    return runWithCleanup(() => withBoard(
       resolverSpecs,
       async ({ dir, bin, fake, worker }) => {
         const repo = dirname(dir)
@@ -3734,13 +3733,13 @@ for (const branchMissing of [false, true]) {
         if (branchMissing) assert.ok(worker.logs.some((line) => line.includes(`Could not read the tip of ${view.branch}`)))
       },
       { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id } }
-    ).finally(() => removeTempFolder(wt))
+    ), () => removeTempFolder(wt))
   })
 }
 
 test("View conflicts reads the conflict as it is now without touching the checkout or the task's worktree, and the person's note reaches the resolver's brief", () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -3768,12 +3767,12 @@ test("View conflicts reads the conflict as it is now without touching the checko
       assert.equal((await read()).state, 'conflicts', 'still readable while the resolver works')
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test("a resolver whose task Orca shows blocked while its worker lives (a decision gate) still runs: its rebase is left alone until its worker stops", () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -3796,13 +3795,13 @@ test("a resolver whose task Orca shows blocked while its worker lives (a decisio
       atReviewed(wt, reviewed)
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('a resolver that ends its turn without reporting shows paused with Continue and Stop; Continue writes on its dispatch from the board terminal; work clears it; 15 quiet minutes make the card need you', () =>
   withPauseClock('2026-11-11T10:00:00Z', (clock) => {
     let wt = ''
-    return withBoard(
+    return runWithCleanup(() => withBoard(
       { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
       async ({ dir, bin, fake, worker, host }) => {
         const repo = dirname(dir)
@@ -3855,7 +3854,7 @@ test('a resolver that ends its turn without reporting shows paused with Continue
         await waitForCard(worker, (item) => !item.attention)
       },
       { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
-    ).finally(() => removeTempFolder(wt))
+    ), () => removeTempFolder(wt))
   }))
 
 test("a task's worktree left mid-rebase by an earlier resolver is never touched while it runs and is restored when Resolve conflicts starts after it ended; a rebase with no resolver recorded is refused", () => {
@@ -3877,7 +3876,7 @@ test("a task's worktree left mid-rebase by an earlier resolver is never touched 
     updatedAt: '2026-11-09T11:00:00Z'
   })
   const older = view({ agent: 'tris', name: 'Tris', taskId: 'task_old', dispatchId: 'ctx_old', startedAt: '2026-11-09T11:00:00Z', report: null })
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -3909,12 +3908,12 @@ test("a task's worktree left mid-rebase by an earlier resolver is never touched 
       atReviewed(wt, reviewed)
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' }, mergeViews: { [SHIP_KEY]: older } }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test("Resolve conflicts refuses, and leaves alone, a rebase in the task's worktree that no resolver of the card left", () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       wt = await shipConflict(dirname(dir), bin, fake, worker)
@@ -3924,13 +3923,13 @@ test("Resolve conflicts refuses, and leaves alone, a rebase in the task's worktr
       assert.equal(fake.starts.length, 0, 'no resolver started')
     },
     { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('a card In Progress whose branch is merged is not marked Merged; a refresh only reads', () => {
   const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'running', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -3946,13 +3945,13 @@ test('a card In Progress whose branch is merged is not marked Merged; a refresh 
       assert.ok(hasShipBranch(repo) && existsSync(wt))
     },
     { git: true, workers: [retained('task_1')] }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('Closed closes the sessions of the card and keeps its worktree and branch', () => {
   const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -3968,7 +3967,7 @@ test('Closed closes the sessions of the card and keeps its worktree and branch',
       assert.ok(hasShipBranch(repo) && existsSync(wt))
     },
     { git: true, workers: [retained('task_1')] }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 function checkSavedLegacyMergeSteps(status: 'completed' | 'failed') {
@@ -3998,7 +3997,7 @@ function checkSavedLegacyMergeSteps(status: 'completed' | 'failed') {
     updatedAt: '2026-11-09T10:00:00.000Z'
   }
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': merged },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -4026,7 +4025,7 @@ function checkSavedLegacyMergeSteps(status: 'completed' | 'failed') {
       assert.deepEqual(detail.item.cleanup, { sessions: 1, worktree: wt, branch: null, inMergeSection: true })
     },
     { git: true, workers: [retained('task_1')] }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 }
 
 test('a card merged before the steps had kinds of their own shows its saved steps grouped by kind and its cleanup sentence; the side panel links to its Cleanup step', () => checkSavedLegacyMergeSteps('completed'))
@@ -4037,7 +4036,7 @@ test('a Merged card that still holds sessions or its worktree offers Clean up, w
   const merged = `${SHIP.trimEnd()}\n\n## Review\nMerged — 2026-11-09 10:00 UTC (user via Orchestra Board).\n`
   const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': merged, 'bagas-later.md': `${HEAD}# Task: Later\n\n**Priority:** P3\n\nLater.\n` },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -4068,13 +4067,13 @@ test('a Merged card that still holds sessions or its worktree offers Clean up, w
       assert.equal(await left(), null)
     },
     { git: true, workers: [retained('task_1')] }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('a round that failed with no report reads Merged after the verdict, refuses removal, and cleans up its landed branch', () => {
   const task = { id: 'task_1', spec: SHIP, status: 'failed', result: 'worker crashed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': SHIP },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -4111,7 +4110,7 @@ test('a round that failed with no report reads Merged after the verdict, refuses
       assert.deepEqual(history.rounds.find((round) => round.taskId === task.id)?.commits.map(({ hash, subject }) => [hash, subject]), [[commit, 'ship it']])
     },
     { git: true, workers: [retained('task_1')] }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test("a Merged card left with sessions that moved to a later round shows only its worktree, and Clean up removes it once the branch landed", () => {
@@ -4126,7 +4125,7 @@ test("a Merged card left with sessions that moved to a later round shows only it
     { dispatchId: 'ctx_task_2', taskId: 'task_2', terminal: 'term_work', terminalState: 'released' }
   ]
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': merged },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -4146,7 +4145,7 @@ test("a Merged card left with sessions that moved to a later round shows only it
       assert.equal(await left(), null)
     },
     { git: true, workers }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('a Closed card with a session still open offers Clean up, which closes the sessions only and keeps the worktree', () => {
@@ -4157,7 +4156,7 @@ Closed — 2026-11-09 10:00 UTC (user via Orchestra Board).
 `
   const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': closed },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -4176,7 +4175,7 @@ Closed — 2026-11-09 10:00 UTC (user via Orchestra Board).
       assert.equal(await left(), null)
     },
     { git: true, workers: [retained('task_1')] }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 // Reviews: a reported card of Bagas's whose spec names Tris as reviewer, on its own branch.
@@ -6488,7 +6487,7 @@ test("a report file is kept whole in the card's history, so Full report reads it
     { 'bagas-ship-it.md': SHIPPED },
     async ({ dir, bin, fake, worker }) => {
       const scratch = mkdtempSync(join(tmpdir(), 'orchestra-agent-'))
-      try {
+      return runWithCleanup(async () => {
         const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
         fake.tasks.push(round1)
         boardSees(bin, [round1])
@@ -6559,9 +6558,7 @@ test("a report file is kept whole in the card's history, so Full report reads it
           [1, [review.taskId]],
           'one review start notice and one started task for the recorded round 1 review'
         )
-      } finally {
-        removeTempFolder(scratch)
-      }
+      }, () => removeTempFolder(scratch))
     },
     { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
   ))
@@ -6604,7 +6601,7 @@ test("a report the mail did not save is saved by the next pass, a later round is
     { 'bagas-ship-it.md': started },
     async ({ dir, bin, fake, worker }) => {
       const scratch = mkdtempSync(join(tmpdir(), 'orchestra-agent-'))
-      try {
+      return runWithCleanup(async () => {
         // Round 1 reports with a report file, but no mail reaches the board (an Orca restart in between): the pass
         // after the next load saves it.
         const file = join(scratch, 'report.md')
@@ -6644,9 +6641,7 @@ test("a report the mail did not save is saved by the next pass, a later round is
         const detail = ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item
         const steps = historySteps(detail, [{ id: 'bagas', name: 'Bagas' }] as Agent[])
         assert.equal(steps.find((step) => step.title === 'Started (round 2)')?.by, "Bagas · the card's assignee")
-      } finally {
-        removeTempFolder(scratch)
-      }
+      }, () => removeTempFolder(scratch))
     },
     { board: { branch: 'new' } }
   )
@@ -6951,7 +6946,7 @@ test('a follow-up whose Depends on is Done still waits for Start', () =>
 test('a triage leaves the task branch at the same commit and its worktree as git status showed it, and Closed closes its session with the card', () => {
   let wt = ''
   const ship = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** agent-b\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': ship },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -6981,7 +6976,7 @@ test('a triage leaves the task branch at the same commit and its worktree as git
       assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released', task_3: 'released' })
     },
     { git: true, agents: [AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 } }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('a report whose body is three sentences, with its Follow-ups in the saved full report, still starts the triage', () =>
@@ -7004,7 +6999,7 @@ test('a report whose body is three sentences, with its Follow-ups in the saved f
 test("a triage that changes the task's worktree is caught when it ends, though no item blocks: History and the Merge section say so, once", () => {
   let wt = ''
   const ship = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** agent-b\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'bagas-ship-it.md': ship },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -7031,7 +7026,7 @@ test("a triage that changes the task's worktree is caught when it ends, though n
       assert.ok(!/Changes requested/.test(readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8')))
     },
     { git: true, agents: [AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 } }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 // Steer: an update to a running worker's task, on its dispatch, recorded as a Steer line; never a round.
@@ -7401,7 +7396,7 @@ const removedRecord = (dir: string) => (JSON.parse(readFileSync(join(dir, 'state
 
 test('Remove card stops the running work, closes the sessions, deletes the worktree, the branch and every file of the card with its review, consult and two rounds; nothing of it comes back', () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     shipASpecs(),
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -7457,12 +7452,12 @@ test('Remove card stops the running work, closes the sessions, deletes the workt
       assert.match(started.message, /^Agent A started on it/)
     },
     { ...REMOVE_TEAM, runs: shipARuns(), workers: shipAWorkers('task_other') }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('a removal whose step fails says which step and what was done, and the card stays on the board', () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     shipASpecs(),
     async ({ dir, bin, fake, worker }) => {
       wt = shipAOnDisk(dir, fake)
@@ -7482,12 +7477,12 @@ test('a removal whose step fails says which step and what was done, and the card
       assert.ok((await loadBoard(worker)).items.some((item) => item.key === SHIP_A_KEY), 'the card is still on the board')
     },
     { ...REMOVE_TEAM, runs: shipARuns(), workers: shipAWorkers() }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('when deleting the files fails halfway, the card comes back with its own rounds, and the linked tasks already deleted stay hidden', () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     shipASpecs(),
     async ({ dir, bin, fake, worker }) => {
       wt = shipAOnDisk(dir, fake)
@@ -7512,14 +7507,14 @@ test('when deleting the files fails halfway, the card comes back with its own ro
       assert.ok(!after.items.some((item) => item.taskId === 'task_3' || item.taskId === 'task_4'), 'no inline card for the deleted review or consult')
     },
     { ...REMOVE_TEAM, runs: shipARuns(), workers: shipAWorkers() }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 // Windows refuses to replace a read-only file, which is how the write is made to fail here; elsewhere the test is
 // reported as skipped rather than passing without asserting anything.
 nodeTest("when the run records cannot be written, the card's own spec stays and the card comes back with its own rounds", { skip: process.platform !== 'win32' && 'a read-only file blocks its replacement only on Windows' }, () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     shipASpecs(),
     async ({ dir, bin, fake, worker }) => {
       wt = shipAOnDisk(dir, fake)
@@ -7539,12 +7534,12 @@ nodeTest("when the run records cannot be written, the card's own spec stays and 
       assert.ok(!after.items.some((item) => item.key !== SHIP_A_KEY && ['task_1', 'task_2', 'task_3', 'task_4'].includes(item.taskId ?? '')))
     },
     { ...REMOVE_TEAM, runs: shipARuns(), workers: shipAWorkers() }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('a card with no Orca task whose spec cannot be deleted reports the history file already deleted', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-team-'))
-  try {
+  return runWithCleanup(async () => {
     mkdirSync(join(dir, 'state', 'history'), { recursive: true })
     writeFileSync(join(dir, 'state', 'history', 'agent-a-ship-it.json'), '{}\n')
     // A folder in the spec's place cannot be deleted as a file: the last delete fails after the history went.
@@ -7570,14 +7565,12 @@ test('a card with no Orca task whose spec cannot be deleted reports the history 
     assert.match(outcome.message, /deleting its files failed:.+ Done: Deleted state\/history\/agent-a-ship-it\.json\. The card stays/)
     assert.ok(!/Nothing was changed/.test(outcome.message), 'the deleted history file is reported')
     assert.ok(!existsSync(join(dir, 'state', 'history', 'agent-a-ship-it.json')))
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 test("a session that is not the card's open in its worktree refuses the removal, and nothing changes; a busy terminal there is listed", () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     shipASpecs(),
     async ({ dir, bin, fake, worker }) => {
       wt = shipAOnDisk(dir, fake)
@@ -7599,7 +7592,7 @@ test("a session that is not the card's open in its worktree refuses the removal,
       assert.ok(existsSync(join(dir, 'tasks', 'agent-a-ship-it.md')) && !existsSync(join(dir, 'state', 'removed-tasks.json')))
     },
     { ...REMOVE_TEAM, runs: shipARuns(), workers: shipAWorkers() }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 for (const reviews of ['auto', 'ask'] as const) {
@@ -9492,7 +9485,7 @@ function taskACommit(repo: string, fake: FakeOrca): string {
 
 test("the event log holds a card's way from its start through its report, review and triage to Approve & merge, in order and each once, also after a reload in the middle", () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'agent-a-ship-it.md': TASK_A_OWN },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
@@ -9555,7 +9548,7 @@ test("the event log holds a card's way from its start through its report, review
       assert.equal(lines.filter((line) => line.type === 'moved').at(-1)?.text.split(' · ')[0], 'Done', 'the move to Done comes last of the moves')
     },
     { git: true, agents: [AGENT_A, AGENT_B, AGENT_C], workers: [retained('task_1'), retained('task_2'), retained('task_3')], board: { picker: 'me', reviews: 'ask', reviewRounds: 1, lead: 'agent-c' } }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test("on a board with history and no event memory, a Done card's finished review is not written, on the first refresh or later ones", () =>
@@ -9702,7 +9695,7 @@ test('Remove shows on a follow-up row that has not started; ticked "Not needed" 
 
 test('a removal that fails after the out-of-scope file was written deletes that file again; with no out-of-scope choice none is written', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-team-'))
-  try {
+  return runWithCleanup(async () => {
     // A folder in the spec's place cannot be deleted as a file: the last step fails.
     mkdirSync(join(dir, 'tasks', 'agent-a-drop-it.md'), { recursive: true })
     const untouched = async (): Promise<never> => {
@@ -9729,9 +9722,7 @@ test('a removal that fails after the out-of-scope file was written deletes that 
     const done = await removeCardSteps({ orca: untouched, git: untouched, stop: untouched }, input)
     assert.equal(done.ok, true)
     assert.deepEqual(readdirSync(join(dir, 'out-of-scope')), [], 'unticked: nothing in out-of-scope/')
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 // The lead's questions: Agent C's triage of Ship it asks the person, and the person's answers go back to Agent C.
@@ -10184,19 +10175,22 @@ test('answer --text-file records an answer with > < | & ^ % ! as written, and le
       const text = 'Retry > 3 < 5 | "never" & cap ^ 2 at 100% !now\nsecond line'
       const scratch = mkdtempSync(join(tmpdir(), 'answer-text-'))
       const cwd = mkdtempSync(join(tmpdir(), 'answer-cwd-'))
-      writeFileSync(join(scratch, 'answer.txt'), text, 'utf8')
-      const child = spawn(process.execPath, [join(dir, CLI_SCRIPT), 'answer', 'Ship it', '1', '--text-file', join(scratch, 'answer.txt'), 'Agent B'], { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
-      let out = ''
-      child.stdout?.on('data', (chunk: Buffer) => (out += chunk.toString('utf8')))
-      let code: number | null = null
-      child.on('exit', (exit) => (code = exit ?? -1))
-      await refreshUntil(worker, () => code !== null || undefined)
-      assert.equal(code, 0, out)
-      assert.equal(out.trim(), 'Your answer (relayed by Agent B) to question 1 of "Ship it" is recorded. Agent C acts on it in a read-only run.')
-      assert.deepEqual([storedQuestions(dir)[0].answer?.text, storedQuestions(dir)[0].answer?.relayedBy], [text, 'agent-b'])
-      assert.deepEqual(readdirSync(cwd), [], 'no stray file')
-      removeTempFolder(scratch)
-      removeTempFolder(cwd)
+      let child: ReturnType<typeof spawn> | undefined
+      return runWithCleanup(async () => {
+        writeFileSync(join(scratch, 'answer.txt'), text, 'utf8')
+        child = spawn(process.execPath, [join(dir, CLI_SCRIPT), 'answer', 'Ship it', '1', '--text-file', join(scratch, 'answer.txt'), 'Agent B'], { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+        let out = ''
+        child.stdout?.on('data', (chunk: Buffer) => (out += chunk.toString('utf8')))
+        let code: number | null = null
+        child.on('exit', (exit) => (code = exit ?? -1))
+        await refreshUntil(worker, () => code !== null || undefined)
+        assert.equal(code, 0, out)
+        assert.equal(out.trim(), 'Your answer (relayed by Agent B) to question 1 of "Ship it" is recorded. Agent C acts on it in a read-only run.')
+        assert.deepEqual([storedQuestions(dir)[0].answer?.text, storedQuestions(dir)[0].answer?.relayedBy], [text, 'agent-b'])
+        assert.deepEqual(readdirSync(cwd), [], 'no stray file')
+      }, () => {
+        if (child && child.exitCode === null && child.signalCode === null) child.kill()
+      }, () => removeTempFolderWithRetry(scratch), () => removeTempFolderWithRetry(cwd))
     },
     QUESTIONS_TEAM
   ))
@@ -10269,7 +10263,7 @@ const mergeStatus = async (worker: Worker, key: string) =>
 
 test("renaming an agent keeps a merged card's cleanup waiting until the lead reports", () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'agent-a-ship-it.md': TASK_A },
     async (ctx) => {
       const { dir, fake, worker, host } = ctx
@@ -10313,12 +10307,12 @@ test("renaming an agent keeps a merged card's cleanup waiting until the lead rep
       assert.equal(fake.calls.filter((call) => call === 'worktree rm').length, 1)
     },
     { ...QUESTIONS_TEAM, git: true }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test("renaming an agent moves a card's conflicting Merge section to its new key", () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'agent-a-ship-it.md': TASK_A },
     async (ctx) => {
       const { dir, fake, worker, host } = ctx
@@ -10350,7 +10344,7 @@ test("renaming an agent moves a card's conflicting Merge section to its new key"
       assert.equal(await mergeStatus(worker, TASK_A_KEY), null)
     },
     { agents: [AGENT_A, AGENT_B], git: true }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('a waiting review follows a renamed agent and starts its existing spec once after reload', () =>
@@ -10422,7 +10416,7 @@ const cleanupDetail = async (worker: Worker) => ((await worker.request('board.it
 for (const abandoned of [false, true]) {
   test(`Stop for cleanup of a Merged card settles its paused triage${abandoned ? ' through a confirmed abandon' : ''} and the board finishes the cleanup`, () => {
     let wt = ''
-    return withBoard(
+    return runWithCleanup(() => withBoard(
       { 'agent-a-ship-it.md': TASK_A },
       async (ctx) => {
         const { dir, bin, fake, worker, host } = ctx
@@ -10465,7 +10459,7 @@ for (const abandoned of [false, true]) {
         assert.deepEqual([releases(fake), fake.calls.filter((call) => call === 'worktree rm').length], [3, 1])
       },
       { ...QUESTIONS_TEAM, git: true }
-    ).finally(() => removeTempFolder(wt))
+    ), () => removeTempFolder(wt))
   })
 }
 
@@ -10528,7 +10522,7 @@ test('Stop for cleanup stops and names both lead runs that hold the wait', () =>
 
 test('an unconfirmed stop names the triage and keeps the wait, the worktree, the branch and the sessions', () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'agent-a-ship-it.md': TASK_A },
     async (ctx) => {
       const { dir, fake, worker, host } = ctx
@@ -10554,12 +10548,12 @@ test('an unconfirmed stop names the triage and keeps the wait, the worktree, the
       assert.deepEqual(workerState(fake), { task_1: 'retained', task_2: 'retained', task_3: 'retained' })
     },
     { ...QUESTIONS_TEAM, git: true }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test("a card merged by Approve & merge while the lead's triage works keeps its worktree, branch and the triage's session; the Cleanup step says it waits, and the board cleans up by itself when the triage reports", () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'agent-a-ship-it.md': TASK_A },
     async (ctx) => {
       const { dir, fake, worker, host } = ctx
@@ -10624,7 +10618,7 @@ test("a card merged by Approve & merge while the lead's triage works keeps its w
       assert.deepEqual([releases(fake), fake.calls.filter((call) => call === 'worktree rm').length], [3, 1], 'the cleanup ran once')
     },
     { ...QUESTIONS_TEAM, git: true }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test("a card closed while the lead's triage works keeps the triage's session until it reports; the board then closes it by itself, and the triage's blocking items send nothing back", () =>
@@ -10657,7 +10651,7 @@ test("a card closed while the lead's triage works keeps the triage's session unt
 
 test("a card merged while the lead acts on an answer is cleaned up by itself once that run reports, with no Clean up click", () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'agent-a-ship-it.md': TASK_A },
     async (ctx) => {
       const { dir, fake, worker, host } = ctx
@@ -10684,12 +10678,12 @@ test("a card merged while the lead acts on an answer is cleaned up by itself onc
       assert.deepEqual([releases(fake), fake.calls.filter((call) => call === 'worktree rm').length], [4, 1])
     },
     { ...QUESTIONS_TEAM, git: true }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test("an agent rename while the lead acts on an answer keeps the merged card's cleanup waiting until that run reports", () => {
   let wt = ''
-  return withBoard(
+  return runWithCleanup(() => withBoard(
     { 'agent-a-ship-it.md': TASK_A },
     async (ctx) => {
       const { dir, fake, worker, host } = ctx
@@ -10722,7 +10716,7 @@ test("an agent rename while the lead acts on an answer keeps the merged card's c
       assert.deepEqual([releases(fake), fake.calls.filter((call) => call === 'worktree rm').length], [4, 1])
     },
     { ...QUESTIONS_TEAM, git: true }
-  ).finally(() => removeTempFolder(wt))
+  ), () => removeTempFolder(wt))
 })
 
 test('a failed answer run records its report subject and the question can be answered again', () =>
@@ -10870,7 +10864,7 @@ test("an answer run's report file is not kept as a round of the card, and a merg
     async (ctx) => {
       const { dir, bin, worker } = ctx
       const scratch = mkdtempSync(join(tmpdir(), 'orchestra-lead-'))
-      try {
+      return runWithCleanup(async () => {
         await triageAsked(ctx)
         assert.equal((await sendAnswer(ctx, 'a1.json', { question: 1, answer: 'three times' })).ok, true)
         const run = await answerRun(ctx, 1)
@@ -10895,9 +10889,7 @@ test("an answer run's report file is not kept as a round of the card, and a merg
         await refreshUntil(worker, async () => ((await worker.request('board.item', { key: 'spec:agent-a-ship-it-again' })) as { item: BoardItem | null }).item ?? undefined)
         assert.deepEqual(await sendAnswer(ctx, 'a2.json', { question: 2, dismiss: true }), { ok: true, message: 'Dismissed question 2 of "Ship it": it is closed, and no lead acts on it.' })
         assert.equal(storedQuestions(dir)[1].status, 'dismissed')
-      } finally {
-        removeTempFolder(scratch)
-      }
+      }, () => removeTempFolder(scratch))
     },
     QUESTIONS_TEAM
   ))

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { readCardHistory, saveCardHistory } from './card-detail'
 import { diffRange, gitQuote, insideFolder, LARGE_FILE_LINES, parseEntries, parseHunks, readDiff, readDiffFile, readLines, safeTreePath, sameRange, type DiffRange } from './diff'
 import type { GitRunner } from './git-history'
@@ -50,7 +50,7 @@ function taskRepo(): string {
 
 test('a task branch\'s diff: modified, added, deleted, renamed, binary and a large file folded', async () => {
   const repo = taskRepo()
-  try {
+  return runWithCleanup(async () => {
     const range = await diffRange(repo, { branch: 'task/x', merge: null })
     assert.ok(typeof range !== 'string', String(range))
     const { base, head } = range as DiffRange
@@ -88,14 +88,12 @@ test('a task branch\'s diff: modified, added, deleted, renamed, binary and a lar
     assert.deepEqual(await readLines(runGit, repo, head, 'edit.ts', 6, 8), { lines: ['line 6', 'line 7', 'line 8'], total: 30 })
     assert.deepEqual((await readLines(runGit, repo, head, 'edit.ts', 29, 99)).lines, ['line 29', 'line 30'])
     await assert.rejects(() => readLines(runGit, repo, head, '../outside', 1, 2))
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
 })
 
 test('after the merge and the cleanup, the diff comes from the recorded merge commit; without one it says why not', async () => {
   const repo = taskRepo()
-  try {
+  return runWithCleanup(async () => {
     git(repo, ['merge', '-q', '--no-ff', '-m', 'Merge task/x', 'task/x'])
     const before = await diffRange(repo, { branch: 'task/x', merge: null })
     const card = { key: 'spec:x', title: 'X', rounds: [{ round: 1, taskId: 't1', title: null, status: 'completed', createdAt: '2020-01-01T00:00:00Z', completedAt: null, report: null }] } as unknown as BoardItem
@@ -119,9 +117,7 @@ test('after the merge and the cleanup, the diff comes from the recorded merge co
     assert.match(String(await diffRange(repo, { branch: 'current', merge: null })), /no branch of its own/)
     git(repo, ['branch', 'task/empty'])
     assert.match(String(await diffRange(repo, { branch: 'task/empty', merge: null })), /no commits of its own/)
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
 })
 
 test('diff output parsing: renames in -z output, hunk headers without counts, quoted paths and tree paths', () => {
@@ -147,7 +143,7 @@ test('diff output parsing: renames in -z output, hunk headers without counts, qu
 
 test('the file list and the counts are read without the patch, so a huge file never fills the buffer', async () => {
   const repo = taskRepo()
-  try {
+  return runWithCleanup(async () => {
     const lists: { args: string[]; out: string }[] = []
     const recording: GitRunner = async (args, cwd) => {
       const out = await runGit(args, cwd)
@@ -162,9 +158,7 @@ test('the file list and the counts are read without the patch, so a huge file ne
       assert.equal(args.some((arg) => /^-U/.test(arg) || arg === '-p' || arg === '--patch'), false, args.join(' '))
       assert.equal(out.includes('diff --git'), false, args.join(' '))
     }
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
 })
 
 test('the whole answer stays under 1 MiB, counting every file\'s entry and the commits, not only the hunks', async () => {
@@ -194,7 +188,7 @@ test('lines and Load diff answer only for the range the open view was drawn from
 
 test('a quoted path still finds its hunks', async () => {
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-diff-'))
-  try {
+  return runWithCleanup(async () => {
     git(repo, ['init', '-q', '-b', 'main'])
     writeFileSync(join(repo, 'a.txt'), 'a\n')
     git(repo, ['add', '.'])
@@ -208,14 +202,12 @@ test('a quoted path still finds its hunks', async () => {
     const range = (await diffRange(repo, { branch: 'task/q', merge: null })) as DiffRange
     const [file] = (await readDiff(runGit, repo, range)).files
     assert.deepEqual([file.path, file.hunks[0]?.lines], [name, ['+one', '+two']])
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
 })
 
 test('the diff is the same whatever the person\'s git diff settings: prefixes, blank context lines, hunk joining', async () => {
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-diff-'))
-  try {
+  return runWithCleanup(async () => {
     git(repo, ['init', '-q', '-b', 'main'])
     const lines = Array.from({ length: 40 }, (_, n) => (n % 3 === 1 ? '' : `line ${n + 1}`))
     writeFileSync(join(repo, 'a.txt'), lines.join('\n') + '\n')
@@ -238,9 +230,7 @@ test('the diff is the same whatever the person\'s git diff settings: prefixes, b
     assert.ok(file.hunks[0].lines.includes(' '), 'an empty context line stays a line')
     assert.deepEqual(await readDiff(configured, repo, range), plain)
     assert.deepEqual(await readDiffFile(configured, repo, range, 'a.txt', null), await readDiffFile(runGit, repo, range, 'a.txt', null))
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
 })
 
 test('a patch past the buffer folds the files, and Load diff of it says the file is too large', async () => {

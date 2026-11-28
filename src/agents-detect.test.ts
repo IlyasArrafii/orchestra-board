@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { catalogFromRows, detectAgents, ORCA_AGENTS_TIMEOUT_MS, parseCatalog, readCatalog, userDataCandidates } from './agents-detect'
 import { OrcaError, setOrcaRunner, type OrcaRunner } from './task-actions'
 
@@ -51,11 +51,9 @@ async function writable(file: string): Promise<Writable> {
 /** A user-data folder for one test, removed afterwards. */
 async function withUserData(run: (dir: string) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-catalog-'))
-  try {
+  return runWithCleanup(async () => {
     await run(dir)
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 }
 
 const entry = (agent: string, at: number, models: unknown[]) => JSON.stringify({ agent, fingerprint: `fp-${agent}-${at}`, discovered: { models, live: true, origin: 'live', at, complete: true } })
@@ -192,14 +190,12 @@ async function detectWith(answer: OrcaRunner, extraModels: Record<string, string
     asked.push({ args, timeoutMs })
     return answer(args, env, timeoutMs)
   })
-  try {
+  return runWithCleanup(async () => {
     const result = await detectAgents({ ORCA_USER_DATA_PATH: userData, PATH: emptyPath }, process.platform, userData)
     return { ...result, asked }
-  } finally {
+  }, () => {
     setOrcaRunner(null)
-    removeTempFolder(userData)
-    removeTempFolder(emptyPath)
-  }
+  }, () => removeTempFolder(userData), () => removeTempFolder(emptyPath))
 }
 
 const listed =

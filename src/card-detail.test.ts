@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import {
   cardDetail,
   cardTaskIds,
@@ -201,7 +201,7 @@ function git(cwd: string, args: string[], at?: string): string {
 
 test('a report file is read as UTF-8, cut above the limit with a note, and missing when it is gone; the board never writes there', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-report-'))
-  try {
+  return runWithCleanup(async () => {
     const small = join(dir, 'small.md')
     writeFileSync(small, '﻿# Review\n\nVerdict: approve. Ünïcödé.\n', 'utf8')
     assert.deepEqual(await readReportFile(small), { text: '# Review\n\nVerdict: approve. Ünïcödé.\n', missing: false, cut: false })
@@ -216,9 +216,7 @@ test('a report file is read as UTF-8, cut above the limit with a note, and missi
     assert.equal(REPORT_FILE_LIMIT, 200 * 1024)
 
     assert.deepEqual(await readReportFile(join(dir, 'gone.md')), { text: null, missing: true, cut: false })
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 test("in a temporary repository, the card's history keeps each round's full report and pick, and each review's, through a later commit save and after the branch is deleted", async () => {
@@ -226,7 +224,7 @@ test("in a temporary repository, the card's history keeps each round's full repo
   const scratch = mkdtempSync(join(tmpdir(), 'orchestra-scratch-'))
   const team = join(repo, '.orca-team')
   mkdirSync(team)
-  try {
+  return runWithCleanup(async () => {
     git(repo, ['init', '-q', '-b', 'main'])
     writeFileSync(join(repo, '.gitignore'), '.orca-team/\n')
     git(repo, ['add', '.'])
@@ -278,15 +276,12 @@ test("in a temporary repository, the card's history keeps each round's full repo
     const steps = historySteps(detail, agents)
     assert.equal(steps.find((step) => step.title === 'Started')?.by, 'Bagas · Jev 0.91, anyone fits 0.95')
     assert.equal(steps.find((step) => step.title.startsWith('Review started'))?.by, 'Rizki · Reviewer line')
-  } finally {
-    removeTempFolder(repo)
-    removeTempFolder(scratch)
-  }
+  }, () => removeTempFolder(repo), () => removeTempFolder(scratch))
 })
 
 test("a relative report path is read in the task's worktree; with none, the history says the path was not absolute", async () => {
   const team = mkdtempSync(join(tmpdir(), 'orchestra-relative-'))
-  try {
+  return runWithCleanup(async () => {
     const worktree = join(team, 'wt')
     mkdirSync(join(worktree, 'notes'), { recursive: true })
     writeFileSync(join(worktree, 'notes', 'r.md'), '# R\n')
@@ -298,14 +293,12 @@ test("a relative report path is read in the task's worktree; with none, the hist
     const unread = await saveFullReport(team, 'spec:bagas-x', { kind: 'work', round: 2, taskId: 't2' }, 'notes/r.md', null)
     assert.deepEqual([unread.text, unread.missing, unread.relative, unread.path], [null, true, true, 'notes/r.md'])
     assert.equal(savedReport(await readCardHistory(team, 'spec:bagas-x'), 't2')?.relative, true)
-  } finally {
-    removeTempFolder(team)
-  }
+  }, () => removeTempFolder(team))
 })
 
 test("an assign's pick waits in the history until the start, follows the spec's rename, and is forgotten when the card is unassigned", async () => {
   const team = mkdtempSync(join(tmpdir(), 'orchestra-assign-'))
-  try {
+  return runWithCleanup(async () => {
     const picked = { agent: 'bagas', how: { by: 'person' as const }, at: '2026-11-09T08:00:00Z' }
     await recordAssignment(team, 'spec:unassigned-x', picked)
     await moveCardHistory(team, 'spec:unassigned-x', 'spec:bagas-x')
@@ -314,9 +307,7 @@ test("an assign's pick waits in the history until the start, follows the spec's 
     await recordAssignment(team, 'spec:bagas-x', null)
     assert.equal((await readCardHistory(team, 'spec:bagas-x'))?.assigned, undefined)
     await assert.rejects(() => recordAssignment(team, 'inline:x', picked), /not a spec card/)
-  } finally {
-    removeTempFolder(team)
-  }
+  }, () => removeTempFolder(team))
 })
 
 // A lead's triage of a parent card and the follow-ups it wrote: the Why lines, the other outcomes and removed tasks.
@@ -351,7 +342,7 @@ test("a follow-up's details quote each line of its parent's triage that names it
 
 test("a follow-up's Why line also comes from a triage that only its parent's history file kept", async () => {
   const team = mkdtempSync(join(tmpdir(), 'orchestra-why-'))
-  try {
+  return runWithCleanup(async () => {
     mkdirSync(join(team, 'state', 'history'), { recursive: true })
     const saved = { path: 'report.md', savedAt: '2026-11-10T10:00:00.000Z', missing: false, cut: false, text: '- [ready-for-agent] Retry on timeout — the upload hangs — task: Retry the upload\n- [wontfix] Rewrite it — no' }
     writeFileSync(
@@ -365,9 +356,7 @@ test("a follow-up's Why line also comes from a triage that only its parent's his
     const kept = triageOf({ taskId: 'task_gone', report: triageReport('Triaged.') })
     assert.deepEqual((await cardDetail(retry, [PARENT, kept, retry], { repoRoot: null, teamFolder: team, runs: [], agents })).followUpWhy, [{ item: 'Retry on timeout', reason: 'the upload hangs' }])
     assert.deepEqual((await cardDetail(PARENT, [PARENT, kept, retry], { repoRoot: null, teamFolder: team, runs: [], agents })).triageCounts, { questions: 0, wontfix: 1 })
-  } finally {
-    removeTempFolder(team)
-  }
+  }, () => removeTempFolder(team))
 })
 
 test("a parent's details count its triage's questions and wontfix items, list the cards it wrote, and the removed ones with their out-of-scope file", async () => {

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { saveCardHistory } from './card-detail'
 import { assignCommits, branchCommits, landingMerge, parseNumstatLog, runGit, safeBranch } from './git-history'
 import type { BoardItem, RoundCommit, TaskRound } from './protocol'
@@ -48,7 +48,7 @@ function git(cwd: string, args: string[], at?: string): string {
 
 test('the commits of a task branch since it left its base, before and after it is merged', async () => {
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-git-'))
-  try {
+  return runWithCleanup(async () => {
     git(repo, ['init', '-q', '-b', 'main'])
     writeFileSync(join(repo, 'a.txt'), 'one\n')
     git(repo, ['add', '.'])
@@ -78,14 +78,12 @@ test('the commits of a task branch since it left its base, before and after it i
     assert.equal(await branchCommits(repo, 'orchestra/missing'), null)
     assert.equal(await branchCommits(repo, 'new'), null)
     assert.equal(await branchCommits(join(repo, 'nowhere'), 'orchestra/x'), null, 'a folder git cannot read gives no commits')
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
 })
 
 test('after a rebase onto a moved base and a --no-ff merge, the Report and the saved history hold only the task\'s own commit', async () => {
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-git-'))
-  try {
+  return runWithCleanup(async () => {
     git(repo, ['init', '-q', '-b', 'main'])
     writeFileSync(join(repo, 'a.txt'), 'one\n')
     git(repo, ['add', '.'])
@@ -120,14 +118,12 @@ test('after a rebase onto a moved base and a --no-ff merge, the Report and the s
     const tip = git(repo, ['rev-parse', 'orchestra/x'])
     const landed = await landingMerge(runGit, repo, tip, 'main')
     assert.deepEqual(landed, { merge: git(repo, ['rev-parse', 'HEAD']), fork: git(repo, ['rev-parse', 'HEAD~1~1']) })
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
 })
 
 test('a cherry-picked or squashed branch has no merge that landed it', async () => {
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-git-'))
-  try {
+  return runWithCleanup(async () => {
     git(repo, ['init', '-q', '-b', 'main'])
     writeFileSync(join(repo, 'a.txt'), 'one\n')
     git(repo, ['add', '.'])
@@ -143,7 +139,5 @@ test('a cherry-picked or squashed branch has no merge that landed it', async () 
     git(repo, ['merge', '-q', '--squash', 'orchestra/x'])
     git(repo, ['commit', '-q', '-m', 'Squashed'])
     assert.equal(await landingMerge(runGit, repo, tip, 'main'), null)
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
 })

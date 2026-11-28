@@ -2,7 +2,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder, removeTempFolderWithRetry } from './test-temp-folder'
+import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup } from './test-temp-folder'
 
 type Fixture = {
   root: string
@@ -16,7 +16,7 @@ type Fixture = {
   after: string
 }
 
-function makeFixture(): Fixture {
+async function makeFixture(): Promise<Fixture> {
   const root = mkdtempSync(join(tmpdir(), 'test-cleanup-'))
   const target = mkdtempSync(join(tmpdir(), 'test-cleanup-target-'))
   const fixture: Fixture = {
@@ -42,8 +42,7 @@ function makeFixture(): Fixture {
     symlinkSync(target, fixture.link, process.platform === 'win32' ? 'junction' : 'dir')
     return fixture
   } catch (error) {
-    removeFixture(fixture)
-    throw error
+    return runWithCleanup(() => { throw error }, () => removeFixture(fixture))
   }
 }
 
@@ -60,12 +59,12 @@ function assertIntact(fixture: Fixture): void {
 }
 
 /** The target's clean-up runs even when the temporary folder's removal throws. */
-function removeFixture(fixture: Fixture): void {
-  try {
-    removeTempFolder(fixture.root)
-  } finally {
-    removeTempFolder(fixture.target)
-  }
+function removeFixture(fixture: Fixture): Promise<void> {
+  return runWithCleanup(
+    () => {},
+    () => removeTempFolder(fixture.root),
+    () => removeTempFolder(fixture.target)
+  )
 }
 
 function namesLink(link: string, expectedCause?: Error): (error: unknown) => boolean {
@@ -77,55 +76,89 @@ function namesLink(link: string, expectedCause?: Error): (error: unknown) => boo
   }
 }
 
-test('removes a temporary folder with read-only files and preserves the link target', () => {
-  const fixture = makeFixture()
-  try {
+test('removes a temporary folder with read-only files and preserves the link target', async () => {
+  const fixture = await makeFixture()
+  return runWithCleanup(() => {
     removeTempFolder(fixture.root)
 
     assert.ok(!existsSync(fixture.root), 'the temporary folder is gone')
     assert.equal(readFileSync(fixture.marker, 'utf8'), 'keep')
-  } finally {
-    removeFixture(fixture)
-  }
+  }, () => removeFixture(fixture))
 })
 
-test('a link whose removal throws is named and leaves the folder and the link target untouched', () => {
-  const fixture = makeFixture()
+test('a link whose removal throws is named and leaves the folder and the link target untouched', async () => {
+  const fixture = await makeFixture()
   const failure = Object.assign(new Error('EPERM: the link is held'), { code: 'EPERM' })
-  try {
+  return runWithCleanup(() => {
     assert.throws(
       () => removeTempFolder(fixture.root, () => { throw failure }),
       namesLink(fixture.link, failure)
     )
     assertIntact(fixture)
-  } finally {
-    removeFixture(fixture)
-  }
+  }, () => removeFixture(fixture))
 })
 
-test('a link that stays after its removal is named and leaves the folder and the link target untouched', () => {
-  const fixture = makeFixture()
-  try {
+test('a link that stays after its removal is named and leaves the folder and the link target untouched', async () => {
+  const fixture = await makeFixture()
+  return runWithCleanup(() => {
     assert.throws(
       () => removeTempFolder(fixture.root, () => {}),
       namesLink(fixture.link)
     )
     assertIntact(fixture)
-  } finally {
-    removeFixture(fixture)
-  }
+  }, () => removeFixture(fixture))
 })
 
 test('the retrying removal rejects with the error that names the link', async () => {
-  const fixture = makeFixture()
+  const fixture = await makeFixture()
   const failure = Object.assign(new Error('EPERM: the link is held'), { code: 'EPERM' })
-  try {
+  return runWithCleanup(async () => {
     await assert.rejects(
       () => removeTempFolderWithRetry(fixture.root, () => { throw failure }),
       namesLink(fixture.link)
     )
     assertIntact(fixture)
-  } finally {
-    removeFixture(fixture)
-  }
+  }, () => removeFixture(fixture))
+})
+
+test('a failing body is reported before failing cleanup', async () => {
+  const bodyError = new Error('A: body failed')
+  const cleanupError = new Error('B: cleanup failed')
+  let cleaned = false
+  await assert.rejects(
+    () => runWithCleanup(
+      () => { throw bodyError },
+      async () => { throw cleanupError },
+      () => { cleaned = true }
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof AggregateError)
+      assert.deepEqual(error.errors, [bodyError, cleanupError])
+      assert.equal(error.message, 'A: body failed; cleanup also failed: B: cleanup failed')
+      return true
+    }
+  )
+  assert.ok(cleaned, 'later cleanup still runs')
+})
+
+test('a passing body fails with the cleanup error', async () => {
+  const cleanupError = new Error('B: cleanup failed')
+  await assert.rejects(
+    () => runWithCleanup(() => 'passed', () => { throw cleanupError }),
+    (error: unknown) => error === cleanupError
+  )
+})
+
+test('successful cleanup still runs when a body fails', async () => {
+  const bodyError = new Error('A: body failed')
+  let cleaned = false
+  await assert.rejects(
+    () => runWithCleanup(async () => { throw bodyError }, () => { cleaned = true }),
+    (error: unknown) => error === bodyError
+  )
+  assert.ok(cleaned)
+})
+
+test('successful cleanup preserves the body result', async () => {
+  assert.equal(await runWithCleanup(async () => 42, () => {}), 42)
 })

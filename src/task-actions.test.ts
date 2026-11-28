@@ -4,7 +4,7 @@ import { rename as renameFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import type { TeamConfig } from './protocol'
 import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import { cleanupLines } from './shared/merge-steps'
@@ -98,11 +98,9 @@ async function withFolder(run: (dir: string) => Promise<void>): Promise<void> {
   writeFileSync(join(dir, 'agents', 'rizki.md'), '# Rizki\nYou review.\n')
   writeFileSync(join(dir, 'teams', 'core.md'), '# Core rules\n')
   writeFileSync(join(dir, 'templates', 'task-brief.md'), '# Task: <judul singkat>\n\n**Priority:** <P1|P2|P3>\n\n<!-- fill it in -->\n\n## Goal\n<goal>\n')
-  try {
+  return runWithCleanup(async () => {
     await run(dir)
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 }
 
 test('the brief template drops its title, priority and comment', () =>
@@ -175,12 +173,13 @@ test('a note over several lines keeps its line breaks, indented under its verdic
 
 test('the orca CLI next to the app comes first, never the app itself', () => {
   const app = join(mkdtempSync(join(tmpdir(), 'orchestra-app-')), 'Orca.exe')
-  const bin = join(app, '..', 'resources', 'bin')
-  mkdirSync(bin, { recursive: true })
-  writeFileSync(join(bin, 'orca.exe'), '')
-  assert.deepEqual(orcaCandidates(app, 'win32'), [join(bin, 'orca.exe'), 'orca'])
-  assert.deepEqual(orcaCandidates(join(tmpdir(), 'nowhere', 'Orca.exe'), 'win32'), ['orca'])
-  removeTempFolder(join(app, '..'))
+  return runWithCleanup(() => {
+    const bin = join(app, '..', 'resources', 'bin')
+    mkdirSync(bin, { recursive: true })
+    writeFileSync(join(bin, 'orca.exe'), '')
+    assert.deepEqual(orcaCandidates(app, 'win32'), [join(bin, 'orca.exe'), 'orca'])
+    assert.deepEqual(orcaCandidates(join(tmpdir(), 'nowhere', 'Orca.exe'), 'win32'), ['orca'])
+  }, () => removeTempFolder(join(app, '..')))
 })
 
 test('a review spec carries the reviewer prompts, links back to the card and quotes the report read-only', () =>
@@ -862,7 +861,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, 
 /** A git repository with one commit, holding `.orca-team` (the board's, in the team's .gitignore or not). */
 async function withRepo(run: (repo: string, team: string) => Promise<void>): Promise<void> {
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-git-'))
-  try {
+  return runWithCleanup(async () => {
     git(repo, 'init', '-q')
     writeFileSync(join(repo, 'README.md'), '# Repo\n')
     git(repo, 'add', '.')
@@ -873,9 +872,7 @@ async function withRepo(run: (repo: string, team: string) => Promise<void>): Pro
     mkdirSync(join(repo, '.claude', 'skills', 'orchestra-board'), { recursive: true })
     writeFileSync(join(repo, '.claude', 'skills', 'orchestra-board', 'SKILL.md'), 'skill\n')
     await run(repo, team)
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
 }
 
 test("uncommitted work counts file by file, apart from the board's own files", () =>
@@ -953,10 +950,9 @@ test('the check takes no lock in the checkout: it never rewrites the index while
 
 test('a folder that is not a git checkout refuses the start and says why', () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-nogit-'))
-  return assert
+  return runWithCleanup(() => assert
     .rejects(() => uncommittedFiles(dir, join(dir, '.orca-team')), /could not check the team's checkout .* with git/)
-    .then(() => assert.rejects(() => uncommittedEntries(dir, join(dir, '.orca-team')), /could not read the team's checkout .* with git/))
-    .finally(() => removeTempFolder(dir))
+    .then(() => assert.rejects(() => uncommittedEntries(dir, join(dir, '.orca-team')), /could not read the team's checkout .* with git/)), () => removeTempFolder(dir))
 })
 
 test('a new task worktree is made only from a clean checkout; with uncommitted work nothing is created', () =>
@@ -1124,28 +1120,29 @@ test('Merged with a merged branch closes every open session of the card, removes
 })
 
 test('Merged with a branch that is not merged closes the sessions but keeps the worktree and the branch, naming the file that does not apply', async () => {
-  const { deps, orcaCalls, gitCalls } = fakeCleanup({
-    workers: CARD_WORKERS,
-    worktrees: TASK_WORKTREES,
-    git: (args) => {
-      if (args[1] === '--is-ancestor') return { code: 1 }
-      if (args[0] === 'merge-base') return 'fork\n'
-      if (args[0] === 'diff') return 'diff --git a/src/b.ts b/src/b.ts\n'
-      if (args[0] === 'apply') return { code: 1, stderr: 'error: patch failed: src/b.ts:1\nerror: src/b.ts: patch does not apply' }
-      return undefined
-    }
-  })
-  const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: true })
-  assert.deepEqual(released(orcaCalls), ['ctx_task_lead', 'ctx_task_2', 'ctx_task_review'])
-  assert.deepEqual(removes(orcaCalls), [], 'the worktree stays')
-  assert.ok(!gitCalls.some((call) => call.args[0] === 'branch'), 'the branch stays')
-  const check = gitCalls.find((call) => call.args[0] === 'apply')
-  assert.equal(check?.cwd, CHECKOUT, "checked against the base branch's checkout")
-  assert.deepEqual(check?.args.slice(0, 3), ['apply', '--check', '--reverse'], 'read-only')
-  assert.ok(check?.args[3]?.startsWith(join(TEAM, 'state', 'landing-')), "the patch is written under the team folder's state/")
-  assert.deepEqual(readdirSync(join(TEAM, 'state')), [], 'and removed after the check')
-  removeTempFolder(TEAM)
-  assert.equal(message, "Closed 3 sessions of the task. Kept the worktree and the branch orchestra/bagas-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
+  return runWithCleanup(async () => {
+    const { deps, orcaCalls, gitCalls } = fakeCleanup({
+      workers: CARD_WORKERS,
+      worktrees: TASK_WORKTREES,
+      git: (args) => {
+        if (args[1] === '--is-ancestor') return { code: 1 }
+        if (args[0] === 'merge-base') return 'fork\n'
+        if (args[0] === 'diff') return 'diff --git a/src/b.ts b/src/b.ts\n'
+        if (args[0] === 'apply') return { code: 1, stderr: 'error: patch failed: src/b.ts:1\nerror: src/b.ts: patch does not apply' }
+        return undefined
+      }
+    })
+    const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: true })
+    assert.deepEqual(released(orcaCalls), ['ctx_task_lead', 'ctx_task_2', 'ctx_task_review'])
+    assert.deepEqual(removes(orcaCalls), [], 'the worktree stays')
+    assert.ok(!gitCalls.some((call) => call.args[0] === 'branch'), 'the branch stays')
+    const check = gitCalls.find((call) => call.args[0] === 'apply')
+    assert.equal(check?.cwd, CHECKOUT, "checked against the base branch's checkout")
+    assert.deepEqual(check?.args.slice(0, 3), ['apply', '--check', '--reverse'], 'read-only')
+    assert.ok(check?.args[3]?.startsWith(join(TEAM, 'state', 'landing-')), "the patch is written under the team folder's state/")
+    assert.deepEqual(readdirSync(join(TEAM, 'state')), [], 'and removed after the check')
+    assert.equal(message, "Closed 3 sessions of the task. Kept the worktree and the branch orchestra/bagas-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
+  }, () => removeTempFolder(TEAM))
 })
 
 test('Closed closes the sessions only: the worktree and the branch are not looked at', async () => {
@@ -1393,34 +1390,36 @@ test('Clean up once the held folder is free removes the worktree and deletes the
 })
 
 test("a worktree that is still a git worktree is checked as before, also when Orca's last removal of it failed", async () => {
-  const changed = fakeCleanup({ worktrees: HELD_WORKTREES, git: (args) => (args[0] === 'status' ? ' M src/a.ts\u0000' : keptBranch(args)) })
-  assert.equal(await cleanUpTask(changed.deps, SHIP_INPUT), 'No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: its worktree has uncommitted changes (src/a.ts).')
-  assert.ok(changed.gitCalls.some((call) => call.args[0] === 'status' && call.cwd === 'C:/wt/ship'))
-  assert.deepEqual(removes(changed.orcaCalls), [])
+  return runWithCleanup(async () => {
+    const changed = fakeCleanup({ worktrees: HELD_WORKTREES, git: (args) => (args[0] === 'status' ? ' M src/a.ts\u0000' : keptBranch(args)) })
+    assert.equal(await cleanUpTask(changed.deps, SHIP_INPUT), 'No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: its worktree has uncommitted changes (src/a.ts).')
+    assert.ok(changed.gitCalls.some((call) => call.args[0] === 'status' && call.cwd === 'C:/wt/ship'))
+    assert.deepEqual(removes(changed.orcaCalls), [])
 
-  const open = fakeCleanup({ workers: [workerRow('task_2', 'retained')], worktrees: HELD_WORKTREES, git: keptBranch, release: { ctx_task_2: { state: 'retained', reason: 'user_kept' } } })
-  assert.equal(
-    await cleanUpTask(open.deps, SHIP_INPUT),
-    'Orca kept open: ctx_task_2 (retained, user_kept). Kept the worktree and the branch orchestra/bagas-ship: a session of the task may still be open in it.'
-  )
-  assert.deepEqual(removes(open.orcaCalls), [])
+    const open = fakeCleanup({ workers: [workerRow('task_2', 'retained')], worktrees: HELD_WORKTREES, git: keptBranch, release: { ctx_task_2: { state: 'retained', reason: 'user_kept' } } })
+    assert.equal(
+      await cleanUpTask(open.deps, SHIP_INPUT),
+      'Orca kept open: ctx_task_2 (retained, user_kept). Kept the worktree and the branch orchestra/bagas-ship: a session of the task may still be open in it.'
+    )
+    assert.deepEqual(removes(open.orcaCalls), [])
 
-  const notMerged = fakeCleanup({ worktrees: HELD_WORKTREES, git: unlanded })
-  const message = await cleanUpTask(notMerged.deps, SHIP_INPUT)
-  removeTempFolder(TEAM)
-  assert.equal(message, "No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
-  assert.deepEqual(removes(notMerged.orcaCalls), [])
+    const notMerged = fakeCleanup({ worktrees: HELD_WORKTREES, git: unlanded })
+    const message = await cleanUpTask(notMerged.deps, SHIP_INPUT)
+    assert.equal(message, "No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
+    assert.deepEqual(removes(notMerged.orcaCalls), [])
+  }, () => removeTempFolder(TEAM))
 })
 
 test('a branch that did not land is never deleted, also when Orca already emptied its worktree', async () => {
-  const { deps, orcaCalls, gitCalls } = fakeCleanup({ worktrees: HELD_WORKTREES, emptied: ['C:/wt/ship'], git: notARepo(unlanded) })
-  const { message, result } = await cleanUpTaskResult(deps, SHIP_INPUT)
-  removeTempFolder(TEAM)
-  assert.deepEqual(inFolder(gitCalls), [])
-  assert.deepEqual(removes(orcaCalls), [], 'the worktree stays')
-  assert.ok(!gitCalls.some((call) => call.args[0] === 'branch'), 'the branch stays')
-  assert.equal(message, "No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
-  assert.deepEqual([result.worktree.state, result.branch.state], ['kept', 'kept'])
+  return runWithCleanup(async () => {
+    const { deps, orcaCalls, gitCalls } = fakeCleanup({ worktrees: HELD_WORKTREES, emptied: ['C:/wt/ship'], git: notARepo(unlanded) })
+    const { message, result } = await cleanUpTaskResult(deps, SHIP_INPUT)
+    assert.deepEqual(inFolder(gitCalls), [])
+    assert.deepEqual(removes(orcaCalls), [], 'the worktree stays')
+    assert.ok(!gitCalls.some((call) => call.args[0] === 'branch'), 'the branch stays')
+    assert.equal(message, "No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
+    assert.deepEqual([result.worktree.state, result.branch.state], ['kept', 'kept'])
+  }, () => removeTempFolder(TEAM))
 })
 
 test("another repository's worktree of a branch with the same name is never touched", async () => {
@@ -1641,15 +1640,13 @@ test('with no worktree left, a landed branch the board made is deleted after its
       return exists(args)
     }
   })
-  try {
+  await runWithCleanup(async () => {
     assert.equal(
       await cleanUpTask(notLanded.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true }),
       "No worktree of orchestra/bagas-ship is left; the branch stays: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout)."
     )
     assert.ok(!notLanded.gitCalls.some((call) => call.args[0] === 'branch'))
-  } finally {
-    removeTempFolder(TEAM)
-  }
+  }, () => removeTempFolder(TEAM))
 
   const unsaved = fakeCleanup({ worktrees: TASK_WORKTREES.slice(0, 1), git: exists })
   const failing = async () => {
@@ -1682,7 +1679,7 @@ async function withTaskBranch(
 ): Promise<void> {
   await withRepo(async (repo, team) => {
     const worktrees: Record<string, string> = {}
-    try {
+    return runWithCleanup(async () => {
       if (options.autocrlf) git(repo, 'config', 'core.autocrlf', 'true')
       const base = String(git(repo, 'rev-parse', '--abbrev-ref', 'HEAD')).trim()
       writeFileSync(join(repo, 'a.txt'), 'a\n')
@@ -1736,9 +1733,7 @@ async function withTaskBranch(
         }
       }
       await run({ repo, team, wt: worktrees.ship, base, deps, worktrees })
-    } finally {
-      for (const wt of Object.values(worktrees)) removeTempFolder(wt)
-    }
+    }, () => runWithCleanup(() => {}, ...Object.values(worktrees).map((wt) => () => removeTempFolder(wt))))
   })
 }
 
@@ -1841,7 +1836,7 @@ test('an applied branch whose worktree Orca removed after the board stopped wait
 
 test("a review names its card's round; after the implementer's rename its old file still reaches the card", () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-reviews-'))
-  try {
+  return runWithCleanup(() => {
     mkdirSync(join(dir, 'tasks'))
     writeFileSync(join(dir, 'tasks', 'bagus-ship-it.md'), '# Task: Ship it\n')
     const review = '# Task: Review — Ship it\n\n**Reviews:** tasks/bagas-ship-it.md (round 2)\n\n## Review\n**Reviews:** tasks/other.md\n'
@@ -1855,9 +1850,7 @@ test("a review names its card's round; after the implementer's rename its old fi
     // While the old file is there, the link is that file, as the reader resolves it.
     writeFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), '# Task: Ship it\n')
     assert.ok(!reviewsRound(review, 'tasks/bagus-ship-it.md', 2, linked))
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 const mergeIn = (repo: string, ...args: string[]) => git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args)

@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import type { QuestionRecord } from './protocol'
 import {
   actedDraft,
@@ -206,13 +206,11 @@ test('state/questions.md lists the open questions and actions first, the rest un
   assert.match(questionsMarkdown(state, name), /^# Questions for you\n\n1 open: /)
   // The files round-trip, and each is written only when its text changed.
   const dir = mkdtempSync(join(tmpdir(), 'questions-'))
-  try {
+  return runWithCleanup(async () => {
     await writeQuestions(dir, state, name)
     assert.deepEqual((await readQuestions(dir)).questions, state.questions)
     assert.equal(readFileSync(join(dir, 'state', 'questions.md'), 'utf8'), questionsMarkdown(state, name))
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 test('a dismiss is taken while the lead still acts on the answer, so a run that never ends leaves the person a way out', () => {

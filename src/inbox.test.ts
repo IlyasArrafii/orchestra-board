@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { openConsoleInput } from '../scripts/console-input.mjs'
-import { removeTempFolder } from './test-temp-folder'
+import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { BOARD_STATE_FILE, boardText, CLI_MODULES, CLI_SCRIPT, cliCommand, cliScriptText, CONSOLE_INPUT_SCRIPT, ensureCliModules, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, runtimeFolder, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState, writeReadyState } from './board-cli'
 import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, commandsText, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, SESSION_NEW_TAB_RULE, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, skillText, START_RULE, TEXT_RULE } from './inbox'
 import { ensureLauncher, launcherName, launcherText } from './node-launcher'
@@ -41,7 +41,7 @@ const jevTeam = { board: { picker: 'jev' as const, lead: null, branch: 'new' as 
 
 test('the guide names the inbox folder and is rewritten only when it changes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-inbox-'))
-  try {
+  return runWithCleanup(async () => {
     assert.match(guideText(dir, { ...jevTeam, template: null }), new RegExp(join(dir, INBOX_DIR).replace(/\\/g, '\\\\')))
     assert.match(guideText(dir, { ...jevTeam, template: null }), /Name files by their path from the repository root, such as src\/worker\.ts, never by the absolute path of a checkout/)
     assert.ok(guideText(dir, { ...jevTeam, template: null }).includes(`- ${START_RULE}`), 'every task-writing session reads that it never starts teammates itself')
@@ -51,14 +51,12 @@ test('the guide names the inbox folder and is rewritten only when it changes', a
     writeFileSync(join(dir, GUIDE_FILE), 'old')
     await ensureGuide(dir, jevTeam)
     assert.equal(readFileSync(join(dir, GUIDE_FILE), 'utf8'), guideText(dir, { ...jevTeam, template: null }))
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 test("the guide uses the team's brief template, and says who picks the worker", async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-inbox-'))
-  try {
+  return runWithCleanup(async () => {
     mkdirSync(join(dir, 'templates'))
     writeFileSync(join(dir, 'templates', 'task-brief.md'), '# Task: <judul singkat>\n\n**Priority:** <P1|P2|P3>\n\n## Goal\n<Satu kalimat>\n')
     await ensureGuide(dir, jevTeam)
@@ -74,14 +72,12 @@ test("the guide uses the team's brief template, and says who picks the worker", 
     assert.match(byLead, /\*\*Assignee:\*\* <agent id>   \(required: who does it\)/)
     assert.match(byLead, /leave it out and the task runs in the current checkout/)
     assert.match(guideText(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [ana], template: null }), /a person picks who does it/)
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 test('the guide and the task command ask in rounds, look facts up, and give a brief that records the decisions', async () => {
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-repo-'))
-  try {
+  return runWithCleanup(async () => {
     const team = join(repo, '.orca-team')
     mkdirSync(team)
     await ensureGuide(team, jevTeam)
@@ -105,14 +101,12 @@ test('the guide and the task command ask in rounds, look facts up, and give a br
     for (const line of ['**From:** <your agent id>', '**Reviewer:** <agent id>', '**Depends on:** <exact title of another task>', 'Write each brief so one worker can finish it alone', 'Do not write to tasks/ yourself'])
       assert.ok(guide.includes(line), `the existing line stays: ${line}`)
     assert.ok(DEFAULT_BRIEF.startsWith('# Task: <short title>\n\n**Priority:** P1 | P2 | P3\n\n## Goal'))
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
 })
 
 test('the inbox waits for files to settle, skips folders and other files, and archives what it read', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-inbox-'))
-  try {
+  return runWithCleanup(async () => {
     await ensureGuide(dir, jevTeam)
     const inbox = join(dir, INBOX_DIR)
     writeFileSync(join(inbox, 'b.md'), '# Task: B')
@@ -128,9 +122,7 @@ test('the inbox waits for files to settle, skips folders and other files, and ar
     assert.deepEqual(readdirSync(join(inbox, 'processed')), ['1970-01-01T00-00-00-000Z-a.md'])
     const later = await readInbox(dir, Date.now() + 60_000)
     assert.deepEqual(later.ready.map((entry) => entry.name), ['b.md'])
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 test('a session prompt is one line: who the agent is, where its prompts are, and how to write tasks', () => {
@@ -202,7 +194,7 @@ const SPECIAL = 'Settings -> Board & 50% | "done" ^ !x'
 
 test("sessions/<id>.md and the CLI's session start the same session in any terminal; --print-only shows the command", async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-session-'))
-  try {
+  return runWithCleanup(async () => {
     const lead: Agent = { ...ana, id: 'lena', name: 'Lena', role: 'Lead', agent: null, team: null }
     const team = { board: { picker: 'lead' as const, lead: 'ana', branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'board' as const, reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [{ ...ana, model: 'claude-opus-5-5', effort: 'high' }, bagas, lead] }
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, roles: [], teams: [], agents: team.agents, board: team.board }))
@@ -246,14 +238,12 @@ test("sessions/<id>.md and the CLI's session start the same session in any termi
     assert.match(overrides.stderr, /--new-tab starts the agent through the board, on the CLI, model and effort set for it/, 'a new tab runs on Settings, as Start session does')
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, roles: [], teams: [], agents: [{ ...team.agents[0], effort: 'max' }], board: team.board }))
     assert.deepEqual((await printed('ana')).slice(0, 5), ['claude', '--model', 'claude-opus-5-5', '--effort', 'max'], 'a change to team.json applies to the next start')
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 test("session starts the agent's CLI in this terminal with its model, effort and first message, through an npm-style .cmd shim too, and no file appears", async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-session-run-'))
-  try {
+  return runWithCleanup(async () => {
     const team = { ...jevTeam, agents: [{ ...ana, model: 'claude-opus-5-5', effort: 'high' }] }
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, roles: [], teams: [], agents: team.agents, board: team.board }))
     await ensureGuide(dir, team)
@@ -323,9 +313,7 @@ test("session starts the agent's CLI in this terminal with its model, effort and
     assert.match(fromPipe.args.at(-1) ?? '', / Topic: plan the billing page$/, 'the topic came from the pipe')
     assert.equal(fromPipe.console, true, "with the topic piped in, the agent CLI's stdin is still the console")
     assert.deepEqual(readdirSync(cwd), [], 'and no file appears')
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 test("session's console input module opens the keyboard device for each platform and returns null when unavailable", () => {
@@ -351,7 +339,7 @@ test("session's console input module opens the keyboard device for each platform
 
 test('ORCHESTRA.md always, and the Claude Code skill in the repository while commands are on; never over a skill that is not ours', async () => {
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-repo-'))
-  try {
+  return runWithCleanup(async () => {
     const team = join(repo, '.orca-team')
     mkdirSync(team)
     const on = { board: { picker: 'jev' as const, lead: null, branch: 'new' as const, commands: true, reviews: 'auto' as const, consults: 'board' as const, reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [ana] }
@@ -417,26 +405,22 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     writeFileSync(skillPath(repo), 'my own skill')
     await ensureGuide(team, on)
     assert.equal(readFileSync(skillPath(repo), 'utf8'), 'my own skill', 'a skill that is not ours is never replaced')
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
 })
 
 test('orchestra-board help lists an unconfirmed steer under exit code 1', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-help-'))
-  try {
+  return runWithCleanup(async () => {
     await ensureGuide(dir, jevTeam)
     const usage = await cli(dir, ['help']).done
     assert.equal(usage.code, 0)
     assert.match(usage.stdout, /Exit code 0: done\. 1: the board refused, the command was wrong, or Orca did not confirm a steer\. 2: no outcome in time\./)
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 test('the board stops writing tasks.ps1, request.ps1 and session.ps1 and removes the copies it wrote before', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-legacy-'))
-  try {
+  return runWithCleanup(async () => {
     for (const name of LEGACY_SCRIPTS) writeFileSync(join(dir, name), 'param()')
     writeFileSync(join(dir, 'board.ps1'), 'not the board\'s')
     await ensureGuide(dir, jevTeam)
@@ -444,9 +428,7 @@ test('the board stops writing tasks.ps1, request.ps1 and session.ps1 and removes
     for (const name of LEGACY_SCRIPTS) assert.ok(!existsSync(join(dir, name)), `${name} is removed`)
     assert.ok(existsSync(join(dir, 'board.ps1')), 'a file the board never wrote stays')
     assert.equal(readdirSync(dir).filter((name) => name.endsWith('.ps1')).length, 1)
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 /**
@@ -466,7 +448,7 @@ test('the launchers run the CLI on Orca\'s executable with ELECTRON_RUN_AS_NODE,
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-launcher-'))
   // Made on Windows below: a junction to the folder that holds Orca's executable, which the cleanup unlinks first.
   const link = join(dir, 'Orcä ï')
-  try {
+  return runWithCleanup(async () => {
     const sh = launcherText('/Applications/Orca It\'s.app/Contents/MacOS/Orca', CLI_SCRIPT, 'posix')
     assert.ok(sh.startsWith('#!/bin/sh\n'))
     assert.ok(sh.includes(`ELECTRON_RUN_AS_NODE=1 exec '/Applications/Orca It'\\''s.app/Contents/MacOS/Orca' "$(dirname "$0")/orchestra-board.mjs" "$@"\n`), 'macOS and Linux: exec Orca as Node, every argument passed on as it is')
@@ -527,11 +509,11 @@ test('the launchers run the CLI on Orca\'s executable with ELECTRON_RUN_AS_NODE,
     assert.ok(existsSync(app), `the folder the link pointed at still holds ${basename(app)}`)
     assert.deepEqual(readdirSync(temp).filter((name) => name.startsWith('orchestra-board-')), [], 'each launcher removes its arguments folder')
     assert.deepEqual(readdirSync(cwd), [], 'no file appears in the folder the command ran in')
-  } finally {
+  }, () => {
     // Remove the link to the installation explicitly even if an earlier assertion failed.
     if (unlinkLink(link)) throw new Error(`The link ${link} could not be removed, so ${dir} stays.`)
     removeTempFolder(dir)
-  }
+  })
 })
 
 /**
@@ -561,7 +543,7 @@ const runRequest = (dir: string, args: string[], outcome: { ok: boolean; message
 
 test('assign, start, review and steer write one JSON request, print the outcome, remove it, and exit 0, 1 or 2', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-request-'))
-  try {
+  return runWithCleanup(async () => {
     await ensureGuide(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [ana] })
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ agents: [ana] }))
     const title = 'Fix "quotes" and \'apostrophes\' in $HOME'
@@ -606,14 +588,12 @@ test('assign, start, review and steer write one JSON request, print the outcome,
     assert.deepEqual(readdirSync(join(dir, REQUESTS_DIR)).filter((entry) => entry.endsWith('.json')), [], 'a withdrawn request never runs when the board next starts')
     const tab = await runRequest(dir, ['session', 'Ana', 'plan billing', '--new-tab'], { ok: true, message: 'Ana started in a new claude terminal in repo.' })
     assert.deepEqual([tab.code, tab.stdout, tab.request], [0, 'Ana started in a new claude terminal in repo.', { action: 'session', agent: 'ana', topic: 'plan billing' }], '--new-tab asks the board for Start session')
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 test('a steer update and a topic with shell characters and a line break reach the board unchanged, through --text-file, stdin and the Windows launcher', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-text-'))
-  try {
+  return runWithCleanup(async () => {
     await ensureGuide(dir, jevTeam)
     await ensureLauncher(dir, CLI_SCRIPT, orcaApp())
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ agents: jevTeam.agents }))
@@ -638,9 +618,7 @@ test('a steer update and a topic with shell characters and a line break reach th
       assert.deepEqual(quoted.request, { action: 'steer', task: 'a > b', agent: 'agent>c', update: SPECIAL.replace(/"/g, '') }, 'arguments the shell handed over reach the board as they are')
     }
     assert.deepEqual(readdirSync(cwd), [], 'no file appears in the folder the command ran in')
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 test('the guides say that a start by the board waits for a free worker slot, and that a queued card is not work for the agent now', () => {
@@ -690,7 +668,7 @@ test("board and tasks show a card queued for a worker slot with the board's labe
 
 test('state/board.md and state/tasks.md hold what board and tasks print, rewritten only when their text changes; the CLI prints them with the time', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-tasks-'))
-  try {
+  return runWithCleanup(async () => {
     const card = (fields: Partial<BoardItem>): BoardItem => ({ key: `spec:${String(fields.title)}`, column: 'Done', label: 'Approved', persona: '-', priority: 'P2', time: '2026-11-01T00:00:00Z', name: String(fields.title), specFile: null, reviews: null, consults: null, triages: null, reviewer: null, taskId: null, ...fields }) as BoardItem
     const done = Array.from({ length: 7 }, (_, index) => card({ title: `Old work ${index}`, persona: 'agent-a', time: `2026-11-0${index + 1}T00:00:00Z`, specFile: `tasks/agent-a-old-${index}.md`, taskId: `task_${index}` }))
     const items = [
@@ -767,14 +745,12 @@ test('state/board.md and state/tasks.md hold what board and tasks print, rewritt
     const columns = await cli(dir, ['board']).done
     assert.equal(columns.code, 0)
     assert.equal(columns.stdout.replace(stamp, ''), boardText(items).trimEnd())
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 test('ready prints Start next…\'s list as the board wrote it; start --next [n] asks the board for it; the command lists name both', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-ready-'))
-  try {
+  return runWithCleanup(async () => {
     const slot = { place: 1, busy: 3, max: 3, as: null, waiting: 0, ahead: false }
     const list: ReadyList = {
       busy: 1,
@@ -827,15 +803,13 @@ test('ready prints Start next…\'s list as the board wrote it; start --next [n]
     for (const text of ['orchestra-board ready ', 'orchestra-board start --next [n] ', '## ready\n', '## start --next [n]\n', 'Start next…']) assert.ok(commands.includes(text), `ORCHESTRA.md names ${text}`)
     const guide = readFileSync(join(dir, GUIDE_FILE), 'utf8')
     for (const text of ['Start next…', '`orchestra-board start --next`', '`orchestra-board ready`']) assert.ok(guide.includes(text), `CREATING-TASKS.md names ${text}`)
-  } finally {
-    removeTempFolder(dir)
-  }
+  }, () => removeTempFolder(dir))
 })
 
 test('ORCHESTRA.md, the skill and the CLI name dev only for a board that runs from a runtime folder', async () => {
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-repo-'))
   const runtime = `${repo}-runtime`
-  try {
+  return runWithCleanup(async () => {
     const team = join(repo, '.orca-team')
     mkdirSync(team)
     const skill = skillPath(repo)
@@ -861,9 +835,7 @@ test('ORCHESTRA.md, the skill and the CLI name dev only for a board that runs fr
     assert.ok(readFileSync(join(team, COMMANDS_FILE), 'utf8').includes(`(--dismiss, --done)${taskLine}`), 'the help list as before')
     assert.ok(!mentionsDev(readFileSync(skill, 'utf8')), 'the skill')
     assert.ok(!readFileSync(join(team, CLI_SCRIPT), 'utf8').includes('"runtime"'), 'the CLI')
-  } finally {
-    removeTempFolder(repo)
-  }
+  }, () => removeTempFolder(repo))
 })
 
 test('runtimeFolder is the folder the board runs from when it is a detached worktree of the repository other than the checkout', async () => {
