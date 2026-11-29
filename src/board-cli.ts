@@ -125,6 +125,7 @@ const COLUMNS = ['Backlog', 'In Progress', 'Under Review', 'Done']
 const PRIORITY_RANK: Record<string, number> = { P1: 1, P2: 2, P3: 3 }
 const DONE_SHOWN = 5
 const NAME_WIDTH = 44
+const MIN_ASSIGNEE_WIDTH = 6
 
 const rank = (table: Record<string, number>, key: string) => table[key] ?? 9
 const byTime = (a: BoardItem, b: BoardItem) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0)
@@ -138,23 +139,31 @@ function cell(text: string, width: number): string {
 
 /**
  * The board's columns as `orchestra-board board` prints them: each column with its count, then one line per card
- * (priority, assignee, name, label and Orca task); Done shows its five newest.
+ * (priority, assignee, name, label and Orca task); Done shows its five newest. Assignees share a width
+ * of at least six characters across the visible cards, followed by a space before the name.
  */
 export function boardText(items: BoardItem[]): string {
-  const lines: string[] = []
-  for (const column of COLUMNS) {
-    let rows = items.filter((item) => item.column === column)
-    rows =
+  let assigneeWidth = MIN_ASSIGNEE_WIDTH
+  const columns = COLUMNS.map((column) => {
+    const cards = items.filter((item) => item.column === column)
+    const sorted =
       column === 'Done'
-        ? [...rows].sort((a, b) => byTime(b, a))
-        : [...rows].sort((a, b) => rank(PRIORITY_RANK, a.priority) - rank(PRIORITY_RANK, b.priority) || byTime(a, b))
-    const hidden = column === 'Done' ? Math.max(0, rows.length - DONE_SHOWN) : 0
-    rows = rows.slice(0, rows.length - hidden)
-    lines.push(`${column} (${rows.length + hidden})${hidden ? `  ${DONE_SHOWN} newest` : ''}`)
+        ? cards.sort((a, b) => byTime(b, a)).slice(0, DONE_SHOWN)
+        : cards.sort((a, b) => rank(PRIORITY_RANK, a.priority) - rank(PRIORITY_RANK, b.priority) || byTime(a, b))
+    const rows = sorted.map((row) => {
+      const assignee = row.persona === '-' ? '-' : titleCase(row.persona)
+      assigneeWidth = Math.max(assigneeWidth, assignee.length)
+      return { row, assignee }
+    })
+    return { column, count: cards.length, rows }
+  })
+
+  const lines: string[] = []
+  for (const { column, count, rows } of columns) {
+    lines.push(`${column} (${count})${count > rows.length ? `  ${DONE_SHOWN} newest` : ''}`)
     if (!rows.length) lines.push('  (empty)')
-    for (const row of rows) {
-      const persona = row.persona === '-' ? '-' : titleCase(row.persona)
-      lines.push(`  ${row.priority.padEnd(3)} ${persona.padEnd(7)}${cell(row.name, NAME_WIDTH)} ${row.label}${slotPlace(row)}${row.taskId ? `  ${row.taskId}` : ''}`)
+    for (const { row, assignee } of rows) {
+      lines.push(`  ${row.priority.padEnd(3)} ${assignee.padEnd(assigneeWidth)} ${cell(row.name, NAME_WIDTH)} ${row.label}${slotPlace(row)}${row.taskId ? `  ${row.taskId}` : ''}`)
     }
     lines.push('')
   }

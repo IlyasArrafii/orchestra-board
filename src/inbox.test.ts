@@ -715,6 +715,53 @@ test('the guides say that a start by the board waits for a free worker slot, and
   assert.ok(!/starts the worker at once/.test(picks), `no "starts the worker at once" in: ${picks}`)
 })
 
+function boardCard(name: string, persona: string, fields: Partial<BoardItem> = {}): BoardItem {
+  return {
+    key: `spec:${name}`, column: 'Backlog', state: 'not-started', label: 'Not started', priority: 'P2', persona, name,
+    title: name, specFile: null, specModified: null, taskId: null, olderTaskIds: [], runId: null, runObjective: null,
+    status: null, deps: [], createdAt: null, completedAt: null, time: '2026-11-01T00:00:00Z', report: null, review: null,
+    proposedAssignee: null, proposedReviewer: null, dependsOn: [], waitingFor: [], branch: null, reviews: null,
+    reviewRound: null, reviewer: null, ...fields
+  }
+}
+
+test('board aligns card names after the longest visible assignee across all four columns', () => {
+  const done = Array.from({ length: 5 }, (_, index) => boardCard(`finished-${index}`, 'ab', { column: 'Done', label: 'Approved', time: `2026-11-0${index + 2}T00:00:00Z` }))
+  const items = [
+    boardCard('plan', 'ab'),
+    boardCard('build', 'agent-a', { column: 'In Progress', label: 'Working' }),
+    boardCard('check', 'agent-long-name', { column: 'Under Review', label: 'Review not started' }),
+    ...done,
+    boardCard('hidden', 'agent-even-longer-name', { column: 'Done', label: 'Approved' })
+  ]
+  assert.deepEqual(boardText(items).trimEnd().split('\n'), [
+    'Backlog (1)',
+    `  P2  ${'Ab'.padEnd(15)} ${'plan'.padEnd(44)} Not started`,
+    '',
+    'In Progress (1)',
+    `  P2  ${'Agent-A'.padEnd(15)} ${'build'.padEnd(44)} Working`,
+    '',
+    'Under Review (1)',
+    `  P2  Agent-Long-Name ${'check'.padEnd(44)} Review not started`,
+    '',
+    'Done (6)  5 newest',
+    ...[4, 3, 2, 1, 0].map((index) => `  P2  ${'Ab'.padEnd(15)} ${`finished-${index}`.padEnd(44)} Approved`)
+  ])
+})
+
+test('board preserves the original spacing for assignees of at most six characters', () => {
+  const unassigned = boardCard('unassigned', '-', { priority: 'P3' })
+  const items = [boardCard('assigned', 'agentx'), unassigned]
+  assert.deepEqual(boardText(items).split('\n').slice(1, 3), [
+    `  P2  Agentx ${'assigned'.padEnd(44)} Not started`,
+    `  P3  -      ${'unassigned'.padEnd(44)} Not started`
+  ])
+  assert.deepEqual(boardText([boardCard('plan', 'ab'), unassigned]).split('\n').slice(1, 3), [
+    `  P2  ${'Ab'.padEnd(7)}${'plan'.padEnd(44)} Not started`,
+    `  P3  -      ${'unassigned'.padEnd(44)} Not started`
+  ])
+})
+
 test("board and tasks show a card queued for a worker slot with the board's label and its place; every other line is unchanged", () => {
   const card = (fields: Partial<BoardItem>): BoardItem => ({ key: `spec:${String(fields.title)}`, column: 'Backlog', label: 'Not started', persona: 'agent-a', priority: 'P2', time: '2026-11-01T00:00:00Z', name: String(fields.title), specFile: `tasks/${String(fields.title)}.md`, reviews: null, consults: null, triages: null, reviewer: null, taskId: null, ...fields }) as BoardItem
   const slot = { place: 2, busy: 3, max: 3, as: null, waiting: 0, ahead: false }
@@ -730,9 +777,9 @@ test("board and tasks show a card queued for a worker slot with the board's labe
     'Backlog | agent-a | Queued: waits for a clean checkout | checkout | tasks/checkout.md'
   ])
   assert.deepEqual(boardText(items).split('\n').slice(1, 4), [
-    `  P2  Agent-A${'queued'.padEnd(44)} Queued for a worker slot · 2nd in line`,
-    `  P2  Agent-A${'by-hand'.padEnd(44)} Not started`,
-    `  P2  Agent-A${'checkout'.padEnd(44)} Queued: waits for a clean checkout`
+    `  P2  Agent-A ${'queued'.padEnd(44)} Queued for a worker slot · 2nd in line`,
+    `  P2  Agent-A ${'by-hand'.padEnd(44)} Not started`,
+    `  P2  Agent-A ${'checkout'.padEnd(44)} Queued: waits for a clean checkout`
   ])
 })
 
@@ -762,18 +809,18 @@ test('state/board.md and state/tasks.md hold what board and tasks print, rewritt
       boardText(items),
       [
         'Backlog (3)',
-        `  P1  Agent-B${'fix-the-footer'.padEnd(44)} Not started`,
-        `  P2  Agent-B${'review'.padEnd(44)} Not started`,
-        `  P3  Agent-B${'a-title-much-longer-than-the-forty-four-c...'} Not started`,
+        `  P1  Agent-B ${'fix-the-footer'.padEnd(44)} Not started`,
+        `  P2  Agent-B ${'review'.padEnd(44)} Not started`,
+        `  P3  Agent-B ${'a-title-much-longer-than-the-forty-four-c...'} Not started`,
         '',
         'In Progress (1)',
-        `  P2  Agent-A${'consult'.padEnd(44)} Working`,
+        `  P2  Agent-A ${'consult'.padEnd(44)} Working`,
         '',
         'Under Review (1)',
-        `  P2  Agent-A${'add-the-login-endpoint'.padEnd(44)} Review not started: Agent B  task_9`,
+        `  P2  Agent-A ${'add-the-login-endpoint'.padEnd(44)} Review not started: Agent B  task_9`,
         '',
         'Done (7)  5 newest',
-        ...[6, 5, 4, 3, 2].map((index) => `  P2  Agent-A${`Old work ${index}`.padEnd(44)} Approved  task_${index}`),
+        ...[6, 5, 4, 3, 2].map((index) => `  P2  Agent-A ${`Old work ${index}`.padEnd(44)} Approved  task_${index}`),
         '',
         ''
       ].join('\n'),
