@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { removeTempFolder, runWithCleanup } from './test-temp-folder'
-import { catalogFromRows, detectAgents, ORCA_AGENTS_TIMEOUT_MS, parseCatalog, readCatalog, userDataCandidates } from './agents-detect'
+import { catalogFromRows, detectAgents, KNOWN_AGENTS, ORCA_AGENTS_TIMEOUT_MS, parseCatalog, readCatalog, userDataCandidates } from './agents-detect'
 import { OrcaError, setOrcaRunner, type OrcaRunner } from './task-actions'
 
 test("Orca's catalog: newest entry per agent, resolved model ids, efforts, duplicates dropped", () => {
@@ -174,15 +174,21 @@ test('no readable catalog says why: no file, no user data, bad JSON, an unknown 
   })
 })
 
+type FixtureModel = { id: string; label?: string; efforts?: Array<{ value: string; label?: string }> }
+
 /**
  * Detection with a fixture catalog, no agent binary on the PATH, and `orca agent installed` answered by `answer`.
  */
-async function detectWith(answer: OrcaRunner, extraModels: Record<string, string> = {}) {
+async function detectWith(answer: OrcaRunner, extraModels: Record<string, string | FixtureModel[]> = {}) {
   const userData = mkdtempSync(join(tmpdir(), 'orchestra-userdata-'))
   const emptyPath = mkdtempSync(join(tmpdir(), 'orchestra-path-'))
-  const entries = Object.entries({ claude: 'opus', codex: 'gpt', gemini: 'pro', ...extraModels }).map(([agent, id]) => ({
+  const catalogEntries: Record<string, string | FixtureModel[]> = { claude: 'opus', codex: 'gpt', gemini: 'pro', ...extraModels }
+  const entries = Object.entries(catalogEntries).map(([agent, spec]) => ({
     agent,
-    discovered: { at: 1, models: [{ id, label: id }] }
+    discovered: {
+      at: 1,
+      models: typeof spec === 'string' ? [{ id: spec, label: spec }] : spec.map((model) => ({ label: model.id, ...model }))
+    }
   }))
   writeFileSync(join(userData, 'agent-model-catalog.json'), JSON.stringify({ entries }))
   const asked: Array<{ args: string[]; timeoutMs: number }> = []
@@ -257,6 +263,44 @@ test('an agent Orca lists that the table does not hold is available under its na
 test('an agent Orca lists that takes none has no models, even when the catalog holds some', async () => {
   const result = await detectWith(listed([{ id: 'gemini', name: 'Gemini', default: false }]))
   assert.deepEqual(result.agents[0].models, [])
+})
+
+test("Pi takes model+effort and holds Orca's catalog models in both Orca's list and the fallback", async () => {
+  assert.deepEqual(
+    KNOWN_AGENTS.find((agent) => agent.id === 'pi'),
+    { id: 'pi', label: 'Pi', bins: ['pi'], takes: 'model+effort' }
+  )
+  const piEfforts = [
+    { value: 'off', label: 'Off' },
+    { value: 'low', label: 'Low' },
+    { value: 'high', label: 'High' }
+  ]
+  const piModels: FixtureModel[] = [
+    { id: 'provider-a/model-1', label: 'Model 1', efforts: piEfforts },
+    { id: 'provider-b/model-2', label: 'Model 2' }
+  ]
+  const fromOrca = await detectWith(listed([{ id: 'pi', name: 'Pi', default: false }]), { pi: piModels })
+  const fromFiles = await detectWith(
+    async () => {
+      throw new OrcaError('Unknown command: agent installed', { code: 'invalid_argument' })
+    },
+    { pi: piModels }
+  )
+  assert.equal(fromOrca.fallbackReason, null)
+  assert.equal(fromFiles.fallbackReason, 'this Orca has no "orca agent installed"')
+  for (const { agents } of [fromOrca, fromFiles]) {
+    const pi = agents.find((agent) => agent.id === 'pi')
+    assert.ok(pi)
+    assert.equal(pi.installed, true)
+    assert.equal(pi.enabled, true)
+    assert.equal(pi.takes, 'model+effort')
+    assert.deepEqual(
+      pi.models.map((model) => model.id),
+      ['provider-a/model-1', 'provider-b/model-2']
+    )
+    assert.deepEqual(pi.models[0].efforts, piEfforts)
+    assert.deepEqual(pi.models[1].efforts, [])
+  }
 })
 
 test("Qwen Code uses Orca's id in its list and in the fallback", async () => {

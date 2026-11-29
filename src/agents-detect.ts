@@ -14,15 +14,16 @@ type Known = { id: string; label: string; bins: string[]; takes: DetectedAgent['
 
 /**
  * Orca's agent ids with their binaries. `takes` follows `orca orchestration worker-start --help`:
- * --model works for Claude, Codex, Cursor, Antigravity, Grok and Muse (with --effort), OMP takes both,
- * OpenCode takes a model but no effort, and other agents launch with their own config.
+ * --model works for Claude, Codex, Cursor, Antigravity, Grok and Muse (with --effort), Pi takes both
+ * (with --effort mapped to --thinking by Orca), OMP takes both, OpenCode takes a model but no effort,
+ * and other agents launch with their own config.
  */
 export const KNOWN_AGENTS: Known[] = [
   { id: 'claude', label: 'Claude', bins: ['claude'], takes: 'model+effort' },
   { id: 'codex', label: 'Codex', bins: ['codex'], takes: 'model+effort' },
   { id: 'opencode2', label: 'OpenCode 2', bins: ['opencode2'], takes: 'model' },
   { id: 'opencode', label: 'OpenCode', bins: ['opencode'], takes: 'model' },
-  { id: 'pi', label: 'Pi', bins: ['pi'], takes: 'none' },
+  { id: 'pi', label: 'Pi', bins: ['pi'], takes: 'model+effort' },
   { id: 'omp', label: 'OMP', bins: ['omp'], takes: 'model+effort' },
   { id: 'antigravity', label: 'Antigravity', bins: ['agy'], takes: 'model+effort' },
   { id: 'droid', label: 'Droid', bins: ['droid'], takes: 'none' },

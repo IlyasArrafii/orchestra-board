@@ -253,6 +253,8 @@ test('launch flags come from team.json, and the lead is never started', () => {
   assert.deepEqual(launchFlags(agentA), ['--agent', 'claude', '--model', 'm'])
   assert.deepEqual(launchFlags({ ...agentA, effort: 'xhigh' }), ['--agent', 'claude', '--model', 'm', '--effort', 'xhigh'])
   assert.deepEqual(launchFlags({ ...agentA, model: null, effort: 'xhigh' }), ['--agent', 'claude'], 'Orca refuses --effort without --model')
+  assert.deepEqual(launchFlags({ ...agentA, agent: 'pi', model: 'provider-a/model-1', effort: 'high' }, 'orca'), ['--agent', 'pi', '--model', 'provider-a/model-1', '--effort', 'high'])
+  assert.deepEqual(launchFlags({ ...agentA, agent: 'pi', model: null, effort: 'high' }, 'orca'), ['--agent', 'pi'], 'Pi also omits --effort without --model')
   assert.deepEqual(launchSettings({ ...agentA, effort: 'xhigh' }), { cli: 'claude', model: 'm', effort: 'xhigh' })
   assert.deepEqual(launchSettings({ ...agentA, model: null, effort: 'xhigh' }), { cli: 'claude', model: null, effort: null })
   assert.throws(() => launchFlags({ ...agentA, name: 'Krisna', agent: null }), /lead/)
