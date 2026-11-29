@@ -1425,12 +1425,12 @@ test('a branch that did not land is never deleted, also when Orca already emptie
 })
 
 test("another repository's worktree of a branch with the same name is never touched", async () => {
-  const other: WorktreeRow = { id: 'elysia::C:/elysia/ship', repoId: 'elysia', path: 'C:/elysia/ship', branch: 'refs/heads/orchestra/agent-a-ship', baseRef: 'main' }
-  const elysiaHome: WorktreeRow = { id: 'elysia::C:/elysia', repoId: 'elysia', path: 'C:/elysia', branch: 'refs/heads/main' }
+  const other: WorktreeRow = { id: 'other::C:/other/ship', repoId: 'other', path: 'C:/other/ship', branch: 'refs/heads/orchestra/agent-a-ship', baseRef: 'main' }
+  const otherHome: WorktreeRow = { id: 'other::C:/other', repoId: 'other', path: 'C:/other', branch: 'refs/heads/main' }
   // The other repository's row comes first.
-  const both = [elysiaHome, other, ...TASK_WORKTREES]
+  const both = [otherHome, other, ...TASK_WORKTREES]
   assert.equal(findTaskWorktree(both, CHECKOUT, 'orchestra/agent-a-ship')?.id, 'r::C:/wt/ship')
-  const onlyOther = [elysiaHome, other, TASK_WORKTREES[0]]
+  const onlyOther = [otherHome, other, TASK_WORKTREES[0]]
   assert.equal(findTaskWorktree(onlyOther, CHECKOUT, 'orchestra/agent-a-ship'), null)
   // Orca names no repository for the checkout: nothing is matched.
   assert.equal(findTaskWorktree([{ path: CHECKOUT, branch: 'refs/heads/release/1.0' }, other], CHECKOUT, 'orchestra/agent-a-ship'), null)

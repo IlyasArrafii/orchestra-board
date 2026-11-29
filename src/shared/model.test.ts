@@ -422,7 +422,7 @@ test('the brief is the ticket body: no title, no header lines, no review', () =>
     '',
     '**Priority:** P2',
     '**Branch:** orchestra/agent-a-card-details',
-    '**Worktree:** C:/work/orchestra-board/agent-a-card-details',
+    '**Worktree:** C:/work/repo/agent-a-card-details',
     '',
     '**From:** Agent Lead (agent-lead), through inbox/',
     '',
