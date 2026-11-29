@@ -170,6 +170,7 @@ export class RunWatcher {
   private stopped = true
   private child: ChildProcess | null = null
   private wakeUp: (() => void) | null = null
+  private probe: ReturnType<typeof setInterval> | null = null
   private current: BoardHome | null = null
   /** Set when the board's home changed under a running check: that check ends without counting as a failure. */
   private moved = false
@@ -177,8 +178,10 @@ export class RunWatcher {
   private request: KilledCheck | null = null
   /**
    * A check the board killed. The next check asks for that request again (--retry-request) because Orca may
-   * have handed it a batch and marked the mail handled. The stop's save is the watcher's last. The stored
-   * check belongs to the next activation from then on, even if the stopped check answers.
+   * have handed it a batch and marked the mail handled. A running watcher that gets the killed check's answer
+   * handles that batch itself and clears the stored check, so that request is not asked again. The stop's save
+   * is the watcher's last. The stored check belongs to the next activation from then on, even if the stopped
+   * check answers.
    */
   private killed: KilledCheck | null = null
   /** A check the watch killed because Orca said its terminal was closed (and why): the next check moves. */
@@ -211,6 +214,10 @@ export class RunWatcher {
   stop(): void {
     if (this.stopped) return
     this.stopped = true
+    if (this.probe) {
+      clearInterval(this.probe)
+      this.probe = null
+    }
     this.kill(true)
     this.wakeUp?.()
     this.update({ state: 'stopped' })
@@ -401,7 +408,7 @@ export class RunWatcher {
       // While it waits, a closed terminal ends the check as a moved home: no failure, and its request is replayed.
       let probing = false
       const probe = setInterval(() => {
-        if (probing) return
+        if (probing || this.stopped) return
         probing = true
         void this.closedReason(home.terminal).then((reason) => {
           probing = false
@@ -411,11 +418,13 @@ export class RunWatcher {
           this.kill()
         })
       }, watchTiming.probeMs)
+      this.probe = probe
       const finish = (settle: () => void) => {
         if (settled) return
         settled = true
         clearTimeout(silence)
         clearInterval(probe)
+        if (this.probe === probe) this.probe = null
         if (this.child === child) {
           this.child = null
           this.request = null
@@ -439,7 +448,7 @@ export class RunWatcher {
         stderr = (stderr + chunk).slice(-8000)
         listen()
         // A keepalive means the check is waiting on the Run: the watch works again after a failure.
-        if (this.child === child) this.update({ state: 'watching' })
+        if (!this.stopped && this.child === child) this.update({ state: 'watching' })
       })
       child.once('error', (error) => finish(() => reject(error)))
       child.once('close', (code) =>
