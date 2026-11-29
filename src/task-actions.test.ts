@@ -964,7 +964,7 @@ test('a new task worktree is made only from a clean checkout; with uncommitted w
       return { worktree: {} }
     })
     try {
-      writeFileSync(join(repo, 'plugin.json'), '{"version":"0.5.0"}\n')
+      writeFileSync(join(repo, 'plugin.json'), '{"version":"1.0.0"}\n')
       await assert.rejects(() => createTaskWorktree({}, { repoRoot: repo, teamFolder: team, specName: 'agent-a-ship' }), /uncommitted changes in 1 file \(plugin\.json\).*so nothing was created/)
       assert.deepEqual(calls.map((args) => args.slice(0, 2).join(' ')), ['worktree list'], 'no worktree create')
       rmSync(join(repo, 'plugin.json'))
@@ -1096,8 +1096,8 @@ const TEAM = join(tmpdir(), `orchestra-cleanup-team-${process.pid}`)
 const teamOf = (teamFolder: string) => ({ teamFolder, saveHistory: async () => undefined })
 const TEAM_INPUT = teamOf(TEAM)
 const TASK_WORKTREES: WorktreeRow[] = [
-  { id: 'r::C:/repo', repoId: 'r', path: 'C:/repo', branch: 'refs/heads/fix/0.5.0' },
-  { id: 'r::C:/wt/ship', repoId: 'r', path: 'C:/wt/ship', branch: 'refs/heads/orchestra/agent-a-ship', baseRef: 'fix/0.5.0' }
+  { id: 'r::C:/repo', repoId: 'r', path: 'C:/repo', branch: 'refs/heads/release/1.0' },
+  { id: 'r::C:/wt/ship', repoId: 'r', path: 'C:/wt/ship', branch: 'refs/heads/orchestra/agent-a-ship', baseRef: 'release/1.0' }
 ]
 /** Round 1 (started by a lead in its own Run), round 2, the review, a review released already, and another card's worker. */
 const CARD_WORKERS = [workerRow('task_lead', 'retained'), workerRow('task_2', 'retained'), workerRow('task_review', 'active'), workerRow('task_old_review', 'released'), workerRow('task_other', 'retained')]
@@ -1113,10 +1113,10 @@ test('Merged with a merged branch closes every open session of the card, removes
   assert.deepEqual(released(orcaCalls), ['ctx_task_lead', 'ctx_task_2', 'ctx_task_review'])
   assert.deepEqual(removes(orcaCalls), [['worktree', 'rm', '--worktree', 'id:r::C:/wt/ship', '--delete-branch']])
   assert.equal(timeouts[orcaCalls.findIndex((args) => args[1] === 'rm')], 60_000, "inside the editor's 110 s request")
-  assert.ok(gitCalls.some((call) => call.args.join(' ') === 'merge-base --is-ancestor orchestra/agent-a-ship fix/0.5.0' && call.cwd === CHECKOUT))
+  assert.ok(gitCalls.some((call) => call.args.join(' ') === 'merge-base --is-ancestor orchestra/agent-a-ship release/1.0' && call.cwd === CHECKOUT))
   assert.ok(gitCalls.some((call) => call.args[0] === 'status' && call.cwd === 'C:/wt/ship'), 'the worktree is checked for uncommitted work')
   assert.ok(!gitCalls.some((call) => call.args[0] === 'branch'), 'Orca deleted the branch')
-  assert.equal(message, 'Closed 3 sessions of the task. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into fix/0.5.0).')
+  assert.equal(message, 'Closed 3 sessions of the task. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into release/1.0).')
 })
 
 test('Merged with a branch that is not merged closes the sessions but keeps the worktree and the branch, naming the file that does not apply', async () => {
@@ -1141,7 +1141,7 @@ test('Merged with a branch that is not merged closes the sessions but keeps the 
     assert.deepEqual(check?.args.slice(0, 3), ['apply', '--check', '--reverse'], 'read-only')
     assert.ok(check?.args[3]?.startsWith(join(TEAM, 'state', 'landing-')), "the patch is written under the team folder's state/")
     assert.deepEqual(readdirSync(join(TEAM, 'state')), [], 'and removed after the check')
-    assert.equal(message, "Closed 3 sessions of the task. Kept the worktree and the branch orchestra/agent-a-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
+    assert.equal(message, "Closed 3 sessions of the task. Kept the worktree and the branch orchestra/agent-a-ship: it is not merged into release/1.0 (src/b.ts differs in release/1.0's checkout).")
   }, () => removeTempFolder(TEAM))
 })
 
@@ -1194,7 +1194,7 @@ test("a session that continued in a later round's terminal is not open: Left ove
   const { deps, orcaCalls } = fakeCleanup({ workers: MOVED_WORKERS, worktrees: TASK_WORKTREES, git: gone, release: moved })
   const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: MOVED_TASKS, branch: 'orchestra/agent-a-ship', merged: true })
   assert.deepEqual(removes(orcaCalls), [['worktree', 'rm', '--worktree', 'id:r::C:/wt/ship', '--delete-branch']])
-  assert.equal(message, 'No session of the task was open. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into fix/0.5.0).')
+  assert.equal(message, 'No session of the task was open. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into release/1.0).')
   // The same Dispatch listed twice (in two Runs) is not another Dispatch: it stays open.
   assert.deepEqual(openSessions([onTerminal('task_r1', 'term_work', 'retained'), onTerminal('task_r1', 'term_work', 'active')], ['task_r1']).map((row) => row.dispatchId), ['ctx_task_r1'])
 })
@@ -1222,7 +1222,7 @@ test('when every row on a terminal reads retained, worker-release tells them apa
   const result = await cleanUpTaskResult(closed.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: tasks, branch: 'orchestra/agent-a-ship', merged: true })
   assert.equal(
     result.message,
-    'Closed 1 session of the task. 1 session had moved to a later round. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into fix/0.5.0).'
+    'Closed 1 session of the task. 1 session had moved to a later round. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into release/1.0).'
   )
   // The Cleanup step shows the moved session next to the closed one.
   assert.deepEqual(result.result.sessions, { closed: 1, moved: 1, kept: [], error: null })
@@ -1248,9 +1248,9 @@ test('the cleanup returns what it did part by part next to its sentence: session
     branch: 'orchestra/agent-a-ship',
     merged: true
   })
-  assert.equal(removed.message, 'Closed 3 sessions of the task. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into fix/0.5.0).')
+  assert.equal(removed.message, 'Closed 3 sessions of the task. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into release/1.0).')
   assert.deepEqual(removed.result.sessions, { closed: 3, moved: 0, kept: [], error: null })
-  assert.deepEqual([removed.result.worktree.state, removed.result.branch.state, removed.result.branch.reason], ['done', 'done', 'was abc1234, merged into fix/0.5.0'])
+  assert.deepEqual([removed.result.worktree.state, removed.result.branch.state, removed.result.branch.reason], ['done', 'done', 'was abc1234, merged into release/1.0'])
 
   const kept = await cleanUpTaskResult(
     fakeCleanup({ workers: CARD_WORKERS, worktrees: TASK_WORKTREES, git: gone, release: { ctx_task_review: { state: 'retained', reason: 'identity_unproven' } }, failRelease: 'ctx_task_2' }).deps,
@@ -1336,7 +1336,7 @@ test("a worktree whose folder another program holds open: Clean up runs no git i
   const { deps, orcaCalls, gitCalls } = fakeCleanup({ worktrees: HELD_WORKTREES, emptied: ['C:/wt/ship'], heldOpen: HELD, git: notARepo(keptBranch) })
   const { message, result } = await cleanUpTaskResult(deps, SHIP_INPUT)
   assert.deepEqual(inFolder(gitCalls), [], 'no git command in the emptied folder')
-  assert.ok(gitCalls.some((call) => call.args.join(' ') === 'merge-base --is-ancestor orchestra/agent-a-ship fix/0.5.0' && call.cwd === CHECKOUT), 'the landing check still runs')
+  assert.ok(gitCalls.some((call) => call.args.join(' ') === 'merge-base --is-ancestor orchestra/agent-a-ship release/1.0' && call.cwd === CHECKOUT), 'the landing check still runs')
   assert.deepEqual(removes(orcaCalls), [['worktree', 'rm', '--worktree', 'id:r::C:/wt/ship', '--delete-branch']])
   assert.ok(!gitCalls.some((call) => call.args[0] === 'branch'), 'the branch waits for its worktree')
   assert.equal(
@@ -1356,7 +1356,7 @@ test("a worktree whose folder another program holds open: Clean up runs no git i
   assert.ok(!/not a git repository/.test(message + JSON.stringify(result)))
 
   // git no longer lists the worktree and its folder has no .git: the same.
-  const listingWithout = (args: string[]) => (args[0] === 'worktree' ? 'worktree C:/repo\nHEAD 0000000\nbranch refs/heads/fix/0.5.0\n' : keptBranch(args))
+  const listingWithout = (args: string[]) => (args[0] === 'worktree' ? 'worktree C:/repo\nHEAD 0000000\nbranch refs/heads/release/1.0\n' : keptBranch(args))
   const forgotten = fakeCleanup({ worktrees: HELD_WORKTREES, heldOpen: HELD, git: notARepo(listingWithout) })
   assert.match(await cleanUpTask(forgotten.deps, SHIP_INPUT), /its folder is held open by another program/)
   assert.deepEqual(inFolder(forgotten.gitCalls), [])
@@ -1377,14 +1377,14 @@ test('Clean up once the held folder is free removes the worktree and deletes the
   assert.deepEqual(inFolder(gitCalls), [])
   assert.deepEqual(removes(orcaCalls), [['worktree', 'rm', '--worktree', 'id:r::C:/wt/ship', '--delete-branch']])
   assert.ok(gitCalls.some((call) => call.args.join(' ') === 'branch -D orchestra/agent-a-ship' && call.cwd === CHECKOUT), 'Orca kept the branch; the board deletes it')
-  assert.equal(message, 'No session of the task was open. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into fix/0.5.0).')
+  assert.equal(message, 'No session of the task was open. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into release/1.0).')
   assert.deepEqual(
     cleanupLines(result)
       .slice(1)
       .map((line) => [line.state, line.text]),
     [
       ['done', 'removed'],
-      ['done', 'deleted, was abc1234, merged into fix/0.5.0']
+      ['done', 'deleted, was abc1234, merged into release/1.0']
     ]
   )
 })
@@ -1405,7 +1405,7 @@ test("a worktree that is still a git worktree is checked as before, also when Or
 
     const notMerged = fakeCleanup({ worktrees: HELD_WORKTREES, git: unlanded })
     const message = await cleanUpTask(notMerged.deps, SHIP_INPUT)
-    assert.equal(message, "No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
+    assert.equal(message, "No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: it is not merged into release/1.0 (src/b.ts differs in release/1.0's checkout).")
     assert.deepEqual(removes(notMerged.orcaCalls), [])
   }, () => removeTempFolder(TEAM))
 })
@@ -1417,7 +1417,7 @@ test('a branch that did not land is never deleted, also when Orca already emptie
     assert.deepEqual(inFolder(gitCalls), [])
     assert.deepEqual(removes(orcaCalls), [], 'the worktree stays')
     assert.ok(!gitCalls.some((call) => call.args[0] === 'branch'), 'the branch stays')
-    assert.equal(message, "No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
+    assert.equal(message, "No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: it is not merged into release/1.0 (src/b.ts differs in release/1.0's checkout).")
     assert.deepEqual([result.worktree.state, result.branch.state], ['kept', 'kept'])
   }, () => removeTempFolder(TEAM))
 })
@@ -1431,7 +1431,7 @@ test("another repository's worktree of a branch with the same name is never touc
   const onlyOther = [elysiaHome, other, TASK_WORKTREES[0]]
   assert.equal(findTaskWorktree(onlyOther, CHECKOUT, 'orchestra/agent-a-ship'), null)
   // Orca names no repository for the checkout: nothing is matched.
-  assert.equal(findTaskWorktree([{ path: CHECKOUT, branch: 'refs/heads/fix/0.5.0' }, other], CHECKOUT, 'orchestra/agent-a-ship'), null)
+  assert.equal(findTaskWorktree([{ path: CHECKOUT, branch: 'refs/heads/release/1.0' }, other], CHECKOUT, 'orchestra/agent-a-ship'), null)
 
   const first = fakeCleanup({ worktrees: both, git: gone })
   await cleanUpTask(first.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true })
@@ -1528,13 +1528,13 @@ test('a branch that will not delete after its worktree is removed gets its own m
   assert.equal(removes(orcaCalls).length, 1)
   assert.equal(
     message,
-    "Removed the worktree of orchestra/agent-a-ship (merged into fix/0.5.0), but the branch was not deleted: error: cannot delete branch 'orchestra/agent-a-ship' used by worktree. It is at abc1234; `git branch -D orchestra/agent-a-ship` deletes it."
+    "Removed the worktree of orchestra/agent-a-ship (merged into release/1.0), but the branch was not deleted: error: cannot delete branch 'orchestra/agent-a-ship' used by worktree. It is at abc1234; `git branch -D orchestra/agent-a-ship` deletes it."
   )
 })
 
 test('a session that will not close and a task that ran in the checkout are said as they are', async () => {
   const { deps, orcaCalls } = fakeCleanup({ workers: CARD_WORKERS, worktrees: TASK_WORKTREES, failRelease: 'ctx_task_review' })
-  for (const branch of ['current', null, 'fix/0.5.0']) {
+  for (const branch of ['current', null, 'release/1.0']) {
     const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch, merged: true })
     assert.equal(message, "Closed 2 sessions of the task. Not closed: ctx_task_review (the worker has not settled). It ran in the team's checkout, so there is no worktree to remove.")
   }
@@ -1547,7 +1547,7 @@ test('a session that will not close and a task that ran in the checkout are said
   )
   assert.deepEqual(removes(busy.orcaCalls), [])
   // A branch the spec named that the board did not make (someone's own worktree) is never removed.
-  const feature: WorktreeRow = { id: 'r::C:/wt/feature', repoId: 'r', path: 'C:/wt/feature', branch: 'refs/heads/feature/login', baseRef: 'fix/0.5.0' }
+  const feature: WorktreeRow = { id: 'r::C:/wt/feature', repoId: 'r', path: 'C:/wt/feature', branch: 'refs/heads/feature/login', baseRef: 'release/1.0' }
   const named = fakeCleanup({ worktrees: [...TASK_WORKTREES, feature], git: gone })
   assert.equal(
     await cleanUpTask(named.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'feature/login', merged: true }),
@@ -1626,7 +1626,7 @@ test('with no worktree left, a landed branch the board made is deleted after its
   }
   assert.equal(
     await cleanUpTask(left.deps, { ...TEAM_INPUT, saveHistory, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true }),
-    'No worktree of orchestra/agent-a-ship was left; deleted the branch orchestra/agent-a-ship, was abc1234 (merged into fix/0.5.0).'
+    'No worktree of orchestra/agent-a-ship was left; deleted the branch orchestra/agent-a-ship, was abc1234 (merged into release/1.0).'
   )
   assert.deepEqual(order, ['save orchestra/agent-a-ship', 'branch -D'])
   assert.deepEqual(removes(left.orcaCalls), [])
@@ -1643,7 +1643,7 @@ test('with no worktree left, a landed branch the board made is deleted after its
   await runWithCleanup(async () => {
     assert.equal(
       await cleanUpTask(notLanded.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true }),
-      "No worktree of orchestra/agent-a-ship is left; the branch stays: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout)."
+      "No worktree of orchestra/agent-a-ship is left; the branch stays: it is not merged into release/1.0 (src/b.ts differs in release/1.0's checkout)."
     )
     assert.ok(!notLanded.gitCalls.some((call) => call.args[0] === 'branch'))
   }, () => removeTempFolder(TEAM))
@@ -1919,8 +1919,8 @@ test('only an Under Review card with a branch the board made is checked for a me
   assert.ok(!checksOutsideMerge({ ...card, branch: 'feature/x' }), 'a branch the spec named')
   assert.ok(!checksOutsideMerge({ ...card, reviews: 'tasks/agent-a-ship.md' }), 'a review card')
   assert.ok(!checksOutsideMerge({ ...card, specFile: null }), 'not a spec')
-  const rows: WorktreeRow[] = [{ id: 'r::C:/repo', repoId: 'r', path: 'C:/repo', branch: 'refs/heads/fix/0.5.0' }]
-  assert.equal(taskBase(rows, 'C:/repo', 'orchestra/agent-a-ship'), 'fix/0.5.0', "no worktree: the team checkout's branch")
+  const rows: WorktreeRow[] = [{ id: 'r::C:/repo', repoId: 'r', path: 'C:/repo', branch: 'refs/heads/release/1.0' }]
+  assert.equal(taskBase(rows, 'C:/repo', 'orchestra/agent-a-ship'), 'release/1.0', "no worktree: the team checkout's branch")
 })
 
 test('withDependsOn rewrites the first Depends on line where it is, drops the others, adds one under Priority, and leaves the prompts and the Review lines alone', () => {

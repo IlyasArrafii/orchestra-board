@@ -751,14 +751,14 @@ test('history: a merge the board detected is "Merged outside the board" with its
     state: 'merged',
     review: {
       verdict: 'Merged',
-      lines: ['Approved — 2026-11-10 09:00 UTC (user via Orchestra Board).', 'Merged — 2026-11-10 10:00 UTC (detected by Orchestra Board: orchestra/agent-a-ship is in fix/0.5.0 at edb9de8).']
+      lines: ['Approved — 2026-11-10 09:00 UTC (user via Orchestra Board).', 'Merged — 2026-11-10 10:00 UTC (detected by Orchestra Board: orchestra/agent-a-ship is in release/1.0 at edb9de8).']
     }
   })
   const [approved, merged] = historySteps(card)
   assert.deepEqual([approved.title, approved.by], ['Approved', 'user via Orchestra Board'])
   assert.deepEqual(
     { title: merged.title, aside: merged.aside, by: merged.by, detail: merged.detail, tone: merged.tone, when: merged.when },
-    { title: 'Merged outside the board', aside: 'edb9de8', by: 'Orchestra Board', detail: 'orchestra/agent-a-ship is in fix/0.5.0 at edb9de8.', tone: 'done', when: Date.parse('2026-11-10T10:00:00Z') }
+    { title: 'Merged outside the board', aside: 'edb9de8', by: 'Orchestra Board', detail: 'orchestra/agent-a-ship is in release/1.0 at edb9de8.', tone: 'done', when: Date.parse('2026-11-10T10:00:00Z') }
   )
   const byPerson = historySteps({ ...card, review: { verdict: 'Merged', lines: ['Merged — 2026-11-10 10:00 UTC (user via Orchestra Board).'] } })
   assert.deepEqual([byPerson[0].title, byPerson[0].aside], ['Merged', ''])

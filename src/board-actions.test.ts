@@ -1348,7 +1348,7 @@ test('a start in a new branch is refused while the checkout has uncommitted work
       const spec = join(dir, 'tasks', 'agent-a-ship-it.md')
       mkdirSync(join(repo, 'src'))
       writeFileSync(join(repo, 'src', 'timing.ts'), 'export {}\n')
-      writeFileSync(join(repo, 'README.md'), '# Repo 0.5.0\n')
+      writeFileSync(join(repo, 'README.md'), '# Repo 1.0.0\n')
       const move = { key: 'spec:agent-a-ship-it', to: 'In Progress' as const }
       await assert.rejects(() => worker.request('task.move', move), (error: unknown) => {
         const { message } = error as Error
@@ -1362,7 +1362,7 @@ test('a start in a new branch is refused while the checkout has uncommitted work
       assert.ok(!/\*\*(Branch|Worktree):\*\*/.test(readFileSync(spec, 'utf8')), 'the spec is as it was')
 
       git(repo, 'add', '.')
-      git(repo, 'commit', '-q', '-m', 'the 0.5.0 work')
+      git(repo, 'commit', '-q', '-m', 'the 1.0.0 work')
       await worker.request('task.move', move)
       assert.equal(fake.calls.filter((call) => call === 'worktree create').length, 1)
       const start = fake.starts[0]
