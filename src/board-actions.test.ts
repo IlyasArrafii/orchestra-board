@@ -4701,7 +4701,7 @@ test("after an effort change in Settings → Agents, the next task start, review
       assert.match(tasksMd, /\| Write docs \| tasks\/unassigned-write-docs\.md$/m)
       assert.match(tasksMd, /^Under Review \| agent-a \| [^|]+ \| Ship it \| tasks\/agent-a-ship-it\.md$/m)
       assert.match(tasksMd, /^## agent-a\n\nUnder Review \| agent-a \|/m)
-      assert.match(readFileSync(join(dir, 'state', 'board.md'), 'utf8'), /^Under Review \(1\)\n {2}P1  Agent-Aship-it +\S/m)
+      assert.match(readFileSync(join(dir, 'state', 'board.md'), 'utf8'), /^Under Review \(1\)\n {2}P1  Agent-A ship-it +\S/m)
       const team = (await worker.request('team.load')) as TeamState
       const agentB = team.config.agents.find((agent) => agent.id === 'agent-b') as Agent
       assert.equal(agentB.effort, 'max')
@@ -8263,8 +8263,8 @@ test("state/board.md and state/tasks.md show a queued card with the board's labe
       assert.equal(lineOf(queued, 'Next'), 'Backlog | agent-a | Queued for a worker slot · 1st in line | Next | tasks/agent-a-next.md')
       assert.equal(lineOf(queued, 'By hand'), 'Backlog | agent-a | Not started | By hand | tasks/agent-a-by-hand.md')
       const board = read(boardFile)
-      assert.match(lineOf(board, 'Queued for a worker slot'), /^  P2  Agent-A\S*next +Queued for a worker slot · 1st in line$/)
-      assert.match(lineOf(board, 'by-hand'), /^  P2  Agent-A\S*by-hand +Not started$/)
+      assert.match(lineOf(board, 'Queued for a worker slot'), /^  P2  Agent-A \S*next +Queued for a worker slot · 1st in line$/)
+      assert.match(lineOf(board, 'by-hand'), /^  P2  Agent-A \S*by-hand +Not started$/)
 
       reported(fake, bin, 'Busy')
       await refreshUntil(worker, () => freedUp(worker, 'Next'))
