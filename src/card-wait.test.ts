@@ -34,48 +34,48 @@ const spec = (folder: string, name: string) => writeFileSync(join(folder, 'tasks
 test('a waiting card is read back after a reload, per team folder', async () => {
   const storage = memoryStorage()
   const before = new CheckoutWait(storage, () => undefined)
-  await before.add('/team-a', 'spec:bagas-write-docs')
-  await before.add('/team-a', 'spec:bagas-write-docs')
-  await before.add('/team-b', 'spec:rizki-other')
+  await before.add('/team-a', 'spec:agent-a-write-docs')
+  await before.add('/team-a', 'spec:agent-a-write-docs')
+  await before.add('/team-b', 'spec:agent-archive-other')
   const after = new CheckoutWait(storage, () => undefined)
-  assert.deepEqual(await after.keys('/team-a'), ['spec:bagas-write-docs'])
-  assert.deepEqual(await after.keys('/team-b'), ['spec:rizki-other'])
-  await after.delete('/team-a', 'spec:bagas-write-docs')
-  assert.deepEqual(storage.data.checkoutWait, { '/team-b': ['spec:rizki-other'] })
+  assert.deepEqual(await after.keys('/team-a'), ['spec:agent-a-write-docs'])
+  assert.deepEqual(await after.keys('/team-b'), ['spec:agent-archive-other'])
+  await after.delete('/team-a', 'spec:agent-a-write-docs')
+  assert.deepEqual(storage.data.checkoutWait, { '/team-b': ['spec:agent-archive-other'] })
 })
 
 test('an assign that renames a waiting card keeps it waiting under the new name, after a reload too', async () => {
   const storage = memoryStorage()
   const wait = new CheckoutWait(storage, () => undefined)
   await wait.add('/team', 'spec:unassigned-write-docs')
-  await wait.rename('/team', 'spec:unassigned-write-docs', 'spec:bagas-write-docs')
-  await wait.rename('/team', 'spec:not-waiting', 'spec:bagas-not-waiting')
-  assert.deepEqual(await new CheckoutWait(storage, () => undefined).keys('/team'), ['spec:bagas-write-docs'])
+  await wait.rename('/team', 'spec:unassigned-write-docs', 'spec:agent-a-write-docs')
+  await wait.rename('/team', 'spec:not-waiting', 'spec:agent-a-not-waiting')
+  assert.deepEqual(await new CheckoutWait(storage, () => undefined).keys('/team'), ['spec:agent-a-write-docs'])
 })
 
 test('a board read taken before the rename does not drop the waiting card; a started card or a removed spec does', () =>
   withFolder(async (folder) => {
     const wait = new CheckoutWait(memoryStorage(), () => undefined)
-    for (const name of ['bagas-write-docs', 'bagas-started', 'bagas-removed']) await wait.add(folder, `spec:${name}`)
-    spec(folder, 'bagas-write-docs')
-    spec(folder, 'bagas-started')
+    for (const name of ['agent-a-write-docs', 'agent-a-started', 'agent-a-removed']) await wait.add(folder, `spec:${name}`)
+    spec(folder, 'agent-a-write-docs')
+    spec(folder, 'agent-a-started')
     // The read lists the card under its name before the assign (unassigned-write-docs), and the started card as started.
-    const stale = new Map([card('spec:unassigned-write-docs'), card('spec:bagas-started', { taskId: 'task_1', state: 'working' })].map((item) => [item.key, item]))
+    const stale = new Map([card('spec:unassigned-write-docs'), card('spec:agent-a-started', { taskId: 'task_1', state: 'working' })].map((item) => [item.key, item]))
     await wait.settle(folder, stale)
-    assert.deepEqual(await wait.keys(folder), ['spec:bagas-write-docs'])
+    assert.deepEqual(await wait.keys(folder), ['spec:agent-a-write-docs'])
     // Listed and still not started: it waits on.
-    await wait.settle(folder, new Map([['spec:bagas-write-docs', card('spec:bagas-write-docs')]]))
-    assert.deepEqual(await wait.keys(folder), ['spec:bagas-write-docs'])
+    await wait.settle(folder, new Map([['spec:agent-a-write-docs', card('spec:agent-a-write-docs')]]))
+    assert.deepEqual(await wait.keys(folder), ['spec:agent-a-write-docs'])
   }))
 
 test('stored keys that are not spec keys are dropped, and unreadable storage starts empty', () =>
   withFolder(async (folder) => {
     const storage = memoryStorage()
-    storage.data.checkoutWait = { [folder]: ['nonsense', 42, 'spec:bagas-write-docs'] }
-    spec(folder, 'bagas-write-docs')
+    storage.data.checkoutWait = { [folder]: ['nonsense', 42, 'spec:agent-a-write-docs'] }
+    spec(folder, 'agent-a-write-docs')
     const wait = new CheckoutWait(storage, () => undefined)
     await wait.settle(folder, new Map())
-    assert.deepEqual(await wait.keys(folder), ['spec:bagas-write-docs'])
+    assert.deepEqual(await wait.keys(folder), ['spec:agent-a-write-docs'])
     const logged: string[] = []
     const broken = new CheckoutWait({ get: async () => Promise.reject(new Error('storage is down')), set: async () => undefined }, (message) => logged.push(message))
     assert.deepEqual(await broken.keys(folder), [])
@@ -86,19 +86,19 @@ test("an inbox card stops waiting for its worker once it has one or is closed, o
   withFolder(async (folder) => {
     const storage = memoryStorage()
     const wait = new PickWait(storage, () => undefined)
-    const names = ['unassigned-new', 'unassigned-waits', 'bagas-not-started', 'bagas-waits', 'unassigned-started', 'unassigned-closed', 'unassigned-gone']
+    const names = ['unassigned-new', 'unassigned-waits', 'agent-a-not-started', 'agent-a-waits', 'unassigned-started', 'unassigned-closed', 'unassigned-gone']
     for (const name of names) await wait.add(folder, `spec:${name}`)
     for (const name of names.slice(0, 6)) spec(folder, name)
     const listed = [
       card('spec:unassigned-new', { persona: '-' }),
       card('spec:unassigned-waits', { persona: '-', state: 'waiting' }),
-      card('spec:bagas-not-started', { persona: 'bagas' }),
-      card('spec:bagas-waits', { persona: 'bagas', state: 'waiting' }),
+      card('spec:agent-a-not-started', { persona: 'agent-a' }),
+      card('spec:agent-a-waits', { persona: 'agent-a', state: 'waiting' }),
       card('spec:unassigned-started', { persona: '-', taskId: 'task_1', state: 'working' }),
       card('spec:unassigned-closed', { persona: '-', state: 'closed' })
     ]
     await wait.settle(folder, new Map(listed.map((item) => [item.key, item])))
-    assert.deepEqual(await new PickWait(storage, () => undefined).keys(folder), ['spec:unassigned-new', 'spec:unassigned-waits', 'spec:bagas-not-started'])
+    assert.deepEqual(await new PickWait(storage, () => undefined).keys(folder), ['spec:unassigned-new', 'spec:unassigned-waits', 'spec:agent-a-not-started'])
     // A list of its own in the storage, next to the cards waiting for a clean checkout.
     assert.deepEqual(Object.keys(storage.data), ['pickWait'])
   }))
@@ -107,25 +107,25 @@ test('a card the person queued keeps its worker (none for a card with an assigne
   withFolder(async (folder) => {
     const storage = memoryStorage()
     const queue = new StartQueue(storage, () => undefined)
-    const names = ['unassigned-manual', 'bagas-started', 'bagas-closed', 'bagas-waits', 'bagas-after-removed', 'bagas-gone']
-    for (const name of names) await queue.add(folder, `spec:${name}`, { agent: name.startsWith('unassigned-') ? 'bagas' : null })
-    await queue.rename(folder, 'spec:unassigned-manual', 'spec:bagas-manual')
-    for (const name of ['bagas-manual', ...names.slice(1, 5)]) spec(folder, name)
+    const names = ['unassigned-manual', 'agent-a-started', 'agent-a-closed', 'agent-a-waits', 'agent-a-after-removed', 'agent-a-gone']
+    for (const name of names) await queue.add(folder, `spec:${name}`, { agent: name.startsWith('unassigned-') ? 'agent-a' : null })
+    await queue.rename(folder, 'spec:unassigned-manual', 'spec:agent-a-manual')
+    for (const name of ['agent-a-manual', ...names.slice(1, 5)]) spec(folder, name)
     const backlog = { column: 'Backlog' } as Partial<BoardItem>
     const read = new Map(
       [
         // Not on this read yet (an assign renamed it since): it stays while its spec is there.
-        card('spec:bagas-started', { column: 'In Progress', taskId: 'task_1', state: 'working' }),
-        card('spec:bagas-closed', { column: 'Done', state: 'closed' }),
-        card('spec:bagas-waits', { ...backlog, state: 'waiting', waitingFor: ['Base'], waitingForRemoved: [] }),
-        card('spec:bagas-after-removed', { ...backlog, state: 'waiting', waitingFor: ['Gone'], waitingForRemoved: ['Gone'] })
+        card('spec:agent-a-started', { column: 'In Progress', taskId: 'task_1', state: 'working' }),
+        card('spec:agent-a-closed', { column: 'Done', state: 'closed' }),
+        card('spec:agent-a-waits', { ...backlog, state: 'waiting', waitingFor: ['Base'], waitingForRemoved: [] }),
+        card('spec:agent-a-after-removed', { ...backlog, state: 'waiting', waitingFor: ['Gone'], waitingForRemoved: ['Gone'] })
       ].map((item) => [item.key, item])
     )
     await queue.settle(folder, read)
     const reloaded = new StartQueue(storage, () => undefined)
-    assert.deepEqual(await reloaded.entries(folder), { 'spec:bagas-manual': { agent: 'bagas' }, 'spec:bagas-after-removed': { agent: null } })
-    assert.equal(await reloaded.delete(folder, 'spec:bagas-manual'), true, 'taken out of the queue')
-    assert.equal(await reloaded.delete(folder, 'spec:bagas-manual'), false)
+    assert.deepEqual(await reloaded.entries(folder), { 'spec:agent-a-manual': { agent: 'agent-a' }, 'spec:agent-a-after-removed': { agent: null } })
+    assert.equal(await reloaded.delete(folder, 'spec:agent-a-manual'), true, 'taken out of the queue')
+    assert.equal(await reloaded.delete(folder, 'spec:agent-a-manual'), false)
     assert.equal(startable(card('spec:x', { ...backlog, startManual: true } as Partial<BoardItem>)), true, 'a manual card is one Start starts')
   }))
 

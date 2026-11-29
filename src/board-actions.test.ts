@@ -29,7 +29,11 @@ import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
-const HEAD = '# Bagas\nYou build.\n\n---\n\n'
+/** A team of Agent A (does the task) and Agent B (reviews it), as the README's example team. */
+const AGENT_A = { id: 'agent-a', name: 'Agent A', role: 'Engineer', agent: 'claude', active: true }
+const AGENT_B = { id: 'agent-b', name: 'Agent B', role: 'Reviewer', agent: 'claude', active: true }
+const AGENT_A_PROMPT = `# ${AGENT_A.name}\nYou build.\n`
+const HEAD = `${AGENT_A_PROMPT}\n---\n\n`
 
 /**
  * `calls`: every command (`orchestration worker-start`, ...) as it arrives. `holds`: a command waits for its
@@ -224,7 +228,7 @@ type BoardOptions = {
   holds?: Record<string, Promise<void>>
   /** Orca tasks on the board's Run from the start, which the reader does not see. */
   tasks?: OrcaTaskRow[]
-  /** More agents next to Bagas; one with Bagas's id takes his place. */
+  /** More agents next to Agent A; one with Agent A's id takes its place. */
   agents?: Array<{ id: string; name: string; role: string; agent: string; active: boolean; model?: string; effort?: string }>
   /** Orca's terminals, when not just the board's saved one (`term_board`); the team's checkout is `<repo>`. */
   terminals?: (repo: string) => TerminalRow[]
@@ -458,11 +462,11 @@ async function withBoard(
       version: 1,
       roles: [],
       teams: [],
-      agents: [{ id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', agent: 'claude', active: true }].filter((agent) => !options.agents?.some((other) => other.id === agent.id)).concat(options.agents ?? []),
+      agents: [{ ...AGENT_A, role: 'Senior Software Engineer' }].filter((agent) => !options.agents?.some((other) => other.id === agent.id)).concat(options.agents ?? []),
       board: { picker: 'me', lead: null, branch: 'current', ...options.board }
     })
   )
-  writeFileSync(join(dir, 'agents', 'bagas.md'), '# Bagas\nYou build.\n')
+  writeFileSync(join(dir, 'agents', `${AGENT_A.id}.md`), AGENT_A_PROMPT)
   for (const agent of options.agents ?? []) writeFileSync(join(dir, 'agents', `${agent.id}.md`), `# ${agent.name}\n`)
   writeFileSync(join(dir, 'state', 'orchestra-board.json'), JSON.stringify({ terminal: 'term_board', runId: 'run_board' }))
   if (options.runs) writeFileSync(join(dir, 'state', 'orchestra-runs.json'), JSON.stringify({ runs: options.runs }))
@@ -781,8 +785,8 @@ const seeded = (host: ReturnType<typeof boardHost>, dir: string) =>
   waitFor(() => ((host.data().storage.notified as Record<string, { seeded?: boolean }> | undefined)?.[dir]?.seeded ? true : undefined))
 
 test('two Starts of one card at the same moment start one worker; the other says it is already starting', () =>
-  withBoard({ 'bagas-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` }, async ({ fake, worker }) => {
-    const move = { key: 'spec:bagas-build-the-api', to: 'In Progress' as const }
+  withBoard({ 'agent-a-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` }, async ({ fake, worker }) => {
+    const move = { key: 'spec:agent-a-build-the-api', to: 'In Progress' as const }
     const results = await Promise.allSettled([worker.request('task.move', move), worker.request('task.move', move)])
     assert.equal(fake.starts.length, 1)
     assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1)
@@ -801,21 +805,21 @@ test('an assign and a start of one card at the same moment run one after the oth
     async ({ dir, fake, worker }) => {
       // Assign first: the start waits, follows the rename and starts the renamed spec.
       const docs = await Promise.allSettled([
-        worker.request('task.assign', { key: 'spec:unassigned-write-docs', agent: 'bagas' }),
-        worker.request('task.move', { key: 'spec:unassigned-write-docs', to: 'In Progress', agent: 'bagas' })
+        worker.request('task.assign', { key: 'spec:unassigned-write-docs', agent: 'agent-a' }),
+        worker.request('task.move', { key: 'spec:unassigned-write-docs', to: 'In Progress', agent: 'agent-a' })
       ])
       assert.deepEqual(reasons(docs), [])
       // Start first: it assigns and starts; the assign that waited finds the card started and leaves the file alone.
       const tests = await Promise.allSettled([
-        worker.request('task.move', { key: 'spec:unassigned-write-tests', to: 'In Progress', agent: 'bagas' }),
-        worker.request('task.assign', { key: 'spec:unassigned-write-tests', agent: 'bagas' })
+        worker.request('task.move', { key: 'spec:unassigned-write-tests', to: 'In Progress', agent: 'agent-a' }),
+        worker.request('task.assign', { key: 'spec:unassigned-write-tests', agent: 'agent-a' })
       ])
       assert.equal(tests[0].status, 'fulfilled')
       assert.deepEqual(reasons(tests), ['"Write tests" is already started: Orca task task_2 (dispatched). Orca keeps its own copy of the spec.'])
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'bagas-write-tests.md'])
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md', 'bagas-write-tests.md'])
-      assert.ok(fake.tasks.every((task) => task.spec?.startsWith('# Bagas\nYou build.\n\n---\n\n# Task: Write')))
-      assert.deepEqual((await readRuns(dir)).map((run) => run.key), ['spec:bagas-write-docs', 'spec:bagas-write-tests'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-write-docs.md', 'agent-a-write-tests.md'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-write-docs.md', 'agent-a-write-tests.md'])
+      assert.ok(fake.tasks.every((task) => task.spec?.startsWith('# Agent A\nYou build.\n\n---\n\n# Task: Write')))
+      assert.deepEqual((await readRuns(dir)).map((run) => run.key), ['spec:agent-a-write-docs', 'spec:agent-a-write-tests'])
     }
   ))
 
@@ -1111,8 +1115,8 @@ nodeTest("a CLI start --next reserves the last board read's cards before its rea
   }, { agents: [renameRaceAgent] }))
 
 test('a start cut off after Orca made the task is not started again, even by a reloaded worker', () =>
-  withBoard({ 'bagas-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` }, async ({ dir, fake, worker }) => {
-    const move = { key: 'spec:bagas-build-the-api', to: 'In Progress' as const }
+  withBoard({ 'agent-a-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` }, async ({ dir, fake, worker }) => {
+    const move = { key: 'spec:agent-a-build-the-api', to: 'In Progress' as const }
     fake.cutOff = true
     await assert.rejects(() => worker.request('task.move', move), /cut off/)
     fake.cutOff = false
@@ -1124,13 +1128,13 @@ test('a start cut off after Orca made the task is not started again, even by a r
     const reloaded = await mountCheckedWorker(workerModule, { host: boardHost(dir) })
     try {
       await assert.rejects(() => reloaded.request('task.move', move), /already started: Orca task task_1/)
-      await assert.rejects(() => reloaded.request('task.assign', { key: 'spec:bagas-build-the-api', agent: null }), /already started: Orca task task_1.*own copy of the spec/)
+      await assert.rejects(() => reloaded.request('task.assign', { key: 'spec:agent-a-build-the-api', agent: null }), /already started: Orca task task_1.*own copy of the spec/)
     } finally {
       await reloaded.request('board.load', { force: true }).catch(() => undefined)
       await reloaded.deactivate()
     }
     assert.equal(fake.starts.length, 1)
-    assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-build-the-api.md'])
+    assert.deepEqual(readdirSync(join(dir, 'tasks')), ['agent-a-build-the-api.md'])
   }))
 
 const DONE_SCHEMA = '---\n\n# Task: Design the schema\n\n**Priority:** P2\n\nDesign it.\n\n## Review\nApproved — 2026-11-08 (user via Orchestra Board).\n'
@@ -1139,32 +1143,32 @@ const readySpec = (title: string) => `${HEAD}# Task: ${title}\n\n**Priority:** P
 test('while the board starts a ready card: a Start answers at once, the agent cannot be renamed, and a card changed meanwhile is not started stale', () => {
   const start = deferred()
   return withBoard(
-    { 'design-schema.md': DONE_SCHEMA, 'bagas-build-a.md': readySpec('Build A'), 'bagas-build-b.md': readySpec('Build B') },
+    { 'design-schema.md': DONE_SCHEMA, 'agent-a-build-a.md': readySpec('Build A'), 'agent-a-build-b.md': readySpec('Build B') },
     async ({ dir, fake, worker }) => {
       // The pass after the first refresh starts one of the two ready cards and is held inside worker-start.
       await waitFor(() => fake.starts.length === 1 || undefined)
-      const [first, other] = specArg(fake.starts[0]) === 'bagas-build-a.md' ? ['a', 'b'] : ['b', 'a']
+      const [first, other] = specArg(fake.starts[0]) === 'agent-a-build-a.md' ? ['a', 'b'] : ['b', 'a']
       const title = (name: string) => `Build ${name.toUpperCase()}`
-      await assert.rejects(() => worker.request('task.move', { key: `spec:bagas-build-${first}`, to: 'In Progress' }), new RegExp(`"${title(first)}" is already starting`))
+      await assert.rejects(() => worker.request('task.move', { key: `spec:agent-a-build-${first}`, to: 'In Progress' }), new RegExp(`"${title(first)}" is already starting`))
       await assert.rejects(
-        () => worker.request('team.saveAgent', { agent: { id: 'bagas', name: 'Budi', role: 'Senior Software Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#3b82f6', note: '' }, prompt: '# Budi', create: false }),
-        /The board is starting or changing a task\. Rename Budi once it is done/
+        () => worker.request('team.saveAgent', { agent: { id: 'agent-a', name: 'Agent Lead', role: 'Senior Software Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#3b82f6', note: '' }, prompt: '# Agent Lead', create: false }),
+        /The board is starting or changing a task\. Rename Agent Lead once it is done/
       )
       // A new name that keeps the ID still rewrites the specs that name the agent, so it waits too.
       await assert.rejects(
-        () => worker.request('team.saveAgent', { agent: { id: 'bagas', name: 'BAGAS', role: 'Senior Software Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#3b82f6', note: '' }, prompt: '# Bagas', create: false }),
-        /The board is starting or changing a task\. Rename BAGAS once it is done/
+        () => worker.request('team.saveAgent', { agent: { id: 'agent-a', name: 'AGENT A', role: 'Senior Software Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#3b82f6', note: '' }, prompt: '# Agent A', create: false }),
+        /The board is starting or changing a task\. Rename AGENT A once it is done/
       )
       // The other ready card is unassigned meanwhile; the pass still holds it as it was before the rename.
-      await worker.request('task.assign', { key: `spec:bagas-build-${other}`, agent: null })
+      await worker.request('task.assign', { key: `spec:agent-a-build-${other}`, agent: null })
       start.resolve()
       await waitFor(() => worker.logs.find((line) => line === `"${title(other)}" changed while this request waited (started or renamed). Refresh the board.`))
       // The next pass sees the card as it is now: ready, with no assignee.
       await waitFor(() => notices(worker).find((message) => message.startsWith(`"${title(other)}" is ready (its dependencies are Done) but has no assignee`)))
-      await waitFor(() => notices(worker).includes(`Dependencies done. Started "${title(first)}" by Bagas.`) || undefined)
+      await waitFor(() => notices(worker).includes(`Dependencies done. Started "${title(first)}" by Agent A.`) || undefined)
       assert.deepEqual(notices(worker).filter((message) => /ENOENT|did not start/.test(message)), [])
       assert.equal(fake.starts.length, 1)
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), [`bagas-build-${first}.md`, 'design-schema.md', `unassigned-build-${other}.md`].sort())
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), [`agent-a-build-${first}.md`, 'design-schema.md', `unassigned-build-${other}.md`].sort())
     },
     { holds: { 'orchestration worker-start': start.promise } }
   )
@@ -1190,20 +1194,20 @@ test("a person's Start while the picker decides an inbox card waits for it, and 
         assert.ok(signals[0] instanceof AbortSignal)
         // The picker may give the card to any agent, so no agent is renamed while it decides.
         await assert.rejects(
-          () => worker.request('team.saveAgent', { agent: { id: 'bagas', name: 'Budi', role: 'Senior Software Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#3b82f6', note: '' }, prompt: '# Budi', create: false }),
-          /The board is starting or changing a task\. Rename Budi once it is done/
+          () => worker.request('team.saveAgent', { agent: { id: 'agent-a', name: 'Agent Lead', role: 'Senior Software Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#3b82f6', note: '' }, prompt: '# Agent Lead', create: false }),
+          /The board is starting or changing a task\. Rename Agent Lead once it is done/
         )
         const refreshes = worker.host.callsOf('statusBar.update').length
-        const start = worker.request('task.move', { key: 'spec:unassigned-write-docs', to: 'In Progress', agent: 'bagas' })
+        const start = worker.request('task.move', { key: 'spec:unassigned-write-docs', to: 'In Progress', agent: 'agent-a' })
         // The Start reads the board, then queues behind the picker's job on the card.
         await waitFor(() => worker.host.callsOf('statusBar.update').length > refreshes || undefined)
         await new Promise((resolve) => setTimeout(resolve, 200))
         jev.resolve()
-        assert.match(((await start) as { message: string }).message, /^Bagas started on it \(Orca task task_1\)/)
+        assert.match(((await start) as { message: string }).message, /^Agent A started on it \(Orca task task_1\)/)
         const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
         assert.match(notice, /Need an assignee: "Write docs" \(Jev could not decide/)
         assert.equal(fake.starts.length, 1)
-        assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-write-docs.md'])
+        assert.deepEqual(readdirSync(join(dir, 'tasks')), ['agent-a-write-docs.md'])
       },
       { board: { picker: 'jev' }, settings: { jevAuto: false }, secrets: { jevToken: 'test-token' }, inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n' } }
     )
@@ -1223,19 +1227,19 @@ test('an inbox card someone started first is reported as already started, not as
       assert.deepEqual(readdirSync(join(dir, 'tasks')), ['unassigned-write-docs.md'])
     },
     {
-      board: { picker: 'lead', lead: 'bagas' },
-      inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n\nDocs.\n' },
+      board: { picker: 'lead', lead: 'agent-a' },
+      inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Agent A\n\nDocs.\n' },
       // A person's start made this task a moment ago; the reader does not show it yet.
-      tasks: [{ id: 'task_9', spec: '# Bagas\nYou build.\n\n---\n\n# Task: Write docs\n\nDocs.\n', status: 'dispatched', task_title: 'Write docs', created_at: new Date().toISOString().slice(0, 19).replace('T', ' ') }]
+      tasks: [{ id: 'task_9', spec: '# Agent A\nYou build.\n\n---\n\n# Task: Write docs\n\nDocs.\n', status: 'dispatched', task_title: 'Write docs', created_at: new Date().toISOString().slice(0, 19).replace('T', ' ') }]
     }
   ))
 
 test('a worker that stops (a reload) while a start waits on Orca does not launch it', () => {
   const list = deferred()
-  return withBoard({ 'bagas-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` }, async ({ fake, worker }) => {
+  return withBoard({ 'agent-a-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` }, async ({ fake, worker }) => {
     fake.holds['orchestration task-list'] = list.promise
     const before = fake.calls.length
-    const start = worker.request('task.move', { key: 'spec:bagas-build-the-api', to: 'In Progress' })
+    const start = worker.request('task.move', { key: 'spec:agent-a-build-the-api', to: 'In Progress' })
     await waitFor(() => fake.calls.slice(before).includes('orchestration task-list') || undefined)
     await worker.deactivate()
     list.resolve()
@@ -1245,8 +1249,8 @@ test('a worker that stops (a reload) while a start waits on Orca does not launch
 })
 
 const TWO_INBOX_TASKS = {
-  'a.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n\nDocs.\n',
-  'b.md': '# Task: Write tests\n\n**Priority:** P2\n**Assignee:** Bagas\n\nTests.\n'
+  'a.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Agent A\n\nDocs.\n',
+  'b.md': '# Task: Write tests\n\n**Priority:** P2\n**Assignee:** Agent A\n\nTests.\n'
 }
 
 test('the import leaves alone an inbox card a person closed while it started the card before', () => {
@@ -1257,15 +1261,15 @@ test('the import leaves alone an inbox card a person closed while it started the
       await waitFor(() => fake.starts.length === 1 || undefined)
       const [first, other] = specArg(fake.starts[0]).includes('docs') ? ['docs', 'tests'] : ['tests', 'docs']
       // The import picks and assigns every new card before it starts any.
-      await worker.request('task.move', { key: `spec:bagas-write-${other}`, to: 'Done', verdict: 'Closed' })
+      await worker.request('task.move', { key: `spec:agent-a-write-${other}`, to: 'Done', verdict: 'Closed' })
       hold.resolve()
       const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
-      assert.equal(notice, `New tasks from inbox/. Started "Write ${first}" by Bagas. Changed on the board meanwhile: "Write ${other}".`)
+      assert.equal(notice, `New tasks from inbox/. Started "Write ${first}" by Agent A. Changed on the board meanwhile: "Write ${other}".`)
       assert.equal(fake.starts.length, 1)
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), [`bagas-write-${first}.md`, `bagas-write-${other}.md`].sort())
-      assert.match(readFileSync(join(dir, 'tasks', `bagas-write-${other}.md`), 'utf8'), /\nClosed — /)
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), [`agent-a-write-${first}.md`, `agent-a-write-${other}.md`].sort())
+      assert.match(readFileSync(join(dir, 'tasks', `agent-a-write-${other}.md`), 'utf8'), /\nClosed — /)
     },
-    { board: { picker: 'lead', lead: 'bagas' }, inbox: TWO_INBOX_TASKS, holds: { 'orchestration worker-start': hold.promise } }
+    { board: { picker: 'lead', lead: 'agent-a' }, inbox: TWO_INBOX_TASKS, holds: { 'orchestration worker-start': hold.promise } }
   )
 })
 
@@ -1277,16 +1281,16 @@ test('an inbox card a person assigned again before its start keeps their choice'
       await waitFor(() => fake.starts.length === 1 || undefined)
       const [first, other] = specArg(fake.starts[0]).includes('docs') ? ['docs', 'tests'] : ['tests', 'docs']
       // The import picks and assigns every new card before it starts any.
-      await worker.request('task.assign', { key: `spec:bagas-write-${other}`, agent: 'rizki' })
+      await worker.request('task.assign', { key: `spec:agent-a-write-${other}`, agent: 'agent-archive' })
       hold.resolve()
       const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
-      assert.equal(notice, `New tasks from inbox/. Started "Write ${first}" by Bagas. Changed on the board meanwhile: "Write ${other}".`)
+      assert.equal(notice, `New tasks from inbox/. Started "Write ${first}" by Agent A. Changed on the board meanwhile: "Write ${other}".`)
       assert.equal(fake.starts.length, 1)
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), [`bagas-write-${first}.md`, `rizki-write-${other}.md`].sort())
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), [`agent-a-write-${first}.md`, `agent-archive-write-${other}.md`].sort())
     },
     {
-      board: { picker: 'lead', lead: 'bagas' },
-      agents: [{ id: 'rizki', name: 'Rizki', role: 'Principal', agent: 'claude', active: true }],
+      board: { picker: 'lead', lead: 'agent-a' },
+      agents: [{ id: 'agent-archive', name: 'Agent Archive', role: 'Principal', agent: 'claude', active: true }],
       inbox: TWO_INBOX_TASKS,
       holds: { 'orchestration worker-start': hold.promise }
     }
@@ -1295,15 +1299,15 @@ test('an inbox card a person assigned again before its start keeps their choice'
 
 test('closing a card while it starts is refused as already started, and the spec gets no Closed line', () => {
   const hold = deferred()
-  return withBoard({ 'bagas-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` }, async ({ dir, fake, worker }) => {
+  return withBoard({ 'agent-a-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` }, async ({ dir, fake, worker }) => {
     fake.holds['orchestration worker-start'] = hold.promise
-    const start = worker.request('task.move', { key: 'spec:bagas-build-the-api', to: 'In Progress' })
+    const start = worker.request('task.move', { key: 'spec:agent-a-build-the-api', to: 'In Progress' })
     await waitFor(() => fake.starts.length === 1 || undefined)
-    const close = worker.request('task.move', { key: 'spec:bagas-build-the-api', to: 'Done', verdict: 'Closed' })
+    const close = worker.request('task.move', { key: 'spec:agent-a-build-the-api', to: 'Done', verdict: 'Closed' })
     hold.resolve()
     await start
     await assert.rejects(close, /"Build the API" is already started: Orca task task_1 \(dispatched\)/)
-    assert.ok(!/Closed/.test(readFileSync(join(dir, 'tasks', 'bagas-build-the-api.md'), 'utf8')))
+    assert.ok(!/Closed/.test(readFileSync(join(dir, 'tasks', 'agent-a-build-the-api.md'), 'utf8')))
     assert.equal(fake.starts.length, 1)
   })
 })
@@ -1327,25 +1331,25 @@ test('a board that cannot be read during the import leaves the next card needing
       // The lead's pick still stands, so a pass after a later refresh gives the card its worker (retryPicks).
       assert.equal(
         await refreshUntil(worker, () => notices(worker).find((entry) => entry.startsWith('Tasks from inbox/ have their worker.'))),
-        `Tasks from inbox/ have their worker. Started "Write ${other}" by Bagas.`
+        `Tasks from inbox/ have their worker. Started "Write ${other}" by Agent A.`
       )
       assert.equal(fake.starts.length, 2)
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'bagas-write-tests.md'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-write-docs.md', 'agent-a-write-tests.md'])
     },
-    { board: { picker: 'lead', lead: 'bagas' }, inbox: TWO_INBOX_TASKS, holds: { 'orchestration worker-start': hold.promise } }
+    { board: { picker: 'lead', lead: 'agent-a' }, inbox: TWO_INBOX_TASKS, holds: { 'orchestration worker-start': hold.promise } }
   )
 })
 
 test('a start in a new branch is refused while the checkout has uncommitted work; once it is committed, the worktree is made and the spec keeps the worker in it', () =>
   withBoard(
-    { 'bagas-ship-it.md': `${HEAD}# Task: Ship it\n\n**Priority:** P1\n\nShip it.\n` },
+    { 'agent-a-ship-it.md': `${HEAD}# Task: Ship it\n\n**Priority:** P1\n\nShip it.\n` },
     async ({ dir, fake, worker }) => {
       const repo = dirname(dir)
-      const spec = join(dir, 'tasks', 'bagas-ship-it.md')
+      const spec = join(dir, 'tasks', 'agent-a-ship-it.md')
       mkdirSync(join(repo, 'src'))
       writeFileSync(join(repo, 'src', 'timing.ts'), 'export {}\n')
       writeFileSync(join(repo, 'README.md'), '# Repo 0.5.0\n')
-      const move = { key: 'spec:bagas-ship-it', to: 'In Progress' as const }
+      const move = { key: 'spec:agent-a-ship-it', to: 'In Progress' as const }
       await assert.rejects(() => worker.request('task.move', move), (error: unknown) => {
         const { message } = error as Error
         assert.match(message, /uncommitted changes in 2 files \(README\.md, src\/timing\.ts\)/)
@@ -1362,9 +1366,9 @@ test('a start in a new branch is refused while the checkout has uncommitted work
       await worker.request('task.move', move)
       assert.equal(fake.calls.filter((call) => call === 'worktree create').length, 1)
       const start = fake.starts[0]
-      assert.equal(start[start.indexOf('--worktree') + 1], 'branch:orchestra/bagas-ship-it')
+      assert.equal(start[start.indexOf('--worktree') + 1], 'branch:orchestra/agent-a-ship-it')
       assert.ok(
-        fake.tasks[0].spec?.includes(`**Priority:** P1\n**Branch:** orchestra/bagas-ship-it\n**Worktree:** work only in the current folder, this task's worktree. Do not edit the team's checkout (${repo}).\n`),
+        fake.tasks[0].spec?.includes(`**Priority:** P1\n**Branch:** orchestra/agent-a-ship-it\n**Worktree:** work only in the current folder, this task's worktree. Do not edit the team's checkout (${repo}).\n`),
         fake.tasks[0].spec ?? ''
       )
     },
@@ -1373,25 +1377,25 @@ test('a start in a new branch is refused while the checkout has uncommitted work
 
 test('a rework leaves the spec Orca copied at the start of the file, so the card keeps both rounds', () => {
   // A spec as a first start in its own worktree left it before the Worktree line existed: a Branch line only.
-  const started = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
+  const started = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Branch:** orchestra/agent-a-ship-it\n\nShip it.\n`
   return withBoard(
-    { 'bagas-ship-it.md': started },
+    { 'agent-a-ship-it.md': started },
     async ({ dir, bin, fake, worker }) => {
       const round1: OrcaTaskRow = { id: 'task_1', spec: started, status: 'completed', task_title: 'Ship it', created_at: '2026-11-09 08:00:00' }
       fake.tasks.push(round1)
       boardSees(bin, [round1])
       await worker.request('board.load', { force: true })
       const before = fake.calls.length
-      const reply = (await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'In Progress', note: 'Fix it.' })) as { message: string }
-      assert.equal(reply.message, 'Bagas starts again (Orca task task_2).')
-      const text = readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8')
+      const reply = (await worker.request('task.move', { key: 'spec:agent-a-ship-it', to: 'In Progress', note: 'Fix it.' })) as { message: string }
+      assert.equal(reply.message, 'Agent A starts again (Orca task task_2).')
+      const text = readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
       // A spec started before the board wrote the commit paragraph gets it after the brief; what Orca copied stays the
       // start of the file.
       const above = text.slice(0, text.indexOf('\n\n## Review'))
       assert.ok(above.startsWith(`${started.trimEnd()}\n\n## Consults and commits\n`), 'the text Orca copied is as it was, then the section')
       assert.equal(rulesOf(text), 1)
       const start = fake.starts[0]
-      assert.equal(start[start.indexOf('--worktree') + 1], 'branch:orchestra/bagas-ship-it')
+      assert.equal(start[start.indexOf('--worktree') + 1], 'branch:orchestra/agent-a-ship-it')
       assert.ok(!fake.calls.slice(before).includes('worktree list'), 'a rework neither makes a worktree nor reads the branches')
       assert.deepEqual(
         tasksOfSpec(fake.tasks, text).map((task) => task.id),
@@ -1402,9 +1406,6 @@ test('a rework leaves the spec Orca copied at the start of the file, so the card
   )
 })
 
-/** A team of Agent A (does the task) and Agent B (reviews it), as the README's example team. */
-const AGENT_A = { id: 'agent-a', name: 'Agent A', role: 'Engineer', agent: 'claude', active: true }
-const AGENT_B = { id: 'agent-b', name: 'Agent B', role: 'Reviewer', agent: 'claude', active: true }
 const TASK_A = '# Agent A\nYou build.\n\n---\n\n# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** agent-b\n**Branch:** orchestra/agent-a-ship-it\n\nShip it.\n'
 const TASK_A_KEY = 'spec:agent-a-ship-it'
 /** The board started Agent A on round 1 an hour ago (state/orchestra-runs.json), as dispatch ctx_task_1. */
@@ -2015,7 +2016,7 @@ test('an inbox card refused for uncommitted work is reported as not started, and
       )
       assert.equal(fake.starts.length, 0)
       assert.ok(!fake.calls.includes('worktree create'))
-      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-write-docs.md'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['agent-a-write-docs.md'])
 
       // A refresh while the work is still uncommitted starts nothing and says nothing more.
       await worker.request('board.load', { force: true })
@@ -2028,17 +2029,17 @@ test('an inbox card refused for uncommitted work is reported as not started, and
       await worker.request('board.load', { force: true })
       assert.equal(
         await waitFor(() => notices(worker).find((message) => message.startsWith("The team's checkout is ready."))),
-        `The team's checkout is ready. Started "Write docs" by Bagas.`
+        `The team's checkout is ready. Started "Write docs" by Agent A.`
       )
       assert.equal(fake.starts.length, 1)
       const start = fake.starts[0]
-      assert.equal(start[start.indexOf('--worktree') + 1], 'branch:orchestra/bagas-write-docs')
+      assert.equal(start[start.indexOf('--worktree') + 1], 'branch:orchestra/agent-a-write-docs')
     },
     {
-      board: { picker: 'lead', lead: 'bagas', branch: 'new' },
+      board: { picker: 'lead', lead: 'agent-a', branch: 'new' },
       git: true,
       uncommitted: { 'src/timing.ts': 'export {}\n' },
-      inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n\nDocs.\n' }
+      inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Agent A\n\nDocs.\n' }
     }
   ))
 
@@ -2049,7 +2050,7 @@ test('an inbox card waiting for a clean checkout starts once after a reload betw
       const repo = dirname(dir)
       await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/. Not started: "Write docs"')))
       // The wait is in the plugin's storage, under the card's name after the assign; nothing in the team folder.
-      assert.deepEqual(host.data().storage.checkoutWait, { [dir]: ['spec:bagas-write-docs'] })
+      assert.deepEqual(host.data().storage.checkoutWait, { [dir]: ['spec:agent-a-write-docs'] })
       await worker.request('board.load', { force: true })
       await worker.deactivate()
 
@@ -2059,7 +2060,7 @@ test('an inbox card waiting for a clean checkout starts once after a reload betw
       try {
         assert.equal(
           await waitFor(() => notices(reloaded).find((message) => message.startsWith("The team's checkout is ready."))),
-          `The team's checkout is ready. Started "Write docs" by Bagas.`
+          `The team's checkout is ready. Started "Write docs" by Agent A.`
         )
         assert.equal(fake.starts.length, 1)
         assert.deepEqual(host.data().storage.checkoutWait, {})
@@ -2074,10 +2075,10 @@ test('an inbox card waiting for a clean checkout starts once after a reload betw
       }
     },
     {
-      board: { picker: 'lead', lead: 'bagas', branch: 'new' },
+      board: { picker: 'lead', lead: 'agent-a', branch: 'new' },
       git: true,
       uncommitted: { 'src/timing.ts': 'export {}\n' },
-      inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n\nDocs.\n' }
+      inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Agent A\n\nDocs.\n' }
     }
   ))
 
@@ -2093,9 +2094,9 @@ const fromOf = (args: string[]) => args[args.indexOf('--from') + 1]
 
 test("after Orca restarts, a start reuses the board's terminal left open and moves the Run to it; no tab opens", () =>
   withBoard(
-    { 'bagas-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` },
+    { 'agent-a-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` },
     async ({ dir, fake, worker }) => {
-      await worker.request('task.move', { key: 'spec:bagas-build-the-api', to: 'In Progress' })
+      await worker.request('task.move', { key: 'spec:agent-a-build-the-api', to: 'In Progress' })
       assert.equal(fake.starts.length, 1)
       assert.equal(fromOf(fake.starts[0]), 'term_after_restart')
       assert.ok(fake.calls.includes('orchestration run-use'))
@@ -2109,10 +2110,10 @@ test("after Orca restarts, a start reuses the board's terminal left open and mov
 
 test('with two board terminals left over, a start keeps one and closes the other; a terminal that coordinates a Run stays', () =>
   withBoard(
-    { 'bagas-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` },
+    { 'agent-a-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` },
     async ({ fake, worker }) => {
       fake.runs.push({ id: 'run_someone', coordinator_handle: 'term_coordinator' })
-      await worker.request('task.move', { key: 'spec:bagas-build-the-api', to: 'In Progress' })
+      await worker.request('task.move', { key: 'spec:agent-a-build-the-api', to: 'In Progress' })
       assert.equal(fromOf(fake.starts[0]), 'term_newer')
       assert.deepEqual(
         fake.terminals.map((row) => row.handle),
@@ -2144,51 +2145,51 @@ test('Open board creates Orchestra Board.orchestraboard; a team folder with the 
     assert.ok(!readdirSync(dir).includes(BOARD_FILE), 'the old file is not renamed or copied')
   }))
 
-test('renaming Rizki to Tris: specs not started follow, a started one stays as Orca copied it, and starts and reviews naming rizki reach Tris', () => {
-  const rizkiPrompt = '# Rizki — Principal Software Engineer\n\nYou review. Rizki signs off.'
-  const shipped = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** rizki\n\nShip it.\n`
-  const plan = `${HEAD}# Task: Plan it\n\n**Priority:** P2\n**Reviewer:** rizki\n\nPlan it.\n`
-  const check = `${rizkiPrompt}\n\n---\n\n# Task: Check it\n\n**Priority:** P2\n\nCheck it.\n`
+test('renaming Agent Archive to Agent B: specs not started follow, a started one stays as Orca copied it, and starts and reviews naming agent-archive reach Agent B', () => {
+  const archivePrompt = '# Agent Archive — Principal Software Engineer\n\nYou review. Agent Archive signs off.'
+  const shipped = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** agent-archive\n\nShip it.\n`
+  const plan = `${HEAD}# Task: Plan it\n\n**Priority:** P2\n**Reviewer:** agent-archive\n\nPlan it.\n`
+  const check = `${archivePrompt}\n\n---\n\n# Task: Check it\n\n**Priority:** P2\n\nCheck it.\n`
   return withBoard(
-    { 'bagas-ship-it.md': shipped, 'bagas-plan-it.md': plan, 'rizki-check-it.md': check, 'unassigned-write-docs.md': '---\n\n# Task: Write docs\n\n**Priority:** P3\n\nDocs.\n' },
+    { 'agent-a-ship-it.md': shipped, 'agent-a-plan-it.md': plan, 'agent-archive-check-it.md': check, 'unassigned-write-docs.md': '---\n\n# Task: Write docs\n\n**Priority:** P3\n\nDocs.\n' },
     async ({ dir, bin, fake, worker }) => {
-      writeFileSync(join(dir, 'agents', 'rizki.md'), `${rizkiPrompt}\n`)
+      writeFileSync(join(dir, 'agents', 'agent-archive.md'), `${archivePrompt}\n`)
       const round1: OrcaTaskRow = { id: 'task_1', spec: shipped, status: 'completed', task_title: 'Ship it', created_at: '2026-11-09 08:00:00' }
       fake.tasks.push(round1)
       boardSees(bin, [round1])
       await worker.request('board.load', { force: true })
       const team = (await worker.request('team.load')) as TeamState
-      const rizki = team.config.agents.find((agent) => agent.id === 'rizki') as Agent
-      assert.deepEqual(team.namedOnCards?.rizki, { notStarted: 1, started: 1 })
+      const agentArchive = team.config.agents.find((agent) => agent.id === 'agent-archive') as Agent
+      assert.deepEqual(team.namedOnCards?.['agent-archive'], { notStarted: 1, started: 1 })
 
-      const state = (await worker.request('team.saveAgent', { agent: { ...rizki, name: 'Tris' }, prompt: rizkiPrompt, create: false })) as TeamState
-      assert.deepEqual(state.config.renamed, { rizki: 'tris' })
-      assert.deepEqual(JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8')).renamed, { rizki: 'tris' })
-      assert.equal(readFileSync(join(dir, 'agents', 'tris.md'), 'utf8'), '# Tris — Principal Software Engineer\n\nYou review. Rizki signs off.\n', 'only the first heading changes')
-      assert.equal(readFileSync(join(dir, 'tasks', 'bagas-plan-it.md'), 'utf8'), plan.replace('**Reviewer:** rizki', '**Reviewer:** tris'))
-      assert.equal(readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8'), shipped, 'a started spec stays byte for byte')
-      assert.ok(readFileSync(join(dir, 'tasks', 'tris-check-it.md'), 'utf8').startsWith('# Tris — Principal Software Engineer\n\nYou review. Rizki signs off.\n\n---\n'))
-      assert.deepEqual(state.namedOnCards?.tris, { notStarted: 1, started: 1 })
+      const state = (await worker.request('team.saveAgent', { agent: { ...agentArchive, name: 'Agent B' }, prompt: archivePrompt, create: false })) as TeamState
+      assert.deepEqual(state.config.renamed, { 'agent-archive': 'agent-b' })
+      assert.deepEqual(JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8')).renamed, { 'agent-archive': 'agent-b' })
+      assert.equal(readFileSync(join(dir, 'agents', 'agent-b.md'), 'utf8'), '# Agent B — Principal Software Engineer\n\nYou review. Agent Archive signs off.\n', 'only the first heading changes')
+      assert.equal(readFileSync(join(dir, 'tasks', 'agent-a-plan-it.md'), 'utf8'), plan.replace('**Reviewer:** agent-archive', '**Reviewer:** agent-b'))
+      assert.equal(readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8'), shipped, 'a started spec stays byte for byte')
+      assert.ok(readFileSync(join(dir, 'tasks', 'agent-b-check-it.md'), 'utf8').startsWith('# Agent B — Principal Software Engineer\n\nYou review. Agent Archive signs off.\n\n---\n'))
+      assert.deepEqual(state.namedOnCards?.['agent-b'], { notStarted: 1, started: 1 })
 
       const loaded = (await worker.request('board.load', { force: true })) as BoardResult
-      assert.ok(loaded.ok && loaded.snapshot.problems.length === 0, 'rizki on a started spec still names an agent')
+      assert.ok(loaded.ok && loaded.snapshot.problems.length === 0, 'agent-archive on a started spec still names an agent')
 
-      const review = (await worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer: 'rizki' })) as { message: string }
-      assert.match(review.message, /^Tris is reviewing it/)
-      assert.equal(specArg(fake.starts.at(-1) as string[]), 'tris-review-ship-it.md')
-      const start = (await worker.request('task.move', { key: 'spec:unassigned-write-docs', to: 'In Progress', agent: 'rizki' })) as { message: string }
-      assert.match(start.message, /^Tris started on it/)
-      assert.ok(readdirSync(join(dir, 'tasks')).includes('tris-write-docs.md'))
+      const review = (await worker.request('task.review', { key: 'spec:agent-a-ship-it', reviewer: 'agent-archive' })) as { message: string }
+      assert.match(review.message, /^Agent B is reviewing it/)
+      assert.equal(specArg(fake.starts.at(-1) as string[]), 'agent-b-review-ship-it.md')
+      const start = (await worker.request('task.move', { key: 'spec:unassigned-write-docs', to: 'In Progress', agent: 'agent-archive' })) as { message: string }
+      assert.match(start.message, /^Agent B started on it/)
+      assert.ok(readdirSync(join(dir, 'tasks')).includes('agent-b-write-docs.md'))
     },
-    { agents: [{ id: 'rizki', name: 'Rizki', role: 'Principal Software Engineer', agent: 'claude', active: true }] }
+    { agents: [{ id: 'agent-archive', name: 'Agent Archive', role: 'Principal Software Engineer', agent: 'claude', active: true }] }
   )
 })
 
 test('the team check lists cards naming a deleted agent or a missing task right after the change and after a refresh; a fix drops the line', () =>
   withBoard(
     {
-      'bagas-test-it.md': `${HEAD}# Task: Test it\n\n**Priority:** P2\n**Reviewer:** dewi\n**Depends on:** Nope\n\nTest it.\n`,
-      'bagas-done.md': `${HEAD}# Task: Done one\n\n**Priority:** P2\n**Reviewer:** ghost\n\nDone.\n\n## Review\nClosed — 2026-11-08 (user via Orchestra Board).\n`
+      'agent-a-test-it.md': `${HEAD}# Task: Test it\n\n**Priority:** P2\n**Reviewer:** dewi\n**Depends on:** Nope\n\nTest it.\n`,
+      'agent-a-done.md': `${HEAD}# Task: Done one\n\n**Priority:** P2\n**Reviewer:** ghost\n\nDone.\n\n## Review\nClosed — 2026-11-08 (user via Orchestra Board).\n`
     },
     async ({ dir, worker }) => {
       const problems = async (force: boolean) => {
@@ -2196,19 +2197,19 @@ test('the team check lists cards naming a deleted agent or a missing task right 
         return result.ok ? result.snapshot.problems : []
       }
       const first = await problems(true)
-      assert.deepEqual(first.map((problem) => [problem.key, problem.fixable, problem.issues.map((issue) => issue.line)]), [['spec:bagas-test-it', true, ['Depends on']]], 'a Done card is never flagged')
+      assert.deepEqual(first.map((problem) => [problem.key, problem.fixable, problem.issues.map((issue) => issue.line)]), [['spec:agent-a-test-it', true, ['Depends on']]], 'a Done card is never flagged')
 
       await worker.request('team.deleteAgent', { id: 'dewi' })
       const after = await problems(false)
       assert.deepEqual(after[0]?.issues.map((issue) => issue.text), ['Reviewer names "dewi", an agent that does not exist', 'Depends on "Nope", which is not on the board'])
       assert.deepEqual((await problems(true))[0]?.issues.length, 2, 'and after a refresh')
-      assert.match(readFileSync(join(dir, 'tasks', 'bagas-test-it.md'), 'utf8'), /\*\*Reviewer:\*\* dewi/, 'the check never edits a spec')
+      assert.match(readFileSync(join(dir, 'tasks', 'agent-a-test-it.md'), 'utf8'), /\*\*Reviewer:\*\* dewi/, 'the check never edits a spec')
 
-      const fixed = (await worker.request('task.fixLine', { key: 'spec:bagas-test-it', line: 'Reviewer', value: null })) as { message: string }
+      const fixed = (await worker.request('task.fixLine', { key: 'spec:agent-a-test-it', line: 'Reviewer', value: null })) as { message: string }
       assert.match(fixed.message, /Dropped the Reviewer line/)
-      await worker.request('task.fixLine', { key: 'spec:bagas-test-it', line: 'Depends on', value: null })
+      await worker.request('task.fixLine', { key: 'spec:agent-a-test-it', line: 'Depends on', value: null })
       assert.deepEqual(await problems(true), [])
-      assert.ok(!/Reviewer|Depends on/.test(readFileSync(join(dir, 'tasks', 'bagas-test-it.md'), 'utf8')))
+      assert.ok(!/Reviewer|Depends on/.test(readFileSync(join(dir, 'tasks', 'agent-a-test-it.md'), 'utf8')))
     },
     { agents: [{ id: 'dewi', name: 'Dewi', role: 'QA Engineer', agent: 'claude', active: true }] }
   ))
@@ -2246,10 +2247,10 @@ async function afterJev(worker: MountedWorker, asked: () => number): Promise<voi
 }
 
 /** A spec as the inbox import writes it, before the picker chose a worker. */
-const inboxSpec = (title: string, lines = '') => `---\n\n# Task: ${title}\n\n**Priority:** P2\n${lines}\n**From:** Bagas (bagas), through inbox/\n\n${title}.\n`
+const inboxSpec = (title: string, lines = '') => `---\n\n# Task: ${title}\n\n**Priority:** P2\n${lines}\n**From:** Agent A (agent-a), through inbox/\n\n${title}.\n`
 
 test("inbox cards whose import stopped before the pick get Jev's clear pick later: started, or assigned when they wait; a New task card stays the person's", async () => {
-  const jev = clearJev('bagas')
+  const jev = clearJev('agent-a')
   try {
     await withBoard(
       {
@@ -2258,12 +2259,12 @@ test("inbox cards whose import stopped before the pick get Jev's clear pick late
         'unassigned-write-tests.md': '---\n\n# Task: Write tests\n\n**Priority:** P2\n\nTests.\n'
       },
       async ({ dir, fake, worker, host }) => {
-        await waitFor(() => notices(worker).find((message) => message.includes('Started "Write docs" by Bagas.')))
-        await waitFor(() => notices(worker).find((message) => message.includes('Assigned and waiting: "Build the API" for Bagas, after Design the schema (no such task).')))
+        await waitFor(() => notices(worker).find((message) => message.includes('Started "Write docs" by Agent A.')))
+        await waitFor(() => notices(worker).find((message) => message.includes('Assigned and waiting: "Build the API" for Agent A, after Design the schema (no such task).')))
         await afterJev(worker, jev.asked)
         assert.ok(notices(worker).every((message) => !message.includes('Write tests')))
-        assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
-        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-build-the-api.md', 'bagas-write-docs.md', 'unassigned-write-tests.md'])
+        assert.deepEqual(fake.starts.map(specArg), ['agent-a-write-docs.md'])
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-build-the-api.md', 'agent-a-write-docs.md', 'unassigned-write-tests.md'])
         assert.deepEqual(host.data().storage.pickWait, {})
       },
       { board: { picker: 'jev' }, secrets: { jevToken: 'test-token' }, pickWait: ['spec:unassigned-write-docs', 'spec:unassigned-build-the-api'] }
@@ -2274,7 +2275,7 @@ test("inbox cards whose import stopped before the pick get Jev's clear pick late
 })
 
 test('an inbox card that needed an assignee for want of a Jev key starts once the key is saved', async () => {
-  const jev = clearJev('bagas')
+  const jev = clearJev('agent-a')
   try {
     await withBoard(
       {},
@@ -2291,11 +2292,11 @@ test('an inbox card that needed an assignee for want of a Jev key starts once th
         await worker.request('jev.setToken', { token: 'test-token' })
         assert.equal(
           await waitFor(() => notices(worker).find((message) => message.startsWith('Tasks from inbox/ have their worker.'))),
-          'Tasks from inbox/ have their worker. Started "Write docs" by Bagas.'
+          'Tasks from inbox/ have their worker. Started "Write docs" by Agent A.'
         )
         await afterJev(worker, jev.asked)
-        assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
-        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'unassigned-write-tests.md'])
+        assert.deepEqual(fake.starts.map(specArg), ['agent-a-write-docs.md'])
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-write-docs.md', 'unassigned-write-tests.md'])
         assert.deepEqual(host.data().storage.pickWait, {})
       },
       { board: { picker: 'jev' }, inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n' } }
@@ -2306,28 +2307,28 @@ test('an inbox card that needed an assignee for want of a Jev key starts once th
 })
 
 test('inbox cards a person assigned, started or closed while they waited for the picker are left alone', async () => {
-  const jev = clearJev('rizki')
+  const jev = clearJev('agent-archive')
   try {
     await withBoard(
       {},
       async ({ dir, fake, worker, host }) => {
         await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
         assert.equal((host.data().storage.pickWait as Record<string, string[]>)[dir].length, 3)
-        await worker.request('task.assign', { key: 'spec:unassigned-write-docs', agent: 'bagas' })
-        await worker.request('task.move', { key: 'spec:unassigned-write-tests', to: 'In Progress', agent: 'bagas' })
+        await worker.request('task.assign', { key: 'spec:unassigned-write-docs', agent: 'agent-a' })
+        await worker.request('task.move', { key: 'spec:unassigned-write-tests', to: 'In Progress', agent: 'agent-a' })
         await worker.request('task.move', { key: 'spec:unassigned-write-notes', to: 'Done', verdict: 'Closed' })
         await worker.request('board.load', { force: true })
         await waitFor(() => JSON.stringify(host.data().storage.pickWait) === '{}' || undefined)
 
         await worker.request('jev.setToken', { token: 'test-token' })
         await afterJev(worker, jev.asked)
-        assert.deepEqual(fake.starts.map(specArg), ['bagas-write-tests.md'])
-        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'bagas-write-tests.md', 'unassigned-write-notes.md'])
+        assert.deepEqual(fake.starts.map(specArg), ['agent-a-write-tests.md'])
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-write-docs.md', 'agent-a-write-tests.md', 'unassigned-write-notes.md'])
         assert.ok(notices(worker).every((message) => !message.startsWith('Tasks from inbox/ have their worker.')))
       },
       {
         board: { picker: 'jev' },
-        agents: [{ id: 'rizki', name: 'Rizki', role: 'Principal', agent: 'claude', active: true }],
+        agents: [{ id: 'agent-archive', name: 'Agent Archive', role: 'Principal', agent: 'claude', active: true }],
         inbox: {
           'a.md': '# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n',
           'b.md': '# Task: Write tests\n\n**Priority:** P2\n\nTests.\n',
@@ -2346,11 +2347,11 @@ test('the retry leaves alone an inbox card a person closed after the board last 
   const startHold = deferred()
   const listHold = deferred()
   return withBoard(
-    { 'unassigned-write-docs.md': inboxSpec('Write docs', '**Assignee:** Bagas\n'), 'unassigned-write-tests.md': inboxSpec('Write tests', '**Assignee:** Bagas\n') },
+    { 'unassigned-write-docs.md': inboxSpec('Write docs', '**Assignee:** Agent A\n'), 'unassigned-write-tests.md': inboxSpec('Write tests', '**Assignee:** Agent A\n') },
     async ({ dir, bin, fake, worker, host }) => {
       // The first pass retries both cards (the lead's pick is clear); the first start is held inside worker-start.
       await waitFor(() => fake.starts.length === 1 || undefined)
-      assert.equal(specArg(fake.starts[0]), 'bagas-write-docs.md')
+      assert.equal(specArg(fake.starts[0]), 'agent-a-write-docs.md')
       // The person closes "Write tests" while the reader cannot read the board, so the board shows it as before.
       const before = count(fake, 'orchestration task-list')
       fake.holds['orchestration task-list'] = listHold.promise
@@ -2362,51 +2363,51 @@ test('the retry leaves alone an inbox card a person closed after the board last 
       startHold.resolve()
       await waitFor(() => notices(worker).find((message) => message.startsWith('Tasks from inbox/ have their worker.')))
       await new Promise((resolve) => setTimeout(resolve, 1500))
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'unassigned-write-tests.md'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-write-docs.md'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-write-docs.md', 'unassigned-write-tests.md'])
       assert.match(readFileSync(join(dir, 'tasks', 'unassigned-write-tests.md'), 'utf8'), /\nClosed — /)
       // Once the board reads again, the closed card leaves the list.
       rmSync(join(bin, 'fail.flag'))
       await refreshUntil(worker, () => JSON.stringify(host.data().storage.pickWait) === '{}' || undefined)
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-write-docs.md'])
     },
-    { board: { picker: 'lead', lead: 'bagas' }, pickWait: ['spec:unassigned-write-docs', 'spec:unassigned-write-tests'], holds: { 'orchestration worker-start': startHold.promise } }
+    { board: { picker: 'lead', lead: 'agent-a' }, pickWait: ['spec:unassigned-write-docs', 'spec:unassigned-write-tests'], holds: { 'orchestration worker-start': startHold.promise } }
   )
 })
 
 test('a reload during the retry assigns nothing more; the reloaded worker starts the rest', () => {
   const startHold = deferred()
   return withBoard(
-    { 'unassigned-write-docs.md': inboxSpec('Write docs', '**Assignee:** Bagas\n'), 'unassigned-write-tests.md': inboxSpec('Write tests', '**Assignee:** Bagas\n') },
+    { 'unassigned-write-docs.md': inboxSpec('Write docs', '**Assignee:** Agent A\n'), 'unassigned-write-tests.md': inboxSpec('Write tests', '**Assignee:** Agent A\n') },
     async ({ dir, fake, worker, host }) => {
       await waitFor(() => fake.starts.length === 1 || undefined)
       // The worker stops (a dev reload) while its first retried start is inside worker-start.
       await worker.deactivate()
       startHold.resolve()
       await new Promise((resolve) => setTimeout(resolve, 3000))
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'unassigned-write-tests.md'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-write-docs.md'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-write-docs.md', 'unassigned-write-tests.md'])
       assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:unassigned-write-tests'] })
       const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
-        await refreshUntil(reloaded, () => notices(reloaded).find((message) => message === 'Tasks from inbox/ have their worker. Started "Write tests" by Bagas.'))
+        await refreshUntil(reloaded, () => notices(reloaded).find((message) => message === 'Tasks from inbox/ have their worker. Started "Write tests" by Agent A.'))
         await reloaded.request('board.load', { force: true })
         await new Promise((resolve) => setTimeout(resolve, 1500))
-        assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md', 'bagas-write-tests.md'])
+        assert.deepEqual(fake.starts.map(specArg), ['agent-a-write-docs.md', 'agent-a-write-tests.md'])
         assert.deepEqual(host.data().storage.pickWait, {})
       } finally {
         await reloaded.request('board.load', { force: true }).catch(() => undefined)
         await reloaded.deactivate()
       }
     },
-    { board: { picker: 'lead', lead: 'bagas' }, pickWait: ['spec:unassigned-write-docs', 'spec:unassigned-write-tests'], holds: { 'orchestration worker-start': startHold.promise } }
+    { board: { picker: 'lead', lead: 'agent-a' }, pickWait: ['spec:unassigned-write-docs', 'spec:unassigned-write-tests'], holds: { 'orchestration worker-start': startHold.promise } }
   )
 })
 
 test('a Jev answer that leaves the waiting inbox card without a clear choice runs no board pass', async () => {
   const saved = globalThis.fetch
   let asked = 0
-  const unsure = { model: 'jev-test', answers: { assignee: { type: 'choice', choice: 'bagas', confidence: 0.3, probabilities: { bagas: 0.4 } }, assignee_fits: { type: 'noul', noul: 0.5 }, priority: { type: 'score', score: 1, confidence: 0.8 } } }
+  const unsure = { model: 'jev-test', answers: { assignee: { type: 'choice', choice: 'agent-a', confidence: 0.3, probabilities: { 'agent-a': 0.4 } }, assignee_fits: { type: 'noul', noul: 0.5 }, priority: { type: 'score', score: 1, confidence: 0.8 } } }
   globalThis.fetch = (async () => {
     asked += 1
     return new Response(JSON.stringify(unsure), { status: 200 })
@@ -2438,7 +2439,7 @@ test('a Jev answer that leaves the waiting inbox card without a clear choice run
 })
 
 test('inbox cards imported while you pick the assignees are not retried, also after the picker becomes Jev', async () => {
-  const jev = clearJev('bagas')
+  const jev = clearJev('agent-a')
   try {
     await withBoard(
       {},
@@ -2463,19 +2464,19 @@ test('inbox cards imported while you pick the assignees are not retried, also af
 })
 
 test('with automatic assessment off, Jev is asked about the waiting inbox card only, and its clear pick starts it', async () => {
-  const jev = clearJev('bagas')
+  const jev = clearJev('agent-a')
   try {
     await withBoard(
       { 'unassigned-write-docs.md': inboxSpec('Write docs'), 'unassigned-write-tests.md': '---\n\n# Task: Write tests\n\n**Priority:** P2\n\nTests.\n' },
       async ({ dir, fake, worker, host }) => {
         assert.equal(
           await waitFor(() => notices(worker).find((message) => message.startsWith('Tasks from inbox/ have their worker.'))),
-          'Tasks from inbox/ have their worker. Started "Write docs" by Bagas.'
+          'Tasks from inbox/ have their worker. Started "Write docs" by Agent A.'
         )
         await afterJev(worker, jev.asked)
         assert.equal(jev.asked(), 1)
-        assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
-        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'unassigned-write-tests.md'])
+        assert.deepEqual(fake.starts.map(specArg), ['agent-a-write-docs.md'])
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-write-docs.md', 'unassigned-write-tests.md'])
         assert.deepEqual(host.data().storage.pickWait, {})
       },
       { board: { picker: 'jev' }, settings: { jevAuto: false }, secrets: { jevToken: 'test-token' }, pickWait: ['spec:unassigned-write-docs'] }
@@ -2490,9 +2491,9 @@ test('an inbox card the picker assigned whose start failed stays assigned and li
     {},
     async ({ dir, fake, worker, host }) => {
       const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
-      assert.equal(notice, 'New tasks from inbox/. Assigned but not started: "Write docs" for Bagas (Orca could not open a terminal). The board starts it again with its next refresh.')
-      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-write-docs.md'])
-      assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:bagas-write-docs'] })
+      assert.equal(notice, 'New tasks from inbox/. Assigned but not started: "Write docs" for Agent A (Orca could not open a terminal). The board starts it again with its next refresh.')
+      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['agent-a-write-docs.md'])
+      assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:agent-a-write-docs'] })
       // The same error again: the import said it already.
       await refreshUntil(worker, () => fake.starts.length >= 2 || undefined)
       await new Promise((resolve) => setTimeout(resolve, 1000))
@@ -2505,18 +2506,18 @@ test('an inbox card the picker assigned whose start failed stays assigned and li
       // The board says a failed start after worker-start failed; then a second for nothing said twice.
       await waitFor(() => notices(worker).length > 1 || undefined)
       await new Promise((resolve) => setTimeout(resolve, 1000))
-      assert.deepEqual(notices(worker).slice(1), ['"Write docs" is assigned to Bagas but did not start: The worktree could not be made. The board starts it again with its next refresh.'])
-      assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:bagas-write-docs'] })
+      assert.deepEqual(notices(worker).slice(1), ['"Write docs" is assigned to Agent A but did not start: The worktree could not be made. The board starts it again with its next refresh.'])
+      assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:agent-a-write-docs'] })
       // Orca works again: the next refresh starts the card.
       fake.failStart = undefined
       assert.equal(
         await refreshUntil(worker, () => notices(worker).find((message) => message.startsWith('Tasks from inbox/ have their worker.'))),
-        'Tasks from inbox/ have their worker. Started "Write docs" by Bagas.'
+        'Tasks from inbox/ have their worker. Started "Write docs" by Agent A.'
       )
       assert.equal(fake.tasks.length, 1)
       assert.deepEqual(host.data().storage.pickWait, {})
     },
-    { board: { picker: 'lead', lead: 'bagas' }, failStart: 'Orca could not open a terminal.', inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n\nDocs.\n' } }
+    { board: { picker: 'lead', lead: 'agent-a' }, failStart: 'Orca could not open a terminal.', inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Agent A\n\nDocs.\n' } }
   ))
 
 test("a launch that keeps failing after the picker's assign in a new branch waits for a timer refresh, though each try rewrites the spec", () =>
@@ -2528,7 +2529,7 @@ test("a launch that keeps failing after the picker's assign in a new branch wait
       // Nobody refreshes (refreshSeconds 3600). Once the passes are over, the spec changes, as each try's Branch line
       // write does: the watcher's refresh alone tries nothing again, so no try rewrites it again.
       await new Promise((resolve) => setTimeout(resolve, 3000))
-      const spec = join(dir, 'tasks', 'bagas-write-docs.md')
+      const spec = join(dir, 'tasks', 'agent-a-write-docs.md')
       writeFileSync(spec, readFileSync(spec, 'utf8'))
       await new Promise((resolve) => setTimeout(resolve, 8000))
       assert.equal(fake.starts.length, tries, `worker-start ran ${fake.starts.length - tries} more times with no timer refresh`)
@@ -2537,10 +2538,10 @@ test("a launch that keeps failing after the picker's assign in a new branch wait
       await refreshUntil(worker, () => fake.starts.length > tries || undefined)
     },
     {
-      board: { picker: 'lead', lead: 'bagas', branch: 'new' },
+      board: { picker: 'lead', lead: 'agent-a', branch: 'new' },
       git: true,
       failStart: 'Orca could not open a terminal.',
-      inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n\nDocs.\n' }
+      inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Agent A\n\nDocs.\n' }
     }
   ))
 
@@ -2549,81 +2550,80 @@ test('an inbox card whose dependencies are Done gets one launch and one toast fo
     { 'design-schema.md': DONE_SCHEMA },
     async ({ fake, worker, host, dir }) => {
       const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
-      assert.equal(notice, 'New tasks from inbox/. Assigned but not started: "Write docs" for Bagas (Orca could not open a terminal). The board starts it again with its next refresh.')
+      assert.equal(notice, 'New tasks from inbox/. Assigned but not started: "Write docs" for Agent A (Orca could not open a terminal). The board starts it again with its next refresh.')
       await new Promise((resolve) => setTimeout(resolve, 3000))
       assert.equal(fake.starts.length, 1)
       assert.equal(notices(worker).length, 1)
-      assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:bagas-write-docs'] })
+      assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:agent-a-write-docs'] })
       // The next refresh starts it, through the retry.
       fake.failStart = undefined
       assert.equal(
         await refreshUntil(worker, () => notices(worker).find((message) => message.startsWith('Tasks from inbox/ have their worker.'))),
-        'Tasks from inbox/ have their worker. Started "Write docs" by Bagas.'
+        'Tasks from inbox/ have their worker. Started "Write docs" by Agent A.'
       )
       assert.equal(fake.tasks.length, 1)
     },
     {
-      board: { picker: 'lead', lead: 'bagas' },
+      board: { picker: 'lead', lead: 'agent-a' },
       failStart: 'Orca could not open a terminal.',
-      inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Bagas\n**Depends on:** Design the schema\n\nDocs.\n' }
+      inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n**Assignee:** Agent A\n**Depends on:** Design the schema\n\nDocs.\n' }
     }
   ))
 
-const SHIP = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
+const SHIP = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Branch:** orchestra/agent-a-ship-it\n\nShip it.\n`
 /** The spec after a rework, as appendReview leaves it: Orca's copy of round 2. */
-const SHIP_REWORKED = `${SHIP.trimEnd()}\n\n## Review\nChanges requested — 2026-11-09 09:00 UTC (user via Orchestra Board). Fix it.\nRework — 2026-11-09 09:00 UTC (user via Orchestra Board). Bagas restarted with the changes above.\n`
-const SHIP_REVIEW = '# Tris\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/bagas-ship-it.md (round 2)\n\nReview it.\n'
-const TRIS = { id: 'tris', name: 'Tris', role: 'Reviewer', agent: 'claude', active: true }
+const SHIP_REWORKED = `${SHIP.trimEnd()}\n\n## Review\nChanges requested — 2026-11-09 09:00 UTC (user via Orchestra Board). Fix it.\nRework — 2026-11-09 09:00 UTC (user via Orchestra Board). Agent A restarted with the changes above.\n`
+const SHIP_REVIEW = '# Agent B\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/agent-a-ship-it.md (round 2)\n\nReview it.\n'
 const retained = (taskId: string): WorkerRow => ({ dispatchId: `ctx_${taskId}`, taskId, terminal: `term_${taskId}`, terminalState: 'retained' })
 const cleanupCalls = (fake: FakeOrca) => fake.calls.filter((call) => call === 'orchestration worker-release' || call === 'worktree rm')
 const workerState = (fake: FakeOrca) => Object.fromEntries(fake.workers.map((row) => [row.taskId, row.terminalState]))
 
 /**
- * The worktree of orchestra/bagas-ship-it next to the team's checkout, made from main, with one commit that changes
+ * The worktree of orchestra/agent-a-ship-it next to the team's checkout, made from main, with one commit that changes
  * README.md; Orca lists it as made from main.
  */
 function shipWorktree(repo: string, fake: FakeOrca): string {
   const wt = `${repo}-ship-it`
-  git(repo, 'worktree', 'add', '-q', '-b', 'orchestra/bagas-ship-it', wt)
+  git(repo, 'worktree', 'add', '-q', '-b', 'orchestra/agent-a-ship-it', wt)
   writeFileSync(join(wt, 'README.md'), '# Repo, shipped\n')
   git(wt, 'commit', '-q', '-am', 'ship it')
-  fake.worktrees.push({ id: `repo1::${wt}`, repoId: 'repo1', path: wt, branch: 'refs/heads/orchestra/bagas-ship-it', baseRef: 'main' })
+  fake.worktrees.push({ id: `repo1::${wt}`, repoId: 'repo1', path: wt, branch: 'refs/heads/orchestra/agent-a-ship-it', baseRef: 'main' })
   return wt
 }
 
-const hasShipBranch = (repo: string) => String(git(repo, 'branch', '--list', 'orchestra/bagas-ship-it')).trim() !== ''
+const hasShipBranch = (repo: string) => String(git(repo, 'branch', '--list', 'orchestra/agent-a-ship-it')).trim() !== ''
 
 test("Merged closes every session of the card (each round, the lead's session, the review) and removes the worktree of its merged branch; Approved and a refresh change nothing", () => {
   const tasks: OrcaTaskRow[] = [
     // Round 1 was started by a lead agent from its own session, in another Run: the board has no record of it.
-    { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00', run_id: 'run_lead' } as OrcaTaskRow,
-    { id: 'task_2', spec: SHIP_REWORKED, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 09:00:00' },
-    { id: 'task_3', spec: SHIP_REVIEW, status: 'completed', task_title: 'Tris: Review — Ship it', created_at: '2026-11-09 10:00:00' },
-    { id: 'task_4', spec: `${HEAD}# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n`, status: 'completed', task_title: 'Bagas: Write docs', created_at: '2026-11-09 08:30:00' }
+    { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00', run_id: 'run_lead' } as OrcaTaskRow,
+    { id: 'task_2', spec: SHIP_REWORKED, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 09:00:00' },
+    { id: 'task_3', spec: SHIP_REVIEW, status: 'completed', task_title: 'Agent B: Review — Ship it', created_at: '2026-11-09 10:00:00' },
+    { id: 'task_4', spec: `${HEAD}# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n`, status: 'completed', task_title: 'Agent A: Write docs', created_at: '2026-11-09 08:30:00' }
   ]
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP_REWORKED, 'tris-review-ship-it.md': SHIP_REVIEW, 'bagas-write-docs.md': tasks[3].spec as string },
+    { 'agent-a-ship-it.md': SHIP_REWORKED, 'agent-b-review-ship-it.md': SHIP_REVIEW, 'agent-a-write-docs.md': tasks[3].spec as string },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipWorktree(repo, fake)
-      git(repo, 'merge', '-q', '--no-edit', 'orchestra/bagas-ship-it')
+      git(repo, 'merge', '-q', '--no-edit', 'orchestra/agent-a-ship-it')
       fake.tasks.push(...tasks)
       boardSees(bin, tasks)
       const board = (await worker.request('board.load', { force: true })) as BoardResult
       assert.ok(board.ok)
-      const card = board.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')
+      const card = board.snapshot.items.find((item) => item.key === 'spec:agent-a-ship-it')
       assert.equal(card?.column, 'Under Review')
       assert.deepEqual([card?.taskId, card?.olderTaskIds], ['task_2', ['task_1']])
       await worker.request('board.load', { force: true })
       assert.deepEqual(cleanupCalls(fake), [], 'a refresh only reads')
 
-      const approved = (await worker.request('task.move', { key: 'spec:bagas-write-docs', to: 'Done', verdict: 'Approved' })) as { message: string }
-      assert.match(approved.message, /^Wrote "Approved — .*" in tasks\/bagas-write-docs\.md\.$/)
+      const approved = (await worker.request('task.move', { key: 'spec:agent-a-write-docs', to: 'Done', verdict: 'Approved' })) as { message: string }
+      assert.match(approved.message, /^Wrote "Approved — .*" in tasks\/agent-a-write-docs\.md\.$/)
       assert.deepEqual(cleanupCalls(fake), [], 'Approved (a PR open) changes nothing')
 
       const roundCommits = async () =>
-        (((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item.rounds ?? []).map((round) => [
+        (((await worker.request('board.item', { key: 'spec:agent-a-ship-it' })) as { item: BoardItem }).item.rounds ?? []).map((round) => [
           round.taskId,
           (round.commits ?? []).map((commit) => `${commit.subject}: ${commit.files.map((file) => `${file.path} +${file.added} -${file.removed}`).join(', ')}`)
         ])
@@ -2631,52 +2631,52 @@ test("Merged closes every session of the card (each round, the lead's session, t
       assert.deepEqual(before.map(([taskId]) => taskId), ['task_1', 'task_2'])
       assert.deepEqual(before.flatMap(([, commits]) => commits), ['ship it: README.md +1 -1'], 'the Report tab reads the commits from the branch')
 
-      const merged = (await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'Done', verdict: 'Merged' })) as { message: string }
-      assert.match(merged.message, /^Wrote "Merged — .*" in tasks\/bagas-ship-it\.md\. Closed 3 sessions of the task\. Removed the worktree and deleted the branch orchestra\/bagas-ship-it, was [0-9a-f]{7,} \(merged into main\)\.$/)
+      const merged = (await worker.request('task.move', { key: 'spec:agent-a-ship-it', to: 'Done', verdict: 'Merged' })) as { message: string }
+      assert.match(merged.message, /^Wrote "Merged — .*" in tasks\/agent-a-ship-it\.md\. Closed 3 sessions of the task\. Removed the worktree and deleted the branch orchestra\/agent-a-ship-it, was [0-9a-f]{7,} \(merged into main\)\.$/)
       assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released', task_3: 'released', task_4: 'retained', task_other: 'retained' })
       assert.ok(!hasShipBranch(repo), 'the branch is deleted')
       assert.ok(!existsSync(wt), 'the worktree is removed')
       assert.deepEqual(fake.worktrees.map((row) => row.path), [repo])
       // The card is Done now; its details offer nothing more to clean up.
-      const detail = (await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }
+      const detail = (await worker.request('board.item', { key: 'spec:agent-a-ship-it' })) as { item: BoardItem }
       assert.equal(detail.item.state, 'merged')
       assert.equal(detail.item.cleanup ?? null, null)
       // The branch is gone; each round's commits come from state/history/ the cleanup wrote before deleting it.
-      assert.ok(existsSync(join(dir, 'state', 'history', 'bagas-ship-it.json')))
+      assert.ok(existsSync(join(dir, 'state', 'history', 'agent-a-ship-it.json')))
       assert.deepEqual(await roundCommits(), before)
     },
-    { git: true, agents: [TRIS], workers: [retained('task_1'), retained('task_2'), retained('task_3'), retained('task_4'), retained('task_other')] }
+    { git: true, agents: [AGENT_B], workers: [retained('task_1'), retained('task_2'), retained('task_3'), retained('task_4'), retained('task_other')] }
   ), () => removeTempFolder(wt))
 })
 
 test('a --no-ff merge made outside the board moves the Under Review card to Done · Merged on the next refresh and cleans it up', () => {
-  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP },
+    { 'agent-a-ship-it.md': SHIP },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipWorktree(repo, fake)
       fake.tasks.push(task)
       boardSees(bin, [task])
       const open = (await worker.request('board.load', { force: true })) as BoardResult
-      assert.equal(open.ok && open.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')?.column, 'Under Review')
-      git(repo, 'merge', '-q', '--no-ff', '-m', 'Merge orchestra/bagas-ship-it', 'orchestra/bagas-ship-it')
+      assert.equal(open.ok && open.snapshot.items.find((item) => item.key === 'spec:agent-a-ship-it')?.column, 'Under Review')
+      git(repo, 'merge', '-q', '--no-ff', '-m', 'Merge orchestra/agent-a-ship-it', 'orchestra/agent-a-ship-it')
       const merge = String(git(repo, 'rev-parse', '--short', 'HEAD')).trim()
 
       await worker.request('board.load', { force: true })
       const notice = await waitFor(() => notices(worker).find((text) => text.includes('is Done · Merged')))
       assert.ok(
-        notice.startsWith(`"Ship it" is Done · Merged: orchestra/bagas-ship-it was merged into main outside the board (${merge}). Closed 1 session of the task. Removed the worktree and deleted the branch orchestra/bagas-ship-it`),
+        notice.startsWith(`"Ship it" is Done · Merged: orchestra/agent-a-ship-it was merged into main outside the board (${merge}). Closed 1 session of the task. Removed the worktree and deleted the branch orchestra/agent-a-ship-it`),
         notice
       )
-      const review = readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8').split('\n## Review\n')[1] ?? ''
-      assert.ok(review.startsWith('Merged — ') && review.endsWith(` UTC (detected by Orchestra Board: orchestra/bagas-ship-it is in main at ${merge}).\n`), review)
+      const review = readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8').split('\n## Review\n')[1] ?? ''
+      assert.ok(review.startsWith('Merged — ') && review.endsWith(` UTC (detected by Orchestra Board: orchestra/agent-a-ship-it is in main at ${merge}).\n`), review)
       assert.deepEqual(workerState(fake), { task_1: 'released' })
       assert.ok(!hasShipBranch(repo) && !existsSync(wt), 'the worktree and the branch are gone')
       // The notice comes before the board reads the card again.
       await worker.request('board.load', { force: true })
-      const detail = (await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }
+      const detail = (await worker.request('board.item', { key: 'spec:agent-a-ship-it' })) as { item: BoardItem }
       assert.deepEqual([detail.item.column, detail.item.state], ['Done', 'merged'])
       assert.deepEqual((detail.item.rounds ?? []).flatMap((round) => (round.commits ?? []).map((commit) => commit.subject)), ['ship it'], "the saved history holds the task's commit")
     },
@@ -2684,8 +2684,8 @@ test('a --no-ff merge made outside the board moves the Under Review card to Done
   ), () => removeTempFolder(wt))
 })
 
-const SHIP_REVIEW_R1 = '# Tris\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/bagas-ship-it.md (round 1)\n\nReview it.\n'
-const SHIP_KEY = 'spec:bagas-ship-it'
+const SHIP_REVIEW_R1 = '# Agent B\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/agent-a-ship-it.md (round 1)\n\nReview it.\n'
+const SHIP_KEY = 'spec:agent-a-ship-it'
 
 /** Round 1 of Ship it reported, and its review approves (or says `verdict`). */
 const approvedShip = (verdict = 'Approve: looks good'): OrcaTaskRow[] => [
@@ -2693,7 +2693,7 @@ const approvedShip = (verdict = 'Approve: looks good'): OrcaTaskRow[] => [
     id: 'task_1',
     spec: SHIP,
     status: 'completed',
-    task_title: 'Bagas: Ship it',
+    task_title: 'Agent A: Ship it',
     created_at: '2026-11-09 08:00:00',
     result: JSON.stringify({ outcome: 'succeeded', subject: 'Shipped it', body: 'Ships the thing, because it was asked.', filesModified: ['README.md'] })
   } as OrcaTaskRow,
@@ -2701,21 +2701,21 @@ const approvedShip = (verdict = 'Approve: looks good'): OrcaTaskRow[] => [
     id: 'task_2',
     spec: SHIP_REVIEW_R1,
     status: 'completed',
-    task_title: 'Tris: Review — Ship it',
+    task_title: 'Agent B: Review — Ship it',
     created_at: '2026-11-09 10:00:00',
     result: JSON.stringify({ outcome: 'succeeded', subject: verdict, body: 'Read it all.' })
   } as OrcaTaskRow
 ]
 
-/** The worktree of orchestra/bagas-ship-it next to the checkout, with `count` commits changing README.md; the last is `feat: ship it`. */
+/** The worktree of orchestra/agent-a-ship-it next to the checkout, with `count` commits changing README.md; the last is `feat: ship it`. */
 function shipCommits(repo: string, fake: FakeOrca, count: number): string {
   const wt = `${repo}-ship-it`
-  git(repo, 'worktree', 'add', '-q', '-b', 'orchestra/bagas-ship-it', wt)
+  git(repo, 'worktree', 'add', '-q', '-b', 'orchestra/agent-a-ship-it', wt)
   for (let n = 1; n <= count; n += 1) {
     writeFileSync(join(wt, 'README.md'), `# Repo, shipped ${n}\n`)
     git(wt, 'commit', '-q', '-am', n === count ? 'feat: ship it' : `wip ${n}`)
   }
-  fake.worktrees.push({ id: `repo1::${wt}`, repoId: 'repo1', path: wt, branch: 'refs/heads/orchestra/bagas-ship-it', baseRef: 'main' })
+  fake.worktrees.push({ id: `repo1::${wt}`, repoId: 'repo1', path: wt, branch: 'refs/heads/orchestra/agent-a-ship-it', baseRef: 'main' })
   return wt
 }
 
@@ -2981,7 +2981,7 @@ test('Approve & merge refuses a retry at the temporary worktree removal cap and 
 test('Approve & merge runs the checks on the merge in a temporary worktree, lands the task as one commit with --no-ff, marks it Merged, cleans up and tells Done once', () => {
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker, host }) => {
       const repo = dirname(dir)
       wt = shipCommits(repo, fake, 3)
@@ -3024,9 +3024,9 @@ test('Approve & merge runs the checks on the merge in a temporary worktree, land
       assert.match(done.steps[0].detail, /3 commits: they land as one/)
       assert.equal(done.steps[5].command, readmeHas('shipped 3'), 'the command that runs is saved whole')
       // One commit and its merge commit on main; the branch, its worktree and the checks' worktree are gone.
-      assert.equal(String(git(repo, 'log', '--graph', '--format=%s', 'main')).replace(/\s+$/gm, ''), "*   Merge branch 'orchestra/bagas-ship-it'\n|\\\n| * feat: ship it\n|/\n* first")
+      assert.equal(String(git(repo, 'log', '--graph', '--format=%s', 'main')).replace(/\s+$/gm, ''), "*   Merge branch 'orchestra/agent-a-ship-it'\n|\\\n| * feat: ship it\n|/\n* first")
       const body = String(git(repo, 'log', '-1', '--format=%B', 'main'))
-      for (const part of ['Task: Ship it', 'Shipped it', 'Ships the thing, because it was asked.', 'Review: Approve by Tris: Approve: looks good']) assert.ok(body.includes(part), body)
+      for (const part of ['Task: Ship it', 'Shipped it', 'Ships the thing, because it was asked.', 'Review: Approve by Agent B: Approve: looks good']) assert.ok(body.includes(part), body)
       assert.ok(!hasShipBranch(repo), 'the cleanup deleted the branch')
       assert.ok(!existsSync(wt), "the task's worktree is removed")
       assert.deepEqual(checkWorktreesOf(repo), [], 'no temporary worktree of the checks is left')
@@ -3034,8 +3034,8 @@ test('Approve & merge runs the checks on the merge in a temporary worktree, land
       assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released' }, 'every session of the card is closed')
       assert.ok(!fake.calls.some((call) => call.includes('push')), 'nothing is pushed')
       const merge = String(git(repo, 'rev-parse', '--short', 'HEAD')).trim()
-      const review = readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8').split('\n## Review\n')[1] ?? ''
-      assert.ok(review.startsWith('Merged — ') && review.endsWith(` UTC (merged by Orchestra Board: orchestra/bagas-ship-it is in main at ${merge}).\n`), review)
+      const review = readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8').split('\n## Review\n')[1] ?? ''
+      assert.ok(review.startsWith('Merged — ') && review.endsWith(` UTC (merged by Orchestra Board: orchestra/agent-a-ship-it is in main at ${merge}).\n`), review)
       // The notice comes after the section's last post (the board first drops the stored section), so wait for it.
       const told = `"Ship it" is Done · Merged into main (${merge}). Closed 2 sessions of the task. Removed the worktree and deleted the branch`
       await waitFor(() => notices(worker).find((text) => text.startsWith(told)))
@@ -3059,7 +3059,7 @@ test('Approve & merge runs the checks on the merge in a temporary worktree, land
       assert.deepEqual(after.totals, { files: 1, added: 1, removed: 1 })
       assert.equal(after.steps.length, 7)
       assert.equal(after.cleanupLeft, false)
-      assert.match(after.cleanup ?? '', /Removed the worktree and deleted the branch orchestra\/bagas-ship-it/)
+      assert.match(after.cleanup ?? '', /Removed the worktree and deleted the branch orchestra\/agent-a-ship-it/)
       // The cleanup part by part, for the Cleanup step.
       const result = after.cleanupResult
       assert.deepEqual(result?.sessions, { closed: 2, moved: 0, kept: [], error: null })
@@ -3069,7 +3069,7 @@ test('Approve & merge runs the checks on the merge in a temporary worktree, land
         [['Sessions', 'done'], ['Worktree', 'done'], ['Branch', 'done']]
       )
     },
-    { git: true, agents: [TRIS], workers: [retained('task_1'), retained('task_2')], board: { checks: [{ name: 'The merge has the change', command: readmeHas('shipped 3') }] } }
+    { git: true, agents: [AGENT_B], workers: [retained('task_1'), retained('task_2')], board: { checks: [{ name: 'The merge has the change', command: readmeHas('shipped 3') }] } }
   ), () => removeTempFolder(wt))
 })
 
@@ -3077,7 +3077,7 @@ test('a round its worker reported as failed starts no review by itself; once its
   let wt = ''
   return runWithCleanup(() => withBoard(
     // The spec names its reviewer, and reviews start by themselves: a completed round's review would start at once.
-    { 'bagas-ship-it.md': SHIPPED },
+    { 'agent-a-ship-it.md': SHIPPED },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipCommits(repo, fake, 1)
@@ -3098,27 +3098,27 @@ test('a round its worker reported as failed starts no review by itself; once its
       await assert.rejects(() => worker.request('task.merge', { key: SHIP_KEY }), /is not ready to merge\. Round 1 has no review yet\./)
 
       // The person starts its review: the card shows it, and Approve & merge waits for it.
-      const reply = (await worker.request('task.review', { key: SHIP_KEY, reviewer: 'tris' })) as { message: string }
-      assert.match(reply.message, /^Tris is reviewing it \(Orca task task_2\)/)
-      const brief = readFileSync(join(dir, 'tasks', 'tris-review-ship-it.md'), 'utf8')
+      const reply = (await worker.request('task.review', { key: SHIP_KEY, reviewer: 'agent-b' })) as { message: string }
+      assert.match(reply.message, /^Agent B is reviewing it \(Orca task task_2\)/)
+      const brief = readFileSync(join(dir, 'tasks', 'agent-b-review-ship-it.md'), 'utf8')
       assert.match(brief, /^- The worker reported the round as failed\. Check whether what failed comes from the change or from outside it/m)
       boardSees(bin, fake.tasks)
       const reviewing = await shipItCard(worker)
-      assert.deepEqual([reviewing?.state, reviewing?.label], ['reviewing', 'In review: Tris'])
+      assert.deepEqual([reviewing?.state, reviewing?.label], ['reviewing', 'In review: Agent B'])
       await assert.rejects(() => worker.request('task.merge', { key: SHIP_KEY }), /The review of round 1 has not finished\./)
 
       // The review approves: Approve & merge runs the project's checks on the merge and merges it.
       finish(fake.tasks[1], 'Approve: the failing check is outside the change', 'Read it all.')
       boardSees(bin, fake.tasks)
       const reviewed = await shipItCard(worker)
-      assert.deepEqual([reviewed?.state, reviewed?.label], ['reviewed', 'Reviewed by Tris'])
+      assert.deepEqual([reviewed?.state, reviewed?.label], ['reviewed', 'Reviewed by Agent B'])
       assert.equal(((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view.phase, 'ready')
       await worker.request('task.merge', { key: SHIP_KEY })
       const done = await mergeEnd(worker)
       assert.equal(done.phase, 'merged', `${done.message} ${JSON.stringify(done.steps)}`)
       assert.deepEqual(done.steps.filter((entry) => entry.kind === 'check').map((entry) => `${entry.name}: ${entry.state}`), ['The merge has the change: passed'])
-      assert.equal(String(git(repo, 'log', '-1', '--format=%s', 'main')).trim(), "Merge branch 'orchestra/bagas-ship-it'")
-      const lines = readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8').split('\n## Review\n')[1] ?? ''
+      assert.equal(String(git(repo, 'log', '-1', '--format=%s', 'main')).trim(), "Merge branch 'orchestra/agent-a-ship-it'")
+      const lines = readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8').split('\n## Review\n')[1] ?? ''
       assert.ok(lines.startsWith('Merged — '), lines)
       await worker.request('board.load', { force: true })
       const detail = (await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }
@@ -3129,20 +3129,20 @@ test('a round its worker reported as failed starts no review by itself; once its
     },
     {
       git: true,
-      agents: [TRIS],
+      agents: [AGENT_B],
       workers: [retained('task_1'), retained('task_2')],
-      board: { picker: 'lead', lead: 'bagas', checks: [{ name: 'The merge has the change', command: readmeHas('shipped 1') }] }
+      board: { picker: 'lead', lead: 'agent-a', checks: [{ name: 'The merge has the change', command: readmeHas('shipped 1') }] }
     }
   ), () => removeTempFolder(wt))
 })
 
 test("Approve & merge removes the worktree and the branch when round 1's session continued in round 2's terminal", () => {
-  const review = '# Tris\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/bagas-ship-it.md (round 2)\n\nReview it.\n'
+  const review = '# Agent B\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/agent-a-ship-it.md (round 2)\n\nReview it.\n'
   const report = (subject: string) => JSON.stringify({ outcome: 'succeeded', subject, body: `${subject}, because it was asked.`, filesModified: ['README.md'] })
   const tasks: OrcaTaskRow[] = [
-    { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00', result: report('Shipped it') } as OrcaTaskRow,
-    { id: 'task_2', spec: SHIP_REWORKED, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 09:00:00', result: report('Fixed it') } as OrcaTaskRow,
-    { id: 'task_3', spec: review, status: 'completed', task_title: 'Tris: Review — Ship it', created_at: '2026-11-09 10:00:00', result: JSON.stringify({ outcome: 'succeeded', subject: 'Approve: looks good', body: 'Read it all.' }) } as OrcaTaskRow
+    { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00', result: report('Shipped it') } as OrcaTaskRow,
+    { id: 'task_2', spec: SHIP_REWORKED, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 09:00:00', result: report('Fixed it') } as OrcaTaskRow,
+    { id: 'task_3', spec: review, status: 'completed', task_title: 'Agent B: Review — Ship it', created_at: '2026-11-09 10:00:00', result: JSON.stringify({ outcome: 'succeeded', subject: 'Approve: looks good', body: 'Read it all.' }) } as OrcaTaskRow
   ]
   // As Orca lists them: round 2 runs in round 1's terminal, which Orca moved to round 2's Dispatch.
   const workers: WorkerRow[] = [
@@ -3152,7 +3152,7 @@ test("Approve & merge removes the worktree and the branch when round 1's session
   ]
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP_REWORKED, 'tris-review-ship-it.md': review },
+    { 'agent-a-ship-it.md': SHIP_REWORKED, 'agent-b-review-ship-it.md': review },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipCommits(repo, fake, 1)
@@ -3166,31 +3166,31 @@ test("Approve & merge removes the worktree and the branch when round 1's session
       assert.ok(!hasShipBranch(repo), 'the cleanup deleted the branch')
       assert.ok(!existsSync(wt), "the task's worktree is removed")
       const told = await waitFor(() => notices(worker).find((text) => text.includes('is Done · Merged')))
-      assert.match(told, /Removed the worktree and deleted the branch orchestra\/bagas-ship-it/)
+      assert.match(told, /Removed the worktree and deleted the branch orchestra\/agent-a-ship-it/)
       assert.ok(!told.includes('kept open'), told)
       await worker.request('board.load', { force: true })
       const after = ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
       assert.equal(after.cleanupLeft, false)
     },
-    { git: true, agents: [TRIS], workers }
+    { git: true, agents: [AGENT_B], workers }
   ), () => removeTempFolder(wt))
 })
 
 test("a task with a commit in each of two rounds lands as one commit, and after the cleanup round 1 still shows its own commit", () => {
-  const review = '# Tris\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/bagas-ship-it.md (round 2)\n\nReview it.\n'
+  const review = '# Agent B\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/agent-a-ship-it.md (round 2)\n\nReview it.\n'
   const report = (subject: string) => JSON.stringify({ outcome: 'succeeded', subject, body: `${subject}, because it was asked.`, filesModified: ['README.md'] })
   const tasks: OrcaTaskRow[] = [
-    { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00', result: report('Shipped it') } as OrcaTaskRow,
-    { id: 'task_2', spec: SHIP_REWORKED, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 09:00:00', result: report('Fixed it') } as OrcaTaskRow,
-    { id: 'task_3', spec: review, status: 'completed', task_title: 'Tris: Review — Ship it', created_at: '2026-11-09 10:00:00', result: JSON.stringify({ outcome: 'succeeded', subject: 'Approve: looks good', body: 'Read it all.' }) } as OrcaTaskRow
+    { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00', result: report('Shipped it') } as OrcaTaskRow,
+    { id: 'task_2', spec: SHIP_REWORKED, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 09:00:00', result: report('Fixed it') } as OrcaTaskRow,
+    { id: 'task_3', spec: review, status: 'completed', task_title: 'Agent B: Review — Ship it', created_at: '2026-11-09 10:00:00', result: JSON.stringify({ outcome: 'succeeded', subject: 'Approve: looks good', body: 'Read it all.' }) } as OrcaTaskRow
   ]
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP_REWORKED, 'tris-review-ship-it.md': review },
+    { 'agent-a-ship-it.md': SHIP_REWORKED, 'agent-b-review-ship-it.md': review },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = `${repo}-ship-it`
-      git(repo, 'worktree', 'add', '-q', '-b', 'orchestra/bagas-ship-it', wt)
+      git(repo, 'worktree', 'add', '-q', '-b', 'orchestra/agent-a-ship-it', wt)
       // A CLI that did not amend: one commit while round 1 ran, another while round 2 ran.
       const commitAt = (text: string, subject: string, at: string) => {
         writeFileSync(join(wt, 'README.md'), text)
@@ -3198,7 +3198,7 @@ test("a task with a commit in each of two rounds lands as one commit, and after 
       }
       commitAt('# Repo, round 1\n', 'feat: ship it', '2026-11-09T08:30:00Z')
       commitAt('# Repo, round 2\n', 'feat: ship it, fixed', '2026-11-09T09:30:00Z')
-      fake.worktrees.push({ id: `repo1::${wt}`, repoId: 'repo1', path: wt, branch: 'refs/heads/orchestra/bagas-ship-it', baseRef: 'main' })
+      fake.worktrees.push({ id: `repo1::${wt}`, repoId: 'repo1', path: wt, branch: 'refs/heads/orchestra/agent-a-ship-it', baseRef: 'main' })
       fake.tasks.push(...tasks)
       boardSees(bin, tasks)
       await worker.request('board.load', { force: true })
@@ -3208,7 +3208,7 @@ test("a task with a commit in each of two rounds lands as one commit, and after 
       await worker.request('task.merge', { key: SHIP_KEY })
       const done = await mergeEnd(worker)
       assert.equal(done.phase, 'merged', `${done.message} ${JSON.stringify(done.steps)}`)
-      assert.equal(String(git(repo, 'log', '--graph', '--format=%s', 'main')).replace(/\s+$/gm, ''), "*   Merge branch 'orchestra/bagas-ship-it'\n|\\\n| * feat: ship it, fixed\n|/\n* first")
+      assert.equal(String(git(repo, 'log', '--graph', '--format=%s', 'main')).replace(/\s+$/gm, ''), "*   Merge branch 'orchestra/agent-a-ship-it'\n|\\\n| * feat: ship it, fixed\n|/\n* first")
       assert.ok(!hasShipBranch(repo), 'the cleanup deleted the branch')
 
       await worker.request('board.load', { force: true })
@@ -3225,7 +3225,7 @@ test("a task with a commit in each of two rounds lands as one commit, and after 
       const landed = String(git(repo, 'rev-parse', 'main^2')).trim()
       assert.equal(detail.item.rounds?.[1].commits?.[0].hash, landed)
     },
-    { git: true, agents: [TRIS], workers: [retained('task_1'), retained('task_2'), retained('task_3')] }
+    { git: true, agents: [AGENT_B], workers: [retained('task_1'), retained('task_2'), retained('task_3')] }
   ), () => removeTempFolder(wt))
 })
 
@@ -3233,7 +3233,7 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
   const command = `${nodeCommand} -e "console.error('src/worker.ts(1,1): error TS2304'); process.exit(2)"`
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipCommits(repo, fake, 1)
@@ -3297,7 +3297,7 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
     },
     {
       git: true,
-      agents: [TRIS],
+      agents: [AGENT_B],
       workers: [retained('task_1')],
       board: { checks: [{ name: 'Worker typecheck', command }] }
     }
@@ -3322,7 +3322,7 @@ test('a file that appears while the checks run stops the merge with the same lis
     ].join('\n')
   )
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipCommits(repo, fake, 1)
@@ -3355,7 +3355,7 @@ test('a file that appears while the checks run stops the merge with the same lis
       const merged = await mergeEnd(worker, before)
       assert.equal(merged.phase, 'merged', merged.message ?? '')
     },
-    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { checks: [{ name: 'Drop a stray file', command: `${nodeCommand} "${script}"` }] } }
+    { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { checks: [{ name: 'Drop a stray file', command: `${nodeCommand} "${script}"` }] } }
   ), () => removeTempFolder(wt), () => removeTempFolder(scripts))
 })
 
@@ -3390,7 +3390,7 @@ test("a failed check whose output holds the failing-tests block names the test i
   const script = join(scripts, 'plugin-tests.cjs')
   writeFileSync(script, `process.stdout.write(${JSON.stringify(ONE_FAILING_TEST)}); process.exit(1)\n`)
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       wt = shipCommits(dirname(dir), fake, 1)
       const tasks = approvedShip()
@@ -3407,14 +3407,14 @@ test("a failed check whose output holds the failing-tests block names the test i
       const saved = ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
       assert.equal(saved.steps.find((entry) => entry.state === 'failed')?.failing, step?.failing, 'kept with the Merge section')
     },
-    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { checks: [{ name: 'Plugin tests', command: `${nodeCommand} "${script}"` }] } }
+    { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { checks: [{ name: 'Plugin tests', command: `${nodeCommand} "${script}"` }] } }
   ), () => removeTempFolder(wt), () => removeTempFolder(scripts))
 })
 
 test('a conflict merges nothing and goes to the resolver in the task worktree; after its report a new click checks the moved base again', () => {
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipCommits(repo, fake, 1)
@@ -3433,16 +3433,16 @@ test('a conflict merges nothing and goes to the resolver in the task worktree; a
       await checksCleanedUp(repo)
       assert.deepEqual(checkWorktreesOf(repo), [])
 
-      // Resolve conflicts starts the resolver Settings names (Tris) in the task's worktree, with the procedure.
+      // Resolve conflicts starts the resolver Settings names (Agent B) in the task's worktree, with the procedure.
       const resolve = (await worker.request('task.resolve', { key: SHIP_KEY })) as { message: string; view: MergeView }
       assert.equal(resolve.view.phase, 'resolving')
-      assert.match(resolve.message, /^Tris is resolving the conflicts of "Ship it" in its worktree \(Orca task task_3\)\.$/)
+      assert.match(resolve.message, /^Agent B is resolving the conflicts of "Ship it" in its worktree \(Orca task task_3\)\.$/)
       const args = fake.starts.at(-1) as string[]
-      assert.equal(args[args.indexOf('--worktree') + 1], 'branch:orchestra/bagas-ship-it')
-      assert.equal(args[args.indexOf('--task-title') + 1], 'Tris: Resolve conflicts — Ship it')
+      assert.equal(args[args.indexOf('--worktree') + 1], 'branch:orchestra/agent-a-ship-it')
+      assert.equal(args[args.indexOf('--task-title') + 1], 'Agent B: Resolve conflicts — Ship it')
       const spec = readFileSync(args[args.indexOf('--spec-file') + 1], 'utf8')
       assert.ok(args[args.indexOf('--spec-file') + 1].startsWith(join(dir, 'state', 'resolve')), 'its spec is no card of tasks/')
-      for (const part of ['**Resolves:** tasks/bagas-ship-it.md', 'git rebase main', '`README.md`', 'never abort', 'The task stays one commit']) assert.ok(spec.includes(part), part)
+      for (const part of ['**Resolves:** tasks/agent-a-ship-it.md', 'git rebase main', '`README.md`', 'never abort', 'The task stays one commit']) assert.ok(spec.includes(part), part)
       assert.equal((await readRuns(dir)).at(-1)?.kind, 'resolve')
       assert.equal((await readRuns(dir)).at(-1)?.key, SHIP_KEY)
       // Orca lists the resolver's task; the board shows no card for it.
@@ -3477,7 +3477,7 @@ test('a conflict merges nothing and goes to the resolver in the task worktree; a
       assert.deepEqual([checks?.state, checks?.open, checks?.failed], ['failed', true, 0], 'the Checks group is open with its conflict marked')
       assert.equal(String(git(repo, 'log', '--merges', '--format=%s', 'main')), '', 'nothing was merged')
     },
-    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
+    { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: 'agent-b' } }
   ), () => removeTempFolder(wt))
 })
 
@@ -3511,7 +3511,7 @@ function atReviewed(wt: string, reviewed: string): void {
 }
 
 const resolveStatus = async (worker: MountedWorker) => ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
-const resolverSpecs = { [`${SHIP_KEY.slice('spec:'.length)}.md`]: SHIP, [`${TRIS.id}-review-ship-it.md`]: SHIP_REVIEW_R1 }
+const resolverSpecs = { [`${SHIP_KEY.slice('spec:'.length)}.md`]: SHIP, [`${AGENT_B.id}-review-ship-it.md`]: SHIP_REVIEW_R1 }
 
 for (const reported of [true, false]) {
   test(`Approve & merge answers JSON after a resolver ${reported ? 'reports success' : 'exits without reporting'}`, () => {
@@ -3560,7 +3560,7 @@ for (const reported of [true, false]) {
           await checksCleanedUp(repo)
         }
       },
-      { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id, checks: [{ name: 'Project check', command }] } }
+      { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: AGENT_B.id, checks: [{ name: 'Project check', command }] } }
     ), () => removeTempFolder(wt))
   })
 }
@@ -3581,7 +3581,7 @@ test("Stop, a failed report and a dead resolver each abort the rebase the resolv
       const stopped = (await worker.request('task.stopResolve', { key: SHIP_KEY })) as { message: string; view: MergeView }
       assert.deepEqual(fake.stops, ['ctx_task_3'])
       assert.equal(stopped.view.phase, 'conflict')
-      assert.match(stopped.view.message ?? '', /^Tris was stopped before it reported\. /)
+      assert.match(stopped.view.message ?? '', /^Agent B was stopped before it reported\. /)
       assert.match(stopped.view.message ?? '', aborted)
       assert.ok(!stopped.view.message?.includes('is now at'))
       assert.equal(stopped.view.resolver?.unreportedTip, undefined)
@@ -3594,9 +3594,9 @@ test("Stop, a failed report and a dead resolver each abort the rebase the resolv
       sendMail(bin, { type: 'worker_done', subject: report, payload: { taskId: 'task_4', dispatchId: 'ctx_task_4', outcome: 'failed' } })
       const failed = await waitFor(() => mergePosts(worker).find((view) => view.phase === 'conflict' && view.resolver?.taskId === 'task_4'), 30_000)
       const restored = "The board aborted a rebase it left in the task's worktree, so the worktree is back at the reviewed commit."
-      assert.equal(failed.message, `${TRIS.name} could not resolve the conflicts: ${report}. ${restored}`)
-      const failedNotice = await waitFor(() => notices(worker).find((message) => message.startsWith(`${TRIS.name} could not resolve the conflicts`)))
-      assert.equal(failedNotice, `${TRIS.name} could not resolve the conflicts of "Ship it": ${report}. ${restored}`)
+      assert.equal(failed.message, `${AGENT_B.name} could not resolve the conflicts: ${report}. ${restored}`)
+      const failedNotice = await waitFor(() => notices(worker).find((message) => message.startsWith(`${AGENT_B.name} could not resolve the conflicts`)))
+      assert.equal(failedNotice, `${AGENT_B.name} could not resolve the conflicts of "Ship it": ${report}. ${restored}`)
       atReviewed(wt, reviewed)
 
       // A resolver whose worker Orca says exited without a report.
@@ -3605,11 +3605,11 @@ test("Stop, a failed report and a dead resolver each abort the rebase the resolv
       fake.shows.ctx_task_5 = { runId: 'run_board', taskId: 'task_5', terminal: 'term_gone', liveness: 'exited', state: 'ready' }
       const gone = await resolveStatus(worker)
       assert.equal(gone.phase, 'conflict')
-      assert.match(gone.message ?? '', /^Tris stopped without reporting\. /)
+      assert.match(gone.message ?? '', /^Agent B stopped without reporting\. /)
       assert.match(gone.message ?? '', aborted)
       atReviewed(wt, reviewed)
     },
-    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
+    { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: 'agent-b' } }
   ), () => removeTempFolder(wt))
 })
 
@@ -3675,7 +3675,7 @@ for (const ending of ['Stop', 'a gone resolver', 'a failed report'] as const) {
           assert.ok(!checkedAgain.message?.includes(warning))
         }
       },
-      { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id } }
+      { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: AGENT_B.id } }
     ), () => removeTempFolder(wt))
   })
 }
@@ -3713,7 +3713,7 @@ test('Stop aborts an unfinished rebase after the resolver moved the branch and n
       assert.ok(stopped.message.includes(`${aborted} ${movedTo}`), stopped.message)
       assert.ok(!stopped.message.includes('back at the reviewed commit'))
     },
-    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id } }
+    { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: AGENT_B.id } }
   ), () => removeTempFolder(wt))
 })
 
@@ -3736,7 +3736,7 @@ for (const branchMissing of [false, true]) {
         assert.equal(stopped.message, `${view.resolver.name} was stopped before it reported. Resolve the conflicts again, or click Approve & merge to check ${view.base} again.`)
         if (branchMissing) assert.ok(worker.logs.some((line) => line.includes(`Could not read the tip of ${view.branch}`)))
       },
-      { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: TRIS.id } }
+      { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: AGENT_B.id } }
     ), () => removeTempFolder(wt))
   })
 }
@@ -3744,7 +3744,7 @@ for (const branchMissing of [false, true]) {
 test("View conflicts reads the conflict as it is now without touching the checkout or the task's worktree, and the person's note reaches the resolver's brief", () => {
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = await shipConflict(repo, bin, fake, worker)
@@ -3770,14 +3770,14 @@ test("View conflicts reads the conflict as it is now without touching the checko
       assert.ok(spec.indexOf('## Note from the person merging') < spec.indexOf('## Procedure'))
       assert.equal((await read()).state, 'conflicts', 'still readable while the resolver works')
     },
-    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
+    { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: 'agent-b' } }
   ), () => removeTempFolder(wt))
 })
 
 test("a resolver whose task Orca shows blocked while its worker lives (a decision gate) still runs: its rebase is left alone until its worker stops", () => {
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = await shipConflict(repo, bin, fake, worker)
@@ -3798,7 +3798,7 @@ test("a resolver whose task Orca shows blocked while its worker lives (a decisio
       assert.match(gone.message ?? '', /The board aborted a rebase it left in the task's worktree/)
       atReviewed(wt, reviewed)
     },
-    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
+    { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: 'agent-b' } }
   ), () => removeTempFolder(wt))
 })
 
@@ -3806,7 +3806,7 @@ test('a resolver that ends its turn without reporting shows paused with Continue
   withPauseClock('2026-11-11T10:00:00Z', (clock) => {
     let wt = ''
     return runWithCleanup(() => withBoard(
-      { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+      { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
       async ({ dir, bin, fake, worker, host }) => {
         const repo = dirname(dir)
         wt = await shipConflict(repo, bin, fake, worker)
@@ -3824,7 +3824,7 @@ test('a resolver that ends its turn without reporting shows paused with Continue
         // Continue: the note goes on the resolver's dispatch, from the board's terminal.
         const home = await readBoardHome(dir)
         const continued = (await worker.request('task.continueResolve', { key: SHIP_KEY })) as { message: string; view: MergeView }
-        assert.equal(continued.message, 'Tris was told to finish resolving the conflicts of "Ship it" and report.')
+        assert.equal(continued.message, 'Agent B was told to finish resolving the conflicts of "Ship it" and report.')
         assert.equal(continued.view.resolver?.pausedAt, null)
         const note = fake.sent.at(-1) as string[]
         assert.deepEqual([argOf(note, '--to'), argOf(note, '--from'), argOf(note, '--run'), argOf(note, '--subject')], ['dispatch:ctx_task_3', home.terminal, home.runId, 'Continue'])
@@ -3847,17 +3847,17 @@ test('a resolver that ends its turn without reporting shows paused with Continue
         assert.equal((await shipItCard(worker))?.attention ?? null, null)
         clock.set('2026-11-11T10:23:00Z')
         const needs = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
-        assert.match(needs.attention?.text ?? '', /^Tris paused without reporting while resolving the conflicts/)
-        await waitFor(() => (shown(host).some((entry) => entry.title === 'Tris needs you') ? true : undefined), 5_000)
+        assert.match(needs.attention?.text ?? '', /^Agent B paused without reporting while resolving the conflicts/)
+        await waitFor(() => (shown(host).some((entry) => entry.title === 'Agent B needs you') ? true : undefined), 5_000)
         assert.equal((await resolveStatus(worker)).resolver?.waiting, true)
         await sleep(800)
-        assert.equal(shown(host).filter((entry) => entry.title === 'Tris needs you').length, 1)
+        assert.equal(shown(host).filter((entry) => entry.title === 'Agent B needs you').length, 1)
 
         // Stop ends it, and the card no longer needs you.
         await worker.request('task.stopResolve', { key: SHIP_KEY })
         await waitForCard(worker, (item) => !item.attention)
       },
-      { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
+      { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: 'agent-b' } }
     ), () => removeTempFolder(wt))
   }))
 
@@ -3867,7 +3867,7 @@ test("a task's worktree left mid-rebase by an earlier resolver is never touched 
     key: SHIP_KEY,
     phase: resolver ? 'resolving' : 'conflict',
     base: 'main',
-    branch: 'orchestra/bagas-ship-it',
+    branch: 'orchestra/agent-a-ship-it',
     commit: null,
     totals: null,
     steps: [],
@@ -3879,9 +3879,9 @@ test("a task's worktree left mid-rebase by an earlier resolver is never touched 
     resolver,
     updatedAt: '2026-11-09T11:00:00Z'
   })
-  const older = view({ agent: 'tris', name: 'Tris', taskId: 'task_old', dispatchId: 'ctx_old', startedAt: '2026-11-09T11:00:00Z', report: null })
+  const older = view({ agent: 'agent-b', name: 'Agent B', taskId: 'task_old', dispatchId: 'ctx_old', startedAt: '2026-11-09T11:00:00Z', report: null })
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipCommits(repo, fake, 1)
@@ -3889,7 +3889,7 @@ test("a task's worktree left mid-rebase by an earlier resolver is never touched 
       writeFileSync(join(repo, 'README.md'), '# Repo, elsewhere\n')
       git(repo, 'commit', '-q', '-am', 'feat: elsewhere')
       const tasks = approvedShip()
-      fake.tasks.push(...tasks, { id: 'task_old', spec: '# Resolve merge conflicts: Ship it\n', status: 'dispatched', task_title: 'Tris: Resolve conflicts — Ship it', created_at: '2026-11-09 11:00:00' })
+      fake.tasks.push(...tasks, { id: 'task_old', spec: '# Resolve merge conflicts: Ship it\n', status: 'dispatched', task_title: 'Agent B: Resolve conflicts — Ship it', created_at: '2026-11-09 11:00:00' })
       fake.shows.ctx_old = { runId: 'run_board', taskId: 'task_old', liveness: 'live', state: 'ready', activity: 'working' }
       boardSees(bin, tasks)
       await worker.request('board.load', { force: true })
@@ -3898,7 +3898,7 @@ test("a task's worktree left mid-rebase by an earlier resolver is never touched 
       // While it runs, nothing touches the worktree: Resolve conflicts and Approve & merge are refused.
       assert.equal((await resolveStatus(worker)).phase, 'resolving')
       await assert.rejects(() => worker.request('task.resolve', { key: SHIP_KEY }), /found no conflict on "Ship it" to resolve/)
-      await assert.rejects(() => worker.request('task.merge', { key: SHIP_KEY }), /Tris is resolving the conflicts of "Ship it"/)
+      await assert.rejects(() => worker.request('task.merge', { key: SHIP_KEY }), /Agent B is resolving the conflicts of "Ship it"/)
       assert.match(String(git(wt, 'status')), /rebase in progress/)
 
       // It exits without a report: the card is back at its conflict. A leftover rebase of it is aborted when Resolve conflicts starts.
@@ -3911,14 +3911,14 @@ test("a task's worktree left mid-rebase by an earlier resolver is never touched 
       assert.ok(resolved.message.includes(resolved.view.resolver?.restored ?? '-'), resolved.message)
       atReviewed(wt, reviewed)
     },
-    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' }, mergeViews: { [SHIP_KEY]: older } }
+    { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: 'agent-b' }, mergeViews: { [SHIP_KEY]: older } }
   ), () => removeTempFolder(wt))
 })
 
 test("Resolve conflicts refuses, and leaves alone, a rebase in the task's worktree that no resolver of the card left", () => {
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP, 'tris-review-ship-it.md': SHIP_REVIEW_R1 },
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
     async ({ dir, bin, fake, worker }) => {
       wt = await shipConflict(dirname(dir), bin, fake, worker)
       halfRebased(wt)
@@ -3926,25 +3926,25 @@ test("Resolve conflicts refuses, and leaves alone, a rebase in the task's worktr
       assert.match(String(git(wt, 'status')), /rebase in progress/)
       assert.equal(fake.starts.length, 0, 'no resolver started')
     },
-    { git: true, agents: [TRIS], workers: [retained('task_1')], board: { resolver: 'tris' } }
+    { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: 'agent-b' } }
   ), () => removeTempFolder(wt))
 })
 
 test('a card In Progress whose branch is merged is not marked Merged; a refresh only reads', () => {
-  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'running', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'running', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP },
+    { 'agent-a-ship-it.md': SHIP },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipWorktree(repo, fake)
-      git(repo, 'merge', '-q', '--no-ff', '-m', 'Merge orchestra/bagas-ship-it', 'orchestra/bagas-ship-it')
+      git(repo, 'merge', '-q', '--no-ff', '-m', 'Merge orchestra/agent-a-ship-it', 'orchestra/agent-a-ship-it')
       fake.tasks.push(task)
       boardSees(bin, [task])
       const board = (await worker.request('board.load', { force: true })) as BoardResult
-      assert.equal(board.ok && board.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')?.column, 'In Progress')
+      assert.equal(board.ok && board.snapshot.items.find((item) => item.key === 'spec:agent-a-ship-it')?.column, 'In Progress')
       await worker.request('board.load', { force: true })
-      assert.ok(!readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8').includes('## Review'))
+      assert.ok(!readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8').includes('## Review'))
       assert.deepEqual(cleanupCalls(fake), [])
       assert.ok(hasShipBranch(repo) && existsSync(wt))
     },
@@ -3953,19 +3953,19 @@ test('a card In Progress whose branch is merged is not marked Merged; a refresh 
 })
 
 test('Closed closes the sessions of the card and keeps its worktree and branch', () => {
-  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP },
+    { 'agent-a-ship-it.md': SHIP },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipWorktree(repo, fake)
-      git(repo, 'merge', '-q', '--no-edit', 'orchestra/bagas-ship-it')
+      git(repo, 'merge', '-q', '--no-edit', 'orchestra/agent-a-ship-it')
       fake.tasks.push(task)
       boardSees(bin, [task])
       await worker.request('board.load', { force: true })
-      const closed = (await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'Done', verdict: 'Closed' })) as { message: string }
-      assert.match(closed.message, /^Wrote "Closed — .*" in tasks\/bagas-ship-it\.md\. Closed 1 session of the task\.$/)
+      const closed = (await worker.request('task.move', { key: 'spec:agent-a-ship-it', to: 'Done', verdict: 'Closed' })) as { message: string }
+      assert.match(closed.message, /^Wrote "Closed — .*" in tasks\/agent-a-ship-it\.md\. Closed 1 session of the task\.$/)
       assert.deepEqual(workerState(fake), { task_1: 'released' })
       assert.ok(!fake.calls.includes('worktree rm'))
       assert.ok(hasShipBranch(repo) && existsSync(wt))
@@ -3975,15 +3975,15 @@ test('Closed closes the sessions of the card and keeps its worktree and branch',
 })
 
 function checkSavedLegacyMergeSteps(status: 'completed' | 'failed') {
-  const merged = `${SHIP.trimEnd()}\n\n## Review\nMerged — 2026-11-09 10:00 UTC (merged by Orchestra Board: orchestra/bagas-ship-it is in main at abc1234).\n`
-  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status, task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  const merged = `${SHIP.trimEnd()}\n\n## Review\nMerged — 2026-11-09 10:00 UTC (merged by Orchestra Board: orchestra/agent-a-ship-it is in main at abc1234).\n`
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status, task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }
   const old = (kind: string, name: string, detail: string, command: string | null = null) => ({ kind, name, command, state: 'passed', detail, output: '', ms: command ? 4000 : null, worker: kind !== 'merge' })
-  const sentence = 'Closed 1 session of the task. Orca kept open: ctx_old (busy). Kept the worktree and the branch orchestra/bagas-ship-it: a session of the task may still be open in it.'
+  const sentence = 'Closed 1 session of the task. Orca kept open: ctx_old (busy). Kept the worktree and the branch orchestra/agent-a-ship-it: a session of the task may still be open in it.'
   const landing = {
-    key: 'spec:bagas-ship-it',
+    key: 'spec:agent-a-ship-it',
     phase: 'merged',
     base: 'main',
-    branch: 'orchestra/bagas-ship-it',
+    branch: 'orchestra/agent-a-ship-it',
     commit: { hash: 'f'.repeat(40), subject: 'feat: ship it', body: '', count: 1 },
     totals: { files: 1, added: 1, removed: 1 },
     steps: [
@@ -4002,16 +4002,16 @@ function checkSavedLegacyMergeSteps(status: 'completed' | 'failed') {
   }
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': merged },
+    { 'agent-a-ship-it.md': merged },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipWorktree(repo, fake)
       fake.tasks.push(task)
       boardSees(bin, [task])
       mkdirSync(join(dir, 'state', 'history'), { recursive: true })
-      writeFileSync(join(dir, 'state', 'history', 'bagas-ship-it.json'), JSON.stringify({ version: 1, savedAt: landing.updatedAt, rounds: [], branch: landing.branch, landing }))
+      writeFileSync(join(dir, 'state', 'history', 'agent-a-ship-it.json'), JSON.stringify({ version: 1, savedAt: landing.updatedAt, rounds: [], branch: landing.branch, landing }))
       await worker.request('board.load', { force: true })
-      const view = ((await worker.request('task.mergeStatus', { key: 'spec:bagas-ship-it' })) as { view: MergeView }).view
+      const view = ((await worker.request('task.mergeStatus', { key: 'spec:agent-a-ship-it' })) as { view: MergeView }).view
       assert.deepEqual([view.phase, view.merge], ['merged', landing.merge])
       assert.deepEqual(view.steps.map((entry) => entry.name), ['One commit of its own', 'Merge into main', 'test', 'Merge --no-ff into main'], 'the saved names stay')
       assert.deepEqual(
@@ -4025,7 +4025,7 @@ function checkSavedLegacyMergeSteps(status: 'completed' | 'failed') {
       assert.equal(view.cleanupResult, undefined)
       assert.equal(view.cleanup, sentence, 'the saved sentence shows')
       // It has a Merge section, so the side panel's "Left over" links to its Cleanup step.
-      const detail = (await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }
+      const detail = (await worker.request('board.item', { key: 'spec:agent-a-ship-it' })) as { item: BoardItem }
       assert.deepEqual(detail.item.cleanup, { sessions: 1, worktree: wt, branch: null, inMergeSection: true })
     },
     { git: true, workers: [retained('task_1')] }
@@ -4038,16 +4038,16 @@ test('a Merged card whose round failed with no report shows its saved legacy Mer
 
 test('a Merged card that still holds sessions or its worktree offers Clean up, which runs the same steps; a refresh never cleans up', () => {
   const merged = `${SHIP.trimEnd()}\n\n## Review\nMerged — 2026-11-09 10:00 UTC (user via Orchestra Board).\n`
-  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': merged, 'bagas-later.md': `${HEAD}# Task: Later\n\n**Priority:** P3\n\nLater.\n` },
+    { 'agent-a-ship-it.md': merged, 'agent-a-later.md': `${HEAD}# Task: Later\n\n**Priority:** P3\n\nLater.\n` },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipWorktree(repo, fake)
       fake.tasks.push(task)
       boardSees(bin, [task])
-      const left = async () => ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item.cleanup ?? null
+      const left = async () => ((await worker.request('board.item', { key: 'spec:agent-a-ship-it' })) as { item: BoardItem }).item.cleanup ?? null
       await worker.request('board.load', { force: true })
       // Merged outside Approve & merge: no Merge section, so the side panel keeps its own Clean up.
       assert.deepEqual(await left(), { sessions: 1, worktree: wt, branch: null, inMergeSection: false })
@@ -4055,18 +4055,18 @@ test('a Merged card that still holds sessions or its worktree offers Clean up, w
       assert.deepEqual(cleanupCalls(fake), [], 'neither a refresh nor the details clean up')
       assert.equal(workerState(fake).task_1, 'retained')
 
-      await assert.rejects(() => worker.request('task.cleanup', { key: 'spec:bagas-later' }), /Only a Done card is cleaned up; "Later" is/)
+      await assert.rejects(() => worker.request('task.cleanup', { key: 'spec:agent-a-later' }), /Only a Done card is cleaned up; "Later" is/)
       // Merged on the board, but the branch never reached main: the sessions close, the worktree stays.
-      const first = (await worker.request('task.cleanup', { key: 'spec:bagas-ship-it' })) as { message: string }
-      assert.equal(first.message, "Closed 1 session of the task. Kept the worktree and the branch orchestra/bagas-ship-it: it is not merged into main (README.md differs in main's checkout).")
+      const first = (await worker.request('task.cleanup', { key: 'spec:agent-a-ship-it' })) as { message: string }
+      assert.equal(first.message, "Closed 1 session of the task. Kept the worktree and the branch orchestra/agent-a-ship-it: it is not merged into main (README.md differs in main's checkout).")
       assert.deepEqual(await left(), { sessions: 0, worktree: wt, branch: null, inMergeSection: false })
 
-      git(repo, 'merge', '-q', '--no-edit', 'orchestra/bagas-ship-it')
+      git(repo, 'merge', '-q', '--no-edit', 'orchestra/agent-a-ship-it')
       await worker.request('board.load', { force: true })
       assert.ok(existsSync(wt) && hasShipBranch(repo), 'a refresh after the merge removes nothing')
-      const tip = String(git(repo, 'rev-parse', '--short', 'orchestra/bagas-ship-it')).trim()
-      const second = (await worker.request('task.cleanup', { key: 'spec:bagas-ship-it' })) as { message: string }
-      assert.equal(second.message, `No session of the task was open. Removed the worktree and deleted the branch orchestra/bagas-ship-it, was ${tip} (merged into main).`)
+      const tip = String(git(repo, 'rev-parse', '--short', 'orchestra/agent-a-ship-it')).trim()
+      const second = (await worker.request('task.cleanup', { key: 'spec:agent-a-ship-it' })) as { message: string }
+      assert.equal(second.message, `No session of the task was open. Removed the worktree and deleted the branch orchestra/agent-a-ship-it, was ${tip} (merged into main).`)
       assert.ok(!existsSync(wt) && !hasShipBranch(repo))
       assert.equal(await left(), null)
     },
@@ -4075,10 +4075,10 @@ test('a Merged card that still holds sessions or its worktree offers Clean up, w
 })
 
 test('a round that failed with no report reads Merged after the verdict, refuses removal, and cleans up its landed branch', () => {
-  const task = { id: 'task_1', spec: SHIP, status: 'failed', result: 'worker crashed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  const task = { id: 'task_1', spec: SHIP, status: 'failed', result: 'worker crashed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': SHIP },
+    { 'agent-a-ship-it.md': SHIP },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipWorktree(repo, fake)
@@ -4098,7 +4098,7 @@ test('a round that failed with no report reads Merged after the verdict, refuses
       assert.equal(merged.cleanup?.worktree, wt)
 
       const commit = String(git(wt, 'rev-parse', 'HEAD')).trim()
-      git(repo, 'merge', '-q', '--no-ff', '--no-edit', 'orchestra/bagas-ship-it')
+      git(repo, 'merge', '-q', '--no-ff', '--no-edit', 'orchestra/agent-a-ship-it')
       const landing = String(git(repo, 'rev-parse', 'HEAD')).trim()
       const { plan } = (await worker.request('task.removePlan', { key: SHIP_KEY })) as { plan: RemovalPlan }
       const reason = `"Ship it" is Merged: its work is in the base branch's history, so it cannot be removed.`
@@ -4107,9 +4107,9 @@ test('a round that failed with no report reads Merged after the verdict, refuses
       assert.ok(existsSync(wt) && hasShipBranch(repo))
 
       const cleaned = (await worker.request('task.cleanup', { key: SHIP_KEY })) as { message: string }
-      assert.match(cleaned.message, /Removed the worktree and deleted the branch orchestra\/bagas-ship-it/)
+      assert.match(cleaned.message, /Removed the worktree and deleted the branch orchestra\/agent-a-ship-it/)
       assert.ok(!existsSync(wt) && !hasShipBranch(repo))
-      const history = JSON.parse(readFileSync(join(dir, 'state', 'history', 'bagas-ship-it.json'), 'utf8')) as CardHistory
+      const history = JSON.parse(readFileSync(join(dir, 'state', 'history', 'agent-a-ship-it.json'), 'utf8')) as CardHistory
       assert.equal(history.merge, landing)
       assert.deepEqual(history.rounds.find((round) => round.taskId === task.id)?.commits.map(({ hash, subject }) => [hash, subject]), [[commit, 'ship it']])
     },
@@ -4120,8 +4120,8 @@ test('a round that failed with no report reads Merged after the verdict, refuses
 test("a Merged card left with sessions that moved to a later round shows only its worktree, and Clean up removes it once the branch landed", () => {
   const merged = `${SHIP_REWORKED.trimEnd()}\nMerged — 2026-11-09 11:00 UTC (user via Orchestra Board).\n`
   const tasks: OrcaTaskRow[] = [
-    { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' },
-    { id: 'task_2', spec: SHIP_REWORKED, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 09:00:00' }
+    { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' },
+    { id: 'task_2', spec: SHIP_REWORKED, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 09:00:00' }
   ]
   // What an earlier cleanup left: round 1's Dispatch still reads retained on the terminal round 2 took over and released.
   const workers: WorkerRow[] = [
@@ -4130,21 +4130,21 @@ test("a Merged card left with sessions that moved to a later round shows only it
   ]
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': merged },
+    { 'agent-a-ship-it.md': merged },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipWorktree(repo, fake)
-      git(repo, 'merge', '-q', '--no-ff', '-m', 'Merge orchestra/bagas-ship-it', 'orchestra/bagas-ship-it')
+      git(repo, 'merge', '-q', '--no-ff', '-m', 'Merge orchestra/agent-a-ship-it', 'orchestra/agent-a-ship-it')
       fake.releases.ctx_task_1 = { state: 'retained', reason: 'ownership_transferred' }
       fake.tasks.push(...tasks)
       boardSees(bin, tasks)
-      const left = async () => ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item.cleanup ?? null
+      const left = async () => ((await worker.request('board.item', { key: 'spec:agent-a-ship-it' })) as { item: BoardItem }).item.cleanup ?? null
       await worker.request('board.load', { force: true })
       // Merged outside the board: no Merge section, so the side panel keeps Clean up.
       assert.deepEqual(await left(), { sessions: 0, worktree: wt, branch: null, inMergeSection: false })
-      const tip = String(git(repo, 'rev-parse', '--short', 'orchestra/bagas-ship-it')).trim()
-      const done = (await worker.request('task.cleanup', { key: 'spec:bagas-ship-it' })) as { message: string }
-      assert.equal(done.message, `No session of the task was open. Removed the worktree and deleted the branch orchestra/bagas-ship-it, was ${tip} (merged into main).`)
+      const tip = String(git(repo, 'rev-parse', '--short', 'orchestra/agent-a-ship-it')).trim()
+      const done = (await worker.request('task.cleanup', { key: 'spec:agent-a-ship-it' })) as { message: string }
+      assert.equal(done.message, `No session of the task was open. Removed the worktree and deleted the branch orchestra/agent-a-ship-it, was ${tip} (merged into main).`)
       assert.ok(!existsSync(wt) && !hasShipBranch(repo))
       assert.equal(await left(), null)
     },
@@ -4158,21 +4158,21 @@ test('a Closed card with a session still open offers Clean up, which closes the 
 ## Review
 Closed — 2026-11-09 10:00 UTC (user via Orchestra Board).
 `
-  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }
   let wt = ''
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': closed },
+    { 'agent-a-ship-it.md': closed },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipWorktree(repo, fake)
-      git(repo, 'merge', '-q', '--no-edit', 'orchestra/bagas-ship-it')
+      git(repo, 'merge', '-q', '--no-edit', 'orchestra/agent-a-ship-it')
       fake.tasks.push(task)
       boardSees(bin, [task])
-      const left = async () => ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item.cleanup ?? null
+      const left = async () => ((await worker.request('board.item', { key: 'spec:agent-a-ship-it' })) as { item: BoardItem }).item.cleanup ?? null
       await worker.request('board.load', { force: true })
       assert.deepEqual(await left(), { sessions: 1, worktree: null, branch: null }, 'only Merged offers to remove the worktree')
       assert.deepEqual(cleanupCalls(fake), [])
-      const cleaned = (await worker.request('task.cleanup', { key: 'spec:bagas-ship-it' })) as { message: string }
+      const cleaned = (await worker.request('task.cleanup', { key: 'spec:agent-a-ship-it' })) as { message: string }
       assert.equal(cleaned.message, 'Closed 1 session of the task.')
       assert.deepEqual(cleanupCalls(fake), ['orchestration worker-release'])
       assert.ok(existsSync(wt) && hasShipBranch(repo), 'the worktree and the branch stay')
@@ -4182,9 +4182,9 @@ Closed — 2026-11-09 10:00 UTC (user via Orchestra Board).
   ), () => removeTempFolder(wt))
 })
 
-// Reviews: a reported card of Bagas's whose spec names Tris as reviewer, on its own branch.
-const SHIPPED = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** tris\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
-const reviewSpec = (round: number) => `# Tris\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/bagas-ship-it.md (round ${round})\n\n## Goal\nReview it.\n`
+// Reviews: a reported card of Agent A's whose spec names Agent B as reviewer, on its own branch.
+const SHIPPED = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** agent-b\n**Branch:** orchestra/agent-a-ship-it\n\nShip it.\n`
+const reviewSpec = (round: number) => `# Agent B\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/agent-a-ship-it.md (round ${round})\n\n## Goal\nReview it.\n`
 const shippedTask = (id: string, at: string): OrcaTaskRow => ({ id, spec: SHIPPED, status: 'completed', task_title: 'Ship it', created_at: at })
 const reviewStarted = (worker: { posts: readonly { event: string; payload?: unknown }[] }) => notices(worker).filter((message) => message.startsWith('Review started'))
 /**
@@ -4204,43 +4204,43 @@ const waitingReviews = (host: ReturnType<typeof boardHost>, dir: string) => {
 const shipItCard = async (worker: MountedWorker) => {
   const result = (await worker.request('board.load', { force: true })) as BoardResult
   assert.ok(result.ok)
-  return result.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')
+  return result.snapshot.items.find((item) => item.key === 'spec:agent-a-ship-it')
 }
 
 test('with reviews automatic, a report starts one review by the picked reviewer in the task branch, says so, and the card shows the reviewer', () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED },
+    { 'agent-a-ship-it.md': SHIPPED },
     async ({ dir, bin, fake, worker }) => {
       const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
       fake.tasks.push(round1)
       boardSees(bin, [round1])
       await worker.request('board.load', { force: true })
-      assert.deepEqual(await waitFor(() => (reviewStarted(worker).length ? reviewStarted(worker) : undefined)), ['Review started: Tris reviews "Ship it".'])
-      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
+      assert.deepEqual(await waitFor(() => (reviewStarted(worker).length ? reviewStarted(worker) : undefined)), ['Review started: Agent B reviews "Ship it".'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-b-review-ship-it.md'])
       const start = fake.starts[0]
-      assert.equal(start[start.indexOf('--worktree') + 1], 'branch:orchestra/bagas-ship-it')
+      assert.equal(start[start.indexOf('--worktree') + 1], 'branch:orchestra/agent-a-ship-it')
       // The reviewer starts in the task's worktree, where the team folder is not: the spec names it by its full path.
-      const review = readFileSync(join(dir, 'tasks', 'tris-review-ship-it.md'), 'utf8')
-      assert.ok(review.includes(`\`${join(dir, 'tasks/bagas-ship-it.md')}\` (read-only`), review)
+      const review = readFileSync(join(dir, 'tasks', 'agent-b-review-ship-it.md'), 'utf8')
+      assert.ok(review.includes(`\`${join(dir, 'tasks/agent-a-ship-it.md')}\` (read-only`), review)
       assert.ok(!review.includes('.orca-team/tasks/'))
 
       boardSees(bin, fake.tasks)
       const card = await shipItCard(worker)
-      assert.equal(card?.reviewer?.persona, 'tris')
+      assert.equal(card?.reviewer?.persona, 'agent-b')
       assert.equal(card?.state, 'reviewing')
       await new Promise((resolve) => setTimeout(resolve, 1500))
       await worker.request('board.load', { force: true })
       await new Promise((resolve) => setTimeout(resolve, 1500))
       assert.equal(fake.starts.length, 1)
       assert.equal(reviewStarted(worker).length, 1)
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-ship-it.md', 'tris-review-ship-it.md'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-ship-it.md', 'agent-b-review-ship-it.md'])
     },
-    { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
+    { board: { picker: 'lead', lead: 'agent-a' }, agents: [AGENT_B] }
   ))
 
 test('with reviews ask, a report waits for you; switching to automatically starts its review', () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED },
+    { 'agent-a-ship-it.md': SHIPPED },
     async ({ dir, bin, fake, worker }) => {
       const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
       fake.tasks.push(round1)
@@ -4250,20 +4250,20 @@ test('with reviews ask, a report waits for you; switching to automatically start
       await worker.request('board.load', { force: true })
       await new Promise((resolve) => setTimeout(resolve, 1500))
       assert.equal(fake.starts.length, 0)
-      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['bagas-ship-it.md'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['agent-a-ship-it.md'])
       assert.equal((await shipItCard(worker))?.state, 'not-reviewed')
 
-      const state = (await worker.request('team.saveBoard', { board: { picker: 'lead', lead: 'bagas', branch: 'current', commands: true, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null } })) as TeamState
+      const state = (await worker.request('team.saveBoard', { board: { picker: 'lead', lead: 'agent-a', branch: 'current', commands: true, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null } })) as TeamState
       assert.equal(state.config.board.reviews, 'auto')
       await refreshUntil(worker, () => (reviewStarted(worker).length ? true : undefined))
-      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-b-review-ship-it.md'])
     },
-    { board: { picker: 'lead', lead: 'bagas', reviews: 'ask' }, agents: [TRIS] }
+    { board: { picker: 'lead', lead: 'agent-a', reviews: 'ask' }, agents: [AGENT_B] }
   ))
 
 test('with you as picker, a completed round waits for you and its review brief has no failure note', () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED },
+    { 'agent-a-ship-it.md': SHIPPED },
     async ({ dir, bin, fake, worker }) => {
       const round1 = {
         ...shippedTask('task_1', '2026-11-09 08:00:00'),
@@ -4277,17 +4277,17 @@ test('with you as picker, a completed round waits for you and its review brief h
       await new Promise((resolve) => setTimeout(resolve, 1500))
       assert.equal(fake.starts.length, 0)
       assert.equal((await shipItCard(worker))?.state, 'not-reviewed')
-      await worker.request('task.review', { key: SHIP_KEY, reviewer: 'tris' })
-      const brief = readFileSync(join(dir, 'tasks', 'tris-review-ship-it.md'), 'utf8')
+      await worker.request('task.review', { key: SHIP_KEY, reviewer: 'agent-b' })
+      const brief = readFileSync(join(dir, 'tasks', 'agent-b-review-ship-it.md'), 'utf8')
       assert.ok(!brief.includes('The worker reported the round as failed'), brief)
     },
-    { agents: [TRIS] }
+    { agents: [AGENT_B] }
   ))
 
 test('a restart after the review spec is written and before the reviewer starts ends with one review spec and one review task', () => {
   const gate = deferred()
   return withBoard(
-    { 'bagas-ship-it.md': SHIPPED },
+    { 'agent-a-ship-it.md': SHIPPED },
     async ({ dir, bin, fake, worker, host }) => {
       const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
       fake.tasks.push(round1)
@@ -4295,8 +4295,8 @@ test('a restart after the review spec is written and before the reviewer starts 
       fake.holds['orchestration worker-start'] = gate.promise
       await worker.request('board.load', { force: true })
       await waitFor(() => fake.starts.length === 1 || undefined)
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-ship-it.md', 'tris-review-ship-it.md'])
-      assert.deepEqual(waitingReviews(host, dir), { 'spec:bagas-ship-it': { round: 1, reviewer: 'tris' } })
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-ship-it.md', 'agent-b-review-ship-it.md'])
+      assert.deepEqual(waitingReviews(host, dir), { 'spec:agent-a-ship-it': { round: 1, reviewer: 'agent-b' } })
       // The worker stops (a reload) while Orca has not made the task; the launch then fails before it does.
       fake.failStart = 'The request was cut off: the plugin reloaded.'
       await worker.deactivate()
@@ -4308,10 +4308,10 @@ test('a restart after the review spec is written and before the reviewer starts 
 
       const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
-        assert.deepEqual(await waitFor(() => (reviewStarted(reloaded).length ? reviewStarted(reloaded) : undefined)), ['Review started: Tris reviews "Ship it".'])
-        assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md', 'tris-review-ship-it.md'])
+        assert.deepEqual(await waitFor(() => (reviewStarted(reloaded).length ? reviewStarted(reloaded) : undefined)), ['Review started: Agent B reviews "Ship it".'])
+        assert.deepEqual(fake.starts.map(specArg), ['agent-b-review-ship-it.md', 'agent-b-review-ship-it.md'])
         assert.deepEqual(fake.tasks.map((task) => task.id), ['task_1', 'task_2'])
-        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-ship-it.md', 'tris-review-ship-it.md'])
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-ship-it.md', 'agent-b-review-ship-it.md'])
         assert.deepEqual(host.data().storage.reviewWait, {})
         boardSees(bin, fake.tasks)
         assert.equal((await shipItCard(reloaded))?.state, 'reviewing')
@@ -4325,33 +4325,33 @@ test('a restart after the review spec is written and before the reviewer starts 
         await reloaded.deactivate()
       }
     },
-    { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
+    { board: { picker: 'lead', lead: 'agent-a' }, agents: [AGENT_B] }
   )
 })
 
 test('Start review on a round whose review spec exists starts that spec; the same reviewer again is refused, and so is the implementer', () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': reviewSpec(1) },
+    { 'agent-a-ship-it.md': SHIPPED, 'agent-b-review-ship-it.md': reviewSpec(1) },
     async ({ dir, bin, fake, worker }) => {
       const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
       fake.tasks.push(round1)
       boardSees(bin, [round1])
       const card = await shipItCard(worker)
       assert.equal(card?.state, 'not-reviewed')
-      assert.equal(card?.label, 'Review not started: Tris')
-      await assert.rejects(() => worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer: 'bagas' }), /cannot review their own work/)
-      const reply = (await worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer: 'tris' })) as { message: string }
-      assert.equal(reply.message, 'Tris is reviewing it (Orca task task_2), from the review spec this round already had.')
-      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-ship-it.md', 'tris-review-ship-it.md'])
-      await assert.rejects(() => worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer: 'tris' }), /Tris already reviews round 1 of "Ship it" \(Orca task task_2/)
+      assert.equal(card?.label, 'Review not started: Agent B')
+      await assert.rejects(() => worker.request('task.review', { key: 'spec:agent-a-ship-it', reviewer: 'agent-a' }), /cannot review their own work/)
+      const reply = (await worker.request('task.review', { key: 'spec:agent-a-ship-it', reviewer: 'agent-b' })) as { message: string }
+      assert.equal(reply.message, 'Agent B is reviewing it (Orca task task_2), from the review spec this round already had.')
+      assert.deepEqual(fake.starts.map(specArg), ['agent-b-review-ship-it.md'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-ship-it.md', 'agent-b-review-ship-it.md'])
+      await assert.rejects(() => worker.request('task.review', { key: 'spec:agent-a-ship-it', reviewer: 'agent-b' }), /Agent B already reviews round 1 of "Ship it" \(Orca task task_2/)
       assert.equal(fake.starts.length, 1)
     },
-    { agents: [TRIS] }
+    { agents: [AGENT_B] }
   ))
 
 test("a review asked for without a reviewer starts nobody when Jev's Noul says no agent can review, and Jev's pick when it says yes", async () => {
-  const unnamed = SHIPPED.replace('**Reviewer:** tris\n', '')
+  const unnamed = SHIPPED.replace('**Reviewer:** agent-b\n', '')
   const saved = globalThis.fetch
   let canReview = 0.2
   globalThis.fetch = (async () =>
@@ -4359,11 +4359,11 @@ test("a review asked for without a reviewer starts nobody when Jev's Noul says n
       JSON.stringify({
         model: 'jev-test',
         answers: {
-          assignee: { type: 'choice', choice: 'bagas', probabilities: { bagas: 0.9, tris: 0.1 } },
+          assignee: { type: 'choice', choice: 'agent-a', probabilities: { 'agent-a': 0.9, 'agent-b': 0.1 } },
           assignee_fits: { type: 'noul', noul: 0.9 },
           reviewer_fits: { type: 'noul', noul: canReview },
-          'fit:bagas': { type: 'score', score: 2.7, confidence: 0.7 },
-          'fit:tris': { type: 'score', score: 2.8, confidence: 0.7 },
+          'fit:agent-a': { type: 'score', score: 2.7, confidence: 0.7 },
+          'fit:agent-b': { type: 'score', score: 2.8, confidence: 0.7 },
           priority: { type: 'score', score: 1, confidence: 0.8 }
         }
       }),
@@ -4371,20 +4371,20 @@ test("a review asked for without a reviewer starts nobody when Jev's Noul says n
     )) as typeof fetch
   try {
     await withBoard(
-      { 'bagas-ship-it.md': unnamed },
+      { 'agent-a-ship-it.md': unnamed },
       async ({ bin, fake, worker }) => {
         const round1: OrcaTaskRow = { id: 'task_1', spec: unnamed, status: 'completed', task_title: 'Ship it', created_at: '2026-11-09 08:00:00' }
         fake.tasks.push(round1)
         boardSees(bin, [round1])
         await shipItCard(worker)
-        await assert.rejects(() => worker.request('task.review', { key: 'spec:bagas-ship-it' }), /No agent fits \(Jev: 20% that one does\)\. Pick a reviewer\./)
+        await assert.rejects(() => worker.request('task.review', { key: 'spec:agent-a-ship-it' }), /No agent fits \(Jev: 20% that one does\)\. Pick a reviewer\./)
         assert.equal(fake.starts.length, 0, 'not even the Strong fit starts')
         canReview = 0.9
-        await worker.request('jev.assess', { key: 'spec:bagas-ship-it' })
-        const reply = (await worker.request('task.review', { key: 'spec:bagas-ship-it' })) as { message: string }
-        assert.match(reply.message, /^Tris is reviewing it/)
+        await worker.request('jev.assess', { key: 'spec:agent-a-ship-it' })
+        const reply = (await worker.request('task.review', { key: 'spec:agent-a-ship-it' })) as { message: string }
+        assert.match(reply.message, /^Agent B is reviewing it/)
       },
-      { board: { picker: 'jev', reviews: 'ask' }, settings: { jevAuto: false }, secrets: { jevToken: 'test-token' }, agents: [TRIS] }
+      { board: { picker: 'jev', reviews: 'ask' }, settings: { jevAuto: false }, secrets: { jevToken: 'test-token' }, agents: [AGENT_B] }
     )
   } finally {
     globalThis.fetch = saved
@@ -4394,41 +4394,41 @@ test("a review asked for without a reviewer starts nobody when Jev's Noul says n
 test("a round-2 review spec that never started is started, though round 1's review has the same title", () => {
   const reworked = `${SHIPPED}\n## Review\nChanges requested — 2026-11-09 (user via Orchestra Board).\nRework — 2026-11-09 (user via Orchestra Board).\n`
   return withBoard(
-    { 'bagas-ship-it.md': reworked, 'tris-review-ship-it.md': reviewSpec(1), 'tris-review-ship-it-2.md': reviewSpec(2) },
+    { 'agent-a-ship-it.md': reworked, 'agent-b-review-ship-it.md': reviewSpec(1), 'agent-b-review-ship-it-2.md': reviewSpec(2) },
     async ({ dir, bin, fake, worker }) => {
       const review1: OrcaTaskRow = { id: 'task_2', spec: reviewSpec(1), status: 'completed', task_title: 'Review — Ship it', created_at: '2026-11-09 08:30:00' }
       fake.tasks.push(shippedTask('task_1', '2026-11-09 08:00:00'), review1, shippedTask('task_3', '2026-11-09 09:00:00'))
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
       await waitFor(() => reviewStarted(worker).length || undefined)
-      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it-2.md'])
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-ship-it.md', 'tris-review-ship-it-2.md', 'tris-review-ship-it.md'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-b-review-ship-it-2.md'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-ship-it.md', 'agent-b-review-ship-it-2.md', 'agent-b-review-ship-it.md'])
     },
-    { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
+    { board: { picker: 'lead', lead: 'agent-a' }, agents: [AGENT_B] }
   )
 })
 
-const RIZKI = { id: 'rizki', name: 'Rizki', role: 'Reviewer', agent: 'claude', active: true }
+const ARCHIVE_AGENT = { id: 'agent-archive', name: 'Agent Archive', role: 'Reviewer', agent: 'claude', active: true }
 
 /**
- * Round 1 of Ship it has Tris's review (`reviewStatus`); a person starts `reviewer`'s review, and a reload cuts that
+ * Round 1 of Ship it has Agent B's review (`reviewStatus`); a person starts `reviewer`'s review, and a reload cuts that
  * start off after its spec (`spec`) is ready and before Orca made the task. After the reload exactly one new review
  * task starts for `reviewer`, from that spec, no spec is written, and reviewWait ends empty; the same reviewer again
  * is then refused, and writes nothing.
  */
-function reviewCutOff(reviewStatus: 'completed' | 'failed', reviewer: string, spec: string, agents: Array<typeof TRIS>): Promise<void> {
+function reviewCutOff(reviewStatus: 'completed' | 'failed', reviewer: string, spec: string, agents: Array<typeof AGENT_B>): Promise<void> {
   const gate = deferred()
   const name = agents.find((agent) => agent.id === reviewer)?.name
-  const files = [...new Set(['bagas-ship-it.md', 'tris-review-ship-it.md', spec])].sort()
+  const files = [...new Set(['agent-a-ship-it.md', 'agent-b-review-ship-it.md', spec])].sort()
   return withBoard(
-    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': reviewSpec(1) },
+    { 'agent-a-ship-it.md': SHIPPED, 'agent-b-review-ship-it.md': reviewSpec(1) },
     async ({ dir, bin, fake, worker, host }) => {
       const review1: OrcaTaskRow = { id: 'task_2', spec: reviewSpec(1), status: reviewStatus, task_title: 'Review — Ship it', created_at: '2026-11-09 08:30:00' }
       fake.tasks.push(shippedTask('task_1', '2026-11-09 08:00:00'), review1)
       boardSees(bin, fake.tasks)
       assert.equal((await shipItCard(worker))?.reviewer?.status, reviewStatus)
       fake.holds['orchestration worker-start'] = gate.promise
-      const first = worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer }).then(
+      const first = worker.request('task.review', { key: 'spec:agent-a-ship-it', reviewer }).then(
         () => 'started',
         (error: Error) => error.message
       )
@@ -4437,7 +4437,7 @@ function reviewCutOff(reviewStatus: 'completed' | 'failed', reviewer: string, sp
       assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), files)
       // A refresh while the start runs keeps the review waiting, though the round has a review already.
       await worker.request('board.load', { force: true })
-      assert.deepEqual(waitingReviews(host, dir), { 'spec:bagas-ship-it': { round: 1, reviewer } })
+      assert.deepEqual(waitingReviews(host, dir), { 'spec:agent-a-ship-it': { round: 1, reviewer } })
       // A reload: the worker stops, and the launch in flight fails before Orca makes the task.
       fake.failStart = 'The request was cut off: the plugin reloaded.'
       await worker.deactivate()
@@ -4461,7 +4461,7 @@ function reviewCutOff(reviewStatus: 'completed' | 'failed', reviewer: string, sp
         assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), files, 'no new spec')
         assert.deepEqual(host.data().storage.reviewWait, {})
 
-        await assert.rejects(() => reloaded.request('task.review', { key: 'spec:bagas-ship-it', reviewer }), (error) => (error as Error).message.startsWith(`${name} already reviews round 1 of "Ship it" (Orca task task_3`))
+        await assert.rejects(() => reloaded.request('task.review', { key: 'spec:agent-a-ship-it', reviewer }), (error) => (error as Error).message.startsWith(`${name} already reviews round 1 of "Ship it" (Orca task task_3`))
         assert.equal(fake.starts.length, 2)
         assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), files)
       } finally {
@@ -4469,26 +4469,26 @@ function reviewCutOff(reviewStatus: 'completed' | 'failed', reviewer: string, sp
         await reloaded.deactivate()
       }
     },
-    { board: { picker: 'lead', lead: 'bagas' }, agents }
+    { board: { picker: 'lead', lead: 'agent-a' }, agents }
   )
 }
 
 test("another reviewer's start after a done review, cut off by a reload after its spec is written, starts that spec once after the reload", () =>
-  reviewCutOff('completed', 'rizki', 'rizki-review-ship-it.md', [TRIS, RIZKI]))
+  reviewCutOff('completed', 'agent-archive', 'agent-archive-review-ship-it.md', [AGENT_B, ARCHIVE_AGENT]))
 
 test("the same reviewer's retry after a failed review starts its failed spec again, writes none, and a reload cutting it off starts it once", () =>
-  reviewCutOff('failed', 'tris', 'tris-review-ship-it.md', [TRIS]))
+  reviewCutOff('failed', 'agent-b', 'agent-b-review-ship-it.md', [AGENT_B]))
 
 /**
- * Round 1 of Ship it has Tris's review (`reviewStatus`: done, or still running) that started over 10 minutes ago;
- * then Bagas is renamed Bagus (bagas → bagus), with reviews automatic. The started review spec still names
- * tasks/bagas-ship-it.md and reaches the card through team.json `renamed`: nothing is launched, the card shows Tris's
- * review, the review task makes no card of its own, and Start review with Tris is refused as already reviewing.
+ * Round 1 of Ship it has Agent B's review (`reviewStatus`: done, or still running) that started over 10 minutes ago;
+ * then Agent A is renamed Bagus (agent-a → bagus), with reviews automatic. The started review spec still names
+ * tasks/agent-a-ship-it.md and reaches the card through team.json `renamed`: nothing is launched, the card shows Agent B's
+ * review, the review task makes no card of its own, and Start review with Agent B is refused as already reviewing.
  */
 function renameUnderReview(reviewStatus: 'completed' | 'dispatched', label: string): Promise<void> {
   const review = reviewSpec(1)
   return withBoard(
-    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': review },
+    { 'agent-a-ship-it.md': SHIPPED, 'agent-b-review-ship-it.md': review },
     async ({ dir, bin, fake, worker }) => {
       const review1: OrcaTaskRow = { id: 'task_2', spec: review, status: reviewStatus, task_title: 'Review — Ship it', created_at: '2026-11-09 08:30:00' }
       fake.tasks.push(shippedTask('task_1', '2026-11-09 08:00:00'), review1)
@@ -4496,10 +4496,10 @@ function renameUnderReview(reviewStatus: 'completed' | 'dispatched', label: stri
       assert.equal((await shipItCard(worker))?.label, label)
 
       const team = (await worker.request('team.load')) as TeamState
-      const bagas = team.config.agents.find((agent) => agent.id === 'bagas') as Agent
-      const state = (await worker.request('team.saveAgent', { agent: { ...bagas, name: 'Bagus' }, prompt: '# Bagas\nYou build.\n', create: false })) as TeamState
-      assert.deepEqual(state.config.renamed, { bagas: 'bagus' })
-      assert.equal(readFileSync(join(dir, 'tasks', 'tris-review-ship-it.md'), 'utf8'), review, 'a started review spec stays as Orca copied it')
+      const agentA = team.config.agents.find((agent) => agent.id === 'agent-a') as Agent
+      const state = (await worker.request('team.saveAgent', { agent: { ...agentA, name: 'Bagus' }, prompt: '# Agent A\nYou build.\n', create: false })) as TeamState
+      assert.deepEqual(state.config.renamed, { 'agent-a': 'bagus' })
+      assert.equal(readFileSync(join(dir, 'tasks', 'agent-b-review-ship-it.md'), 'utf8'), review, 'a started review spec stays as Orca copied it')
 
       let loaded: BoardResult | undefined
       for (let pass = 0; pass < 3; pass += 1) {
@@ -4511,40 +4511,40 @@ function renameUnderReview(reviewStatus: 'completed' | 'dispatched', label: stri
       assert.deepEqual(reviewStarted(worker), [])
       const card = loaded.snapshot.items.find((item) => item.key === 'spec:bagus-ship-it')
       assert.equal(card?.label, label)
-      assert.equal(card?.reviewer?.persona, 'tris')
+      assert.equal(card?.reviewer?.persona, 'agent-b')
       assert.deepEqual(loaded.snapshot.items.filter((item) => item.key.startsWith('task:')).map((item) => item.key), [], 'the review task has no card of its own')
 
-      await assert.rejects(() => worker.request('task.review', { key: 'spec:bagus-ship-it', reviewer: 'tris' }), /Tris already reviews round 1 of "Ship it" \(Orca task task_2/)
+      await assert.rejects(() => worker.request('task.review', { key: 'spec:bagus-ship-it', reviewer: 'agent-b' }), /Agent B already reviews round 1 of "Ship it" \(Orca task task_2/)
       assert.equal(fake.starts.length, 0)
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagus-ship-it.md', 'tris-review-ship-it.md'], 'no new spec')
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-b-review-ship-it.md', 'bagus-ship-it.md'], 'no new spec')
     },
-    { board: { picker: 'lead', lead: 'tris', reviews: 'auto' }, agents: [TRIS] }
+    { board: { picker: 'lead', lead: 'agent-b', reviews: 'auto' }, agents: [AGENT_B] }
   )
 }
 
-test("renaming the implementer after the round's review is done starts no second review", () => renameUnderReview('completed', 'Reviewed by Tris'))
+test("renaming the implementer after the round's review is done starts no second review", () => renameUnderReview('completed', 'Reviewed by Agent B'))
 
-test("renaming the implementer while the round's review runs starts no second review", () => renameUnderReview('dispatched', 'In review: Tris'))
+test("renaming the implementer while the round's review runs starts no second review", () => renameUnderReview('dispatched', 'In review: Agent B'))
 
 test("after a rename, Start review again of a failed review started before it launches that spec, and tells the reviewer the task spec's new path", () => {
   const review = reviewSpec(1)
   return withBoard(
-    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': review },
+    { 'agent-a-ship-it.md': SHIPPED, 'agent-b-review-ship-it.md': review },
     async ({ dir, bin, fake, worker }) => {
       const review1: OrcaTaskRow = { id: 'task_2', spec: review, status: 'failed', task_title: 'Review — Ship it', created_at: '2026-11-09 08:30:00' }
       fake.tasks.push(shippedTask('task_1', '2026-11-09 08:00:00'), review1)
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
       const team = (await worker.request('team.load')) as TeamState
-      const bagas = team.config.agents.find((agent) => agent.id === 'bagas') as Agent
-      await worker.request('team.saveAgent', { agent: { ...bagas, name: 'Bagus' }, prompt: '# Bagas\nYou build.\n', create: false })
+      const agentA = team.config.agents.find((agent) => agent.id === 'agent-a') as Agent
+      await worker.request('team.saveAgent', { agent: { ...agentA, name: 'Bagus' }, prompt: '# Agent A\nYou build.\n', create: false })
       await worker.request('board.load', { force: true })
 
-      const reply = (await worker.request('task.review', { key: 'spec:bagus-ship-it', reviewer: 'tris' })) as { message: string }
-      assert.match(reply.message, /^Tris is reviewing it \(Orca task task_3\)/)
-      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
+      const reply = (await worker.request('task.review', { key: 'spec:bagus-ship-it', reviewer: 'agent-b' })) as { message: string }
+      assert.match(reply.message, /^Agent B is reviewing it \(Orca task task_3\)/)
+      assert.deepEqual(fake.starts.map(specArg), ['agent-b-review-ship-it.md'])
       assert.equal(fake.tasks[2].spec, review, 'Orca copies the spec as it was')
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagus-ship-it.md', 'tris-review-ship-it.md'], 'no new spec')
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-b-review-ship-it.md', 'bagus-ship-it.md'], 'no new spec')
       assert.equal(fake.sent.length, 1)
       const sent = fake.sent[0]
       assert.equal(sent[sent.indexOf('--to') + 1], 'dispatch:ctx_task_3')
@@ -4552,28 +4552,28 @@ test("after a rename, Start review again of a failed review started before it la
       assert.ok(body.includes(`\`${join(dir, 'tasks/bagus-ship-it.md')}\``), body)
       assert.ok(body.includes('The path in your spec is out of date.'), body)
     },
-    { board: { picker: 'lead', lead: 'tris', reviews: 'ask' }, agents: [TRIS] }
+    { board: { picker: 'lead', lead: 'agent-b', reviews: 'ask' }, agents: [AGENT_B] }
   )
 })
 
 test("after a rename, a review spec the board wrote but never started is started once, and the reviewer is told the task spec's new path", () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED },
+    { 'agent-a-ship-it.md': SHIPPED },
     async ({ dir, bin, fake, worker }) => {
       const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
       fake.tasks.push(round1)
       boardSees(bin, [round1])
       await worker.request('board.load', { force: true })
       await waitFor(() => notices(worker).find((message) => message.startsWith('The review of "Ship it" did not start')))
-      const oldPath = join(dir, 'tasks', 'bagas-ship-it.md')
-      assert.ok(readFileSync(join(dir, 'tasks', 'tris-review-ship-it.md'), 'utf8').includes(oldPath))
+      const oldPath = join(dir, 'tasks', 'agent-a-ship-it.md')
+      assert.ok(readFileSync(join(dir, 'tasks', 'agent-b-review-ship-it.md'), 'utf8').includes(oldPath))
       await worker.request('board.load', { force: true })
 
       const team = (await worker.request('team.load')) as TeamState
-      const bagas = team.config.agents.find((agent) => agent.id === 'bagas') as Agent
+      const agentA = team.config.agents.find((agent) => agent.id === 'agent-a') as Agent
       // A pass may be trying the review again just then: the rename is refused while it runs, and goes through after.
       await waitFor(() =>
-        worker.request('team.saveAgent', { agent: { ...bagas, name: 'Bagus' }, prompt: '# Bagas\nYou build.\n', create: false }).then(
+        worker.request('team.saveAgent', { agent: { ...agentA, name: 'Bagus' }, prompt: '# Agent A\nYou build.\n', create: false }).then(
           () => true,
           (error: unknown) => {
             if (/is starting or changing a task/.test(error instanceof Error ? error.message : String(error))) return undefined
@@ -4581,7 +4581,7 @@ test("after a rename, a review spec the board wrote but never started is started
           }
         )
       )
-      const moved = readFileSync(join(dir, 'tasks', 'tris-review-ship-it.md'), 'utf8')
+      const moved = readFileSync(join(dir, 'tasks', 'agent-b-review-ship-it.md'), 'utf8')
       assert.match(moved, /^\*\*Reviews:\*\* tasks\/bagus-ship-it\.md \(round 1\)$/m, 'a rename rewrites the line of a spec not started')
       assert.ok(moved.includes(oldPath), 'but not the absolute path')
 
@@ -4594,21 +4594,21 @@ test("after a rename, a review spec the board wrote but never started is started
         await worker.request('board.load', { force: true })
       }
       // Counted by the tasks Orca made: a retry already on its way when the start stopped failing succeeds too.
-      assert.deepEqual(fake.made.map(specArg), ['tris-review-ship-it.md'], 'one start, of the spec already there')
+      assert.deepEqual(fake.made.map(specArg), ['agent-b-review-ship-it.md'], 'one start, of the spec already there')
       assert.deepEqual(fake.tasks.map((task) => task.id), ['task_1', 'task_2'])
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagus-ship-it.md', 'tris-review-ship-it.md'], 'no new spec')
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-b-review-ship-it.md', 'bagus-ship-it.md'], 'no new spec')
       assert.equal(fake.sent.length, 1)
       const sent = fake.sent[0]
       assert.equal(sent[sent.indexOf('--to') + 1], 'dispatch:ctx_task_2')
       const body = sent[sent.indexOf('--body') + 1]
       assert.ok(body.includes(`\`${join(dir, 'tasks', 'bagus-ship-it.md')}\``), body)
     },
-    { board: { picker: 'lead', lead: 'tris' }, agents: [TRIS], failStart: 'Orca could not open a terminal.' }
+    { board: { picker: 'lead', lead: 'agent-b' }, agents: [AGENT_B], failStart: 'Orca could not open a terminal.' }
   ))
 
 test('a review Orca left blocked after its worker stopped counts as stopped: not started again by itself, and Start review with the same reviewer starts its spec again', () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': reviewSpec(1) },
+    { 'agent-a-ship-it.md': SHIPPED, 'agent-b-review-ship-it.md': reviewSpec(1) },
     async ({ dir, bin, fake, worker }) => {
       const review1: OrcaTaskRow = { id: 'task_2', spec: reviewSpec(1), status: 'blocked', task_title: 'Review — Ship it', created_at: '2026-11-09 08:30:00' }
       fake.tasks.push(shippedTask('task_1', '2026-11-09 08:00:00'), review1)
@@ -4623,17 +4623,17 @@ test('a review Orca left blocked after its worker stopped counts as stopped: not
       assert.equal(fake.starts.length, 0, 'as a failed review: not started again by itself')
       assert.deepEqual(reviewStarted(worker), [])
 
-      const reply = (await worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer: 'tris' })) as { message: string }
-      assert.ok(reply.message.startsWith('Tris is reviewing it (Orca task task_3)'), reply.message)
-      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'], 'its own spec, started again')
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-ship-it.md', 'tris-review-ship-it.md'], 'no new spec')
+      const reply = (await worker.request('task.review', { key: 'spec:agent-a-ship-it', reviewer: 'agent-b' })) as { message: string }
+      assert.ok(reply.message.startsWith('Agent B is reviewing it (Orca task task_3)'), reply.message)
+      assert.deepEqual(fake.starts.map(specArg), ['agent-b-review-ship-it.md'], 'its own spec, started again')
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-ship-it.md', 'agent-b-review-ship-it.md'], 'no new spec')
     },
-    { board: { picker: 'lead', lead: 'tris', reviews: 'auto' }, agents: [TRIS] }
+    { board: { picker: 'lead', lead: 'agent-b', reviews: 'auto' }, agents: [AGENT_B] }
   ))
 
 test('a waiting review whose reviewer started before a reload and failed since is not started again by itself', () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': reviewSpec(1) },
+    { 'agent-a-ship-it.md': SHIPPED, 'agent-b-review-ship-it.md': reviewSpec(1) },
     async ({ dir, bin, fake, worker, host }) => {
       // The start began at 08:29:59, Orca made task_2 at 08:30:00, and a reload cut the request off before it ended.
       const review1: OrcaTaskRow = { id: 'task_2', spec: reviewSpec(1), status: 'failed', task_title: 'Review — Ship it', created_at: '2026-11-09 08:30:00' }
@@ -4646,14 +4646,14 @@ test('a waiting review whose reviewer started before a reload and failed since i
       assert.equal(fake.starts.length, 0)
       assert.deepEqual(reviewStarted(worker), [])
       assert.deepEqual(host.data().storage.reviewWait, {})
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-ship-it.md', 'tris-review-ship-it.md'])
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-ship-it.md', 'agent-b-review-ship-it.md'])
     },
-    { board: { picker: 'lead', lead: 'tris' }, agents: [TRIS], reviewWait: { 'spec:bagas-ship-it': { round: 1, reviewer: 'tris', since: '2026-11-09T08:29:59.400Z' } } }
+    { board: { picker: 'lead', lead: 'agent-b' }, agents: [AGENT_B], reviewWait: { 'spec:agent-a-ship-it': { round: 1, reviewer: 'agent-b', since: '2026-11-09T08:29:59.400Z' } } }
   ))
 
 test('an automatic review whose start fails keeps its card in the decisions bar; a later Start review takes it out', () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED },
+    { 'agent-a-ship-it.md': SHIPPED },
     async ({ bin, fake, worker }) => {
       const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
       fake.tasks.push(round1)
@@ -4669,12 +4669,12 @@ test('an automatic review whose start fails keeps its card in the decisions bar;
         await new Promise((resolve) => setTimeout(resolve, 250))
       }
       assert.ok(failed?.ok)
-      assert.deepEqual(failed.snapshot.reviewFailed, ['spec:bagas-ship-it'])
+      assert.deepEqual(failed.snapshot.reviewFailed, ['spec:agent-a-ship-it'])
       assert.equal(fake.tasks.length, 1)
 
       fake.failStart = undefined
-      const reply = (await worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer: 'tris' })) as { message: string }
-      assert.match(reply.message, /^Tris is reviewing it/)
+      const reply = (await worker.request('task.review', { key: 'spec:agent-a-ship-it', reviewer: 'agent-b' })) as { message: string }
+      assert.match(reply.message, /^Agent B is reviewing it/)
       boardSees(bin, fake.tasks)
       let cleared: BoardResult | undefined
       for (let pass = 0; pass < 20; pass += 1) {
@@ -4684,80 +4684,80 @@ test('an automatic review whose start fails keeps its card in the decisions bar;
       }
       assert.ok(cleared?.ok)
       assert.deepEqual(cleared.snapshot.reviewFailed, [])
-      assert.equal(cleared.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')?.state, 'reviewing')
+      assert.equal(cleared.snapshot.items.find((item) => item.key === 'spec:agent-a-ship-it')?.state, 'reviewing')
       assert.equal(fake.tasks.length, 2)
     },
-    { board: { picker: 'lead', lead: 'tris' }, agents: [TRIS], failStart: 'Orca could not open a terminal.' }
+    { board: { picker: 'lead', lead: 'agent-b' }, agents: [AGENT_B], failStart: 'Orca could not open a terminal.' }
   ))
 
 test("after an effort change in Settings → Agents, the next task start, review, Start session and the orchestra-board command's session run on the new model and effort", () => {
   const shipped = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n\nShip it.\n`
   return withBoard(
-    { 'bagas-ship-it.md': shipped, 'unassigned-write-docs.md': '---\n\n# Task: Write docs\n\n**Priority:** P3\n\nDocs.\n' },
+    { 'agent-a-ship-it.md': shipped, 'unassigned-write-docs.md': '---\n\n# Task: Write docs\n\n**Priority:** P3\n\nDocs.\n' },
     async ({ dir, bin, fake, worker }) => {
-      const round1: OrcaTaskRow = { id: 'task_1', spec: shipped, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }
+      const round1: OrcaTaskRow = { id: 'task_1', spec: shipped, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }
       fake.tasks.push(round1)
       boardSees(bin, [round1])
       await worker.request('board.load', { force: true })
       // What `orchestra-board board` and `tasks` print, written after the read.
       const tasksMd = readFileSync(join(dir, 'state', 'tasks.md'), 'utf8')
       assert.match(tasksMd, /\| Write docs \| tasks\/unassigned-write-docs\.md$/m)
-      assert.match(tasksMd, /^Under Review \| bagas \| [^|]+ \| Ship it \| tasks\/bagas-ship-it\.md$/m)
-      assert.match(tasksMd, /^## bagas\n\nUnder Review \| bagas \|/m)
-      assert.match(readFileSync(join(dir, 'state', 'board.md'), 'utf8'), /^Under Review \(1\)\n {2}P1  Bagas  ship-it +\S/m)
+      assert.match(tasksMd, /^Under Review \| agent-a \| [^|]+ \| Ship it \| tasks\/agent-a-ship-it\.md$/m)
+      assert.match(tasksMd, /^## agent-a\n\nUnder Review \| agent-a \|/m)
+      assert.match(readFileSync(join(dir, 'state', 'board.md'), 'utf8'), /^Under Review \(1\)\n {2}P1  Agent-Aship-it +\S/m)
       const team = (await worker.request('team.load')) as TeamState
-      const tris = team.config.agents.find((agent) => agent.id === 'tris') as Agent
-      assert.equal(tris.effort, 'max')
-      await worker.request('team.saveAgent', { agent: { ...tris, effort: 'xhigh' }, prompt: '# Tris', create: false })
+      const agentB = team.config.agents.find((agent) => agent.id === 'agent-b') as Agent
+      assert.equal(agentB.effort, 'max')
+      await worker.request('team.saveAgent', { agent: { ...agentB, effort: 'xhigh' }, prompt: '# Agent B', create: false })
       const ranWith = (args: string[] | undefined) => {
         const value = (name: string) => (args?.includes(name) ? args[args.indexOf(name) + 1] : null)
         return [value('--agent'), value('--model'), value('--effort')]
       }
       const expected = ['claude', 'claude-opus-5-5', 'xhigh']
 
-      await worker.request('task.move', { key: 'spec:unassigned-write-docs', to: 'In Progress', agent: 'tris' })
-      assert.equal(specArg(fake.starts.at(-1) as string[]), 'tris-write-docs.md')
+      await worker.request('task.move', { key: 'spec:unassigned-write-docs', to: 'In Progress', agent: 'agent-b' })
+      assert.equal(specArg(fake.starts.at(-1) as string[]), 'agent-b-write-docs.md')
       assert.deepEqual(ranWith(fake.starts.at(-1)), expected, 'the task start')
 
-      await worker.request('task.review', { key: 'spec:bagas-ship-it', reviewer: 'tris' })
-      assert.equal(specArg(fake.starts.at(-1) as string[]), 'tris-review-ship-it.md')
+      await worker.request('task.review', { key: 'spec:agent-a-ship-it', reviewer: 'agent-b' })
+      assert.equal(specArg(fake.starts.at(-1) as string[]), 'agent-b-review-ship-it.md')
       assert.deepEqual(ranWith(fake.starts.at(-1)), expected, 'the review start')
 
-      await worker.request('session.start', { agent: 'tris', topic: 'plan billing' })
+      await worker.request('session.start', { agent: 'agent-b', topic: 'plan billing' })
       assert.equal(fake.launches.length, 1)
       assert.deepEqual(fake.launches[0].slice(0, 2), ['agent', 'launch'])
       assert.deepEqual(ranWith(fake.launches[0]), expected, 'Start session')
       assert.equal(fake.launches[0][fake.launches[0].indexOf('--worktree') + 1], 'folder:ws1', 'a folder workspace goes by its id')
-      assert.match(fake.launches[0][fake.launches[0].indexOf('--prompt') + 1], /^You are Tris, .* Topic: plan billing$/, 'the first message goes with the launch')
+      assert.match(fake.launches[0][fake.launches[0].indexOf('--prompt') + 1], /^You are Agent B, .* Topic: plan billing$/, 'the first message goes with the launch')
 
       const cliEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
-      const printed = JSON.parse(execFileSync(process.execPath, [join(dir, 'orchestra-board.mjs'), 'session', 'tris', '--print-only'], { encoding: 'utf8', windowsHide: true, env: cliEnv })) as string[]
+      const printed = JSON.parse(execFileSync(process.execPath, [join(dir, 'orchestra-board.mjs'), 'session', 'agent-b', '--print-only'], { encoding: 'utf8', windowsHide: true, env: cliEnv })) as string[]
       assert.deepEqual(printed.slice(0, 5), ['claude', '--model', 'claude-opus-5-5', '--effort', 'xhigh'], "the orchestra-board command's session")
 
       // session --new-tab: the CLI asks the board, which starts the agent as Start session does, with the topic as it is.
-      const tab = spawn(process.execPath, [join(dir, 'orchestra-board.mjs'), 'session', 'Tris', '--new-tab', '--text-file', '-'], { env: cliEnv, windowsHide: true })
+      const tab = spawn(process.execPath, [join(dir, 'orchestra-board.mjs'), 'session', 'Agent B', '--new-tab', '--text-file', '-'], { env: cliEnv, windowsHide: true })
       let printedTab = ''
       tab.stdout.on('data', (chunk) => (printedTab += String(chunk)))
       tab.stdin.end('plan billing & 50% | "done" > later\nsecond line')
       const exited = new Promise<number | null>((resolve) => tab.on('close', resolve))
       await refreshUntil(worker, () => (tab.exitCode !== null ? true : undefined))
       assert.equal(await exited, 0)
-      assert.match(printedTab.trim(), /^Tris started in a new claude terminal in /)
+      assert.match(printedTab.trim(), /^Agent B started in a new claude terminal in /)
       assert.equal(fake.launches.length, 2)
       assert.deepEqual(ranWith(fake.launches[1]), expected, 'the new tab runs on Settings too')
-      assert.match(fake.launches[1][fake.launches[1].indexOf('--prompt') + 1], /^You are Tris, .* Topic: plan billing & 50% \| "done" > later second line$/, 'the topic reaches the board unchanged')
+      assert.match(fake.launches[1][fake.launches[1].indexOf('--prompt') + 1], /^You are Agent B, .* Topic: plan billing & 50% \| "done" > later second line$/, 'the topic reaches the board unchanged')
 
       const runs = await readRuns(dir)
       assert.deepEqual(
         runs.map((run) => [run.kind, run.agent, run.model, run.effort]),
         [
-          ['work', 'tris', 'claude-opus-5-5', 'xhigh'],
-          ['review', 'tris', 'claude-opus-5-5', 'xhigh']
+          ['work', 'agent-b', 'claude-opus-5-5', 'xhigh'],
+          ['review', 'agent-b', 'claude-opus-5-5', 'xhigh']
         ],
         'each run keeps what it ran with, for Report and Reviewer'
       )
     },
-    { agents: [{ id: 'tris', name: 'Tris', role: 'Principal Software Engineer', agent: 'claude', model: 'claude-opus-5-5', effort: 'max', active: true }] }
+    { agents: [{ id: 'agent-b', name: 'Agent B', role: 'Principal Software Engineer', agent: 'claude', model: 'claude-opus-5-5', effort: 'max', active: true }] }
   )
 })
 // The board's Run, watched in the background (run-watch.ts): the stand-in `check --wait` is a process of its own.
@@ -4777,7 +4777,7 @@ async function watchState(worker: MountedWorker, state: WatchStatus['state'], ms
 
 test("a worker's report moves its card and starts its review within seconds, with no refresh", () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED },
+    { 'agent-a-ship-it.md': SHIPPED },
     async ({ bin, fake, worker }) => {
       const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
       fake.tasks.push(round1)
@@ -4794,10 +4794,10 @@ test("a worker's report moves its card and starts its review within seconds, wit
       boardSees(bin, [round1])
       const reported = Date.now()
       sendMail(bin, { type: 'worker_done', subject: 'Shipped it', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
-      assert.deepEqual(await waitFor(() => (reviewStarted(worker).length ? reviewStarted(worker) : undefined)), ['Review started: Tris reviews "Ship it".'])
+      assert.deepEqual(await waitFor(() => (reviewStarted(worker).length ? reviewStarted(worker) : undefined)), ['Review started: Agent B reviews "Ship it".'])
       // No refresh runs in the test (refreshSeconds 3600): a minute still tells the watcher's start from the timer's on a loaded machine.
       assert.ok(Date.now() - reported < 60_000, `the review started ${Date.now() - reported} ms after the report`)
-      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-b-review-ship-it.md'])
       const status = (await worker.request('watch.status')) as WatchStatus
       assert.ok(status.lastMessageAt && status.lastMessageAt >= reported)
       // The next check started right after the answer, and the board's own refresh read no mail.
@@ -4807,9 +4807,9 @@ test("a worker's report moves its card and starts its review within seconds, wit
       boardSees(bin, fake.tasks)
       const card = await shipItCard(worker)
       assert.equal(card?.state, 'reviewing')
-      assert.equal(card?.label, 'In review: Tris')
+      assert.equal(card?.label, 'In review: Agent B')
     },
-    { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
+    { board: { picker: 'lead', lead: 'agent-a' }, agents: [AGENT_B] }
   ))
 
 test('the watch starts a new check after a timeout, a failure, an exit and a check gone silent; after deactivate no check is left', () =>
@@ -4864,7 +4864,7 @@ test('the watch starts a new check after a timeout, a failure, an exit and a che
 
 nodeTest('a Team folder setting with a lower-case drive letter keeps the marks on cards and in the status bar', { skip: process.platform !== 'win32' && 'drive letters are a Windows matter: skipped' }, () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED },
+    { 'agent-a-ship-it.md': SHIPPED },
     async ({ dir, bin, fake, host, worker }) => {
       const working: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
       fake.tasks.push(working)
@@ -4873,26 +4873,26 @@ nodeTest('a Team folder setting with a lower-case drive letter keeps the marks o
       assert.ok(result.ok)
       // The reader prints the folder with an upper-case drive letter; the marks stay under the setting as written.
       assert.equal(result.snapshot.teamFolder, `${dir[0].toUpperCase()}${dir.slice(1)}`)
-      const card = result.snapshot.items.find((item) => item.key === 'spec:bagas-ship-it')
+      const card = result.snapshot.items.find((item) => item.key === 'spec:agent-a-ship-it')
       assert.equal(card?.attention?.kind, 'escalation')
       assert.equal(card?.attention?.text, 'Blocked: the schema is missing')
       await waitFor(() => (statusText(host) === 'Orchestra · 1 need you' ? true : undefined))
     },
     {
       teamFolderAs: (dir) => `${dir[0].toLowerCase()}${dir.slice(1)}`,
-      attention: { task_1: { taskId: 'task_1', dispatchId: 'ctx_task_1', kind: 'escalation', agent: 'Bagas', text: 'Blocked: the schema is missing', at: '2026-11-09T08:05:00Z' } }
+      attention: { task_1: { taskId: 'task_1', dispatchId: 'ctx_task_1', kind: 'escalation', agent: 'Agent A', text: 'Blocked: the schema is missing', at: '2026-11-09T08:05:00Z' } }
     }
   ))
 
 test('a question gets its reply and a notice; an escalation a notice and a mark until the report; mail sent while the plugin was down is read at its start', () =>
-  withBoard({ 'bagas-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker }) => {
+  withBoard({ 'agent-a-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker }) => {
     const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
     fake.tasks.push(round1)
     boardSees(bin, [round1])
     await shipItCard(worker)
 
     const asked = sendMail(bin, { type: 'question', subject: 'Port', body: 'Which port should the API listen on?', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
-    assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Bagas asked:'))), 'Bagas asked: Which port should the API listen on?')
+    assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Agent A asked:'))), 'Agent A asked: Which port should the API listen on?')
     assert.equal(fake.replies.length, 1)
     const reply = fake.replies[0]
     assert.equal(argOf(reply, '--id'), asked)
@@ -4901,10 +4901,10 @@ test('a question gets its reply and a notice; an escalation a notice and a mark 
     assert.equal(argOf(reply, '--from'), 'term_board')
 
     sendMail(bin, { type: 'escalation', subject: 'Blocked: the schema is missing', body: 'I need the schema file.', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
-    await waitFor(() => notices(worker).find((message) => message === 'Bagas needs you on "Ship it": Blocked: the schema is missing'))
+    await waitFor(() => notices(worker).find((message) => message === 'Agent A needs you on "Ship it": Blocked: the schema is missing'))
     const marked = await shipItCard(worker)
     assert.equal(marked?.attention?.kind, 'escalation')
-    assert.equal(marked?.attention?.agent, 'Bagas')
+    assert.equal(marked?.attention?.agent, 'Agent A')
     assert.equal(marked?.attention?.text, 'Blocked: the schema is missing')
     assert.equal(marked?.label, 'Working')
 
@@ -4928,7 +4928,7 @@ test('a question gets its reply and a notice; an escalation a notice and a mark 
     sendMail(bin, { type: 'question', body: 'Is main the base branch?', payload: { taskId: 'task_1' } })
     const reloaded = await mountCheckedWorker(workerModule, { host: boardHost(dir) })
     try {
-      assert.equal(await waitFor(() => notices(reloaded).find((message) => message.startsWith('Bagas asked:'))), 'Bagas asked: Is main the base branch?')
+      assert.equal(await waitFor(() => notices(reloaded).find((message) => message.startsWith('Agent A asked:'))), 'Agent A asked: Is main the base branch?')
       assert.equal(fake.replies.length, 2)
     } finally {
       await reloaded.request('board.load', { force: true }).catch(() => undefined)
@@ -4945,7 +4945,7 @@ const boardRun = (taskId: string, key: string): RecordedRun => ({
   taskId,
   dispatchId: `ctx_${taskId}`,
   key,
-  agent: 'bagas',
+  agent: 'agent-a',
   kind: 'work',
   worktree: `branch:orchestra/${key.replace(/^spec:/, '')}`,
   startedAt: '2026-11-09T08:00:00.000Z'
@@ -4977,16 +4977,16 @@ async function cardWhen(worker: MountedWorker, key: string, what: string, ok: (c
 
 test('a dispatch Orca says exited, with no report, is stopped and shown as Worker stopped with Retry; a stale handle Orca cannot verify is only marked, a live agent session and a reported task are never stopped', () =>
   withBoard(
-    { 'bagas-build-it.md': BUILD, 'bagas-deploy-it.md': DEPLOY, 'bagas-write-docs.md': DOCS, 'bagas-fix-it.md': FIX },
+    { 'agent-a-build-it.md': BUILD, 'agent-a-deploy-it.md': DEPLOY, 'agent-a-write-docs.md': DOCS, 'agent-a-fix-it.md': FIX },
     async ({ dir, bin, fake, worker }) => {
       // Build it: its worker exited. Deploy it: a structured session, alive, which `terminal show` cannot address.
       // Write docs: reported, and its terminal is gone since. Fix it: its handle is stale, but Orca cannot say it
       // exited (as after an Orca restart).
       fake.tasks.push(
-        { id: 'task_1', spec: BUILD, status: 'dispatched', task_title: 'Bagas: Build it', created_at: '2026-11-09 08:00:00' },
-        { id: 'task_2', spec: DEPLOY, status: 'dispatched', task_title: 'Bagas: Deploy it', created_at: '2026-11-09 08:00:00' },
-        { id: 'task_3', spec: DOCS, status: 'completed', task_title: 'Bagas: Write docs', created_at: '2026-11-09 08:00:00' },
-        { id: 'task_4', spec: FIX, status: 'dispatched', task_title: 'Bagas: Fix it', created_at: '2026-11-09 08:00:00' }
+        { id: 'task_1', spec: BUILD, status: 'dispatched', task_title: 'Agent A: Build it', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_2', spec: DEPLOY, status: 'dispatched', task_title: 'Agent A: Deploy it', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_3', spec: DOCS, status: 'completed', task_title: 'Agent A: Write docs', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_4', spec: FIX, status: 'dispatched', task_title: 'Agent A: Fix it', created_at: '2026-11-09 08:00:00' }
       )
       fake.shows = {
         ctx_task_1: { runId: 'run_board', taskId: 'task_1', terminal: 'term_gone', liveness: 'exited', state: 'ready' },
@@ -4999,16 +4999,16 @@ test('a dispatch Orca says exited, with no report, is stopped and shown as Worke
       await worker.request('board.load', { force: true })
 
       const stoppedNotice = await waitFor(() => notices(worker).find((message) => message.startsWith('Worker stopped:')))
-      assert.equal(stoppedNotice, 'Worker stopped: Bagas left no report on "Build it". Retry in its details starts Bagas again.')
-      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker not answering:'))), 'Worker not answering: Bagas on "Fix it". Its details have Stop and retry.')
+      assert.equal(stoppedNotice, 'Worker stopped: Agent A left no report on "Build it". Retry in its details starts Agent A again.')
+      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker not answering:'))), 'Worker not answering: Agent A on "Fix it". Its details have Stop and retry.')
       assert.deepEqual(fake.stops, ['ctx_task_1'])
       boardSees(bin, fake.tasks)
-      const stopped = await cardWhen(worker, 'spec:bagas-build-it', 'Build it to show the stopped worker', (card) => card?.attention?.kind === 'stopped')
-      assert.equal(stopped?.label, 'Worker stopped: Bagas left no report')
+      const stopped = await cardWhen(worker, 'spec:agent-a-build-it', 'Build it to show the stopped worker', (card) => card?.attention?.kind === 'stopped')
+      assert.equal(stopped?.label, 'Worker stopped: Agent A left no report')
       assert.equal(stopped?.attention?.kind, 'stopped')
-      assert.equal((await cardIn(worker, 'spec:bagas-deploy-it'))?.label, 'Working')
-      const silent = await cardWhen(worker, 'spec:bagas-fix-it', 'Fix it to show the worker that does not answer', (card) => card?.attention?.kind === 'silent')
-      assert.equal(silent?.label, 'Worker not answering: Bagas')
+      assert.equal((await cardIn(worker, 'spec:agent-a-deploy-it'))?.label, 'Working')
+      const silent = await cardWhen(worker, 'spec:agent-a-fix-it', 'Fix it to show the worker that does not answer', (card) => card?.attention?.kind === 'silent')
+      assert.equal(silent?.label, 'Worker not answering: Agent A')
       assert.equal(silent?.attention?.kind, 'silent')
       assert.equal(silent?.state, 'working')
 
@@ -5018,13 +5018,13 @@ test('a dispatch Orca says exited, with no report, is stopped and shown as Worke
       assert.deepEqual(fake.stops, ['ctx_task_1'])
       assert.equal(notices(worker).filter((message) => message.startsWith('Worker not answering:')).length, 1, 'said once')
 
-      // Retry starts Bagas again on the same Orca task (its spec) and branch.
-      const reply = (await worker.request('task.retry', { key: 'spec:bagas-build-it' })) as { message: string }
-      assert.equal(reply.message, 'Bagas started again on "Build it" (Orca task task_1).')
+      // Retry starts Agent A again on the same Orca task (its spec) and branch.
+      const reply = (await worker.request('task.retry', { key: 'spec:agent-a-build-it' })) as { message: string }
+      assert.equal(reply.message, 'Agent A started again on "Build it" (Orca task task_1).')
       const retry = fake.starts[fake.starts.length - 1]
       assert.equal(argOf(retry, '--task'), 'task_1')
       assert.equal(argOf(retry, '--retry-of'), 'ctx_task_1')
-      assert.equal(argOf(retry, '--worktree'), 'branch:orchestra/bagas-build-it')
+      assert.equal(argOf(retry, '--worktree'), 'branch:orchestra/agent-a-build-it')
       assert.equal(argOf(retry, '--agent'), 'claude')
       assert.equal(argOf(retry, '--run'), 'run_board')
       assert.ok(retry.includes('--keep-open'))
@@ -5033,39 +5033,39 @@ test('a dispatch Orca says exited, with no report, is stopped and shown as Worke
       assert.equal(last?.taskId, 'task_1')
       assert.match(last?.dispatchId ?? '', /^ctx_retry_/)
       boardSees(bin, fake.tasks)
-      const again = await cardWhen(worker, 'spec:bagas-build-it', 'Build it to lose its mark after Retry', (card) => !card?.attention)
+      const again = await cardWhen(worker, 'spec:agent-a-build-it', 'Build it to lose its mark after Retry', (card) => !card?.attention)
       assert.equal(again?.state, 'working')
       assert.equal(again?.attention ?? null, null)
-      await assert.rejects(() => worker.request('task.retry', { key: 'spec:bagas-build-it' }), /has no stopped worker to start again/)
-      await assert.rejects(() => worker.request('task.retry', { key: 'spec:bagas-deploy-it' }), /has no stopped worker to start again/)
+      await assert.rejects(() => worker.request('task.retry', { key: 'spec:agent-a-build-it' }), /has no stopped worker to start again/)
+      await assert.rejects(() => worker.request('task.retry', { key: 'spec:agent-a-deploy-it' }), /has no stopped worker to start again/)
 
       // The person chooses Stop and retry for the silent one: only now is it stopped, then started again.
-      const stopRetry = (await worker.request('task.retry', { key: 'spec:bagas-fix-it' })) as { message: string }
-      assert.equal(stopRetry.message, 'Bagas was stopped and started again on "Fix it" (Orca task task_4).')
+      const stopRetry = (await worker.request('task.retry', { key: 'spec:agent-a-fix-it' })) as { message: string }
+      assert.equal(stopRetry.message, 'Agent A was stopped and started again on "Fix it" (Orca task task_4).')
       assert.deepEqual(fake.stops, ['ctx_task_1', 'ctx_task_4'])
       const fixRetry = fake.starts[fake.starts.length - 1]
       assert.equal(argOf(fixRetry, '--task'), 'task_4')
       assert.equal(argOf(fixRetry, '--retry-of'), 'ctx_task_4')
       boardSees(bin, fake.tasks)
-      const fixed = await cardWhen(worker, 'spec:bagas-fix-it', 'Fix it to lose its mark after Stop and retry', (card) => !card?.attention)
+      const fixed = await cardWhen(worker, 'spec:agent-a-fix-it', 'Fix it to lose its mark after Stop and retry', (card) => !card?.attention)
       assert.equal(fixed?.attention ?? null, null)
     },
     {
       timing: { deadCheckMs: 1000 },
-      runs: [boardRun('task_1', 'spec:bagas-build-it'), boardRun('task_2', 'spec:bagas-deploy-it'), boardRun('task_3', 'spec:bagas-write-docs'), boardRun('task_4', 'spec:bagas-fix-it')]
+      runs: [boardRun('task_1', 'spec:agent-a-build-it'), boardRun('task_2', 'spec:agent-a-deploy-it'), boardRun('task_3', 'spec:agent-a-write-docs'), boardRun('task_4', 'spec:agent-a-fix-it')]
     }
   ))
 
 test('a stop Orca cannot confirm (stop_unknown, a gone terminal) is settled with worker-abandon, so Worker stopped and Stop and retry start the worker again; when the abandon fails too, the board says so once and offers nothing', () =>
   withBoard(
-    { 'bagas-build-it.md': BUILD, 'bagas-deploy-it.md': DEPLOY, 'bagas-fix-it.md': FIX },
+    { 'agent-a-build-it.md': BUILD, 'agent-a-deploy-it.md': DEPLOY, 'agent-a-fix-it.md': FIX },
     async ({ dir, bin, fake, worker }) => {
       // Build it: exited, its terminal gone. Fix it: not answering (a stale handle Orca cannot verify). Deploy it:
       // exited, and Orca cannot abandon it either. Every worker-stop answers stop_unknown, as Orca does then.
       fake.tasks.push(
-        { id: 'task_1', spec: BUILD, status: 'dispatched', task_title: 'Bagas: Build it', created_at: '2026-11-09 08:00:00' },
-        { id: 'task_2', spec: DEPLOY, status: 'dispatched', task_title: 'Bagas: Deploy it', created_at: '2026-11-09 08:00:00' },
-        { id: 'task_4', spec: FIX, status: 'dispatched', task_title: 'Bagas: Fix it', created_at: '2026-11-09 08:00:00' }
+        { id: 'task_1', spec: BUILD, status: 'dispatched', task_title: 'Agent A: Build it', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_2', spec: DEPLOY, status: 'dispatched', task_title: 'Agent A: Deploy it', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_4', spec: FIX, status: 'dispatched', task_title: 'Agent A: Fix it', created_at: '2026-11-09 08:00:00' }
       )
       fake.shows = {
         ctx_task_1: { runId: 'run_board', taskId: 'task_1', terminal: 'term_gone', liveness: 'exited', state: 'ready' },
@@ -5078,53 +5078,53 @@ test('a stop Orca cannot confirm (stop_unknown, a gone terminal) is settled with
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
 
-      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker stopped:'))), 'Worker stopped: Bagas left no report on "Build it". Retry in its details starts Bagas again.')
+      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker stopped:'))), 'Worker stopped: Agent A left no report on "Build it". Retry in its details starts Agent A again.')
       assert.equal(await waitFor(() => notices(worker).find((message) => message.includes('"Deploy it"'))), 'The worker of "Deploy it" has exited without a report, but the board could not stop it: The recorded worker process is missing; no terminal was closed.')
-      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker not answering:'))), 'Worker not answering: Bagas on "Fix it". Its details have Stop and retry.')
+      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Worker not answering:'))), 'Worker not answering: Agent A on "Fix it". Its details have Stop and retry.')
       assert.deepEqual(fake.stops, [], 'every worker-stop answered stop_unknown')
       assert.deepEqual(fake.abandons, ['ctx_task_1'], 'only a proven exit is abandoned by itself')
       assert.equal(fake.shows.ctx_task_4.state, 'ready', 'the silent worker is not stopped')
 
       boardSees(bin, fake.tasks)
-      const stoppedBuild = await cardWhen(worker, 'spec:bagas-build-it', 'Build it to show the stopped worker', (card) => card?.attention?.kind === 'stopped')
+      const stoppedBuild = await cardWhen(worker, 'spec:agent-a-build-it', 'Build it to show the stopped worker', (card) => card?.attention?.kind === 'stopped')
       assert.equal(stoppedBuild?.attention?.kind, 'stopped')
-      assert.equal((await cardIn(worker, 'spec:bagas-deploy-it'))?.attention ?? null, null, 'not stopped, so no Retry')
+      assert.equal((await cardIn(worker, 'spec:agent-a-deploy-it'))?.attention ?? null, null, 'not stopped, so no Retry')
       await sleep(2500)
       assert.equal(notices(worker).filter((message) => message.includes('"Deploy it"')).length, 1)
-      await assert.rejects(() => worker.request('task.retry', { key: 'spec:bagas-deploy-it' }), /has no stopped worker to start again/)
+      await assert.rejects(() => worker.request('task.retry', { key: 'spec:agent-a-deploy-it' }), /has no stopped worker to start again/)
 
       // Retry: Orca accepts it, since the worker is abandoned and its task blocked.
-      const reply = (await worker.request('task.retry', { key: 'spec:bagas-build-it' })) as { message: string }
-      assert.equal(reply.message, 'Bagas started again on "Build it" (Orca task task_1).')
+      const reply = (await worker.request('task.retry', { key: 'spec:agent-a-build-it' })) as { message: string }
+      assert.equal(reply.message, 'Agent A started again on "Build it" (Orca task task_1).')
       assert.equal(argOf(fake.starts[fake.starts.length - 1], '--retry-of'), 'ctx_task_1')
       const retried = (await readRuns(dir)).pop()
       assert.deepEqual([retried?.taskId, retried?.model, retried?.effort], ['task_1', 'claude-opus-5-5', 'high'], 'a retry records what it ran with')
 
       // Stop and retry on the silent one: its stop answers stop_unknown too, the board abandons it, and it starts.
-      const stopRetry = (await worker.request('task.retry', { key: 'spec:bagas-fix-it' })) as { message: string }
-      assert.equal(stopRetry.message, 'Bagas was stopped and started again on "Fix it" (Orca task task_4).')
+      const stopRetry = (await worker.request('task.retry', { key: 'spec:agent-a-fix-it' })) as { message: string }
+      assert.equal(stopRetry.message, 'Agent A was stopped and started again on "Fix it" (Orca task task_4).')
       assert.deepEqual(fake.abandons, ['ctx_task_1', 'ctx_task_4'])
       assert.equal(argOf(fake.starts[fake.starts.length - 1], '--retry-of'), 'ctx_task_4')
       boardSees(bin, fake.tasks)
-      const fixed = await cardWhen(worker, 'spec:bagas-fix-it', 'Fix it to lose its mark after Stop and retry', (card) => !card?.attention)
+      const fixed = await cardWhen(worker, 'spec:agent-a-fix-it', 'Fix it to lose its mark after Stop and retry', (card) => !card?.attention)
       assert.equal(fixed?.attention ?? null, null)
     },
     {
       timing: { deadCheckMs: 1000 },
-      agents: [{ id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', agent: 'claude', model: 'claude-opus-5-5', effort: 'high', active: true }],
-      runs: [boardRun('task_1', 'spec:bagas-build-it'), boardRun('task_2', 'spec:bagas-deploy-it'), boardRun('task_4', 'spec:bagas-fix-it')]
+      agents: [{ id: 'agent-a', name: 'Agent A', role: 'Senior Software Engineer', agent: 'claude', model: 'claude-opus-5-5', effort: 'high', active: true }],
+      runs: [boardRun('task_1', 'spec:agent-a-build-it'), boardRun('task_2', 'spec:agent-a-deploy-it'), boardRun('task_4', 'spec:agent-a-fix-it')]
     }
   ))
 
 test("a check of the board's workers that judged a dispatch before a Retry or a Stop and retry leaves the worker started again unmarked and not stopped", () =>
   withBoard(
-    { 'bagas-build-it.md': BUILD, 'bagas-fix-it.md': FIX },
+    { 'agent-a-build-it.md': BUILD, 'agent-a-fix-it.md': FIX },
     async ({ dir, bin, fake, worker, host }) => {
       // Build it: exited, so the board stops it, and Retry starts it again. Fix it: a stale handle Orca cannot verify,
       // so it is marked "not answering", and Stop and retry starts it again.
       fake.tasks.push(
-        { id: 'task_1', spec: BUILD, status: 'dispatched', task_title: 'Bagas: Build it', created_at: '2026-11-09 08:00:00' },
-        { id: 'task_4', spec: FIX, status: 'dispatched', task_title: 'Bagas: Fix it', created_at: '2026-11-09 08:00:00' }
+        { id: 'task_1', spec: BUILD, status: 'dispatched', task_title: 'Agent A: Build it', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_4', spec: FIX, status: 'dispatched', task_title: 'Agent A: Fix it', created_at: '2026-11-09 08:00:00' }
       )
       const exited = { runId: 'run_board', taskId: 'task_1', terminal: 'term_gone', liveness: 'exited', state: 'ready' }
       const unverifiable = { runId: 'run_board', taskId: 'task_4', terminal: 'term_stale', liveness: 'unverifiable', state: 'ready' }
@@ -5171,7 +5171,7 @@ test("a check of the board's workers that judged a dispatch before a Retry or a 
         // longer hold the card, and its latest dispatch is still the old one. A check that starts then judges the old
         // dispatch exited and waits for the card's lock, which the Retry holds.
         held = release.promise
-        const retry = worker.request('task.retry', { key: 'spec:bagas-build-it' }) as Promise<{ message: string }>
+        const retry = worker.request('task.retry', { key: 'spec:agent-a-build-it' }) as Promise<{ message: string }>
         let failed: unknown
         retry.catch((error: unknown) => {
           failed = error
@@ -5187,14 +5187,14 @@ test("a check of the board's workers that judged a dispatch before a Retry or a 
         await waitFor(() => (asked.ctx_task_1 >= judgedReads + 1 ? true : undefined))
         release.resolve()
         held = null
-        assert.equal((await retry).message, 'Bagas started again on "Build it" (Orca task task_1).')
+        assert.equal((await retry).message, 'Agent A started again on "Build it" (Orca task task_1).')
         // Two more answers about Fix it, which every check asks about, mean a check that started after the one that
         // waited for the lock: that one is over, whatever it did.
         const fixAnswers = asked.ctx_task_4
         await waitFor(() => (asked.ctx_task_4 >= fixAnswers + 2 ? true : undefined))
         assert.deepEqual(fake.stops, ['ctx_task_1'], 'the worker started again is not stopped')
         boardSees(bin, fake.tasks)
-        const again = await cardIn(worker, 'spec:bagas-build-it')
+        const again = await cardIn(worker, 'spec:agent-a-build-it')
         assert.equal(again?.state, 'working')
         assert.equal(again?.attention ?? null, null)
 
@@ -5203,7 +5203,7 @@ test("a check of the board's workers that judged a dispatch before a Retry or a 
         // again: the next check finds no mark, judges the old dispatch not answering and waits for the card's lock.
         const startsBefore = fake.starts.length
         fake.holds['orchestration worker-start'] = start.promise
-        const stopRetry = worker.request('task.retry', { key: 'spec:bagas-fix-it' }) as Promise<{ message: string }>
+        const stopRetry = worker.request('task.retry', { key: 'spec:agent-a-fix-it' }) as Promise<{ message: string }>
         stopRetry.catch((error: unknown) => {
           failed = error
         })
@@ -5212,21 +5212,21 @@ test("a check of the board's workers that judged a dispatch before a Retry or a 
           return fake.starts.length > startsBefore ? true : undefined
         })
         fake.shows.ctx_task_4 = { ...unverifiable, liveness: 'live' }
-        await cardWhen(worker, 'spec:bagas-fix-it', 'Fix it to lose its mark while Orca shows its worker live', (card) => !card?.attention)
+        await cardWhen(worker, 'spec:agent-a-fix-it', 'Fix it to lose its mark while Orca shows its worker live', (card) => !card?.attention)
         fake.shows.ctx_task_4 = unverifiable
         // The check that dropped the mark does not ask about Fix it again, so the next answer is a check that starts with
         // no mark to read: it finds the old dispatch not answering and waits for the card's lock.
         const notAnsweringBefore = asked.ctx_task_4
         await waitFor(() => (asked.ctx_task_4 > notAnsweringBefore ? true : undefined))
         start.resolve()
-        assert.equal((await stopRetry).message, 'Bagas was stopped and started again on "Fix it" (Orca task task_4).')
+        assert.equal((await stopRetry).message, 'Agent A was stopped and started again on "Fix it" (Orca task task_4).')
         // As above, with the new dispatch of Build it, which every check asks about now.
         const buildDispatch = (await readRuns(dir)).filter((run) => run.taskId === 'task_1').pop()?.dispatchId ?? ''
         const buildAnswers = asked[buildDispatch] ?? 0
         await waitFor(() => ((asked[buildDispatch] ?? 0) >= buildAnswers + 2 ? true : undefined))
         assert.deepEqual(fake.stops, ['ctx_task_1', 'ctx_task_4'], 'only the Stop and retry stopped a dispatch of Fix it')
         boardSees(bin, fake.tasks)
-        assert.equal((await cardIn(worker, 'spec:bagas-fix-it'))?.attention ?? null, null)
+        assert.equal((await cardIn(worker, 'spec:agent-a-fix-it'))?.attention ?? null, null)
       } finally {
         release.resolve()
         start.resolve()
@@ -5234,13 +5234,13 @@ test("a check of the board's workers that judged a dispatch before a Retry or a 
     },
     {
       timing: { deadCheckMs: 200 },
-      runs: [boardRun('task_1', 'spec:bagas-build-it'), boardRun('task_4', 'spec:bagas-fix-it')]
+      runs: [boardRun('task_1', 'spec:agent-a-build-it'), boardRun('task_4', 'spec:agent-a-fix-it')]
     }
   ))
 
 test('a batch Orca handed a check the board killed is not lost: the next check asks for that request again, also after a deactivate', () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED },
+    { 'agent-a-ship-it.md': SHIPPED },
     async ({ bin, fake, worker, host }) => {
       const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
       fake.tasks.push(round1)
@@ -5257,7 +5257,7 @@ test('a batch Orca handed a check the board killed is not lost: the next check a
       // No keepalive after it took the mail: the board kills it, and the next check replays its request.
       const hung = await hangNext()
       sendMail(bin, { type: 'question', body: 'Which port?', payload: { taskId: 'task_1' } })
-      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Bagas asked:'))), 'Bagas asked: Which port?')
+      assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Agent A asked:'))), 'Agent A asked: Which port?')
       assert.ok(worker.logs.some((line) => line.includes('no keepalive for 1 s')), 'the hung check was killed')
       const calls = waitCalls(bin)
       const replay = calls[calls.findIndex((args) => args === hung || JSON.stringify(args) === JSON.stringify(hung)) + 1]
@@ -5276,7 +5276,7 @@ test('a batch Orca handed a check the board killed is not lost: the next check a
       assert.ok(!notices(worker).some((message) => message.includes('base branch')))
       const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
-        assert.equal(await waitFor(() => notices(reloaded).find((message) => message.includes('base branch'))), 'Bagas asked: Is main the base branch?')
+        assert.equal(await waitFor(() => notices(reloaded).find((message) => message.includes('base branch'))), 'Agent A asked: Is main the base branch?')
         const after = waitCalls(bin)
         assert.equal(argOf(after[after.findIndex((args) => JSON.stringify(args) === JSON.stringify(taken)) + 1], '--retry-request'), argOf(taken, '--retry-request'))
         assert.equal(fake.replies.length, 2)
@@ -5298,7 +5298,7 @@ for (const replay of [false, true]) {
     const child = Object.assign(new ChildProcess(), { stdout, kill: () => true })
     let firstCheck: string[] | undefined
     return withBoard(
-      { 'bagas-ship-it.md': SHIPPED },
+      { 'agent-a-ship-it.md': SHIPPED },
       async ({ bin, fake, worker, host }) => {
         let requestId: string
         try {
@@ -5328,7 +5328,7 @@ for (const replay of [false, true]) {
         assert.deepEqual(host.data().storage.watchKilledCheck, { requestId, home }, 'the stopped check stays stored after its late answer closes')
         const reloaded = await mountCheckedWorker(workerModule, { host })
         try {
-          const notice = 'Bagas asked: Which port?'
+          const notice = 'Agent A asked: Which port?'
           await waitFor(() => notices(reloaded).find((message) => message === notice), 10_000, 'the reloaded worker to show the late question')
           await waitFor(() => waitCalls(bin)[1])
           assert.equal(argOf(waitCalls(bin)[0], '--retry-request'), requestId)
@@ -5527,22 +5527,22 @@ const rulesOf = (text: string) => text.split('## Consults and commits').length -
 
 test("with consults inside the session, a work spec's first start gets the consult paragraph by its worker's CLI and the commit paragraph once, also after a second round", () =>
   withBoard(
-    { 'bagas-plain.md': PLAIN, 'cody-plain.md': PLAIN.replace('# Task: Plain', '# Task: Plain two') },
+    { 'agent-a-plain.md': PLAIN, 'cody-plain.md': PLAIN.replace('# Task: Plain', '# Task: Plain two') },
     async ({ dir, bin, fake, worker }) => {
       await worker.request('board.load', { force: true })
-      await worker.request('task.move', { key: 'spec:bagas-plain', to: 'In Progress' })
+      await worker.request('task.move', { key: 'spec:agent-a-plain', to: 'In Progress' })
       await worker.request('task.move', { key: 'spec:cody-plain', to: 'In Progress' })
-      const bagas = readFileSync(join(dir, 'tasks', 'bagas-plain.md'), 'utf8')
+      const agentA = readFileSync(join(dir, 'tasks', 'agent-a-plain.md'), 'utf8')
       const cody = readFileSync(join(dir, 'tasks', 'cody-plain.md'), 'utf8')
       // Claude Code: a subagent with the teammate's prompt file, never the worker itself, nor an inactive agent.
-      assert.match(bagas, /start a subagent whose instructions are that teammate's prompt file/)
-      assert.ok(bagas.includes(join(dir, 'agents', 'tris.md')) && bagas.includes(join(dir, 'agents', 'cody.md')))
-      assert.ok(!bagas.includes(join(dir, 'agents', 'bagas.md')) && !bagas.includes(join(dir, 'agents', 'dewi.md')))
-      assert.match(bagas, /\*\*Consults\*\* heading/)
+      assert.match(agentA, /start a subagent whose instructions are that teammate's prompt file/)
+      assert.ok(agentA.includes(join(dir, 'agents', 'agent-b.md')) && agentA.includes(join(dir, 'agents', 'cody.md')))
+      assert.ok(!agentA.includes(join(dir, 'agents', 'agent-a.md')) && !agentA.includes(join(dir, 'agents', 'dewi.md')))
+      assert.match(agentA, /\*\*Consults\*\* heading/)
       // Any other CLI: through the board.
       assert.match(cody, /orca orchestration ask --question "consult: <text>"/)
       assert.ok(!cody.includes('subagent'))
-      for (const text of [bagas, cody]) {
+      for (const text of [agentA, cody]) {
         assert.match(text, /When the spec leaves a design decision open, consult before you decide it/)
         assert.equal(rulesOf(text), 1)
         assert.match(text, /Keep this task as one commit on your branch\./)
@@ -5550,52 +5550,52 @@ test("with consults inside the session, a work spec's first start gets the consu
         assert.match(text, /reads the work in progress in this worktree as it is: `git status`, `git diff`, and the new files/)
         assert.match(text, /Nobody commits for a consult\./)
       }
-      assert.equal(readFileSync(fake.made[0][fake.made[0].indexOf('--spec-file') + 1], 'utf8'), bagas, "Orca's copy has the paragraphs")
+      assert.equal(readFileSync(fake.made[0][fake.made[0].indexOf('--spec-file') + 1], 'utf8'), agentA, "Orca's copy has the paragraphs")
 
       // Round 2 finds the paragraphs where they were: nothing above ## Review changes.
-      const round1: OrcaTaskRow = { id: 'task_1', spec: bagas, status: 'completed', task_title: 'Bagas: Plain', created_at: '2026-11-09 08:00:00' }
+      const round1: OrcaTaskRow = { id: 'task_1', spec: agentA, status: 'completed', task_title: 'Agent A: Plain', created_at: '2026-11-09 08:00:00' }
       fake.tasks.splice(0, fake.tasks.length, round1)
       boardSees(bin, [round1])
       await worker.request('board.load', { force: true })
-      await worker.request('task.move', { key: 'spec:bagas-plain', to: 'In Progress', note: 'Fix it.' })
-      const reworked = readFileSync(join(dir, 'tasks', 'bagas-plain.md'), 'utf8')
+      await worker.request('task.move', { key: 'spec:agent-a-plain', to: 'In Progress', note: 'Fix it.' })
+      const reworked = readFileSync(join(dir, 'tasks', 'agent-a-plain.md'), 'utf8')
       assert.equal(rulesOf(reworked), 1, 'the commit paragraph is there once after round 2')
-      assert.equal(reworked.slice(0, reworked.indexOf('\n\n## Review')), bagas.trimEnd())
+      assert.equal(reworked.slice(0, reworked.indexOf('\n\n## Review')), agentA.trimEnd())
     },
-    { agents: [TRIS, CODEX, DEWI], board: { consults: 'in-session' } }
+    { agents: [AGENT_B, CODEX, DEWI], board: { consults: 'in-session' } }
   ))
 
 test('a spec started before the board wrote the commit paragraph gets it at its next round, after the brief and above its review', () =>
   withBoard(
-    { 'bagas-plain.md': PLAIN },
+    { 'agent-a-plain.md': PLAIN },
     async ({ dir, bin, fake, worker }) => {
-      const file = join(dir, 'tasks', 'bagas-plain.md')
-      const round1: OrcaTaskRow = { id: 'task_1', spec: PLAIN, status: 'completed', task_title: 'Bagas: Plain', created_at: '2026-11-09 08:00:00' }
+      const file = join(dir, 'tasks', 'agent-a-plain.md')
+      const round1: OrcaTaskRow = { id: 'task_1', spec: PLAIN, status: 'completed', task_title: 'Agent A: Plain', created_at: '2026-11-09 08:00:00' }
       fake.tasks.push(round1)
       boardSees(bin, [round1])
       await worker.request('board.load', { force: true })
       assert.equal(rulesOf(readFileSync(file, 'utf8')), 0)
-      await worker.request('task.move', { key: 'spec:bagas-plain', to: 'In Progress', note: 'Fix it.' })
+      await worker.request('task.move', { key: 'spec:agent-a-plain', to: 'In Progress', note: 'Fix it.' })
       const reworked = readFileSync(file, 'utf8')
       assert.equal(rulesOf(reworked), 1)
       assert.match(reworked, /Keep this task as one commit on your branch\./)
       assert.ok(reworked.startsWith(PLAIN.trimEnd()), 'after the brief')
       assert.ok(reworked.indexOf('## Consults and commits') < reworked.indexOf('## Review'), 'above the review')
     },
-    { agents: [TRIS] }
+    { agents: [AGENT_B] }
   ))
 
 test('a started spec whose rules section predates the foreground rule stays as it is at a rework, and the rule goes to the worker as the dispatch note', () => {
   const older = `${PLAIN.trimEnd()}\n\n## Consults and commits\n\nKeep this task as one commit on your branch.\n`
   return withBoard(
-    { 'bagas-plain.md': older },
+    { 'agent-a-plain.md': older },
     async ({ dir, bin, fake, worker }) => {
-      const file = join(dir, 'tasks', 'bagas-plain.md')
-      const round1: OrcaTaskRow = { id: 'task_1', spec: older, status: 'completed', task_title: 'Bagas: Plain', created_at: '2026-11-09 08:00:00' }
+      const file = join(dir, 'tasks', 'agent-a-plain.md')
+      const round1: OrcaTaskRow = { id: 'task_1', spec: older, status: 'completed', task_title: 'Agent A: Plain', created_at: '2026-11-09 08:00:00' }
       fake.tasks.push(round1)
       boardSees(bin, [round1])
       await worker.request('board.load', { force: true })
-      await worker.request('task.move', { key: 'spec:bagas-plain', to: 'In Progress', note: 'Fix it.' })
+      await worker.request('task.move', { key: 'spec:agent-a-plain', to: 'In Progress', note: 'Fix it.' })
       const reworked = readFileSync(file, 'utf8')
       assert.equal(reworked.slice(0, reworked.indexOf('\n\n## Review')), older.trimEnd(), 'nothing above the review changed')
       assert.ok(!reworked.includes(FOREGROUND_RULE))
@@ -5605,27 +5605,27 @@ test('a started spec whose rules section predates the foreground rule stays as i
       assert.equal(note[note.indexOf('--subject') + 1], 'Checks and reporting')
       assert.equal(note[note.indexOf('--body') + 1], FOREGROUND_RULE)
     },
-    { agents: [TRIS] }
+    { agents: [AGENT_B] }
   )
 })
 
 test('a third round of a spec started before the board wrote the commit paragraph keeps the spec as it is and sends the paragraph as the dispatch note', () => {
-  const round2 = `${SHIPPED.trimEnd()}\n\n## Review\nChanges requested — 2026-11-09 09:00 UTC (user via Orchestra Board). Fix it.\nRework — 2026-11-09 09:00 UTC (user via Orchestra Board). Bagas restarted with the changes above.\n`
+  const round2 = `${SHIPPED.trimEnd()}\n\n## Review\nChanges requested — 2026-11-09 09:00 UTC (user via Orchestra Board). Fix it.\nRework — 2026-11-09 09:00 UTC (user via Orchestra Board). Agent A restarted with the changes above.\n`
   const review2 = reviewSpec(2)
   return withBoard(
-    { 'bagas-ship-it.md': round2, 'tris-review-ship-it-r2.md': review2 },
+    { 'agent-a-ship-it.md': round2, 'agent-b-review-ship-it-r2.md': review2 },
     async ({ dir, bin, fake, worker }) => {
-      const file = join(dir, 'tasks', 'bagas-ship-it.md')
+      const file = join(dir, 'tasks', 'agent-a-ship-it.md')
       fake.tasks.push(
         shippedTask('task_1', '2026-11-09 08:00:00'),
         { id: 'task_2', spec: round2, status: 'completed', task_title: 'Ship it', created_at: '2026-11-09 09:00:00' },
         { id: 'task_r2', spec: review2, status: 'completed', task_title: 'Review — Ship it', created_at: '2026-11-09 09:30:00' }
       )
       boardSees(bin, fake.tasks)
-      const before = await cardIn(worker, 'spec:bagas-ship-it')
-      assert.deepEqual([before?.taskId, before?.olderTaskIds, before?.reviewer?.key], ['task_2', ['task_1'], 'spec:tris-review-ship-it-r2'])
+      const before = await cardIn(worker, 'spec:agent-a-ship-it')
+      assert.deepEqual([before?.taskId, before?.olderTaskIds, before?.reviewer?.key], ['task_2', ['task_1'], 'spec:agent-b-review-ship-it-r2'])
 
-      await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'In Progress', note: 'Fix it again.' })
+      await worker.request('task.move', { key: 'spec:agent-a-ship-it', to: 'In Progress', note: 'Fix it again.' })
       const reworked = readFileSync(file, 'utf8')
       assert.equal(rulesOf(reworked), 0, 'nothing is added above the review')
       assert.ok(reworked.startsWith(round2.trimEnd()), "round 2's copy is still the start of the file")
@@ -5638,11 +5638,11 @@ test('a third round of a spec started before the board wrote the commit paragrap
       assert.match(note[note.indexOf('--body') + 1], /orca orchestration ask --question "consult: <text>"/)
 
       boardSees(bin, fake.tasks)
-      const card = await cardIn(worker, 'spec:bagas-ship-it')
+      const card = await cardIn(worker, 'spec:agent-a-ship-it')
       assert.deepEqual([card?.taskId, card?.olderTaskIds], [started.id, ['task_1', 'task_2']], 'the card keeps three rounds')
       assert.equal(card?.reviewer ?? null, null, "round 2's review does not attach to round 3")
     },
-    { agents: [TRIS] }
+    { agents: [AGENT_B] }
   )
 })
 
@@ -5650,14 +5650,14 @@ test('a third round of a spec started before the board wrote the commit paragrap
 for (const [how, liveness] of [['exits', 'exited'], ['stops answering', 'unknown']] as const) test(`a consultant that ${how} without answering is stopped with no Retry, and its asker is told to go on without it`, () =>
   withBoard(
     {
-      'bagas-ship-it.md': SHIPPED,
-      'tris-consult-ship-it-r1-1.md': '# Tris\n\n---\n\n# Task: Consult — Ship it (Bagas, round 1, 1)\n\n**Priority:** P1\n**Consults:** tasks/bagas-ship-it.md (1)\n\n## Question\nPort?\n'
+      'agent-a-ship-it.md': SHIPPED,
+      'agent-b-consult-ship-it-r1-1.md': '# Agent B\n\n---\n\n# Task: Consult — Ship it (Agent A, round 1, 1)\n\n**Priority:** P1\n**Consults:** tasks/agent-a-ship-it.md (1)\n\n## Question\nPort?\n'
     },
     async ({ dir, bin, fake, worker }) => {
-      const consult = readFileSync(join(dir, 'tasks', 'tris-consult-ship-it-r1-1.md'), 'utf8')
+      const consult = readFileSync(join(dir, 'tasks', 'agent-b-consult-ship-it-r1-1.md'), 'utf8')
       fake.tasks.push(
         { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' },
-        { id: 'task_2', spec: consult, status: 'dispatched', task_title: 'Tris: Consult', created_at: '2026-11-09 08:10:00' }
+        { id: 'task_2', spec: consult, status: 'dispatched', task_title: 'Agent B: Consult', created_at: '2026-11-09 08:10:00' }
       )
       fake.shows = {
         ctx_task_1: { runId: 'run_board', taskId: 'task_1', terminal: 'term_live', liveness: 'alive', state: 'ready' },
@@ -5668,39 +5668,39 @@ for (const [how, liveness] of [['exits', 'exited'], ['stops answering', 'unknown
       await worker.request('board.load', { force: true })
       const told = await waitFor(() => notices(worker).find((message) => message.startsWith('Consult stopped:')))
       assert.ok(!notices(worker).some((message) => message.startsWith('Worker not answering:')), 'no Stop and retry is offered')
-      assert.equal(told, 'Consult stopped: Tris left no answer on "Ship it", so the board stopped it and told the worker who asked to go on without it.')
+      assert.equal(told, 'Consult stopped: Agent B left no answer on "Ship it", so the board stopped it and told the worker who asked to go on without it.')
       assert.ok(!notices(worker).some((message) => message.startsWith('Worker stopped:')), 'no Retry is offered')
       assert.deepEqual(fake.stops, ['ctx_task_2'])
       const reply = fake.replies.find((args) => argOf(args, '--id') === 'msg_question')
-      assert.equal(argOf(reply as string[], '--body'), 'Tris stopped without answering your consult. Go on without it.')
+      assert.equal(argOf(reply as string[], '--body'), 'Agent B stopped without answering your consult. Go on without it.')
       boardSees(bin, fake.tasks)
-      assert.equal((await cardIn(worker, 'spec:tris-consult-ship-it-r1-1'))?.attention ?? null, null)
-      await assert.rejects(() => worker.request('task.retry', { key: 'spec:tris-consult-ship-it-r1-1' }), /has no stopped worker to start again/)
+      assert.equal((await cardIn(worker, 'spec:agent-b-consult-ship-it-r1-1'))?.attention ?? null, null)
+      await assert.rejects(() => worker.request('task.retry', { key: 'spec:agent-b-consult-ship-it-r1-1' }), /has no stopped worker to start again/)
     },
     {
-      agents: [TRIS],
+      agents: [AGENT_B],
       timing: { deadCheckMs: 1000 },
       runs: [
-        boardRun('task_1', 'spec:bagas-ship-it'),
-        { ...boardRun('task_2', 'spec:tris-consult-ship-it-r1-1'), agent: 'tris', kind: 'consult', worktree: 'branch:orchestra/bagas-ship-it', question: 'msg_question', asker: 'task_1' }
+        boardRun('task_1', 'spec:agent-a-ship-it'),
+        { ...boardRun('task_2', 'spec:agent-b-consult-ship-it-r1-1'), agent: 'agent-b', kind: 'consult', worktree: 'branch:orchestra/agent-a-ship-it', question: 'msg_question', asker: 'task_1' }
       ]
     }
   ))
 
 test("by default a Claude Code worker's spec has the brokered paragraph with the when-to-consult line and no teammate list", () =>
   withBoard(
-    { 'bagas-plain.md': PLAIN },
+    { 'agent-a-plain.md': PLAIN },
     async ({ dir, worker }) => {
       await worker.request('board.load', { force: true })
-      await worker.request('task.move', { key: 'spec:bagas-plain', to: 'In Progress' })
-      const text = readFileSync(join(dir, 'tasks', 'bagas-plain.md'), 'utf8')
+      await worker.request('task.move', { key: 'spec:agent-a-plain', to: 'In Progress' })
+      const text = readFileSync(join(dir, 'tasks', 'agent-a-plain.md'), 'utf8')
       assert.match(text, /When the spec leaves a design decision open, consult before you decide it, instead of leaving it for the reviewer\./)
       assert.match(text, /orca orchestration ask --question "consult: <text>"/)
       assert.ok(!text.includes('subagent'))
-      assert.ok(!text.includes('Tris') && !text.includes('The teammates you can consult'), 'the board picks the teammate')
+      assert.ok(!text.includes('Agent B') && !text.includes('The teammates you can consult'), 'the board picks the teammate')
       assert.equal(rulesOf(text), 1)
     },
-    { agents: [TRIS] }
+    { agents: [AGENT_B] }
   ))
 
 /** A consultant's report as Orca keeps it: the task is done, and the reader reads the report from its result. */
@@ -5709,7 +5709,7 @@ const answered = (task: OrcaTaskRow, subject: string, body = '') =>
 
 test("a brokered consult starts the teammate the board picks, read-only in the asking task's worktree with the task's context, and answers with its report; never the asker or an inactive agent, and no limit", () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED },
+    { 'agent-a-ship-it.md': SHIPPED },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
@@ -5724,11 +5724,11 @@ test("a brokered consult starts the teammate the board picks, read-only in the a
       assert.equal(before[0], '?? src/api.ts\n')
       const replyTo = (id: string) => fake.replies.find((args) => argOf(args, '--id') === id)
       const question = (body: string) => sendMail(bin, { type: 'question', body, payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
-      const consultSpec = (n: number) => readFileSync(join(dir, 'tasks', `tris-consult-ship-it-r1-${n}.md`), 'utf8')
+      const consultSpec = (n: number) => readFileSync(join(dir, 'tasks', `agent-b-consult-ship-it-r1-${n}.md`), 'utf8')
       const taskOf = (n: number) => fake.tasks.find((task) => task.spec === consultSpec(n)) as OrcaTaskRow
       // The answer is matched to its consult by the run the board records, so a consult counts as started once it is.
       const started = async (n: number) => {
-        const args = await waitFor(() => fake.made.find((entry) => specArg(entry) === `tris-consult-ship-it-r1-${n}.md`))
+        const args = await waitFor(() => fake.made.find((entry) => specArg(entry) === `agent-b-consult-ship-it-r1-${n}.md`))
         await startRecorded(dir, taskOf(n).id)
         return args
       }
@@ -5738,45 +5738,45 @@ test("a brokered consult starts the teammate the board picks, read-only in the a
         sendMail(bin, { type: 'worker_done', subject, body, payload: { taskId: task.id, dispatchId: `ctx_${task.id}`, outcome: 'succeeded' } })
       }
 
-      const first = question('consult: Should the API listen on 8080 or 3000? I lean to 8080: the gateway proxies it. Files: src/api.ts.\nsuggest: Tris')
+      const first = question('consult: Should the API listen on 8080 or 3000? I lean to 8080: the gateway proxies it. Files: src/api.ts.\nsuggest: Agent B')
       const start = await started(1)
-      assert.equal(argOf(start, '--worktree'), 'branch:orchestra/bagas-ship-it', "the asking task's worktree")
+      assert.equal(argOf(start, '--worktree'), 'branch:orchestra/agent-a-ship-it', "the asking task's worktree")
       assert.ok(!fake.calls.includes('worktree create'), 'no worktree or branch of its own')
       const spec = consultSpec(1)
-      assert.match(spec, /^\*\*Consults:\*\* tasks\/bagas-ship-it\.md \(1\)$/m)
+      assert.match(spec, /^\*\*Consults:\*\* tasks\/agent-a-ship-it\.md \(1\)$/m)
       assert.match(spec, /^\*\*Picked:\*\* suggested by the worker$/m, 'no Jev key: the suggestion')
-      assert.match(spec, /## Question\nShould the API listen on 8080 or 3000\? I lean to 8080: the gateway proxies it\. Files: src\/api\.ts\.\nsuggest: Tris\n/)
-      assert.ok(spec.includes(`Read it in full: \`${join(dir, 'tasks', 'bagas-ship-it.md')}\``), "the asking task's spec path")
+      assert.match(spec, /## Question\nShould the API listen on 8080 or 3000\? I lean to 8080: the gateway proxies it\. Files: src\/api\.ts\.\nsuggest: Agent B\n/)
+      assert.ok(spec.includes(`Read it in full: \`${join(dir, 'tasks', 'agent-a-ship-it.md')}\``), "the asking task's spec path")
       assert.match(spec, /### Earlier reports\n- None: this is the first round\./)
       assert.match(spec, /### The code\n/)
       assert.match(spec, /\*\*Read-only:\*\* do not edit files/)
       assert.match(spec, /Answer with the verdict first, in the review's words:/)
       assert.equal(replyTo(first), undefined, 'the asker waits for the answer')
       const run = await recordedRun(dir, (entry) => entry.kind === 'consult')
-      assert.deepEqual([run.agent, run.question, run.asker], ['tris', first, 'task_1'])
+      assert.deepEqual([run.agent, run.question, run.asker], ['agent-b', first, 'task_1'])
       assert.deepEqual([status(), tip(), branches()], before, 'the consult leaves the branch and the worktree as they were')
 
       // The consultant reports: the asker gets the whole report as the answer, and History shows the pick and the verdict.
       const long = `The gateway already proxies 8080. ${'Because. '.repeat(1200)}`
       await answer(1, 'Approve: use 8080', long)
       const reply = argOf(await waitFor(() => replyTo(first)), '--body')
-      assert.match(reply, /^Tris answers your consult/)
+      assert.match(reply, /^Agent B answers your consult/)
       assert.match(reply, /\*\*Approve: use 8080\*\*/)
       assert.ok(reply.endsWith(long.trim()), 'the whole answer')
       const board = (await worker.request('board.load', { force: true })) as BoardResult
       assert.ok(board.ok)
-      assert.equal(board.snapshot.items.find((item) => item.key === 'spec:tris-consult-ship-it-r1-1')?.state, 'consult-done')
+      assert.equal(board.snapshot.items.find((item) => item.key === 'spec:agent-b-consult-ship-it-r1-1')?.state, 'consult-done')
       assert.ok(!reviewStarted(worker).length, 'a consult is never reviewed')
-      const detail = ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item
-      const step = historySteps(detail, [{ id: 'bagas', name: 'Bagas' }, TRIS, DEWI] as Agent[]).find((entry) => entry.consult === 'spec:tris-consult-ship-it-r1-1')
-      assert.deepEqual([step?.title, step?.aside], ['Consulted Tris · suggested by the worker · round 1', 'Approve · settled'])
+      const detail = ((await worker.request('board.item', { key: 'spec:agent-a-ship-it' })) as { item: BoardItem }).item
+      const step = historySteps(detail, [{ id: 'agent-a', name: 'Agent A' }, AGENT_B, DEWI] as Agent[]).find((entry) => entry.consult === 'spec:agent-b-consult-ship-it-r1-1')
+      assert.deepEqual([step?.title, step?.aside], ['Consulted Agent B · suggested by the worker · round 1', 'Approve · settled'])
 
       // The asker and an inactive agent are never picked: the card's reviewer answers instead. No limit on consults.
-      question('consult bagas: Is the timeout right?')
+      question('consult agent-a: Is the timeout right?')
       await started(2)
       assert.match(consultSpec(2), /^\*\*Picked:\*\* the card's reviewer$/m)
-      assert.match(consultSpec(2), /- Round 1, Tris \(suggested by the worker\), was asked:/, 'the earlier consult and its answer')
-      assert.match(consultSpec(2), /Tris answered: \*\*Approve: use 8080\*\*/)
+      assert.match(consultSpec(2), /- Round 1, Agent B \(suggested by the worker\), was asked:/, 'the earlier consult and its answer')
+      assert.match(consultSpec(2), /Agent B answered: \*\*Approve: use 8080\*\*/)
       await answer(2, 'Request changes: use 30 seconds')
       question('consult: revised: The timeout: 10 or 30 seconds? I lean to 10.\nsuggest: Dewi')
       await started(3)
@@ -5792,8 +5792,8 @@ test("a brokered consult starts the teammate the board picks, read-only in the a
       const logAnswer = `Info is right. ${'Because. '.repeat(400)}`
       await answer(4, 'Approve: info', logAnswer)
       const short = argOf(await waitFor(() => replyTo(other)), '--body')
-      const kept = join(dir, 'state', 'consult-answers', 'tris-consult-ship-it-r1-4.md')
-      assert.equal(short, `Tris answers your consult (read-only; nothing was committed):\n\n**Approve: info**\n\nThe whole answer is in \`${kept}\`: read it.`)
+      const kept = join(dir, 'state', 'consult-answers', 'agent-b-consult-ship-it-r1-4.md')
+      assert.equal(short, `Agent B answers your consult (read-only; nothing was committed):\n\n**Approve: info**\n\nThe whole answer is in \`${kept}\`: read it.`)
       assert.ok(readFileSync(kept, 'utf8').includes(logAnswer.trim()), 'the whole answer is kept')
       fake.replyLimit = null
       assert.ok(!notices(worker).some((message) => message.includes('disagree')))
@@ -5801,19 +5801,19 @@ test("a brokered consult starts the teammate the board picks, read-only in the a
       await started(5)
       await answer(5, 'Request changes: 30 seconds')
       const told = await waitFor(() => notices(worker).find((message) => message.includes('disagree')))
-      assert.equal(told, 'Bagas and Tris disagree on: Is the timeout right?')
+      assert.equal(told, 'Agent A and Agent B disagree on: Is the timeout right?')
       assert.equal(notices(worker).filter((message) => message.includes('disagree')).length, 1, 'told once')
       assert.equal(fake.made.filter((args) => specArg(args).includes('-consult-')).length, 5, 'five consults in one round')
       assert.deepEqual(fake.stops, [], 'the notice stops nothing')
       assert.equal((await shipItCard(worker))?.column, 'In Progress')
     },
     // Work in progress, not committed: the consult reads it as it is and leaves it so.
-    { agents: [TRIS, DEWI], git: true, uncommitted: { 'src/api.ts': 'export const port = 8080\n' } }
+    { agents: [AGENT_B, DEWI], git: true, uncommitted: { 'src/api.ts': 'export const port = 8080\n' } }
   ))
 
 test('a consult no teammate fits is refused at once with the reason', () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED.replace('**Reviewer:** tris\n', '') },
+    { 'agent-a-ship-it.md': SHIPPED.replace('**Reviewer:** agent-b\n', '') },
     async ({ bin, fake, worker }) => {
       const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
       fake.tasks.push(round1)
@@ -5834,24 +5834,24 @@ test("Jev picks a consult's teammate among the active agents other than the aske
   globalThis.fetch = (async (_url: string, init?: RequestInit) => {
     const request = JSON.parse(String(init?.body)) as { state: { agents: Array<{ id: string }>; reviewer?: { id: string }; question: string } }
     asked.push({ agents: request.state.agents.map((agent) => agent.id), reviewer: request.state.reviewer?.id, question: request.state.question })
-    const answers = { consultant: { type: 'choice', choice: 'cody', probabilities: { cody: 0.82, tris: 0.18 } }, consultant_fits: { type: 'noul', noul: anyFits } }
+    const answers = { consultant: { type: 'choice', choice: 'cody', probabilities: { cody: 0.82, 'agent-b': 0.18 } }, consultant_fits: { type: 'noul', noul: anyFits } }
     return new Response(JSON.stringify({ model: 'jev-test', answers }), { status: 200 })
   }) as typeof fetch
   try {
     await withBoard(
-      { 'bagas-ship-it.md': SHIPPED },
+      { 'agent-a-ship-it.md': SHIPPED },
       async ({ dir, bin, fake, worker }) => {
         const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
         fake.tasks.push(round1)
         boardSees(bin, [round1])
         await shipItCard(worker)
-        sendMail(bin, { type: 'question', body: 'consult: Retry the upload or fail fast? I lean to retry.\nsuggest: tris', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
+        sendMail(bin, { type: 'question', body: 'consult: Retry the upload or fail fast? I lean to retry.\nsuggest: agent-b', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
         const start = await waitFor(() => fake.made.find((args) => specArg(args) === 'cody-consult-ship-it-r1-1.md'))
-        assert.equal(argOf(start, '--worktree'), 'branch:orchestra/bagas-ship-it')
+        assert.equal(argOf(start, '--worktree'), 'branch:orchestra/agent-a-ship-it')
         assert.match(readFileSync(join(dir, 'tasks', 'cody-consult-ship-it-r1-1.md'), 'utf8'), /^\*\*Picked:\*\* Jev 0\.82$/m, "Jev's clear pick over the suggestion")
         const request = asked.find((entry) => entry.question.startsWith('Retry the upload'))
-        assert.deepEqual([request?.agents, request?.reviewer], [['tris', 'cody'], 'tris'], 'never the asker or an inactive agent; the card reviewer is in the state')
-        await waitFor(() => notices(worker).includes('Bagas consults Cody (Jev 0.82) on "Ship it".') || undefined)
+        assert.deepEqual([request?.agents, request?.reviewer], [['agent-b', 'cody'], 'agent-b'], 'never the asker or an inactive agent; the card reviewer is in the state')
+        await waitFor(() => notices(worker).includes('Agent A consults Cody (Jev 0.82) on "Ship it".') || undefined)
 
         anyFits = 0.2
         const id = sendMail(bin, { type: 'question', body: 'consult: Which font?', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
@@ -5859,7 +5859,7 @@ test("Jev picks a consult's teammate among the active agents other than the aske
         assert.equal(argOf(reply, '--body'), 'The board did not start this consult: No teammate clearly fits; decide from the spec.', "Jev's no skips the suggestion and the reviewer")
         assert.equal(fake.made.filter((args) => specArg(args).includes('-consult-')).length, 1)
       },
-      { settings: { jevAuto: false }, secrets: { jevToken: 'test-token' }, agents: [TRIS, CODEX, DEWI] }
+      { settings: { jevAuto: false }, secrets: { jevToken: 'test-token' }, agents: [AGENT_B, CODEX, DEWI] }
     )
   } finally {
     globalThis.fetch = saved
@@ -5869,30 +5869,30 @@ test("Jev picks a consult's teammate among the active agents other than the aske
 test("Closed closes a brokered consultant's session with the card's others", () =>
   withBoard(
     {
-      'bagas-ship-it.md': SHIPPED,
-      'tris-consult-ship-it-r1-1.md': '# Tris\n\n---\n\n# Task: Consult — Ship it (Bagas, round 1, 1)\n\n**Priority:** P1\n**Consults:** tasks/bagas-ship-it.md (1)\n\n## Question\nPort?\n'
+      'agent-a-ship-it.md': SHIPPED,
+      'agent-b-consult-ship-it-r1-1.md': '# Agent B\n\n---\n\n# Task: Consult — Ship it (Agent A, round 1, 1)\n\n**Priority:** P1\n**Consults:** tasks/agent-a-ship-it.md (1)\n\n## Question\nPort?\n'
     },
     async ({ dir, bin, fake, worker }) => {
-      const consult = readFileSync(join(dir, 'tasks', 'tris-consult-ship-it-r1-1.md'), 'utf8')
-      const tasks: OrcaTaskRow[] = [shippedTask('task_1', '2026-11-09 08:00:00'), { id: 'task_2', spec: consult, status: 'completed', task_title: 'Tris: Consult', created_at: '2026-11-09 08:10:00' }]
+      const consult = readFileSync(join(dir, 'tasks', 'agent-b-consult-ship-it-r1-1.md'), 'utf8')
+      const tasks: OrcaTaskRow[] = [shippedTask('task_1', '2026-11-09 08:00:00'), { id: 'task_2', spec: consult, status: 'completed', task_title: 'Agent B: Consult', created_at: '2026-11-09 08:10:00' }]
       fake.tasks.push(...tasks)
       boardSees(bin, tasks)
       const board = (await worker.request('board.load', { force: true })) as BoardResult
       assert.ok(board.ok)
-      assert.equal(board.snapshot.items.find((item) => item.key === 'spec:tris-consult-ship-it-r1-1')?.consults, 'tasks/bagas-ship-it.md')
+      assert.equal(board.snapshot.items.find((item) => item.key === 'spec:agent-b-consult-ship-it-r1-1')?.consults, 'tasks/agent-a-ship-it.md')
       assert.equal((await shipItCard(worker))?.column, 'Under Review')
-      const kept = join(dir, 'state', 'consult-answers', 'tris-consult-ship-it-r1-1.md')
-      const other = join(dir, 'state', 'consult-answers', 'tris-consult-other-r1-1.md')
+      const kept = join(dir, 'state', 'consult-answers', 'agent-b-consult-ship-it-r1-1.md')
+      const other = join(dir, 'state', 'consult-answers', 'agent-b-consult-other-r1-1.md')
       mkdirSync(dirname(kept), { recursive: true })
       writeFileSync(kept, '# Approve\n\nLong.\n')
       writeFileSync(other, '# Approve\n\nAnother card.\n')
-      const closed = (await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'Done', verdict: 'Closed' })) as { message: string }
+      const closed = (await worker.request('task.move', { key: 'spec:agent-a-ship-it', to: 'Done', verdict: 'Closed' })) as { message: string }
       assert.match(closed.message, /Closed 2 sessions of the task\./)
       assert.ok(!existsSync(kept), "the card's kept consult answers go with the cleanup")
       assert.ok(existsSync(other), "another card's stay")
       assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released', task_9: 'retained' })
     },
-    { agents: [TRIS], workers: [retained('task_1'), retained('task_2'), retained('task_9')] }
+    { agents: [AGENT_B], workers: [retained('task_1'), retained('task_2'), retained('task_9')] }
   ))
 
 /** A request as the orchestra-board CLI writes it (`orchestra-board assign|start|review`). */
@@ -5949,57 +5949,57 @@ test('assign and start through request files do what the buttons do and say what
       'unassigned-test-docs.md': '---\n\n# Task: Test docs\n\n**Priority:** P2\n**Depends on:** Write docs\n\nTest them.\n'
     },
     async ({ dir, fake, worker }) => {
-      writeRequest(dir, 'assign.json', { action: 'assign', task: 'write docs', agent: 'Bagas' })
-      assert.deepEqual(await requestOutcome(worker, dir, 'assign.json'), { ok: true, message: '"Write docs" is assigned to Bagas. It has not started: `orchestra-board start` starts it.' })
-      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-write-docs.md', 'unassigned-test-docs.md'], 'the spec is renamed for its assignee, as Assign does')
-      writeRequest(dir, 'assign-waiting.json', { action: 'assign', task: 'Test docs', agent: 'tris' })
-      assert.deepEqual(await requestOutcome(worker, dir, 'assign-waiting.json'), { ok: true, message: '"Test docs" is assigned to Tris. It waits for Write docs and starts by itself once that is Done and a worker slot is free.' }, 'no start offered for a card that cannot start')
+      writeRequest(dir, 'assign.json', { action: 'assign', task: 'write docs', agent: 'Agent A' })
+      assert.deepEqual(await requestOutcome(worker, dir, 'assign.json'), { ok: true, message: '"Write docs" is assigned to Agent A. It has not started: `orchestra-board start` starts it.' })
+      assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-write-docs.md', 'unassigned-test-docs.md'], 'the spec is renamed for its assignee, as Assign does')
+      writeRequest(dir, 'assign-waiting.json', { action: 'assign', task: 'Test docs', agent: 'agent-b' })
+      assert.deepEqual(await requestOutcome(worker, dir, 'assign-waiting.json'), { ok: true, message: '"Test docs" is assigned to Agent B. It waits for Write docs and starts by itself once that is Done and a worker slot is free.' }, 'no start offered for a card that cannot start')
       assert.equal(fake.starts.length, 0)
-      writeRequest(dir, 'start.json', { action: 'start', task: 'tasks/bagas-write-docs.md', agent: null })
-      assert.deepEqual(await requestOutcome(worker, dir, 'start.json'), { ok: true, message: '"Write docs": Bagas started on it (Orca task task_1).' })
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-write-docs.md'])
-      assert.deepEqual((await readRuns(dir)).map((run) => [run.key, run.agent, run.kind]), [['spec:bagas-write-docs', 'bagas', 'work']], 'recorded like a Start on the board')
+      writeRequest(dir, 'start.json', { action: 'start', task: 'tasks/agent-a-write-docs.md', agent: null })
+      assert.deepEqual(await requestOutcome(worker, dir, 'start.json'), { ok: true, message: '"Write docs": Agent A started on it (Orca task task_1).' })
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-write-docs.md'])
+      assert.deepEqual((await readRuns(dir)).map((run) => [run.key, run.agent, run.kind]), [['spec:agent-a-write-docs', 'agent-a', 'work']], 'recorded like a Start on the board')
       writeRequest(dir, 'again.json', { action: 'start', task: 'Write docs' })
       const again = await requestOutcome(worker, dir, 'again.json')
       assert.equal(again.ok, false)
       assert.match(again.message, /^"Write docs" is already started: Orca task task_1/)
-      writeRequest(dir, 'unknown-task.json', { action: 'assign', task: 'Ship the moon', agent: 'bagas' })
+      writeRequest(dir, 'unknown-task.json', { action: 'assign', task: 'Ship the moon', agent: 'agent-a' })
       assert.deepEqual(await requestOutcome(worker, dir, 'unknown-task.json'), { ok: false, message: 'No card on the board is titled "Ship the moon" or has that spec file. `orchestra-board tasks` lists the cards.' })
       writeRequest(dir, 'unknown-agent.json', { action: 'start', task: 'Write docs', agent: 'nobody' })
-      assert.deepEqual(await requestOutcome(worker, dir, 'unknown-agent.json'), { ok: false, message: '"nobody" is not an active agent with a CLI. The agents are: Bagas (bagas), Tris (tris).' })
+      assert.deepEqual(await requestOutcome(worker, dir, 'unknown-agent.json'), { ok: false, message: '"nobody" is not an active agent with a CLI. The agents are: Agent A (agent-a), Agent B (agent-b).' })
       writeRequest(dir, 'bad.json', { action: 'review', task: 'Write docs' })
       assert.deepEqual(await requestOutcome(worker, dir, 'bad.json'), { ok: false, message: 'review needs an agent: orchestra-board review <task> <agent>.' })
       assert.equal(fake.starts.length, 1, 'nothing else started')
       assert.deepEqual(readdirSync(join(dir, 'requests', 'processing')), [])
       // The notice follows the outcome file.
-      await waitFor(() => notices(worker).includes('orchestra-board start "tasks/bagas-write-docs.md": "Write docs": Bagas started on it (Orca task task_1).') || undefined)
+      await waitFor(() => notices(worker).includes('orchestra-board start "tasks/agent-a-write-docs.md": "Write docs": Agent A started on it (Orca task task_1).') || undefined)
     },
-    { agents: [TRIS] }
+    { agents: [AGENT_B] }
   ))
 
 test('review through a request file starts the review as Review on the card does, and refuses the implementer', () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': reviewSpec(1) },
+    { 'agent-a-ship-it.md': SHIPPED, 'agent-b-review-ship-it.md': reviewSpec(1) },
     async ({ dir, bin, fake, worker }) => {
       const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
       fake.tasks.push(round1)
       boardSees(bin, [round1])
       assert.equal((await shipItCard(worker))?.state, 'not-reviewed')
-      writeRequest(dir, 'self.json', { action: 'review', task: 'Ship it', agent: 'bagas' })
+      writeRequest(dir, 'self.json', { action: 'review', task: 'Ship it', agent: 'agent-a' })
       const self = await requestOutcome(worker, dir, 'self.json')
       assert.equal(self.ok, false)
       assert.match(self.message, /cannot review their own work/)
-      writeRequest(dir, 'review.json', { action: 'review', task: 'Ship it', agent: 'Tris' })
-      assert.deepEqual(await requestOutcome(worker, dir, 'review.json'), { ok: true, message: '"Ship it": Tris is reviewing it (Orca task task_2), from the review spec this round already had.' })
-      assert.deepEqual(fake.starts.map(specArg), ['tris-review-ship-it.md'])
+      writeRequest(dir, 'review.json', { action: 'review', task: 'Ship it', agent: 'Agent B' })
+      assert.deepEqual(await requestOutcome(worker, dir, 'review.json'), { ok: true, message: '"Ship it": Agent B is reviewing it (Orca task task_2), from the review spec this round already had.' })
+      assert.deepEqual(fake.starts.map(specArg), ['agent-b-review-ship-it.md'])
     },
-    { agents: [TRIS] }
+    { agents: [AGENT_B] }
   ))
 
 test('a request cut off by a restart is marked interrupted by the next worker and never run twice', () => {
   const held = deferred()
   return withBoard(
-    { 'bagas-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` },
+    { 'agent-a-build-the-api.md': `${HEAD}# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n` },
     async ({ dir, fake, worker }) => {
       fake.holds['orchestration worker-start'] = held.promise
       try {
@@ -6030,10 +6030,10 @@ const withResult = (task: OrcaTaskRow, subject: string): OrcaTaskRow => Object.a
 
 test('a report, a verdict, a card that waits for you and a Done card each give one desktop notification, with the toast; none comes again on a refresh or after a reload', () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED, 'bagas-build-it.md': BUILD },
+    { 'agent-a-ship-it.md': SHIPPED, 'agent-a-build-it.md': BUILD },
     async ({ dir, bin, fake, worker, host }) => {
       const ship: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
-      const build: OrcaTaskRow = { id: 'task_2', spec: BUILD, status: 'dispatched', task_title: 'Bagas: Build it', created_at: '2026-11-09 08:00:00' }
+      const build: OrcaTaskRow = { id: 'task_2', spec: BUILD, status: 'dispatched', task_title: 'Agent A: Build it', created_at: '2026-11-09 08:00:00' }
       fake.tasks.push(ship, build)
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
@@ -6049,12 +6049,12 @@ test('a report, a verdict, a card that waits for you and a Done card each give o
       build.status = 'completed'
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
-      const starts = 'Ship it: Bagas finished round 1; the review starts'
-      const waitsReviewer = 'Build it: Bagas finished round 1; waits for a reviewer'
+      const starts = 'Ship it: Agent A finished round 1; the review starts'
+      const waitsReviewer = 'Build it: Agent A finished round 1; waits for a reviewer'
       await waitFor(() => (shownBodies(host).includes(starts) && shownBodies(host).includes(waitsReviewer) ? true : undefined))
       assert.ok(notices(worker).includes(starts), 'the toast says it too')
       assert.equal(shown(host).find((entry) => entry.body === starts)?.title, 'Work finished')
-      assert.ok(!shownBodies(host).includes('Build it: Bagas finished; pick a reviewer.'), 'the report was the wait for a reviewer')
+      assert.ok(!shownBodies(host).includes('Build it: Agent A finished; pick a reviewer.'), 'the report was the wait for a reviewer')
 
       // The reviewer approves.
       const review = await waitFor(() => fake.tasks.find((task) => task.id === 'task_3'))
@@ -6062,10 +6062,10 @@ test('a report, a verdict, a card that waits for you and a Done card each give o
       withResult(review, 'Approve: every criterion is met')
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
-      await waitFor(() => shownBodies(host).find((body) => body === 'Ship it: Tris approves; ready to merge'))
+      await waitFor(() => shownBodies(host).find((body) => body === 'Ship it: Agent B approves; ready to merge'))
 
       // The person merges it: Done, with what the cleanup did.
-      await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'Done', verdict: 'Merged' })
+      await worker.request('task.move', { key: 'spec:agent-a-ship-it', to: 'Done', verdict: 'Merged' })
       const done = await waitFor(() => shown(host).find((entry) => entry.body.startsWith('"Ship it" is Done · Merged.')))
       assert.equal(done.title, 'Done · Merged')
 
@@ -6092,7 +6092,7 @@ test('a report, a verdict, a card that waits for you and a Done card each give o
         await reloaded.deactivate()
       }
     },
-    { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS], inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n' } }
+    { board: { picker: 'lead', lead: 'agent-a' }, agents: [AGENT_B], inbox: { 'docs.md': '# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n' } }
   ))
 
 test('with Finished work and reviews off, the report that waits for a reviewer shows one desktop notification because Waits for you is on', () =>
@@ -6120,9 +6120,9 @@ test('with Finished work and reviews off, the report that waits for a reviewer s
 
 test('the kinds switched off in Settings show no desktop notification while their toast stays; another kind still notifies', () =>
   withBoard(
-    { 'bagas-build-it.md': BUILD },
+    { 'agent-a-build-it.md': BUILD },
     async ({ dir, bin, fake, worker, host }) => {
-      const build: OrcaTaskRow = { id: 'task_1', spec: BUILD, status: 'dispatched', task_title: 'Bagas: Build it', created_at: '2026-11-09 08:00:00' }
+      const build: OrcaTaskRow = { id: 'task_1', spec: BUILD, status: 'dispatched', task_title: 'Agent A: Build it', created_at: '2026-11-09 08:00:00' }
       fake.tasks.push(build)
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
@@ -6130,7 +6130,7 @@ test('the kinds switched off in Settings show no desktop notification while thei
       build.status = 'completed'
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
-      await waitFor(() => notices(worker).find((message) => message === 'Build it: Bagas finished round 1; waits for a reviewer'))
+      await waitFor(() => notices(worker).find((message) => message === 'Build it: Agent A finished round 1; waits for a reviewer'))
       assert.deepEqual(shown(host), [])
       sendMail(bin, { type: 'escalation', subject: 'Blocked: the schema is missing', payload: { taskId: 'task_9' } })
       await waitFor(() => shownBodies(host).find((body) => body === 'A worker needs you: Blocked: the schema is missing'))
@@ -6139,7 +6139,7 @@ test('the kinds switched off in Settings show no desktop notification while thei
   ))
 
 const IDLE_BODY = [
-  'Worker structworker_1 ended its turn without sending worker_done for task "Bagas: Ship it" (task_1).',
+  'Worker structworker_1 ended its turn without sending worker_done for task "Agent A: Ship it" (task_1).',
   'The Dispatch is still open.',
   'Last output:',
   'The test run is still going. I will wait for it to finish.',
@@ -6179,7 +6179,7 @@ const statusText = (host: ReturnType<typeof boardHost>) => (host.callsOf('status
 
 test('an idle turn shows Paused with its last output and no notification, turns into Needs you after 15 minutes without a report or activity, and clears when the worker works again', () =>
   withPauseClock('2026-11-11T10:00:00Z', (clock) =>
-    withBoard({ 'bagas-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker, host }) => {
+    withBoard({ 'agent-a-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker, host }) => {
       const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
       fake.tasks.push(round1)
       fake.shows.ctx_task_1 = { runId: 'run_board', taskId: 'task_1', liveness: 'live', state: 'ready', activity: 'idle' }
@@ -6189,7 +6189,7 @@ test('an idle turn shows Paused with its last output and no notification, turns 
 
       sendMail(bin, idleTurn)
       const paused = await waitForCard(worker, (item) => item.attention?.kind === 'paused')
-      assert.equal(paused.label, 'Paused: Bagas ended its turn without reporting')
+      assert.equal(paused.label, 'Paused: Agent A ended its turn without reporting')
       assert.equal(paused.attention?.reason, 'idle')
       assert.equal(paused.attention?.lastLine, 'The test run is still going. I will wait for it to finish.')
       assert.deepEqual(shown(host), [])
@@ -6204,9 +6204,9 @@ test('an idle turn shows Paused with its last output and no notification, turns 
       // 16 minutes without a report or activity: Needs you, told once.
       clock.set('2026-11-11T10:16:00Z')
       const needs = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
-      assert.match(needs.attention?.text ?? '', /^Bagas ended its turn without reporting and has shown no activity for 15 minutes\. Last output: The test run is still going/)
+      assert.match(needs.attention?.text ?? '', /^Agent A ended its turn without reporting and has shown no activity for 15 minutes\. Last output: The test run is still going/)
       await waitFor(() => (shown(host).length === 1 ? true : undefined))
-      assert.equal(shown(host)[0].title, 'Bagas needs you')
+      assert.equal(shown(host)[0].title, 'Agent A needs you')
       // The status bar counts it at once, with no refresh of the board.
       await waitFor(() => (statusText(host) === 'Orchestra · 1 need you' ? true : undefined))
       await sleep(800)
@@ -6225,7 +6225,7 @@ test('an idle turn shows Paused with its last output and no notification, turns 
       assert.equal((await shipItCard(worker))?.attention ?? null, null)
       clock.set('2026-11-11T10:34:00Z')
       const again = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
-      assert.match(again.attention?.text ?? '', /^Bagas worked again after an idle turn, then has shown no activity for 15 minutes\.$/)
+      assert.match(again.attention?.text ?? '', /^Agent A worked again after an idle turn, then has shown no activity for 15 minutes\.$/)
       await waitFor(() => (shown(host).length === 2 ? true : undefined))
       await sleep(800)
       assert.equal(shown(host).length, 2)
@@ -6234,7 +6234,7 @@ test('an idle turn shows Paused with its last output and no notification, turns 
 
 test('after a pause clears because the worker works again, a later idle turn with no escalation from Orca turns into Needs you after 15 minutes, told once; a report ends it', () =>
   withPauseClock('2026-11-11T10:00:00Z', (clock) =>
-    withBoard({ 'bagas-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker, host }) => {
+    withBoard({ 'agent-a-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker, host }) => {
       const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
       fake.tasks.push(round1)
       fake.shows.ctx_task_1 = { runId: 'run_board', taskId: 'task_1', liveness: 'live', state: 'ready', activity: 'idle' }
@@ -6261,9 +6261,9 @@ test('after a pause clears because the worker works again, a later idle turn wit
       assert.deepEqual(shown(host), [])
       clock.set('2026-11-11T10:18:00Z')
       const needs = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
-      assert.match(needs.attention?.text ?? '', /^Bagas worked again after an idle turn, then has shown no activity for 15 minutes\.$/)
+      assert.match(needs.attention?.text ?? '', /^Agent A worked again after an idle turn, then has shown no activity for 15 minutes\.$/)
       await waitFor(() => (shown(host).length === 1 ? true : undefined))
-      assert.equal(shown(host)[0].title, 'Bagas needs you')
+      assert.equal(shown(host)[0].title, 'Agent A needs you')
       await sleep(800)
       assert.equal(shown(host).length, 1)
 
@@ -6275,7 +6275,7 @@ test('after a pause clears because the worker works again, a later idle turn wit
 
 test("a failed activity read is no sign of idleness: the pause stays and nobody is told", () =>
   withPauseClock('2026-11-11T10:00:00Z', (clock) =>
-    withBoard({ 'bagas-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker, host }) => {
+    withBoard({ 'agent-a-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker, host }) => {
       fake.tasks.push({ ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' })
       fake.shows.ctx_task_1 = { runId: 'run_board', taskId: 'task_1', liveness: 'live', state: 'ready', activity: 'idle' }
       boardSees(bin, fake.tasks)
@@ -6297,7 +6297,7 @@ const ANA = { id: 'ana', name: 'Ana', role: 'Reviewer', agent: 'claude', active:
 test("a worker that waits for its brokered consult is not idle: the watch starts again from the answer", () =>
   withPauseClock('2026-11-11T10:00:00Z', (clock) =>
     withBoard(
-      { 'bagas-ship-it.md': SHIPPED },
+      { 'agent-a-ship-it.md': SHIPPED },
       async ({ dir, bin, fake, worker, host }) => {
         const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
         fake.tasks.push(round1)
@@ -6305,7 +6305,7 @@ test("a worker that waits for its brokered consult is not idle: the watch starts
         boardSees(bin, fake.tasks)
         await shipItCard(worker)
         await seeded(host, dir)
-        const needsYou = () => shown(host).filter((entry) => entry.title === 'Bagas needs you')
+        const needsYou = () => shown(host).filter((entry) => entry.title === 'Agent A needs you')
 
         // An idle turn, then the worker works again: the board watches without a mark.
         sendMail(bin, idleTurn)
@@ -6316,7 +6316,7 @@ test("a worker that waits for its brokered consult is not idle: the watch starts
 
         // It asks a consult through the board and ends its turn, as told; the consultant takes 16 minutes.
         fake.shows.ctx_task_1 = { ...fake.shows.ctx_task_1, activity: 'idle' }
-        writeFileSync(join(dir, 'tasks', 'ana-consult-ship-it-r1-1.md'), '# Ana\n\n---\n\n# Task: Consult — Ship it (Bagas, round 1, 1)\n\n**Priority:** P1\n**Consults:** tasks/bagas-ship-it.md (1)\n\n## Question\nPort?\n')
+        writeFileSync(join(dir, 'tasks', 'ana-consult-ship-it-r1-1.md'), '# Ana\n\n---\n\n# Task: Consult — Ship it (Agent A, round 1, 1)\n\n**Priority:** P1\n**Consults:** tasks/agent-a-ship-it.md (1)\n\n## Question\nPort?\n')
         const consult: OrcaTaskRow = { id: 'task_2', spec: readFileSync(join(dir, 'tasks', 'ana-consult-ship-it-r1-1.md'), 'utf8'), status: 'dispatched', task_title: 'Ana: Consult', created_at: '2026-11-09 08:10:00' }
         fake.tasks.push(consult)
         fake.shows.ctx_task_2 = { runId: 'run_board', taskId: 'task_2', liveness: 'live', state: 'ready', activity: 'working' }
@@ -6339,18 +6339,18 @@ test("a worker that waits for its brokered consult is not idle: the watch starts
         assert.deepEqual(needsYou(), [])
         clock.set('2026-11-11T10:34:00Z')
         const needs = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
-        assert.match(needs.attention?.text ?? '', /^Bagas worked again after an idle turn, then has shown no activity for 15 minutes\.$/)
+        assert.match(needs.attention?.text ?? '', /^Agent A worked again after an idle turn, then has shown no activity for 15 minutes\.$/)
         await waitFor(() => (needsYou().length === 1 ? true : undefined))
       },
       {
         agents: [ANA],
-        runs: [boardRun('task_1', 'spec:bagas-ship-it'), { ...boardRun('task_2', 'spec:ana-consult-ship-it-r1-1'), agent: 'ana', kind: 'consult', worktree: 'branch:orchestra/bagas-ship-it', question: 'msg_question', asker: 'task_1' }]
+        runs: [boardRun('task_1', 'spec:agent-a-ship-it'), { ...boardRun('task_2', 'spec:ana-consult-ship-it-r1-1'), agent: 'ana', kind: 'consult', worktree: 'branch:orchestra/agent-a-ship-it', question: 'msg_question', asker: 'task_1' }]
       }
     )
   ))
 
 const LIMIT_BODY = [
-  'Worker structworker_2 hit an error while running task "Bagas: Ship it" (task_1).',
+  'Worker structworker_2 hit an error while running task "Agent A: Ship it" (task_1).',
   'Error: The agent hit its session limit.',
   "Details from the agent: You've hit your 5-hour limit · resets 6:40pm (Asia/Jakarta)",
   'The task is still assigned to this chat, which keeps its history.'
@@ -6365,7 +6365,7 @@ const continues = (fake: FakeOrca) => fake.sent.filter((args) => argOf(args, '--
 
 test('a usage limit with "resets 6:40pm" shows Paused with its reset, notifies once, and gets one continue message a minute after the reset; one with no time waits for Continue', () =>
   withPauseClock('2026-11-11T10:00:00Z', (clock) =>
-    withBoard({ 'bagas-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker, host }) => {
+    withBoard({ 'agent-a-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker, host }) => {
       const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
       fake.tasks.push(round1)
       boardSees(bin, fake.tasks)
@@ -6384,7 +6384,7 @@ test('a usage limit with "resets 6:40pm" shows Paused with its reset, notifies o
         shown(host).map((entry) => entry.title),
         ['Paused: usage limit']
       )
-      assert.equal(shown(host)[0].body, 'Ship it: Bagas hit a usage limit; the board continues the session after it resets 6:40pm (Asia/Jakarta).')
+      assert.equal(shown(host)[0].body, 'Ship it: Agent A hit a usage limit; the board continues the session after it resets 6:40pm (Asia/Jakarta).')
 
       // Not before a minute after the reset.
       clock.set('2026-11-11T11:40:30Z')
@@ -6414,11 +6414,11 @@ test('a usage limit with "resets 6:40pm" shows Paused with its reset, notifies o
       clock.set('2026-11-12T11:41:01Z')
       await sleep(800)
       assert.equal(continues(fake).length, 1)
-      const reply = (await worker.request('task.continue', { key: 'spec:bagas-ship-it' })) as { message: string }
-      assert.equal(reply.message, 'Bagas was told to continue on "Ship it" and finish with worker_done.')
+      const reply = (await worker.request('task.continue', { key: 'spec:agent-a-ship-it' })) as { message: string }
+      assert.equal(reply.message, 'Agent A was told to continue on "Ship it" and finish with worker_done.')
       assert.equal(continues(fake).length, 2)
       assert.equal((await shipItCard(worker))?.attention ?? null, null)
-      await assert.rejects(() => worker.request('task.continue', { key: 'spec:bagas-ship-it' }), /has no paused worker to continue/)
+      await assert.rejects(() => worker.request('task.continue', { key: 'spec:agent-a-ship-it' }), /has no paused worker to continue/)
     })
   ))
 
@@ -6513,7 +6513,7 @@ test('the board hides Full report on closed cards without a reported round', () 
 
 test("a report file is kept whole in the card's history, so Full report reads it after the agent's folder is cleaned; a gone one is noted, and the review's pick is kept", () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED },
+    { 'agent-a-ship-it.md': SHIPPED },
     async ({ dir, bin, fake, worker }) => {
       const scratch = mkdtempSync(join(tmpdir(), 'orchestra-agent-'))
       return runWithCleanup(async () => {
@@ -6534,7 +6534,7 @@ test("a report file is kept whole in the card's history, so Full report reads it
         sendMail(bin, { type: 'worker_done', subject: 'Shipped it', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1', outcome: 'succeeded' } })
         const kept = await refreshUntil(
           worker,
-          () => historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_1' && round.report),
+          () => historyOf(dir, 'agent-a-ship-it')?.rounds.find((round) => round.taskId === 'task_1' && round.report),
           "the worker's full report to be saved in history"
         )
         assert.deepEqual([kept.round, kept.report?.text, kept.report?.missing, kept.report?.path], [1, text, false, file])
@@ -6544,14 +6544,14 @@ test("a report file is kept whole in the card's history, so Full report reads it
         await refreshUntil(worker, () => (reviewStarted(worker).length ? true : undefined), 'the round 1 review to start')
         const review = await refreshUntil(
           worker,
-          () => historyOf(dir, 'bagas-ship-it')?.linked?.find((entry) => entry.kind === 'review'),
+          () => historyOf(dir, 'agent-a-ship-it')?.linked?.find((entry) => entry.kind === 'review'),
           'the round 1 review to be recorded in history'
         )
-        assert.deepEqual([review.key, review.round, review.picked?.agent, review.picked?.how], ['spec:tris-review-ship-it', 1, 'tris', { by: 'line', line: 'Reviewer' }])
+        assert.deepEqual([review.key, review.round, review.picked?.agent, review.picked?.how], ['spec:agent-b-review-ship-it', 1, 'agent-b', { by: 'line', line: 'Reviewer' }])
 
         // The agent's folder is cleaned: Full report still reads the copy.
         rmSync(file)
-        const full = (await worker.request('task.fullReport', { key: 'spec:bagas-ship-it', taskId: 'task_1' })) as { text: string | null; info: { missing: boolean } }
+        const full = (await worker.request('task.fullReport', { key: 'spec:agent-a-ship-it', taskId: 'task_1' })) as { text: string | null; info: { missing: boolean } }
         assert.deepEqual([full.text, full.info.missing], [text, false])
 
         // The reviewer reports with a report file that is already gone: the history notes it.
@@ -6565,22 +6565,22 @@ test("a report file is kept whole in the card's history, so Full report reads it
         sendMail(bin, { type: 'worker_done', subject: 'Approve: ship it', payload: { taskId: reviewTask.id, dispatchId: `ctx_${reviewTask.id}`, outcome: 'succeeded' } })
         const gone = await refreshUntil(
           worker,
-          () => historyOf(dir, 'bagas-ship-it')?.linked?.find((entry) => entry.kind === 'review' && entry.report)?.report,
+          () => historyOf(dir, 'agent-a-ship-it')?.linked?.find((entry) => entry.kind === 'review' && entry.report)?.report,
           'the missing review report to be recorded in history'
         )
         assert.deepEqual([gone.missing, gone.text], [true, null])
         assert.ok(worker.logs.some((line) => line.includes('was gone when the agent reported')))
         // The review's own card reads its report through the card it belongs to.
-        const reviewFull = (await worker.request('task.fullReport', { key: 'spec:tris-review-ship-it', taskId: reviewTask.id })) as { text: string | null; info: { missing: boolean } }
+        const reviewFull = (await worker.request('task.fullReport', { key: 'spec:agent-b-review-ship-it', taskId: reviewTask.id })) as { text: string | null; info: { missing: boolean } }
         assert.deepEqual([reviewFull.text, reviewFull.info.missing], [null, true])
 
         // The details carry what the history keeps, without the text; History says how the reviewer was picked.
-        const detail = ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item
+        const detail = ((await worker.request('board.item', { key: 'spec:agent-a-ship-it' })) as { item: BoardItem }).item
         const info = detail.rounds?.[0].fullReport
         assert.deepEqual(info && { ...info, savedAt: '' }, { path: file, savedAt: '', missing: false, cut: false })
         assert.equal(detail.reviewTasks?.[0].rounds?.at(-1)?.fullReport?.missing, true)
-        const steps = historySteps(detail, [{ id: 'bagas', name: 'Bagas' }, TRIS] as Agent[])
-        assert.equal(steps.find((step) => step.title.startsWith('Review started'))?.by, 'Tris · Reviewer line')
+        const steps = historySteps(detail, [{ id: 'agent-a', name: 'Agent A' }, AGENT_B] as Agent[])
+        assert.equal(steps.find((step) => step.title.startsWith('Review started'))?.by, 'Agent B · Reviewer line')
 
         assert.deepEqual(
           [reviewStarted(worker).length, fake.tasks.slice(1).map((task) => task.id)],
@@ -6589,19 +6589,19 @@ test("a report file is kept whole in the card's history, so Full report reads it
         )
       }, () => removeTempFolder(scratch))
     },
-    { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
+    { board: { picker: 'lead', lead: 'agent-a' }, agents: [AGENT_B] }
   ))
 
 test('Full report for the card is built once its work and review are finished, and the request refuses a card still working', () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED, 'tris-review-ship-it.md': reviewSpec(1) },
+    { 'agent-a-ship-it.md': SHIPPED, 'agent-b-review-ship-it.md': reviewSpec(1) },
     async ({ bin, fake, worker }) => {
       const round1: OrcaTaskRow = Object.assign(shippedTask('task_1', '2026-11-09 08:00:00'), {
         completed_at: '2026-11-09 09:00:00',
         result: JSON.stringify({ outcome: 'succeeded', subject: 'Shipped it', body: 'Short.', filesModified: [] })
       })
       const review: OrcaTaskRow = Object.assign(
-        { id: 'task_2', spec: reviewSpec(1), status: 'completed', task_title: 'Tris: Review — Ship it', created_at: '2026-11-09 09:10:00' },
+        { id: 'task_2', spec: reviewSpec(1), status: 'completed', task_title: 'Agent B: Review — Ship it', created_at: '2026-11-09 09:10:00' },
         { completed_at: '2026-11-09 09:30:00', result: JSON.stringify({ outcome: 'succeeded', subject: 'Approve: ship it', body: 'Fine.', filesModified: [] }) }
       )
       fake.tasks.push(round1, review)
@@ -6609,25 +6609,25 @@ test('Full report for the card is built once its work and review are finished, a
       const card = await shipItCard(worker)
       assert.equal(card?.reviewer?.status, 'completed')
 
-      const answer = (await worker.request('task.cardReport', { key: 'spec:bagas-ship-it' })) as { markdown: string; builtAt: string }
+      const answer = (await worker.request('task.cardReport', { key: 'spec:agent-a-ship-it' })) as { markdown: string; builtAt: string }
       assert.match(answer.markdown, /^# Ship it\n\n\*\*Outcome:\*\* Approved: waits for Approve & merge/)
-      assert.match(answer.markdown, /### Round 1 · Bagas · succeeded\n\n\*\*Report:\*\* Shipped it/)
-      assert.match(answer.markdown, /#### Review of round 1 · Tris · Approve\n\n\*\*Review:\*\* Approve: ship it/)
+      assert.match(answer.markdown, /### Round 1 · Agent A · succeeded\n\n\*\*Report:\*\* Shipped it/)
+      assert.match(answer.markdown, /#### Review of round 1 · Agent B · Approve\n\n\*\*Review:\*\* Approve: ship it/)
       assert.ok(Number.isFinite(Date.parse(answer.builtAt)), 'it says when the board built it')
 
       // A round that still works has no Full report, and the request says why.
       Object.assign(round1, { status: 'dispatched', completed_at: null, result: null })
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
-      await assert.rejects(() => worker.request('task.cardReport', { key: 'spec:bagas-ship-it' }), /still working on round 1/)
+      await assert.rejects(() => worker.request('task.cardReport', { key: 'spec:agent-a-ship-it' }), /still working on round 1/)
     },
-    { board: { picker: 'lead', lead: 'bagas', reviews: 'ask' }, agents: [TRIS] }
+    { board: { picker: 'lead', lead: 'agent-a', reviews: 'ask' }, agents: [AGENT_B] }
   ))
 
 test("a report the mail did not save is saved by the next pass, a later round is the card's assignee, and a relative report path is read in the task's worktree", () => {
-  const started = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
+  const started = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Branch:** orchestra/agent-a-ship-it\n\nShip it.\n`
   return withBoard(
-    { 'bagas-ship-it.md': started },
+    { 'agent-a-ship-it.md': started },
     async ({ dir, bin, fake, worker }) => {
       const scratch = mkdtempSync(join(tmpdir(), 'orchestra-agent-'))
       return runWithCleanup(async () => {
@@ -6643,19 +6643,19 @@ test("a report the mail did not save is saved by the next pass, a later round is
         fake.tasks.push(round1)
         boardSees(bin, [round1])
         await worker.request('board.load', { force: true })
-        const kept = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_1' && round.report)?.report)
+        const kept = await waitFor(() => historyOf(dir, 'agent-a-ship-it')?.rounds.find((round) => round.taskId === 'task_1' && round.report)?.report)
         assert.deepEqual([kept.text, kept.missing], ['# Round 1\n', false])
 
         // The rework starts the card's assignee again: Jev or the lead was not asked for round 2.
-        await worker.request('task.move', { key: 'spec:bagas-ship-it', to: 'In Progress', note: 'Fix it.' })
-        const round2 = historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_2')
+        await worker.request('task.move', { key: 'spec:agent-a-ship-it', to: 'In Progress', note: 'Fix it.' })
+        const round2 = historyOf(dir, 'agent-a-ship-it')?.rounds.find((round) => round.taskId === 'task_2')
         assert.deepEqual(round2?.picked?.how, { by: 'assignee' })
 
         // Round 2 names its report file by a path relative to its worktree, as the agent typed it.
         const worktree = join(scratch, 'wt')
         mkdirSync(join(worktree, 'notes'), { recursive: true })
         writeFileSync(join(worktree, 'notes', 'report.md'), '# Round 2\n')
-        fake.worktrees.push({ id: `repo1::${worktree}`, repoId: 'repo1', path: worktree, branch: 'refs/heads/orchestra/bagas-ship-it' })
+        fake.worktrees.push({ id: `repo1::${worktree}`, repoId: 'repo1', path: worktree, branch: 'refs/heads/orchestra/agent-a-ship-it' })
         const task2 = fake.tasks.find((task) => task.id === 'task_2') as OrcaTaskRow
         Object.assign(task2, {
           status: 'completed',
@@ -6664,12 +6664,12 @@ test("a report the mail did not save is saved by the next pass, a later round is
         })
         boardSees(bin, fake.tasks)
         sendMail(bin, { type: 'worker_done', subject: 'Fixed it', payload: { taskId: 'task_2', dispatchId: 'ctx_task_2', outcome: 'succeeded' } })
-        const second = await waitFor(() => historyOf(dir, 'bagas-ship-it')?.rounds.find((round) => round.taskId === 'task_2' && round.report)?.report)
+        const second = await waitFor(() => historyOf(dir, 'agent-a-ship-it')?.rounds.find((round) => round.taskId === 'task_2' && round.report)?.report)
         assert.deepEqual([second.text, second.path, second.missing], ['# Round 2\n', join(worktree, 'notes', 'report.md'), false])
 
-        const detail = ((await worker.request('board.item', { key: 'spec:bagas-ship-it' })) as { item: BoardItem }).item
-        const steps = historySteps(detail, [{ id: 'bagas', name: 'Bagas' }] as Agent[])
-        assert.equal(steps.find((step) => step.title === 'Started (round 2)')?.by, "Bagas · the card's assignee")
+        const detail = ((await worker.request('board.item', { key: 'spec:agent-a-ship-it' })) as { item: BoardItem }).item
+        const steps = historySteps(detail, [{ id: 'agent-a', name: 'Agent A' }] as Agent[])
+        assert.equal(steps.find((step) => step.title === 'Started (round 2)')?.by, "Agent A · the card's assignee")
       }, () => removeTempFolder(scratch))
     },
     { board: { branch: 'new' } }
@@ -6680,32 +6680,33 @@ test("each start keeps how its worker was picked: your assign follows the spec's
   withBoard(
     {
       'unassigned-write-docs.md': '---\n\n# Task: Write docs\n\n**Priority:** P2\n\nDocs.\n',
-      'unassigned-plan-it.md': '---\n\n# Task: Plan it\n\n**Priority:** P2\n**Assignee:** tris\n\nPlan.\n'
+      'unassigned-plan-it.md': '---\n\n# Task: Plan it\n\n**Priority:** P2\n**Assignee:** agent-b\n\nPlan.\n'
     },
     async ({ dir, bin, fake, worker }) => {
       // You assign before the start: the pick waits in the history, which follows the spec to its new name.
-      await worker.request('task.assign', { key: 'spec:unassigned-write-docs', agent: 'tris' })
+      await worker.request('task.assign', { key: 'spec:unassigned-write-docs', agent: 'agent-b' })
       assert.equal(historyOf(dir, 'unassigned-write-docs'), undefined)
-      const assigned = historyOf(dir, 'tris-write-docs')?.assigned
-      assert.deepEqual(assigned && { ...assigned, at: '' }, { agent: 'tris', how: { by: 'person' }, at: '' })
-      await worker.request('task.move', { key: 'spec:tris-write-docs', to: 'In Progress' })
-      const docs = historyOf(dir, 'tris-write-docs')?.rounds[0]
-      assert.deepEqual([docs?.round, docs?.taskId, docs?.picked?.agent, docs?.picked?.how], [1, 'task_1', 'tris', { by: 'person' }])
+      const assigned = historyOf(dir, 'agent-b-write-docs')?.assigned
+      assert.deepEqual(assigned && { ...assigned, at: '' }, { agent: 'agent-b', how: { by: 'person' }, at: '' })
+      await worker.request('task.move', { key: 'spec:agent-b-write-docs', to: 'In Progress' })
+      const docs = historyOf(dir, 'agent-b-write-docs')?.rounds[0]
+      assert.deepEqual([docs?.round, docs?.taskId, docs?.picked?.agent, docs?.picked?.how], [1, 'task_1', 'agent-b', { by: 'person' }])
 
       // The lead picks through the spec's Assignee line.
       await worker.request('task.move', { key: 'spec:unassigned-plan-it', to: 'In Progress' })
-      const plan = historyOf(dir, 'tris-plan-it')?.rounds[0]
+      const plan = historyOf(dir, 'agent-b-plan-it')?.rounds[0]
       assert.deepEqual([plan?.taskId, plan?.picked?.how], ['task_2', { by: 'line', line: 'Assignee' }])
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
-      const detail = ((await worker.request('board.item', { key: 'spec:tris-plan-it' })) as { item: BoardItem }).item
+      const detail = ((await worker.request('board.item', { key: 'spec:agent-b-plan-it' })) as { item: BoardItem }).item
       assert.deepEqual(detail.rounds?.map((round) => round.picked?.how), [{ by: 'line', line: 'Assignee' }])
     },
-    { board: { picker: 'lead', lead: 'bagas' }, agents: [TRIS] }
+    { board: { picker: 'lead', lead: 'agent-a' }, agents: [AGENT_B] }
   ))
 
 // The lead's triage: Agent A does the task, Agent B reviews it, Agent C is the team's lead.
 const AGENT_C = { id: 'agent-c', name: 'Agent C', role: 'Lead', agent: 'claude', active: true }
+const AGENT_D = { ...AGENT_A, id: 'agent-d', name: 'Agent D', role: 'Senior Software Engineer' }
 const TRIAGE_SPEC = 'agent-c-triage-ship-it-r1.md'
 const TWO_FOLLOW_UPS = 'Shipped.\n\n## Follow-ups\n- Retry the upload on a timeout\n- Cache the agent list'
 const NO_FOLLOW_UPS = 'Shipped.\n\nFollow-ups: None.'
@@ -6925,32 +6926,32 @@ test("a triage send-back planned from an older read credits the person when thei
   ))
 
 test('a follow-up from the inbox (Start: manual) stays in Backlog even when Jev is sure, assigned as its Assignee line says; only Start starts it', async () => {
-  const jev = clearJev('bagas')
+  const jev = clearJev('agent-a')
   try {
     await withBoard(
       {},
       async ({ dir, fake, worker, host }) => {
         const imported = await waitFor(() => notices(worker).find((message) => message.includes('Waiting for your Start:')))
-        assert.ok(imported.includes('"Retry the upload" for Bagas') && imported.includes('"Cache the list"'), imported)
+        assert.ok(imported.includes('"Retry the upload" for Agent A') && imported.includes('"Cache the list"'), imported)
         await afterJev(worker, jev.asked)
         await settle(worker)
         assert.equal(fake.starts.length, 0, 'the import, the picker and Jev start nothing')
-        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-retry-the-upload.md', 'unassigned-cache-the-list.md'])
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-retry-the-upload.md', 'unassigned-cache-the-list.md'])
         assert.match(readFileSync(join(dir, 'tasks', 'unassigned-cache-the-list.md'), 'utf8'), /\*\*Start:\*\* manual\n\*\*Follow-up of:\*\* Ship it/, 'a follow-up without a Start line gets one')
         assert.deepEqual(host.data().storage.pickWait ?? {}, {})
         const result = (await worker.request('board.load', { force: true })) as BoardResult
         assert.ok(result.ok)
-        const retry = result.snapshot.items.find((item) => item.key === 'spec:bagas-retry-the-upload')
-        assert.deepEqual([retry?.column, retry?.state, retry?.persona, retry?.startManual, retry?.followUpOf, retry?.followUpFrom], ['Backlog', 'not-started', 'bagas', true, 'Ship it', 'Agent C (agent-c), through inbox/'])
-        await worker.request('task.move', { key: 'spec:bagas-retry-the-upload', to: 'In Progress' })
-        assert.deepEqual(fake.starts.map(specArg), ['bagas-retry-the-upload.md'])
+        const retry = result.snapshot.items.find((item) => item.key === 'spec:agent-a-retry-the-upload')
+        assert.deepEqual([retry?.column, retry?.state, retry?.persona, retry?.startManual, retry?.followUpOf, retry?.followUpFrom], ['Backlog', 'not-started', 'agent-a', true, 'Ship it', 'Agent C (agent-c), through inbox/'])
+        await worker.request('task.move', { key: 'spec:agent-a-retry-the-upload', to: 'In Progress' })
+        assert.deepEqual(fake.starts.map(specArg), ['agent-a-retry-the-upload.md'])
       },
       {
         board: { picker: 'jev' },
         secrets: { jevToken: 'test-token' },
         agents: [AGENT_C],
         inbox: {
-          'retry.md': '# Task: Retry the upload\n\n**Priority:** P2\n**From:** agent-c\n**Assignee:** bagas\n**Start:** manual\n**Follow-up of:** Ship it\n\nRetry it.\n',
+          'retry.md': '# Task: Retry the upload\n\n**Priority:** P2\n**From:** agent-c\n**Assignee:** agent-a\n**Start:** manual\n**Follow-up of:** Ship it\n\nRetry it.\n',
           'cache.md': '# Task: Cache the list\n\n**Priority:** P3\n**From:** agent-c\n**Follow-up of:** Ship it\n\nCache it.\n'
         }
       }
@@ -6963,8 +6964,8 @@ test('a follow-up from the inbox (Start: manual) stays in Backlog even when Jev 
 test('a follow-up whose Depends on is Done still waits for Start', () =>
   withBoard(
     {
-      'bagas-design-the-schema.md': `${HEAD}${DONE_SCHEMA.slice('---\n\n'.length)}`,
-      'bagas-build-it.md': `${HEAD}# Task: Build it\n\n**Priority:** P2\n**Depends on:** Design the schema\n**Start:** manual\n**Follow-up of:** Design the schema\n\nBuild it.\n`
+      'agent-a-design-the-schema.md': `${HEAD}${DONE_SCHEMA.slice('---\n\n'.length)}`,
+      'agent-a-build-it.md': `${HEAD}# Task: Build it\n\n**Priority:** P2\n**Depends on:** Design the schema\n**Start:** manual\n**Follow-up of:** Design the schema\n\nBuild it.\n`
     },
     async ({ fake, worker }) => {
       await settle(worker)
@@ -6974,28 +6975,28 @@ test('a follow-up whose Depends on is Done still waits for Start', () =>
 
 test('a triage leaves the task branch at the same commit and its worktree as git status showed it, and Closed closes its session with the card', () => {
   let wt = ''
-  const ship = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** agent-b\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
+  const ship = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** agent-b\n**Branch:** orchestra/agent-a-ship-it\n\nShip it.\n`
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': ship },
+    { 'agent-a-ship-it.md': ship },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipWorktree(repo, fake)
       writeFileSync(join(wt, 'notes.txt'), 'left by the worker\n')
       const before = { head: String(git(wt, 'rev-parse', 'HEAD')).trim(), status: String(git(wt, 'status', '--porcelain')).trimEnd() }
-      fake.tasks.push(finish({ id: 'task_1', spec: ship, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }, 'feat: ship it', TWO_FOLLOW_UPS))
+      fake.tasks.push(finish({ id: 'task_1', spec: ship, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }, 'feat: ship it', TWO_FOLLOW_UPS))
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
       await worker.request('task.review', { key: SHIP_KEY, reviewer: 'agent-b' })
       finish(fake.tasks[1], 'Approve: clean', NO_FOLLOW_UPS)
       boardSees(bin, fake.tasks)
       const start = await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined), 'the lead to start triage')
-      assert.equal(flagOf(start, '--worktree'), 'branch:orchestra/bagas-ship-it')
+      assert.equal(flagOf(start, '--worktree'), 'branch:orchestra/agent-a-ship-it')
       const run = await refreshUntil(worker, async () => (await readRuns(dir)).find((entry) => entry.kind === 'triage'), 'the triage run to be recorded')
       assert.deepEqual(run.before, before, 'the board keeps HEAD and git status as the lead found them')
-      assert.match(readFileSync(join(dir, 'tasks', 'agent-c-triage-ship-it-r1.md'), 'utf8'), new RegExp(`You start in the task's worktree, \`${wt.replace(/[\\.]/g, '\\$&')}\`, on \`orchestra/bagas-ship-it\`, made from \`main\``))
+      assert.match(readFileSync(join(dir, 'tasks', 'agent-c-triage-ship-it-r1.md'), 'utf8'), new RegExp(`You start in the task's worktree, \`${wt.replace(/[\\.]/g, '\\$&')}\`, on \`orchestra/agent-a-ship-it\`, made from \`main\``))
       finish(fake.tasks[2], 'Triaged: 1 task', '- [ready-for-agent] Retry — task: Retry the upload')
       boardSees(bin, fake.tasks)
-      await refreshUntil(worker, () => historyOf(dir, 'bagas-ship-it')?.linked?.find((entry) => entry.taskId === run.taskId)?.worktree, 'the triage worktree comparison to be saved in the card history')
+      await refreshUntil(worker, () => historyOf(dir, 'agent-a-ship-it')?.linked?.find((entry) => entry.taskId === run.taskId)?.worktree, 'the triage worktree comparison to be saved in the card history')
       assert.deepEqual({ head: String(git(wt, 'rev-parse', 'HEAD')).trim(), status: String(git(wt, 'status', '--porcelain')).trimEnd() }, before)
       // The triage's session belongs to the card: Closed closes it with the work's and the review's.
       fake.workers.push(retained('task_1'), retained('task_2'), retained('task_3'))
@@ -7027,13 +7028,13 @@ test('a report whose body is three sentences, with its Follow-ups in the saved f
 
 test("a triage that changes the task's worktree is caught when it ends, though no item blocks: History and the Merge section say so, once", () => {
   let wt = ''
-  const ship = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** agent-b\n**Branch:** orchestra/bagas-ship-it\n\nShip it.\n`
+  const ship = `${HEAD}# Task: Ship it\n\n**Priority:** P1\n**Reviewer:** agent-b\n**Branch:** orchestra/agent-a-ship-it\n\nShip it.\n`
   return runWithCleanup(() => withBoard(
-    { 'bagas-ship-it.md': ship },
+    { 'agent-a-ship-it.md': ship },
     async ({ dir, bin, fake, worker }) => {
       const repo = dirname(dir)
       wt = shipWorktree(repo, fake)
-      fake.tasks.push(Object.assign(finish({ id: 'task_1', spec: ship, status: 'completed', task_title: 'Bagas: Ship it', created_at: '2026-11-09 08:00:00' }, 'feat: ship it', TWO_FOLLOW_UPS), { completed_at: '2026-11-09 08:30:00' }))
+      fake.tasks.push(Object.assign(finish({ id: 'task_1', spec: ship, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }, 'feat: ship it', TWO_FOLLOW_UPS), { completed_at: '2026-11-09 08:30:00' }))
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
       await worker.request('task.review', { key: SHIP_KEY, reviewer: 'agent-b' })
@@ -7052,7 +7053,7 @@ test("a triage that changes the task's worktree is caught when it ends, though n
       assert.match(detail.triageTasks?.[0].rounds?.at(-1)?.worktreeChanged ?? '', /^HEAD moved from /)
       await settle(worker)
       assert.equal(notices(worker).filter((message) => message.includes("changed the task's worktree")).length, 1, 'said once')
-      assert.ok(!/Changes requested/.test(readFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), 'utf8')))
+      assert.ok(!/Changes requested/.test(readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')))
     },
     { git: true, agents: [AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 } }
   ), () => removeTempFolder(wt))
@@ -8171,11 +8172,11 @@ nodeTest('two removals that share a replacement and a dependent take their locks
 
 // ---- Worker slots: Settings → Decisions → Max concurrent workers ----
 
-/** An inbox task the lead assigns to Bagas (`more`: lines under the priority, such as a Depends on line). */
-const slotTask = (title: string, priority = 'P2', more = '') => `# Task: ${title}\n\n**Priority:** ${priority}\n**Assignee:** Bagas\n${more}\n${title}.\n`
-/** A spec card of Bagas's, not started. */
+/** An inbox task the lead assigns to Agent A (`more`: lines under the priority, such as a Depends on line). */
+const slotTask = (title: string, priority = 'P2', more = '') => `# Task: ${title}\n\n**Priority:** ${priority}\n**Assignee:** Agent A\n${more}\n${title}.\n`
+/** A spec card of Agent A's, not started. */
 const slotSpec = (title: string, priority = 'P2', more = '') => `${HEAD}# Task: ${title}\n\n**Priority:** ${priority}\n${more}\n${title}.\n`
-const LEAD_PICKS = { picker: 'lead', lead: 'bagas', reviews: 'ask' }
+const LEAD_PICKS = { picker: 'lead', lead: 'agent-a', reviews: 'ask' }
 
 /** Files an agent writes to inbox/, old enough for the next pass to import them. */
 function dropInbox(dir: string, files: Record<string, string>): void {
@@ -8209,29 +8210,30 @@ function reported(fake: FakeOrca, bin: string, ...titles: string[]): void {
   boardSees(bin, fake.tasks)
 }
 
-const freedUp = (worker: { posts: readonly { event: string; payload?: unknown }[] }, title: string) => notices(worker).find((message) => message === `A worker slot freed up. Started "${title}" by Bagas.`)
+const freedUp = (worker: { posts: readonly { event: string; payload?: unknown }[] }, title: string) => notices(worker).find((message) => message === `A worker slot freed up. Started "${title}" by Agent A.`)
 
 /** Three cards with a start under way that the board's read does not show yet: with the limit at 1, every slot is taken. */
-const BUSY_SPECS = Object.fromEntries([1, 2, 3].map((n) => [`bagas-busy-${n}.md`, slotSpec(`Busy ${n}`)]))
-const busyRuns = (): RecordedRun[] =>
-  [1, 2, 3].map((n) => ({ runId: 'run_board', taskId: `task_busy_${n}`, dispatchId: `ctx_busy_${n}`, key: `spec:bagas-busy-${n}`, agent: 'bagas', kind: 'work', startedAt: new Date().toISOString() }))
+const busySpecs = (numbers: number[], agent = AGENT_A) =>
+  Object.fromEntries(numbers.map((n) => [`${agent.id}-busy-${n}.md`, slotSpec(`Busy ${n}`).replace(AGENT_A.name, agent.name)]))
+const busyRuns = (agent = AGENT_A): RecordedRun[] =>
+  [1, 2, 3].map((n) => ({ runId: 'run_board', taskId: `task_busy_${n}`, dispatchId: `ctx_busy_${n}`, key: `spec:${agent.id}-busy-${n}`, agent: agent.id, kind: 'work', startedAt: new Date().toISOString() }))
 
 test('with the limit at 3, five inbox tasks the picker is sure of start three; two wait assigned and queued, told once, and a report starts the next with no refresh', () =>
   withBoard(
     {},
     async ({ bin, fake, worker }) => {
       const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
-      assert.equal(notice, 'New tasks from inbox/. Started "Task 1" by Bagas, "Task 2" by Bagas, "Task 3" by Bagas. Assigned and queued (3 of 3 workers busy): "Task 4" for Bagas, "Task 5" for Bagas.')
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-task-1.md', 'bagas-task-2.md', 'bagas-task-3.md'])
+      assert.equal(notice, 'New tasks from inbox/. Started "Task 1" by Agent A, "Task 2" by Agent A, "Task 3" by Agent A. Assigned and queued (3 of 3 workers busy): "Task 4" for Agent A, "Task 5" for Agent A.')
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-task-1.md', 'agent-a-task-2.md', 'agent-a-task-3.md'])
       const queued = await queuedCards(worker)
       assert.deepEqual(
         queued.map((item) => [item.title, item.column, item.persona, item.label, item.slot?.place, item.slot?.busy, item.slot?.max]),
         [
-          ['Task 4', 'Backlog', 'bagas', 'Queued for a worker slot', 1, 3, 3],
-          ['Task 5', 'Backlog', 'bagas', 'Queued for a worker slot', 2, 3, 3]
+          ['Task 4', 'Backlog', 'agent-a', 'Queued for a worker slot', 1, 3, 3],
+          ['Task 5', 'Backlog', 'agent-a', 'Queued for a worker slot', 2, 3, 3]
         ]
       )
-      assert.equal(slotStep(queued[1])?.text, 'Waits for a free worker slot: 3 of 3 slots are taken, and it is 2nd in line. Bagas starts on it by itself once a slot frees up; Start runs it now.')
+      assert.equal(slotStep(queued[1])?.text, 'Waits for a free worker slot: 3 of 3 slots are taken, and it is 2nd in line. Agent-a starts on it by itself once a slot frees up; Start runs it now.')
       // Later passes start nothing more, and the queue is told once.
       await settle(worker)
       assert.equal(fake.starts.length, 3)
@@ -8241,7 +8243,7 @@ test('with the limit at 3, five inbox tasks the picker is sure of start three; t
       reported(fake, bin, 'Task 1')
       sendMail(bin, { type: 'worker_done', subject: 'Done', payload: { taskId: taskOf(fake, 'Task 1').id, dispatchId: `ctx_${taskOf(fake, 'Task 1').id}` } })
       await waitFor(() => freedUp(worker, 'Task 4'))
-      assert.deepEqual(fake.starts.map(specArg).slice(3), ['bagas-task-4.md'])
+      assert.deepEqual(fake.starts.map(specArg).slice(3), ['agent-a-task-4.md'])
       assert.deepEqual((await queuedCards(worker)).map((item) => [item.title, item.slot?.place]), [['Task 5', 1]])
     },
     { board: LEAD_PICKS, inbox: Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`t${n}.md`, slotTask(`Task ${n}`)])) }
@@ -8249,30 +8251,30 @@ test('with the limit at 3, five inbox tasks the picker is sure of start three; t
 
 test("state/board.md and state/tasks.md show a queued card with the board's label and place, a manual card as not started, and the queued card as started once a slot frees up", () =>
   withBoard(
-    { 'bagas-by-hand.md': slotSpec('By hand', 'P2', '**Start:** manual\n') },
+    { 'agent-a-by-hand.md': slotSpec('By hand', 'P2', '**Start:** manual\n') },
     async ({ dir, bin, fake, worker }) => {
       const boardFile = join(dir, 'state', 'board.md')
       const tasksFile = join(dir, 'state', 'tasks.md')
       const read = (file: string) => (existsSync(file) ? readFileSync(file, 'utf8') : '')
       const lineOf = (text: string, title: string) => text.split('\n').find((line) => line.includes(title)) ?? ''
-      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Bagas. Assigned and queued (1 of 1 workers busy): "Next" for Bagas.'))
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Agent A. Assigned and queued (1 of 1 workers busy): "Next" for Agent A.'))
       const queued = await refreshUntil(worker, () => (/\| Queued for a worker slot · 1st in line \| Next \|/.test(read(tasksFile)) ? read(tasksFile) : undefined))
-      assert.equal(lineOf(queued, 'Next'), 'Backlog | bagas | Queued for a worker slot · 1st in line | Next | tasks/bagas-next.md')
-      assert.equal(lineOf(queued, 'By hand'), 'Backlog | bagas | Not started | By hand | tasks/bagas-by-hand.md')
+      assert.equal(lineOf(queued, 'Next'), 'Backlog | agent-a | Queued for a worker slot · 1st in line | Next | tasks/agent-a-next.md')
+      assert.equal(lineOf(queued, 'By hand'), 'Backlog | agent-a | Not started | By hand | tasks/agent-a-by-hand.md')
       const board = read(boardFile)
-      assert.match(lineOf(board, 'Queued for a worker slot'), /^  P2  Bagas  \S*next +Queued for a worker slot · 1st in line$/)
-      assert.match(lineOf(board, 'by-hand'), /^  P2  Bagas  \S*by-hand +Not started$/)
+      assert.match(lineOf(board, 'Queued for a worker slot'), /^  P2  Agent-A\S*next +Queued for a worker slot · 1st in line$/)
+      assert.match(lineOf(board, 'by-hand'), /^  P2  Agent-A\S*by-hand +Not started$/)
 
       reported(fake, bin, 'Busy')
       await refreshUntil(worker, () => freedUp(worker, 'Next'))
       // The board's read shows Next's Orca task: Next is a started card, on the board and in tasks.md alike.
       boardSees(bin, fake.tasks)
-      const started = await refreshUntil(worker, () => (/^In Progress \| bagas \| [^|]+ \| Next \|/m.test(read(tasksFile)) ? read(tasksFile) : undefined))
+      const started = await refreshUntil(worker, () => (/^In Progress \| agent-a \| [^|]+ \| Next \|/m.test(read(tasksFile)) ? read(tasksFile) : undefined))
       const next = (await boardItems(worker)).find((item) => item.title === 'Next') as BoardItem
       assert.ok(!next.slot)
-      assert.equal(lineOf(started, '| Next |'), `In Progress | bagas | ${next.label} | Next | tasks/bagas-next.md`)
+      assert.equal(lineOf(started, '| Next |'), `In Progress | agent-a | ${next.label} | Next | tasks/agent-a-next.md`)
       assert.ok(!/Queued for a worker slot/.test(started), `a person's Start never reads queued: ${started}`)
-      assert.equal(lineOf(started, 'By hand'), 'Backlog | bagas | Not started | By hand | tasks/bagas-by-hand.md')
+      assert.equal(lineOf(started, 'By hand'), 'Backlog | agent-a | Not started | By hand | tasks/agent-a-by-hand.md')
     },
     { board: { ...LEAD_PICKS, maxWorkers: 1 }, inbox: { 'a.md': slotTask('Busy'), 'b.md': slotTask('Next') } }
   ))
@@ -8281,11 +8283,11 @@ test('a queued P1 card starts before a P2 card that waited longer; of two P2 car
   withBoard(
     {},
     async ({ dir, bin, fake, worker, host }) => {
-      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Bagas.'))
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Agent A.'))
       dropInbox(dir, { 'b.md': slotTask('Older') })
-      await refreshUntil(worker, () => notices(worker).find((message) => message === 'New tasks from inbox/. Assigned and queued (1 of 1 workers busy): "Older" for Bagas.'))
+      await refreshUntil(worker, () => notices(worker).find((message) => message === 'New tasks from inbox/. Assigned and queued (1 of 1 workers busy): "Older" for Agent A.'))
       dropInbox(dir, { 'c.md': slotTask('Newer') })
-      await refreshUntil(worker, () => notices(worker).find((message) => message === 'New tasks from inbox/. Assigned and queued (1 of 1 workers busy): "Newer" for Bagas.'))
+      await refreshUntil(worker, () => notices(worker).find((message) => message === 'New tasks from inbox/. Assigned and queued (1 of 1 workers busy): "Newer" for Agent A.'))
       await worker.request('board.load', { force: true })
       await worker.deactivate()
       const reloaded = await mountCheckedWorker(workerModule, { host })
@@ -8293,13 +8295,13 @@ test('a queued P1 card starts before a P2 card that waited longer; of two P2 car
         // A pass the old worker had under way when it stopped reads inbox/ no more.
         await settle(reloaded, 2)
         dropInbox(dir, { 'd.md': slotTask('Urgent', 'P1') })
-        await refreshUntil(reloaded, () => notices(reloaded).find((message) => message === 'New tasks from inbox/. Assigned and queued (1 of 1 workers busy): "Urgent" for Bagas.'))
+        await refreshUntil(reloaded, () => notices(reloaded).find((message) => message === 'New tasks from inbox/. Assigned and queued (1 of 1 workers busy): "Urgent" for Agent A.'))
         assert.deepEqual((await queuedCards(reloaded)).map((item) => [item.title, item.slot?.place]), [['Urgent', 1], ['Older', 2], ['Newer', 3]])
         for (const [running, next] of [['Busy', 'Urgent'], ['Urgent', 'Older'], ['Older', 'Newer']]) {
           reported(fake, bin, running)
           await refreshUntil(reloaded, () => freedUp(reloaded, next))
         }
-        assert.deepEqual(fake.starts.map(specArg), ['bagas-busy.md', 'bagas-urgent.md', 'bagas-older.md', 'bagas-newer.md'])
+        assert.deepEqual(fake.starts.map(specArg), ['agent-a-busy.md', 'agent-a-urgent.md', 'agent-a-older.md', 'agent-a-newer.md'])
       } finally {
         await reloaded.request('board.load', { force: true }).catch(() => undefined)
         await reloaded.deactivate()
@@ -8310,17 +8312,17 @@ test('a queued P1 card starts before a P2 card that waited longer; of two P2 car
 
 test('a card whose last dependency goes Done while three cards work waits in the queue and starts when a slot frees up', () =>
   withBoard(
-    { 'bagas-base.md': slotSpec('Base'), 'bagas-later.md': slotSpec('Later', 'P2', '**Depends on:** Base\n') },
+    { 'agent-a-base.md': slotSpec('Base'), 'agent-a-later.md': slotSpec('Later', 'P2', '**Depends on:** Base\n') },
     async ({ bin, fake, worker }) => {
-      await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/. Started "Task 1" by Bagas, "Task 2" by Bagas, "Task 3" by Bagas.')))
-      await worker.request('task.move', { key: 'spec:bagas-base', to: 'Done', verdict: 'Closed' })
-      await refreshUntil(worker, () => notices(worker).find((message) => message === 'Ready, and queued for a worker slot (3 of 3 workers busy): "Later" for Bagas.'))
+      await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/. Started "Task 1" by Agent A, "Task 2" by Agent A, "Task 3" by Agent A.')))
+      await worker.request('task.move', { key: 'spec:agent-a-base', to: 'Done', verdict: 'Closed' })
+      await refreshUntil(worker, () => notices(worker).find((message) => message === 'Ready, and queued for a worker slot (3 of 3 workers busy): "Later" for Agent A.'))
       assert.deepEqual((await queuedCards(worker)).map((item) => item.title), ['Later'])
       await settle(worker)
       assert.equal(fake.starts.length, 3, 'held back on every pass')
       reported(fake, bin, 'Task 2')
       await refreshUntil(worker, () => freedUp(worker, 'Later'))
-      assert.equal(specArg(fake.starts[3]), 'bagas-later.md')
+      assert.equal(specArg(fake.starts[3]), 'agent-a-later.md')
     },
     { board: LEAD_PICKS, inbox: Object.fromEntries([1, 2, 3].map((n) => [`t${n}.md`, slotTask(`Task ${n}`)])) }
   ))
@@ -8328,17 +8330,17 @@ test('a card whose last dependency goes Done while three cards work waits in the
 test('with free slots, only the board-startable card starts: none of a card waiting for a dependency or a removed card, a manual card, a follow-up, an unsure pick or an assigned card starts or shows queued', () =>
   withBoard(
     {
-      'bagas-base.md': slotSpec('Base'),
-      'bagas-later.md': slotSpec('Later', 'P1', '**Depends on:** Base\n'),
-      'bagas-after-gone.md': slotSpec('After gone', 'P1', '**Depends on:** Gone\n'),
-      'bagas-by-hand.md': slotSpec('By hand', 'P1', '**Start:** manual\n')
+      'agent-a-base.md': slotSpec('Base'),
+      'agent-a-later.md': slotSpec('Later', 'P1', '**Depends on:** Base\n'),
+      'agent-a-after-gone.md': slotSpec('After gone', 'P1', '**Depends on:** Gone\n'),
+      'agent-a-by-hand.md': slotSpec('By hand', 'P1', '**Start:** manual\n')
     },
     async ({ dir, fake, worker, host }) => {
-      writeFileSync(join(dir, 'state', 'removed-tasks.json'), JSON.stringify({ cards: [{ key: 'spec:bagas-gone', title: 'Gone', specFile: 'tasks/bagas-gone.md', taskIds: [], removedAt: '2026-11-15T09:00:00.000Z' }] }))
+      writeFileSync(join(dir, 'state', 'removed-tasks.json'), JSON.stringify({ cards: [{ key: 'spec:agent-a-gone', title: 'Gone', specFile: 'tasks/agent-a-gone.md', taskIds: [], removedAt: '2026-11-15T09:00:00.000Z' }] }))
       const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
-      assert.match(notice, /^New tasks from inbox\/\. Started "Sure" by Bagas\. Waiting for your Start: "Follow it up" for Bagas\. Need an assignee: "Unsure" /)
+      assert.match(notice, /^New tasks from inbox\/\. Started "Sure" by Agent A\. Waiting for your Start: "Follow it up" for Agent A\. Need an assignee: "Unsure" /)
       await settle(worker)
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-sure.md'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-sure.md'])
       const items = await boardItems(worker)
       assert.deepEqual(items.filter((item) => item.slot).map((item) => item.title), [])
       const later = items.find((item) => item.title === 'Later') as BoardItem
@@ -8352,7 +8354,7 @@ test('with free slots, only the board-startable card starts: none of a card wait
       board: LEAD_PICKS,
       inbox: {
         'a.md': slotTask('Sure'),
-        'b.md': '# Task: Follow it up\n\n**Priority:** P1\n**Assignee:** Bagas\n**Follow-up of:** Base\n\nFollow it up.\n',
+        'b.md': '# Task: Follow it up\n\n**Priority:** P1\n**Assignee:** Agent A\n**Follow-up of:** Base\n\nFollow it up.\n',
         'c.md': '# Task: Unsure\n\n**Priority:** P1\n\nNobody named.\n'
       }
     }
@@ -8360,45 +8362,45 @@ test('with free slots, only the board-startable card starts: none of a card wait
 
 test('a P1 card waits for a P3 card: the P3 card starts before an older P2 card, says why, and keeps its own priority', () =>
   withBoard(
-    { 'bagas-ship-the-release.md': slotSpec('Ship the release', 'P1', '**Depends on:** Groundwork\n') },
+    { 'agent-a-ship-the-release.md': slotSpec('Ship the release', 'P1', '**Depends on:** Groundwork\n') },
     async ({ dir, bin, fake, worker }) => {
-      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Bagas.'))
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Agent A.'))
       dropInbox(dir, { 'b.md': slotTask('Older P2') })
-      await refreshUntil(worker, () => notices(worker).find((message) => message.endsWith('"Older P2" for Bagas.')))
+      await refreshUntil(worker, () => notices(worker).find((message) => message.endsWith('"Older P2" for Agent A.')))
       dropInbox(dir, { 'c.md': slotTask('Groundwork', 'P3') })
-      await refreshUntil(worker, () => notices(worker).find((message) => message.endsWith('"Groundwork" for Bagas.')))
+      await refreshUntil(worker, () => notices(worker).find((message) => message.endsWith('"Groundwork" for Agent A.')))
       const queued = await queuedCards(worker)
       assert.deepEqual(queued.map((item) => [item.title, item.priority, item.slot?.place]), [['Groundwork', 'P3', 1], ['Older P2', 'P2', 2]])
       assert.match(slotStep(queued[0])?.text ?? '', / Queued as P1: Ship the release waits for it\.$/)
-      assert.match(readFileSync(join(dir, 'tasks', 'bagas-groundwork.md'), 'utf8'), /\*\*Priority:\*\* P3/)
+      assert.match(readFileSync(join(dir, 'tasks', 'agent-a-groundwork.md'), 'utf8'), /\*\*Priority:\*\* P3/)
       reported(fake, bin, 'Busy')
       await refreshUntil(worker, () => freedUp(worker, 'Groundwork'))
-      assert.equal(specArg(fake.starts[1]), 'bagas-groundwork.md')
+      assert.equal(specArg(fake.starts[1]), 'agent-a-groundwork.md')
     },
     { board: { ...LEAD_PICKS, maxWorkers: 1 }, inbox: { 'a.md': slotTask('Busy', 'P3') } }
   ))
 
 test('a queued card whose Depends on line comes to name an unfinished task leaves the queue; once that is Done it rejoins behind the cards of its priority ready before', () =>
   withBoard(
-    { 'bagas-gate.md': slotSpec('Gate', 'P3') },
+    { 'agent-a-gate.md': slotSpec('Gate', 'P3') },
     async ({ dir, bin, fake, worker }) => {
-      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Bagas. Assigned and queued (1 of 1 workers busy): "Alpha" for Bagas, "Beta" for Bagas.'))
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Agent A. Assigned and queued (1 of 1 workers busy): "Alpha" for Agent A, "Beta" for Agent A.'))
       assert.deepEqual((await queuedCards(worker)).map((item) => item.title), ['Alpha', 'Beta'])
-      await worker.request('task.fixLine', { key: 'spec:bagas-alpha', line: 'Depends on', value: 'Gate' })
+      await worker.request('task.fixLine', { key: 'spec:agent-a-alpha', line: 'Depends on', value: 'Gate' })
       assert.deepEqual((await queuedCards(worker)).map((item) => [item.title, item.slot?.place]), [['Beta', 1]])
-      await worker.request('task.move', { key: 'spec:bagas-gate', to: 'Done', verdict: 'Closed' })
+      await worker.request('task.move', { key: 'spec:agent-a-gate', to: 'Done', verdict: 'Closed' })
       await refreshUntil(worker, async () => ((await queuedCards(worker)).length === 2 ? true : undefined))
       assert.deepEqual((await queuedCards(worker)).map((item) => [item.title, item.slot?.place]), [['Beta', 1], ['Alpha', 2]])
       reported(fake, bin, 'Busy')
       await refreshUntil(worker, () => freedUp(worker, 'Beta'))
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-busy.md', 'bagas-beta.md'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-busy.md', 'agent-a-beta.md'])
     },
     { board: { ...LEAD_PICKS, maxWorkers: 1 }, inbox: { 'a.md': slotTask('Busy'), 'b.md': slotTask('Alpha'), 'c.md': slotTask('Beta') } }
   ))
 
 test("with every slot taken, a reported card's review, its automatic rework, the next review, the lead's triage and the triage's send-back start at once", () =>
   withBoard(
-    { 'agent-a-ship-it.md': TASK_A, ...BUSY_SPECS },
+    { 'agent-a-ship-it.md': TASK_A, ...busySpecs([1, 2, 3], AGENT_D) },
     async ({ dir, bin, fake, worker }) => {
       const next = async (count: number) => {
         boardSees(bin, fake.tasks)
@@ -8421,31 +8423,31 @@ test("with every slot taken, a reported card's review, its automatic rework, the
       // The triage says an item blocks the merge: the card goes back to Agent A.
       finish(fake.tasks[4], 'Triaged: 1 blocker', '- [blocks] Retry on timeout — bug: the upload hangs')
       assert.equal(await next(6), 'agent-a-ship-it.md')
-      assert.ok(!fake.starts.some((args) => specArg(args).startsWith('bagas-busy')), 'the busy cards were never started by the board')
+      assert.ok(!fake.starts.some((args) => specArg(args).startsWith('agent-d-busy')), 'the busy cards were never started by the board')
     },
-    { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'lead', lead: 'agent-c', reviews: 'auto', reviewRounds: 3, maxWorkers: 1 }, runs: [ROUND_1_RUN, ...busyRuns()] }
+    { agents: [AGENT_A, AGENT_B, AGENT_C, AGENT_D], board: { picker: 'lead', lead: 'agent-c', reviews: 'auto', reviewRounds: 3, maxWorkers: 1 }, runs: [ROUND_1_RUN, ...busyRuns(AGENT_D)] }
   ))
 
 test('with every slot taken, a worker\'s consult starts at once', () =>
   withBoard(
-    { 'bagas-ship-it.md': SHIPPED, ...BUSY_SPECS },
+    { 'agent-a-ship-it.md': SHIPPED, ...busySpecs([1, 2, 3]) },
     async ({ dir, bin, fake, worker }) => {
       const round1: OrcaTaskRow = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
       fake.tasks.push(round1)
       boardSees(bin, [round1])
       assert.equal((await shipItCard(worker))?.column, 'In Progress')
-      sendMail(bin, { type: 'question', body: 'consult: Port 8080 or 3000? I lean to 8080.\nsuggest: Tris', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
-      await waitFor(() => fake.made.find((args) => specArg(args) === 'tris-consult-ship-it-r1-1.md'))
-      assert.ok(existsSync(join(dir, 'tasks', 'tris-consult-ship-it-r1-1.md')))
+      sendMail(bin, { type: 'question', body: 'consult: Port 8080 or 3000? I lean to 8080.\nsuggest: Agent B', payload: { taskId: 'task_1', dispatchId: 'ctx_task_1' } })
+      await waitFor(() => fake.made.find((args) => specArg(args) === 'agent-b-consult-ship-it-r1-1.md'))
+      assert.ok(existsSync(join(dir, 'tasks', 'agent-b-consult-ship-it-r1-1.md')))
     },
-    { board: { picker: 'lead', lead: 'bagas', maxWorkers: 1 }, agents: [TRIS], git: true, runs: busyRuns() }
+    { board: { picker: 'lead', lead: 'agent-a', maxWorkers: 1 }, agents: [AGENT_B], git: true, runs: busyRuns() }
   ))
 
 // ---- A card's own next step takes the slot its agent freed before a queued card ----
 
-/** An inbox task the lead assigns to Bagas, reviewed by Tris. */
-const reviewedTask = (title: string) => slotTask(title, 'P2', '**Reviewer:** tris\n')
-const AUTO_REVIEWS = { picker: 'lead', lead: 'bagas', reviews: 'auto', reviewRounds: 3 }
+/** An inbox task the lead assigns to Agent A, reviewed by Agent B. */
+const reviewedTask = (title: string) => slotTask(title, 'P2', '**Reviewer:** agent-b\n')
+const AUTO_REVIEWS = { picker: 'lead', lead: 'agent-a', reviews: 'auto', reviewRounds: 3 }
 /** The Orca task of the board's review of the card whose spec key includes `slug`, once its run is recorded. */
 async function reviewTaskOf(dir: string, fake: FakeOrca, slug: string): Promise<OrcaTaskRow> {
   const run = await recordedRun(dir, (entry) => entry.kind === 'review' && entry.key.includes(slug))
@@ -8457,80 +8459,80 @@ test("limit 3, automatic reviews: a report starts the card's review and the queu
   withBoard(
     {},
     async ({ dir, bin, fake, worker }) => {
-      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Task 1" by Bagas, "Task 2" by Bagas, "Task 3" by Bagas. Assigned and queued (3 of 3 workers busy): "Task 4" for Bagas.'))
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Task 1" by Agent A, "Task 2" by Agent A, "Task 3" by Agent A. Assigned and queued (3 of 3 workers busy): "Task 4" for Agent A.'))
       // Task 1's worker reports: the pass that reads it starts the review first, and the review holds Task 1's slot for
       // the rest of that pass, before the board's read lists the review's spec.
       reported(fake, bin, 'Task 1')
       sendMail(bin, { type: 'worker_done', subject: 'Done', payload: { taskId: taskOf(fake, 'Task 1').id, dispatchId: `ctx_${taskOf(fake, 'Task 1').id}` } })
-      await waitFor(() => notices(worker).find((message) => message === 'Review started: Tris reviews "Task 1".'))
+      await waitFor(() => notices(worker).find((message) => message === 'Review started: Agent B reviews "Task 1".'))
       const review = await reviewTaskOf(dir, fake, 'task-1')
       await settle(worker)
-      assert.ok(!startedSpecs(fake).includes('bagas-task-4.md'), 'the review took the freed slot')
+      assert.ok(!startedSpecs(fake).includes('agent-a-task-4.md'), 'the review took the freed slot')
       const queued = await queuedCards(worker)
       assert.deepEqual(queued.map((item) => [item.title, item.slot?.busy, item.slot?.max]), [['Task 4', 3, 3]])
-      assert.equal(slotStep(queued[0])?.text, 'Waits for a free worker slot: 3 of 3 slots are taken, and it is 1st in line. Bagas starts on it by itself once a slot frees up; Start runs it now.')
+      assert.equal(slotStep(queued[0])?.text, 'Waits for a free worker slot: 3 of 3 slots are taken, and it is 1st in line. Agent-a starts on it by itself once a slot frees up; Start runs it now.')
       // The review approves with nothing left over: Task 1 waits for you, and Task 4 starts. Nobody refreshes.
       finish(review, 'Approve: clean', NO_FOLLOW_UPS)
       boardSees(bin, fake.tasks)
       sendMail(bin, { type: 'worker_done', subject: 'Approve: clean', payload: { taskId: review.id, dispatchId: `ctx_${review.id}` } })
       await waitFor(() => freedUp(worker, 'Task 4'))
-      assert.deepEqual(startedSpecs(fake).filter((spec) => spec.startsWith('bagas-')), ['bagas-task-1.md', 'bagas-task-2.md', 'bagas-task-3.md', 'bagas-task-4.md'])
+      assert.deepEqual(startedSpecs(fake).filter((spec) => spec.startsWith('agent-a-')), ['agent-a-task-1.md', 'agent-a-task-2.md', 'agent-a-task-3.md', 'agent-a-task-4.md'])
     },
-    { agents: [TRIS], board: AUTO_REVIEWS, inbox: Object.fromEntries([1, 2, 3, 4].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
+    { agents: [AGENT_B], board: AUTO_REVIEWS, inbox: Object.fromEntries([1, 2, 3, 4].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
   ))
 
 test("limit 3, automatic reviews: a review started in a pass holds its card's slot for the pass's later starts, before the board's read lists the review's spec", () =>
   withBoard(
-    { 'bagas-base.md': slotSpec('Base'), 'bagas-later.md': slotSpec('Later', 'P2', '**Depends on:** Base\n') },
+    { 'agent-a-base.md': slotSpec('Base'), 'agent-a-later.md': slotSpec('Later', 'P2', '**Depends on:** Base\n') },
     async ({ bin, fake, worker }) => {
-      await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/. Started "Task 1" by Bagas, "Task 2" by Bagas, "Task 3" by Bagas.')))
-      await worker.request('task.move', { key: 'spec:bagas-base', to: 'Done', verdict: 'Closed' })
-      await refreshUntil(worker, () => notices(worker).find((message) => message === 'Ready, and queued for a worker slot (3 of 3 workers busy): "Later" for Bagas.'))
+      await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/. Started "Task 1" by Agent A, "Task 2" by Agent A, "Task 3" by Agent A.')))
+      await worker.request('task.move', { key: 'spec:agent-a-base', to: 'Done', verdict: 'Closed' })
+      await refreshUntil(worker, () => notices(worker).find((message) => message === 'Ready, and queued for a worker slot (3 of 3 workers busy): "Later" for Agent A.'))
       reported(fake, bin, 'Task 1')
       await worker.request('board.load', { force: true })
       // The pass runs on this read; the read its review start asks for takes seconds, so the pass's dependency start
       // comes first, with the board's read not listing the review's spec yet.
       writeFileSync(join(bin, 'slow.flag'), '')
-      await waitFor(() => notices(worker).find((message) => message === 'Review started: Tris reviews "Task 1".'))
+      await waitFor(() => notices(worker).find((message) => message === 'Review started: Agent B reviews "Task 1".'))
       await new Promise((resolve) => setTimeout(resolve, 1500))
-      assert.ok(!startedSpecs(fake).includes('bagas-later.md'), 'the review holds the slot within its pass')
+      assert.ok(!startedSpecs(fake).includes('agent-a-later.md'), 'the review holds the slot within its pass')
       rmSync(join(bin, 'slow.flag'))
       await settle(worker)
-      assert.ok(!startedSpecs(fake).includes('bagas-later.md'), 'and once the read lists it')
+      assert.ok(!startedSpecs(fake).includes('agent-a-later.md'), 'and once the read lists it')
       assert.deepEqual((await queuedCards(worker)).map((item) => [item.title, item.slot?.busy]), [['Later', 3]])
     },
-    { agents: [TRIS], board: AUTO_REVIEWS, inbox: Object.fromEntries([1, 2, 3].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
+    { agents: [AGENT_B], board: AUTO_REVIEWS, inbox: Object.fromEntries([1, 2, 3].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
   ))
 
 test('limit 3, automatic reviews: two workers that report in the same pass both get their review, and neither of two queued cards starts', () =>
   withBoard(
     {},
     async ({ dir, bin, fake, worker }) => {
-      await waitFor(() => notices(worker).find((message) => message.endsWith('Assigned and queued (3 of 3 workers busy): "Task 4" for Bagas, "Task 5" for Bagas.')))
+      await waitFor(() => notices(worker).find((message) => message.endsWith('Assigned and queued (3 of 3 workers busy): "Task 4" for Agent A, "Task 5" for Agent A.')))
       reported(fake, bin, 'Task 1', 'Task 2')
       await worker.request('board.load', { force: true })
       await reviewTaskOf(dir, fake, 'task-1')
       await reviewTaskOf(dir, fake, 'task-2')
       await settle(worker)
-      assert.deepEqual(startedSpecs(fake).filter((spec) => spec.startsWith('bagas-')), ['bagas-task-1.md', 'bagas-task-2.md', 'bagas-task-3.md'])
+      assert.deepEqual(startedSpecs(fake).filter((spec) => spec.startsWith('agent-a-')), ['agent-a-task-1.md', 'agent-a-task-2.md', 'agent-a-task-3.md'])
       assert.deepEqual((await queuedCards(worker)).map((item) => [item.title, item.slot?.busy]), [['Task 4', 3], ['Task 5', 3]])
     },
-    { agents: [TRIS], board: AUTO_REVIEWS, inbox: Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
+    { agents: [AGENT_B], board: AUTO_REVIEWS, inbox: Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
   ))
 
 test("limit 3, a card in flight next to two working cards: its review, its automatic rework, the next review, the lead's triage and the triage's send-back each take its slot, and the queued card stays queued", () =>
   withBoard(
-    { 'agent-a-ship-it.md': TASK_A, 'bagas-busy-1.md': slotSpec('Busy 1'), 'bagas-busy-2.md': slotSpec('Busy 2') },
+    { 'agent-a-ship-it.md': TASK_A, ...busySpecs([1, 2], AGENT_D) },
     async ({ dir, bin, fake, worker }) => {
       // Agent A works on Ship it, and two more cards work: a new inbox card is queued at 3 of 3.
       fake.tasks.push({ ...taskA('task_1'), status: 'dispatched' })
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
-      dropInbox(dir, { 'd.md': slotTask('Queued') })
-      await refreshUntil(worker, () => notices(worker).find((message) => message === 'New tasks from inbox/. Assigned and queued (3 of 3 workers busy): "Queued" for Bagas.'))
+      dropInbox(dir, { 'd.md': slotTask('Queued').replace(AGENT_A.name, AGENT_D.name) })
+      await refreshUntil(worker, () => notices(worker).find((message) => message === 'New tasks from inbox/. Assigned and queued (3 of 3 workers busy): "Queued" for Agent D.'))
       const stillQueued = async (step: string) => {
         await settle(worker, 2)
-        assert.ok(!startedSpecs(fake).includes('bagas-queued.md'), `${step}: the queued card did not start`)
+        assert.ok(!startedSpecs(fake).includes('agent-d-queued.md'), `${step}: the queued card did not start`)
         assert.deepEqual((await queuedCards(worker)).map((item) => [item.title, item.slot?.busy]), [['Queued', 3]], step)
       }
       const next = async (count: number) => {
@@ -8556,9 +8558,9 @@ test("limit 3, a card in flight next to two working cards: its review, its autom
       await stillQueued("the triage's send-back")
     },
     {
-      agents: [AGENT_A, AGENT_B, AGENT_C],
+      agents: [AGENT_A, AGENT_B, AGENT_C, AGENT_D],
       board: { picker: 'lead', lead: 'agent-c', reviews: 'auto', reviewRounds: 3, maxWorkers: 3 },
-      runs: [ROUND_1_RUN, ...busyRuns().slice(0, 2)]
+      runs: [ROUND_1_RUN, ...busyRuns(AGENT_D).slice(0, 2)]
     }
   ))
 
@@ -8566,39 +8568,39 @@ test('limit 3, an automatic review that Orca refuses to start: the card waits fo
   withBoard(
     {},
     async ({ bin, fake, worker }) => {
-      await waitFor(() => notices(worker).find((message) => message.endsWith('Assigned and queued (3 of 3 workers busy): "Task 4" for Bagas.')))
+      await waitFor(() => notices(worker).find((message) => message.endsWith('Assigned and queued (3 of 3 workers busy): "Task 4" for Agent A.')))
       reported(fake, bin, 'Task 1')
       await refreshUntil(worker, () => freedUp(worker, 'Task 4'))
       assert.ok(notices(worker).some((message) => message.startsWith('The review of "Task 1" did not start: ')))
       const result = (await worker.request('board.load', { force: true })) as BoardResult
-      assert.ok(result.ok && result.snapshot.reviewFailed.includes('spec:bagas-task-1'), 'the card waits for you')
+      assert.ok(result.ok && result.snapshot.reviewFailed.includes('spec:agent-a-task-1'), 'the card waits for you')
     },
-    { agents: [TRIS], board: AUTO_REVIEWS, failSpec: 'tris-review-task-1.md', inbox: Object.fromEntries([1, 2, 3, 4].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
+    { agents: [AGENT_B], board: AUTO_REVIEWS, failSpec: 'agent-b-review-task-1.md', inbox: Object.fromEntries([1, 2, 3, 4].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
   ))
 
 test("limit 3, three other cards working, one started by a person beyond the limit: a reported card's automatic review starts at once", () =>
   withBoard(
-    { 'bagas-by-hand.md': slotSpec('By hand') },
+    { 'agent-a-by-hand.md': slotSpec('By hand') },
     async ({ dir, bin, fake, worker }) => {
       await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
-      const started = (await worker.request('task.move', { key: 'spec:bagas-by-hand', to: 'In Progress' })) as { message: string }
-      assert.equal(started.message, 'Started "By hand" by Bagas (4 of 3 workers). Orca task task_4.')
+      const started = (await worker.request('task.move', { key: 'spec:agent-a-by-hand', to: 'In Progress' })) as { message: string }
+      assert.equal(started.message, 'Started "By hand" by Agent A (4 of 3 workers). Orca task task_4.')
       reported(fake, bin, 'Task 1')
       await worker.request('board.load', { force: true })
       await reviewTaskOf(dir, fake, 'task-1')
       assert.equal(startedSpecs(fake).filter((spec) => spec.includes('review-')).length, 1)
     },
-    { agents: [TRIS], board: AUTO_REVIEWS, inbox: Object.fromEntries([1, 2, 3].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
+    { agents: [AGENT_B], board: AUTO_REVIEWS, inbox: Object.fromEntries([1, 2, 3].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
   ))
 
 test('with three cards working, Start on another card starts it at once and says "4 of 3 workers"; no queued card starts until fewer than 3 work', () =>
   withBoard(
-    { 'bagas-by-hand.md': slotSpec('By hand') },
+    { 'agent-a-by-hand.md': slotSpec('By hand') },
     async ({ bin, fake, worker }) => {
       await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
       assert.equal(fake.starts.length, 3)
-      const started = (await worker.request('task.move', { key: 'spec:bagas-by-hand', to: 'In Progress' })) as { message: string }
-      assert.equal(started.message, 'Started "By hand" by Bagas (4 of 3 workers). Orca task task_4.')
+      const started = (await worker.request('task.move', { key: 'spec:agent-a-by-hand', to: 'In Progress' })) as { message: string }
+      assert.equal(started.message, 'Started "By hand" by Agent A (4 of 3 workers). Orca task task_4.')
       await settle(worker)
       assert.equal(fake.starts.length, 4)
       reported(fake, bin, 'Task 1')
@@ -8615,14 +8617,14 @@ test('a worker that escalates for the person frees its slot: the queued card sta
   withBoard(
     {},
     async ({ bin, fake, worker }) => {
-      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Bagas. Assigned and queued (1 of 1 workers busy): "Next" for Bagas.'))
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Agent A. Assigned and queued (1 of 1 workers busy): "Next" for Agent A.'))
       const busy = taskOf(fake, 'Busy')
       busy.status = 'dispatched'
       boardSees(bin, fake.tasks)
       await worker.request('board.load', { force: true })
       sendMail(bin, { type: 'escalation', subject: 'Which database do you want?', payload: { taskId: busy.id, dispatchId: `ctx_${busy.id}` } })
       await waitFor(() => freedUp(worker, 'Next'))
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-busy.md', 'bagas-next.md'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-busy.md', 'agent-a-next.md'])
     },
     { board: { ...LEAD_PICKS, maxWorkers: 1 }, inbox: { 'a.md': slotTask('Busy'), 'b.md': slotTask('Next') } }
   ))
@@ -8639,7 +8641,7 @@ test('raising the limit from 3 to 5 starts two queued cards at once; lowering it
       }
       await save(5)
       await waitFor(() => (fake.starts.length === 5 ? true : undefined))
-      assert.deepEqual(fake.starts.map(specArg).slice(3), ['bagas-task-4.md', 'bagas-task-5.md'])
+      assert.deepEqual(fake.starts.map(specArg).slice(3), ['agent-a-task-4.md', 'agent-a-task-5.md'])
       await save(1)
       await settle(worker)
       assert.deepEqual(fake.stops, [], 'nothing that runs is stopped')
@@ -8655,38 +8657,38 @@ test('raising the limit from 3 to 5 starts two queued cards at once; lowering it
     { board: LEAD_PICKS, inbox: Object.fromEntries([1, 2, 3, 4, 5, 6].map((n) => [`t${n}.md`, slotTask(`Task ${n}`)])) }
   ))
 
-/** A card the picker gives Bagas at its start (its Assignee line, with the lead as the picker), not assigned yet. */
-const unassignedSpec = (title: string, more = '') => `---\n\n# Task: ${title}\n\n**Priority:** P2\n**Assignee:** bagas\n${more}\n${title}.\n`
+/** A card the picker gives Agent A at its start (its Assignee line, with the lead as the picker), not assigned yet. */
+const unassignedSpec = (title: string, more = '') => `---\n\n# Task: ${title}\n\n**Priority:** P2\n**Assignee:** agent-a\n${more}\n${title}.\n`
 
 test('two cards the picker assigns at their start, ready in the same pass, take no more than the free slot; the started one is never queued', () =>
   withBoard(
     {
-      'bagas-base.md': slotSpec('Base'),
+      'agent-a-base.md': slotSpec('Base'),
       'unassigned-first.md': unassignedSpec('First', '**Depends on:** Base\n'),
       'unassigned-second.md': unassignedSpec('Second', '**Depends on:** Base\n')
     },
     async ({ fake, worker }) => {
       // One move makes both ready for the same pass; each start assigns (renames) its card first.
-      await worker.request('task.move', { key: 'spec:bagas-base', to: 'Done', verdict: 'Closed' })
-      await waitFor(() => notices(worker).find((message) => message === 'Dependencies done. Started "First" by Bagas.'))
-      await waitFor(() => notices(worker).find((message) => message === 'Ready, and queued for a worker slot (1 of 1 workers busy): "Second" for Bagas.'))
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-first.md'])
+      await worker.request('task.move', { key: 'spec:agent-a-base', to: 'Done', verdict: 'Closed' })
+      await waitFor(() => notices(worker).find((message) => message === 'Dependencies done. Started "First" by Agent A.'))
+      await waitFor(() => notices(worker).find((message) => message === 'Ready, and queued for a worker slot (1 of 1 workers busy): "Second" for Agent A.'))
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-first.md'])
       // Later passes, before the board's read shows First's task: First is not ready again, nor queued, nor started twice.
       assert.deepEqual((await queuedCards(worker)).map((item) => item.title), ['Second'])
       await settle(worker)
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-first.md'])
-      assert.deepEqual(notices(worker).filter((message) => message.includes('"First" for Bagas')), [])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-first.md'])
+      assert.deepEqual(notices(worker).filter((message) => message.includes('"First" for Agent A')), [])
     },
     { board: { ...LEAD_PICKS, maxWorkers: 1 } }
   ))
 
 test('the import and a dependency start in the same pass take no more than the free slot', () =>
   withBoard(
-    { 'bagas-base.md': slotSpec('Base'), 'unassigned-later.md': unassignedSpec('Later', '**Depends on:** Base\n') },
+    { 'agent-a-base.md': slotSpec('Base'), 'unassigned-later.md': unassignedSpec('Later', '**Depends on:** Base\n') },
     async ({ dir, fake, worker }) => {
       // In one pass: Base is Done (Later is ready) and a new inbox task comes in, with one slot free.
       dropInbox(dir, { 'a.md': slotTask('Imported') })
-      await worker.request('task.move', { key: 'spec:bagas-base', to: 'Done', verdict: 'Closed' })
+      await worker.request('task.move', { key: 'spec:agent-a-base', to: 'Done', verdict: 'Closed' })
       const queued = await refreshUntil(worker, async () => {
         const cards = await queuedCards(worker)
         return cards.length ? cards : undefined
@@ -8694,7 +8696,7 @@ test('the import and a dependency start in the same pass take no more than the f
       assert.equal(queued.length, 1)
       assert.ok(['Later', 'Imported'].includes(queued[0].title))
       assert.equal(fake.starts.length, 1)
-      assert.ok(['bagas-later.md', 'bagas-imported.md'].includes(specArg(fake.starts[0])))
+      assert.ok(['agent-a-later.md', 'agent-a-imported.md'].includes(specArg(fake.starts[0])))
     },
     { board: { ...LEAD_PICKS, maxWorkers: 1 } }
   ))
@@ -8703,9 +8705,9 @@ test("the person's Start on a card it assigns, with a slot free, is within the l
   withBoard(
     { 'unassigned-solo.md': unassignedSpec('Solo') },
     async ({ fake, worker }) => {
-      const started = (await worker.request('task.move', { key: 'spec:unassigned-solo', to: 'In Progress', agent: 'bagas' })) as { message: string }
-      assert.equal(started.message, 'Bagas started on it (Orca task task_1).')
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-solo.md'])
+      const started = (await worker.request('task.move', { key: 'spec:unassigned-solo', to: 'In Progress', agent: 'agent-a' })) as { message: string }
+      assert.equal(started.message, 'Agent A started on it (Orca task task_1).')
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-solo.md'])
     },
     { board: { ...LEAD_PICKS, maxWorkers: 1 } }
   ))
@@ -8713,13 +8715,13 @@ test("the person's Start on a card it assigns, with a slot free, is within the l
 test('through a chain: a P1 card waits for a P3 card, which waits for a P2 card; that P2 card starts before P2 cards ready earlier, as P1', () =>
   withBoard(
     {
-      'bagas-ship-the-release.md': slotSpec('Ship the release', 'P1', '**Depends on:** Middle\n'),
-      'bagas-middle.md': slotSpec('Middle', 'P3', '**Depends on:** Groundwork\n')
+      'agent-a-ship-the-release.md': slotSpec('Ship the release', 'P1', '**Depends on:** Middle\n'),
+      'agent-a-middle.md': slotSpec('Middle', 'P3', '**Depends on:** Groundwork\n')
     },
     async ({ dir, bin, fake, worker }) => {
-      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Bagas. Assigned and queued (1 of 1 workers busy): "Earlier" for Bagas.'))
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Agent A. Assigned and queued (1 of 1 workers busy): "Earlier" for Agent A.'))
       dropInbox(dir, { 'c.md': slotTask('Groundwork') })
-      await refreshUntil(worker, () => notices(worker).find((message) => message.endsWith('"Groundwork" for Bagas.')))
+      await refreshUntil(worker, () => notices(worker).find((message) => message.endsWith('"Groundwork" for Agent A.')))
       const queued = await refreshUntil(worker, async () => {
         const cards = await queuedCards(worker)
         return cards[0]?.title === 'Groundwork' ? cards : undefined
@@ -8728,7 +8730,7 @@ test('through a chain: a P1 card waits for a P3 card, which waits for a P2 card;
       assert.match(slotStep(queued[0])?.text ?? '', / Queued as P1: Ship the release waits for it\.$/)
       reported(fake, bin, 'Busy')
       await refreshUntil(worker, () => freedUp(worker, 'Groundwork'))
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-busy.md', 'bagas-groundwork.md'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-busy.md', 'agent-a-groundwork.md'])
     },
     { board: { ...LEAD_PICKS, maxWorkers: 1 }, inbox: { 'a.md': slotTask('Busy'), 'b.md': slotTask('Earlier') } }
   ))
@@ -8736,13 +8738,13 @@ test('through a chain: a P1 card waits for a P3 card, which waits for a P2 card;
 test('of two queued P2 cards, the newer one two cards wait for starts first and says "Ahead in line: 2 cards wait for it"', () =>
   withBoard(
     {
-      'bagas-docs.md': slotSpec('Docs', 'P2', '**Depends on:** Newer\n'),
-      'bagas-demo.md': slotSpec('Demo', 'P3', '**Depends on:** Newer\n')
+      'agent-a-docs.md': slotSpec('Docs', 'P2', '**Depends on:** Newer\n'),
+      'agent-a-demo.md': slotSpec('Demo', 'P3', '**Depends on:** Newer\n')
     },
     async ({ dir, bin, fake, worker }) => {
-      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Bagas. Assigned and queued (1 of 1 workers busy): "Older" for Bagas.'))
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Agent A. Assigned and queued (1 of 1 workers busy): "Older" for Agent A.'))
       dropInbox(dir, { 'c.md': slotTask('Newer') })
-      await refreshUntil(worker, () => notices(worker).find((message) => message.endsWith('"Newer" for Bagas.')))
+      await refreshUntil(worker, () => notices(worker).find((message) => message.endsWith('"Newer" for Agent A.')))
       const queued = await refreshUntil(worker, async () => {
         const cards = await queuedCards(worker)
         return cards[0]?.title === 'Newer' ? cards : undefined
@@ -8751,7 +8753,7 @@ test('of two queued P2 cards, the newer one two cards wait for starts first and 
       assert.match(slotStep(queued[0])?.text ?? '', / Ahead in line: 2 cards wait for it\.$/)
       reported(fake, bin, 'Busy')
       await refreshUntil(worker, () => freedUp(worker, 'Newer'))
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-busy.md', 'bagas-newer.md'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-busy.md', 'agent-a-newer.md'])
     },
     { board: { ...LEAD_PICKS, maxWorkers: 1 }, inbox: { 'a.md': slotTask('Busy'), 'b.md': slotTask('Older') } }
   ))
@@ -8760,20 +8762,20 @@ test('a queued card a person makes manual, closes, starts or removes leaves the 
   withBoard(
     {},
     async ({ dir, bin, fake, worker, host }) => {
-      await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/. Started "Busy" by Bagas.')))
+      await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/. Started "Busy" by Agent A.')))
       assert.deepEqual((await queuedCards(worker)).map((item) => item.title), ['Manual', 'Closed', 'Started', 'Removed'])
-      const spec = join(dir, 'tasks', 'bagas-manual.md')
+      const spec = join(dir, 'tasks', 'agent-a-manual.md')
       writeFileSync(spec, readFileSync(spec, 'utf8').replace('**Priority:** P2\n', '**Priority:** P2\n**Start:** manual\n'))
-      await worker.request('task.move', { key: 'spec:bagas-closed', to: 'Done', verdict: 'Closed' })
-      await worker.request('task.move', { key: 'spec:bagas-started', to: 'In Progress' })
-      await worker.request('task.remove', { key: 'spec:bagas-removed' })
+      await worker.request('task.move', { key: 'spec:agent-a-closed', to: 'Done', verdict: 'Closed' })
+      await worker.request('task.move', { key: 'spec:agent-a-started', to: 'In Progress' })
+      await worker.request('task.remove', { key: 'spec:agent-a-removed' })
       await refreshUntil(worker, async () => ((await queuedCards(worker)).length === 0 ? true : undefined))
       // Every slot frees up: the board's passes drop the cards from their lists, and start none of them.
       reported(fake, bin, 'Busy', 'Started')
       const stored = (key: string) => (host.data().storage[key] as Record<string, unknown> | undefined)?.[dir]
       await refreshUntil(worker, () => (!stored('pickWait') && !stored('readySince') ? true : undefined))
       await settle(worker)
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-busy.md', 'bagas-started.md'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-busy.md', 'agent-a-started.md'])
     },
     { board: { ...LEAD_PICKS, maxWorkers: 1 }, inbox: Object.fromEntries(['Busy', 'Manual', 'Closed', 'Started', 'Removed'].map((title, n) => [`t${n}.md`, slotTask(title)])) }
   ))
@@ -8786,10 +8788,10 @@ test('an inbox card refused for uncommitted work, held back once the checkout is
       await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/. Not started: "Docs"')))
       // Another card takes the one slot (its spec runs in the checkout, so nothing refuses it).
       dropInbox(dir, { 'b.md': slotTask('Busy', 'P2', '**Branch:** current\n') })
-      await refreshUntil(worker, () => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Bagas.'))
+      await refreshUntil(worker, () => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Agent A.'))
       git(repo, 'add', '.')
       git(repo, 'commit', '-q', '-m', 'the timing work')
-      await refreshUntil(worker, () => notices(worker).find((message) => message === 'Ready, and queued for a worker slot (1 of 1 workers busy): "Docs" for Bagas.'))
+      await refreshUntil(worker, () => notices(worker).find((message) => message === 'Ready, and queued for a worker slot (1 of 1 workers busy): "Docs" for Agent A.'))
       assert.equal(fake.made.length, 1)
       reported(fake, bin, 'Busy')
       await refreshUntil(worker, () => freedUp(worker, 'Docs'))
@@ -8804,7 +8806,7 @@ test('an inbox card refused for uncommitted work, held back once the checkout is
 
 // ---- Start next…: the cards that can start now, in queue order, started or queued together ----
 
-/** A card of Bagas's that waits for the person's Start. */
+/** A card of Agent A's that waits for the person's Start. */
 const manualSpec = (title: string, priority = 'P2', more = '') => slotSpec(title, priority, `**Start:** manual\n${more}`)
 const pick = (key: string, agent: string | null = null) => ({ key, agent })
 const readyOf = async (worker: MountedWorker) => (await worker.request('board.ready')) as ReadyList
@@ -9068,30 +9070,30 @@ async function agedSpecs(worker: MountedWorker, dir: string, names: string[]): P
 test('Start next lists the cards that can start in queue order, the manual ones marked and the waiting card greyed with what it waits for; with one of 3 working, two are ticked; start --next starts the first two', () =>
   withBoard(
     {
-      'bagas-busy-1.md': slotSpec('Busy 1'),
-      'bagas-manual-a.md': manualSpec('Manual A'),
-      'bagas-manual-b.md': manualSpec('Manual B'),
-      'bagas-plain.md': slotSpec('Plain'),
-      'bagas-later.md': slotSpec('Later', 'P2', '**Depends on:** Plain\n')
+      'agent-a-busy-1.md': slotSpec('Busy 1'),
+      'agent-a-manual-a.md': manualSpec('Manual A'),
+      'agent-a-manual-b.md': manualSpec('Manual B'),
+      'agent-a-plain.md': slotSpec('Plain'),
+      'agent-a-later.md': slotSpec('Later', 'P2', '**Depends on:** Plain\n')
     },
     async ({ dir, fake, worker }) => {
-      await agedSpecs(worker, dir, ['bagas-manual-a.md', 'bagas-manual-b.md', 'bagas-plain.md'])
+      await agedSpecs(worker, dir, ['agent-a-manual-a.md', 'agent-a-manual-b.md', 'agent-a-plain.md'])
       const list = await readyOf(worker)
       assert.equal(slotLine(list), '1 of 3 workers busy: 2 free')
       assert.deepEqual(
         list.cards.map((card) => [card.place, card.title, card.manual, card.waiting, card.agent]),
         [
-          [1, 'Plain', false, 1, 'bagas'],
-          [2, 'Manual A', true, 0, 'bagas'],
-          [3, 'Manual B', true, 0, 'bagas']
+          [1, 'Plain', false, 1, 'agent-a'],
+          [2, 'Manual A', true, 0, 'agent-a'],
+          [3, 'Manual B', true, 0, 'agent-a']
         ],
         'the card another waits for first, then the one ready longest; the busy card is not listed'
       )
-      assert.deepEqual(list.waiting, [{ key: 'spec:bagas-later', title: 'Later', priority: 'P2', agent: 'bagas', waitsFor: ['Plain'] }], 'greyed, with what it waits for, never a card to tick')
-      assert.deepEqual(firstTicks(list.cards, list.free), ['spec:bagas-plain', 'spec:bagas-manual-a'])
+      assert.deepEqual(list.waiting, [{ key: 'spec:agent-a-later', title: 'Later', priority: 'P2', agent: 'agent-a', waitsFor: ['Plain'] }], 'greyed, with what it waits for, never a card to tick')
+      assert.deepEqual(firstTicks(list.cards, list.free), ['spec:agent-a-plain', 'spec:agent-a-manual-a'])
       writeRequest(dir, 'next.json', { action: 'next', count: null })
-      assert.deepEqual(await requestOutcome(worker, dir, 'next.json'), { ok: true, message: 'Started "Plain" by Bagas, "Manual A" by Bagas.' })
-      assert.deepEqual(fake.starts.map(specArg).sort(), ['bagas-manual-a.md', 'bagas-plain.md'])
+      assert.deepEqual(await requestOutcome(worker, dir, 'next.json'), { ok: true, message: 'Started "Plain" by Agent A, "Manual A" by Agent A.' })
+      assert.deepEqual(fake.starts.map(specArg).sort(), ['agent-a-manual-a.md', 'agent-a-plain.md'])
     },
     { runs: busyRuns().slice(0, 1) }
   ))
@@ -9099,14 +9101,14 @@ test('Start next lists the cards that can start in queue order, the manual ones 
 test('Start next: a P3 card a P1 card waits for comes above an older P2 card, "as P1"; ready prints the same list; start --next 4 with two free slots starts two and queues two', () =>
   withBoard(
     {
-      'bagas-older.md': slotSpec('Older P2'),
-      'bagas-groundwork.md': slotSpec('Groundwork', 'P3'),
-      'bagas-ship.md': slotSpec('Ship the release', 'P1', '**Depends on:** Groundwork\n'),
-      'bagas-middle.md': manualSpec('Middle'),
-      'bagas-newest.md': manualSpec('Newest')
+      'agent-a-older.md': slotSpec('Older P2'),
+      'agent-a-groundwork.md': slotSpec('Groundwork', 'P3'),
+      'agent-a-ship.md': slotSpec('Ship the release', 'P1', '**Depends on:** Groundwork\n'),
+      'agent-a-middle.md': manualSpec('Middle'),
+      'agent-a-newest.md': manualSpec('Newest')
     },
     async ({ dir, fake, worker }) => {
-      await agedSpecs(worker, dir, ['bagas-older.md', 'bagas-groundwork.md', 'bagas-middle.md', 'bagas-newest.md'])
+      await agedSpecs(worker, dir, ['agent-a-older.md', 'agent-a-groundwork.md', 'agent-a-middle.md', 'agent-a-newest.md'])
       const list = await readyOf(worker)
       assert.deepEqual(
         list.cards.map((card) => [card.title, card.priority, card.as]),
@@ -9126,19 +9128,19 @@ test('Start next: a P3 card a P1 card waits for comes above an older P2 card, "a
         [
           '0 of 2 workers busy: 2 free',
           '',
-          '1. P1 (P3, as P1 for Ship the release) | Groundwork | Bagas | 1 card waits for it',
-          '2. P2 | Older P2 | Bagas',
-          '3. P2 | Middle | Bagas | manual',
-          '4. P2 | Newest | Bagas | manual',
+          '1. P1 (P3, as P1 for Ship the release) | Groundwork | Agent A | 1 card waits for it',
+          '2. P2 | Older P2 | Agent A',
+          '3. P2 | Middle | Agent A | manual',
+          '4. P2 | Newest | Agent A | manual',
           '',
           'Waiting:',
-          '- P1 | Ship the release | Bagas | waits for Groundwork',
+          '- P1 | Ship the release | Agent A | waits for Groundwork',
           ''
         ].join('\n')
       )
       writeRequest(dir, 'next-4.json', { action: 'next', count: 4 })
-      assert.deepEqual(await requestOutcome(worker, dir, 'next-4.json'), { ok: true, message: 'Started "Groundwork" by Bagas, "Older P2" by Bagas. Queued "Middle" (1st in line), "Newest" (2nd in line).' })
-      assert.deepEqual(fake.starts.map(specArg).sort(), ['bagas-groundwork.md', 'bagas-older.md'])
+      assert.deepEqual(await requestOutcome(worker, dir, 'next-4.json'), { ok: true, message: 'Started "Groundwork" by Agent A, "Older P2" by Agent A. Queued "Middle" (1st in line), "Newest" (2nd in line).' })
+      assert.deepEqual(fake.starts.map(specArg).sort(), ['agent-a-groundwork.md', 'agent-a-older.md'])
       assert.deepEqual(
         (await queuedCards(worker)).map((item) => [item.title, item.slot?.place, item.slot?.byYou]),
         [
@@ -9152,17 +9154,17 @@ test('Start next: a P3 card a P1 card waits for comes above an older P2 card, "a
 
 test('Start 2 starts two manual cards together: both are in worker-start at once, both show In Progress by their worker, and the toast names both', () =>
   withBoard(
-    { 'bagas-manual-a.md': manualSpec('Manual A'), 'bagas-manual-b.md': manualSpec('Manual B') },
+    { 'agent-a-manual-a.md': manualSpec('Manual A'), 'agent-a-manual-b.md': manualSpec('Manual B') },
     async ({ dir, bin, fake, worker }) => {
-      await agedSpecs(worker, dir, ['bagas-manual-a.md', 'bagas-manual-b.md'])
+      await agedSpecs(worker, dir, ['agent-a-manual-a.md', 'agent-a-manual-b.md'])
       const held = deferred()
       fake.holds['orchestration worker-start'] = held.promise
-      const pressed = startNextOf(worker, [pick('spec:bagas-manual-a'), pick('spec:bagas-manual-b')])
+      const pressed = startNextOf(worker, [pick('spec:agent-a-manual-a'), pick('spec:agent-a-manual-b')])
       // One start does not wait for the other: both reach Orca before either is answered.
       await waitFor(() => (fake.starts.length === 2 ? true : undefined))
       held.resolve()
       const result = await pressed
-      assert.equal(result.message, 'Started "Manual A" by Bagas, "Manual B" by Bagas.')
+      assert.equal(result.message, 'Started "Manual A" by Agent A, "Manual B" by Agent A.')
       boardSees(bin, fake.tasks)
       const items = await boardItems(worker)
       assert.deepEqual(
@@ -9171,8 +9173,8 @@ test('Start 2 starts two manual cards together: both are in worker-start at once
           return [title, item?.column, item?.persona]
         }),
         [
-          ['Manual A', 'In Progress', 'bagas'],
-          ['Manual B', 'In Progress', 'bagas']
+          ['Manual A', 'In Progress', 'agent-a'],
+          ['Manual B', 'In Progress', 'agent-a']
         ]
       )
     },
@@ -9181,13 +9183,13 @@ test('Start 2 starts two manual cards together: both are in worker-start at once
 
 test('ticking five with three free slots starts the first three and queues two; a reload keeps them queued and manual; Take out of the queue keeps one from ever starting; a report starts the other with no refresh', () =>
   withBoard(
-    Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`bagas-m${n}.md`, manualSpec(`M${n}`)])),
+    Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`agent-a-m${n}.md`, manualSpec(`M${n}`)])),
     async ({ dir, bin, fake, worker, host }) => {
-      await agedSpecs(worker, dir, [1, 2, 3, 4, 5].map((n) => `bagas-m${n}.md`))
+      await agedSpecs(worker, dir, [1, 2, 3, 4, 5].map((n) => `agent-a-m${n}.md`))
       assert.equal((await readyOf(worker)).free, 3)
-      const result = await startNextOf(worker, [5, 3, 1, 4, 2].map((n) => pick(`spec:bagas-m${n}`)))
-      assert.equal(result.message, 'Started "M1" by Bagas, "M2" by Bagas, "M3" by Bagas. Queued "M4" (1st in line), "M5" (2nd in line).', "in the list's order, whatever order they were ticked in")
-      assert.deepEqual(fake.starts.map(specArg).sort(), ['bagas-m1.md', 'bagas-m2.md', 'bagas-m3.md'])
+      const result = await startNextOf(worker, [5, 3, 1, 4, 2].map((n) => pick(`spec:agent-a-m${n}`)))
+      assert.equal(result.message, 'Started "M1" by Agent A, "M2" by Agent A, "M3" by Agent A. Queued "M4" (1st in line), "M5" (2nd in line).', "in the list's order, whatever order they were ticked in")
+      assert.deepEqual(fake.starts.map(specArg).sort(), ['agent-a-m1.md', 'agent-a-m2.md', 'agent-a-m3.md'])
       boardSees(bin, fake.tasks)
       const queued = await queuedCards(worker)
       assert.deepEqual(
@@ -9206,8 +9208,8 @@ test('ticking five with three free slots starts the first three and queues two; 
       const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         assert.deepEqual((await queuedCards(reloaded)).map((item) => [item.title, item.slot?.place]), [['M4', 1], ['M5', 2]], 'still queued after a reload')
-        for (const n of [4, 5]) assert.match(readFileSync(join(dir, 'tasks', `bagas-m${n}.md`), 'utf8'), /\*\*Start:\*\* manual/, 'the spec is not edited')
-        const out = (await reloaded.request('task.unqueue', { key: 'spec:bagas-m5' })) as { message: string }
+        for (const n of [4, 5]) assert.match(readFileSync(join(dir, 'tasks', `agent-a-m${n}.md`), 'utf8'), /\*\*Start:\*\* manual/, 'the spec is not edited')
+        const out = (await reloaded.request('task.unqueue', { key: 'spec:agent-a-m5' })) as { message: string }
         assert.equal(out.message, 'Took "M5" out of the queue: it waits for Start again.')
         const m5 = (await boardItems(reloaded)).find((item) => item.title === 'M5') as BoardItem
         assert.equal(m5.slot ?? null, null)
@@ -9220,7 +9222,7 @@ test('ticking five with three free slots starts the first three and queues two; 
         await waitFor(() => freedUp(reloaded, 'M4'))
         reported(fake, bin, 'M2', 'M3', 'M4')
         await settle(reloaded)
-        assert.deepEqual(fake.starts.map(specArg).sort(), ['bagas-m1.md', 'bagas-m2.md', 'bagas-m3.md', 'bagas-m4.md'], 'M5, taken out, never starts from the queue')
+        assert.deepEqual(fake.starts.map(specArg).sort(), ['agent-a-m1.md', 'agent-a-m2.md', 'agent-a-m3.md', 'agent-a-m4.md'], 'M5, taken out, never starts from the queue')
       } finally {
         await reloaded.request('board.load', { force: true }).catch(() => undefined)
         await reloaded.deactivate()
@@ -9230,100 +9232,100 @@ test('ticking five with three free slots starts the first three and queues two; 
 
 test('with no free slot the cards are only queued, and start when slots free up; a single Start with every slot busy still starts at once', () =>
   withBoard(
-    { 'bagas-busy.md': slotSpec('Busy'), 'bagas-first.md': manualSpec('First'), 'bagas-second.md': manualSpec('Second'), 'bagas-solo.md': slotSpec('Solo', 'P3') },
+    { 'agent-a-busy.md': slotSpec('Busy'), 'agent-a-first.md': manualSpec('First'), 'agent-a-second.md': manualSpec('Second'), 'agent-a-solo.md': slotSpec('Solo', 'P3') },
     async ({ dir, bin, fake, worker }) => {
-      await worker.request('task.move', { key: 'spec:bagas-busy', to: 'In Progress' })
-      await agedSpecs(worker, dir, ['bagas-first.md', 'bagas-second.md'])
+      await worker.request('task.move', { key: 'spec:agent-a-busy', to: 'In Progress' })
+      await agedSpecs(worker, dir, ['agent-a-first.md', 'agent-a-second.md'])
       assert.equal(slotLine(await readyOf(worker)), '1 of 1 workers busy: 0 free')
-      const result = await startNextOf(worker, [pick('spec:bagas-first'), pick('spec:bagas-second')])
+      const result = await startNextOf(worker, [pick('spec:agent-a-first'), pick('spec:agent-a-second')])
       assert.equal(result.message, 'Queued "First" (1st in line), "Second" (2nd in line).')
       await settle(worker)
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-busy.md'], 'nothing starts while no slot is free')
-      const solo = (await worker.request('task.move', { key: 'spec:bagas-solo', to: 'In Progress' })) as { message: string }
-      assert.equal(solo.message, 'Started "Solo" by Bagas (2 of 1 workers). Orca task task_2.')
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-busy.md'], 'nothing starts while no slot is free')
+      const solo = (await worker.request('task.move', { key: 'spec:agent-a-solo', to: 'In Progress' })) as { message: string }
+      assert.equal(solo.message, 'Started "Solo" by Agent A (2 of 1 workers). Orca task task_2.')
       reported(fake, bin, 'Busy')
       await settle(worker)
       assert.equal(fake.starts.length, 2, 'Solo still works: no slot is free')
       reported(fake, bin, 'Solo')
       await refreshUntil(worker, () => freedUp(worker, 'First'))
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-busy.md', 'bagas-solo.md', 'bagas-first.md'])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-busy.md', 'agent-a-solo.md', 'agent-a-first.md'])
     },
     { board: { maxWorkers: 1 } }
   ))
 
 test("Start next keeps an assigned card's own worker: its History pick stays Jev's, and an assign made while it is queued decides who starts it", () =>
   withBoard(
-    { 'bagas-picked.md': manualSpec('Picked'), 'bagas-moved.md': manualSpec('Moved') },
+    { 'agent-a-picked.md': manualSpec('Picked'), 'agent-a-moved.md': manualSpec('Moved') },
     async ({ dir, bin, fake, worker }) => {
-      const jev = { agent: 'bagas', how: { by: 'jev', probability: 0.9, anyFits: 0.95 }, at: '2026-11-09T09:00:00.000Z' }
+      const jev = { agent: 'agent-a', how: { by: 'jev', probability: 0.9, anyFits: 0.95 }, at: '2026-11-09T09:00:00.000Z' }
       mkdirSync(join(dir, 'state', 'history'), { recursive: true })
-      writeFileSync(join(dir, 'state', 'history', 'bagas-picked.json'), JSON.stringify({ version: 1, savedAt: jev.at, assigned: jev, rounds: [] }))
-      await agedSpecs(worker, dir, ['bagas-picked.md', 'bagas-moved.md'])
-      const result = await startNextOf(worker, [pick('spec:bagas-picked', 'bagas'), pick('spec:bagas-moved', 'bagas')])
-      assert.equal(result.message, 'Started "Picked" by Bagas. Queued "Moved" (1st in line).')
-      assert.deepEqual(historyOf(dir, 'bagas-picked')?.rounds[0]?.picked?.how, jev.how, "Jev's pick, not chosen by you: the card's own worker is no choice")
+      writeFileSync(join(dir, 'state', 'history', 'agent-a-picked.json'), JSON.stringify({ version: 1, savedAt: jev.at, assigned: jev, rounds: [] }))
+      await agedSpecs(worker, dir, ['agent-a-picked.md', 'agent-a-moved.md'])
+      const result = await startNextOf(worker, [pick('spec:agent-a-picked', 'agent-a'), pick('spec:agent-a-moved', 'agent-a')])
+      assert.equal(result.message, 'Started "Picked" by Agent A. Queued "Moved" (1st in line).')
+      assert.deepEqual(historyOf(dir, 'agent-a-picked')?.rounds[0]?.picked?.how, jev.how, "Jev's pick, not chosen by you: the card's own worker is no choice")
       boardSees(bin, fake.tasks)
       assert.deepEqual((await queuedCards(worker)).map((item) => [item.title, item.slot?.byYou]), [['Moved', { agent: null }]], 'no worker kept for a card with an assignee')
 
       // Reassigned while it waits: the new assignee starts it when its turn comes, and its Next step names them.
-      await worker.request('task.assign', { key: 'spec:bagas-moved', agent: 'tris' })
+      await worker.request('task.assign', { key: 'spec:agent-a-moved', agent: 'agent-b' })
       const moved = (await queuedCards(worker)).find((item) => item.title === 'Moved') as BoardItem
-      assert.deepEqual([moved.key, moved.slot?.byYou], ['spec:tris-moved', { agent: null }])
-      assert.match(slotStep(moved)?.text ?? '', /tris starts on it by itself/i)
+      assert.deepEqual([moved.key, moved.slot?.byYou], ['spec:agent-b-moved', { agent: null }])
+      assert.match(slotStep(moved)?.text ?? '', /agent-b starts on it by itself/i)
       const picked = taskOf(fake, 'Picked')
       reported(fake, bin, 'Picked')
       sendMail(bin, { type: 'worker_done', subject: 'Done', payload: { taskId: picked.id, dispatchId: `ctx_${picked.id}` } })
-      await waitFor(() => notices(worker).find((message) => message === 'A worker slot freed up. Started "Moved" by Tris.'))
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-picked.md', 'tris-moved.md'], 'not renamed back to Bagas')
+      await waitFor(() => notices(worker).find((message) => message === 'A worker slot freed up. Started "Moved" by Agent B.'))
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-picked.md', 'agent-b-moved.md'], 'not renamed back to Agent A')
     },
-    { board: { maxWorkers: 1 }, agents: [TRIS] }
+    { board: { maxWorkers: 1 }, agents: [AGENT_B] }
   ))
 
 test('a card with no worker and no suggestion does not start until a worker is picked for it; one start that fails stops none of the others and is named with its reason', () =>
   withBoard(
-    { 'unassigned-nobody.md': '---\n\n# Task: Nobody\n\n**Priority:** P2\n\nNobody.\n', 'bagas-good.md': slotSpec('Good'), 'bagas-broken.md': slotSpec('Broken') },
+    { 'unassigned-nobody.md': '---\n\n# Task: Nobody\n\n**Priority:** P2\n\nNobody.\n', 'agent-a-good.md': slotSpec('Good'), 'agent-a-broken.md': slotSpec('Broken') },
     async ({ dir, fake, worker }) => {
-      await agedSpecs(worker, dir, ['unassigned-nobody.md', 'bagas-good.md', 'bagas-broken.md'])
+      await agedSpecs(worker, dir, ['unassigned-nobody.md', 'agent-a-good.md', 'agent-a-broken.md'])
       const list = await readyOf(worker)
       assert.deepEqual(
         list.cards.map((card) => [card.title, card.agent, card.suggested]),
         [
           ['Nobody', null, true],
-          ['Good', 'bagas', false],
-          ['Broken', 'bagas', false]
+          ['Good', 'agent-a', false],
+          ['Broken', 'agent-a', false]
         ]
       )
-      assert.deepEqual(firstTicks(list.cards, list.free), ['spec:bagas-good', 'spec:bagas-broken'], 'a card with no worker is never ticked for you')
-      const first = await startNextOf(worker, [pick('spec:unassigned-nobody'), pick('spec:bagas-good'), pick('spec:bagas-broken')])
-      assert.match(first.message, /^Started "Good" by Bagas\. Not started: "Nobody" \(pick a worker first\), "Broken" \(.*Orca refused to start this spec.*\)\.$/)
-      assert.deepEqual(fake.made.map(specArg), ['bagas-good.md'])
-      const picked = await startNextOf(worker, [pick('spec:unassigned-nobody', 'bagas')])
-      assert.equal(picked.message, 'Started "Nobody" by Bagas.')
-      assert.deepEqual(fake.made.map(specArg), ['bagas-good.md', 'bagas-nobody.md'], 'started with the worker picked in its row')
+      assert.deepEqual(firstTicks(list.cards, list.free), ['spec:agent-a-good', 'spec:agent-a-broken'], 'a card with no worker is never ticked for you')
+      const first = await startNextOf(worker, [pick('spec:unassigned-nobody'), pick('spec:agent-a-good'), pick('spec:agent-a-broken')])
+      assert.match(first.message, /^Started "Good" by Agent A\. Not started: "Nobody" \(pick a worker first\), "Broken" \(.*Orca refused to start this spec.*\)\.$/)
+      assert.deepEqual(fake.made.map(specArg), ['agent-a-good.md'])
+      const picked = await startNextOf(worker, [pick('spec:unassigned-nobody', 'agent-a')])
+      assert.equal(picked.message, 'Started "Nobody" by Agent A.')
+      assert.deepEqual(fake.made.map(specArg), ['agent-a-good.md', 'agent-a-nobody.md'], 'started with the worker picked in its row')
     },
-    { failSpec: 'bagas-broken.md' }
+    { failSpec: 'agent-a-broken.md' }
   ))
 
 test('a ticked card refused for uncommitted work waits for a clean checkout out of line, keeps its Start line and its place after an assign and a reload, and starts once the checkout is clean', () =>
   withBoard(
     {
       'unassigned-alpha.md': '---\n\n# Task: Alpha\n\n**Priority:** P2\n**Start:** manual\n\nAlpha.\n',
-      'bagas-beta.md': slotSpec('Beta', 'P2', '**Branch:** current\n'),
-      'bagas-gamma.md': manualSpec('Gamma', 'P2', '**Branch:** current\n')
+      'agent-a-beta.md': slotSpec('Beta', 'P2', '**Branch:** current\n'),
+      'agent-a-gamma.md': manualSpec('Gamma', 'P2', '**Branch:** current\n')
     },
     async ({ dir, bin, fake, worker, host }) => {
       const repo = dirname(dir)
-      await agedSpecs(worker, dir, ['unassigned-alpha.md', 'bagas-beta.md', 'bagas-gamma.md'])
-      const result = await startNextOf(worker, [pick('spec:unassigned-alpha', 'bagas'), pick('spec:bagas-beta'), pick('spec:bagas-gamma')])
+      await agedSpecs(worker, dir, ['unassigned-alpha.md', 'agent-a-beta.md', 'agent-a-gamma.md'])
+      const result = await startNextOf(worker, [pick('spec:unassigned-alpha', 'agent-a'), pick('spec:agent-a-beta'), pick('spec:agent-a-gamma')])
       assert.equal(
         result.message,
-        'Started "Beta" by Bagas. Queued "Gamma" (next in line). Waits for a clean checkout: "Alpha" (uncommitted: src/timing.ts). Commit them, or run it in the current checkout. Once that is done, the board starts it by itself.'
+        'Started "Beta" by Agent A. Queued "Gamma" (next in line). Waits for a clean checkout: "Alpha" (uncommitted: src/timing.ts). Commit them, or run it in the current checkout. Once that is done, the board starts it by itself.'
       )
       // Alpha holds no slot: Gamma takes the one its refused start left.
       await waitFor(() => freedUp(worker, 'Gamma'))
       const alpha = (await boardItems(worker)).find((item) => item.title === 'Alpha') as BoardItem
-      assert.deepEqual([alpha.key, alpha.label, alpha.slot?.checkout, alpha.slot?.byYou], ['spec:bagas-alpha', 'Queued: waits for a clean checkout', true, { agent: 'bagas' }])
-      assert.match(readFileSync(join(dir, 'tasks', 'bagas-alpha.md'), 'utf8'), /\*\*Start:\*\* manual/)
+      assert.deepEqual([alpha.key, alpha.label, alpha.slot?.checkout, alpha.slot?.byYou], ['spec:agent-a-alpha', 'Queued: waits for a clean checkout', true, { agent: 'agent-a' }])
+      assert.match(readFileSync(join(dir, 'tasks', 'agent-a-alpha.md'), 'utf8'), /\*\*Start:\*\* manual/)
       assert.equal((host.data().storage.checkoutWait as Record<string, unknown> | undefined)?.[dir], undefined, "not on the board's own checkout wait")
 
       await worker.request('board.load', { force: true })
@@ -9336,7 +9338,7 @@ test('a ticked card refused for uncommitted work waits for a clean checkout out 
         // Clean now, but Beta and Gamma take both slots; Beta reports and Alpha starts.
         reported(fake, bin, 'Beta')
         await refreshUntil(reloaded, () => freedUp(reloaded, 'Alpha'))
-        assert.equal(specArg(fake.made.at(-1) as string[]), 'bagas-alpha.md')
+        assert.equal(specArg(fake.made.at(-1) as string[]), 'agent-a-alpha.md')
       } finally {
         await reloaded.request('board.load', { force: true }).catch(() => undefined)
         await reloaded.deactivate()
@@ -9346,7 +9348,7 @@ test('a ticked card refused for uncommitted work waits for a clean checkout out 
   ))
 
 test("Start next keeps Jev's suggested worker: the card starts with it, History reads Jev's pick, and the picker is not asked again", async () => {
-  const jev = clearJev('bagas')
+  const jev = clearJev('agent-a')
   try {
     await withBoard(
       { 'unassigned-jev-pick.md': slotSpec('Jev pick', 'P2') },
@@ -9357,17 +9359,17 @@ test("Start next keeps Jev's suggested worker: the card starts with it, History 
         assert.ok(decision, `Jev assessed the card: ${assessed.error ?? 'no decision'}`)
         await worker.request('board.load', { force: true })
         const card = (await readyOf(worker)).cards.find((entry) => entry.key === 'spec:unassigned-jev-pick')
-        assert.deepEqual([card?.agent, card?.suggested], ['bagas', true], "Jev's pick is the row's suggestion")
+        assert.deepEqual([card?.agent, card?.suggested], ['agent-a', true], "Jev's pick is the row's suggestion")
         const asked = jev.asked()
-        const result = await startNextOf(worker, [{ key: 'spec:unassigned-jev-pick', agent: 'bagas', kept: true }])
-        assert.equal(result.message, 'Started "Jev pick" by Bagas.')
+        const result = await startNextOf(worker, [{ key: 'spec:unassigned-jev-pick', agent: 'agent-a', kept: true }])
+        assert.equal(result.message, 'Started "Jev pick" by Agent A.')
         assert.equal(jev.asked(), asked, 'the picker is not asked again at the press')
-        assert.deepEqual(historyOf(dir, 'bagas-jev-pick')?.rounds[0]?.picked?.how, {
+        assert.deepEqual(historyOf(dir, 'agent-a-jev-pick')?.rounds[0]?.picked?.how, {
           by: 'jev',
           probability: decision.suggested.probability,
           anyFits: decision.suggested.anyFits
         })
-        assert.deepEqual(fake.starts.map(specArg), ['bagas-jev-pick.md'])
+        assert.deepEqual(fake.starts.map(specArg), ['agent-a-jev-pick.md'])
       },
       { board: { picker: 'jev' }, settings: { jevAuto: false }, secrets: { jevToken: 'test-token' } }
     )
@@ -9378,60 +9380,60 @@ test("Start next keeps Jev's suggested worker: the card starts with it, History 
 
 test('Start next records the Assignee line for a kept suggestion and chosen by you for a worker changed in its row', () =>
   withBoard(
-    { 'unassigned-named.md': slotSpec('Named', 'P2', '**Assignee:** Bagas\n'), 'unassigned-swapped.md': slotSpec('Swapped', 'P2', '**Assignee:** Bagas\n') },
+    { 'unassigned-named.md': slotSpec('Named', 'P2', '**Assignee:** Agent A\n'), 'unassigned-swapped.md': slotSpec('Swapped', 'P2', '**Assignee:** Agent A\n') },
     async ({ dir, fake, worker }) => {
       await agedSpecs(worker, dir, ['unassigned-named.md', 'unassigned-swapped.md'])
       assert.deepEqual(
         (await readyOf(worker)).cards.map((card) => [card.title, card.agent, card.suggested]),
         [
-          ['Named', 'bagas', true],
-          ['Swapped', 'bagas', true]
+          ['Named', 'agent-a', true],
+          ['Swapped', 'agent-a', true]
         ]
       )
       const result = await startNextOf(worker, [
-        { key: 'spec:unassigned-named', agent: 'bagas', kept: true },
-        { key: 'spec:unassigned-swapped', agent: 'tris', kept: false }
+        { key: 'spec:unassigned-named', agent: 'agent-a', kept: true },
+        { key: 'spec:unassigned-swapped', agent: 'agent-b', kept: false }
       ])
-      assert.equal(result.message, 'Started "Named" by Bagas, "Swapped" by Tris.')
-      assert.deepEqual(historyOf(dir, 'bagas-named')?.rounds[0]?.picked?.how, { by: 'line', line: 'Assignee' })
-      assert.deepEqual(historyOf(dir, 'tris-swapped')?.rounds[0]?.picked?.how, { by: 'person' })
-      assert.deepEqual(fake.starts.map(specArg).sort(), ['bagas-named.md', 'tris-swapped.md'])
+      assert.equal(result.message, 'Started "Named" by Agent A, "Swapped" by Agent B.')
+      assert.deepEqual(historyOf(dir, 'agent-a-named')?.rounds[0]?.picked?.how, { by: 'line', line: 'Assignee' })
+      assert.deepEqual(historyOf(dir, 'agent-b-swapped')?.rounds[0]?.picked?.how, { by: 'person' })
+      assert.deepEqual(fake.starts.map(specArg).sort(), ['agent-a-named.md', 'agent-b-swapped.md'])
     },
-    { agents: [TRIS] }
+    { agents: [AGENT_B] }
   ))
 
 test('start --next starts a card with no assignee by its suggestion and History records the Assignee line', () =>
   withBoard(
-    { 'unassigned-pick.md': slotSpec('Pick', 'P2', '**Assignee:** Bagas\n') },
+    { 'unassigned-pick.md': slotSpec('Pick', 'P2', '**Assignee:** Agent A\n') },
     async ({ dir, fake, worker }) => {
       await agedSpecs(worker, dir, ['unassigned-pick.md'])
       writeRequest(dir, 'next.json', { action: 'next', count: null })
-      assert.deepEqual(await requestOutcome(worker, dir, 'next.json'), { ok: true, message: 'Started "Pick" by Bagas.' })
-      assert.deepEqual(fake.starts.map(specArg), ['bagas-pick.md'])
-      assert.deepEqual(historyOf(dir, 'bagas-pick')?.rounds[0]?.picked?.how, { by: 'line', line: 'Assignee' })
+      assert.deepEqual(await requestOutcome(worker, dir, 'next.json'), { ok: true, message: 'Started "Pick" by Agent A.' })
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-pick.md'])
+      assert.deepEqual(historyOf(dir, 'agent-a-pick')?.rounds[0]?.picked?.how, { by: 'line', line: 'Assignee' })
     }
   ))
 
 test('a kept suggestion queued beyond the free slots keeps its pick across a reload and records it when it starts', () =>
   withBoard(
-    { 'bagas-busy.md': slotSpec('Busy'), 'unassigned-named.md': slotSpec('Named', 'P2', '**Assignee:** Bagas\n') },
+    { 'agent-a-busy.md': slotSpec('Busy'), 'unassigned-named.md': slotSpec('Named', 'P2', '**Assignee:** Agent A\n') },
     async ({ dir, bin, fake, worker, host }) => {
-      await worker.request('task.move', { key: 'spec:bagas-busy', to: 'In Progress' })
+      await worker.request('task.move', { key: 'spec:agent-a-busy', to: 'In Progress' })
       await agedSpecs(worker, dir, ['unassigned-named.md'])
       assert.equal(slotLine(await readyOf(worker)), '1 of 1 workers busy: 0 free')
-      const result = await startNextOf(worker, [{ key: 'spec:unassigned-named', agent: 'bagas', kept: true }])
+      const result = await startNextOf(worker, [{ key: 'spec:unassigned-named', agent: 'agent-a', kept: true }])
       assert.equal(result.message, 'Queued "Named" (1st in line).')
       const stored = (host.data().storage.startQueue as Record<string, Record<string, { agent: string | null; how?: unknown }>>)[dir]
-      assert.deepEqual(stored['spec:unassigned-named'], { agent: 'bagas', how: { by: 'line', line: 'Assignee' } }, 'the queue keeps how the worker was suggested')
+      assert.deepEqual(stored['spec:unassigned-named'], { agent: 'agent-a', how: { by: 'line', line: 'Assignee' } }, 'the queue keeps how the worker was suggested')
 
       await worker.request('board.load', { force: true })
       await worker.deactivate()
       const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
-        assert.equal((await queuedCards(reloaded))[0]?.slot?.byYou?.agent, 'bagas', 'still queued, with its worker, after a reload')
+        assert.equal((await queuedCards(reloaded))[0]?.slot?.byYou?.agent, 'agent-a', 'still queued, with its worker, after a reload')
         reported(fake, bin, 'Busy')
         await refreshUntil(reloaded, () => freedUp(reloaded, 'Named'))
-        assert.deepEqual(historyOf(dir, 'bagas-named')?.rounds[0]?.picked?.how, { by: 'line', line: 'Assignee' })
+        assert.deepEqual(historyOf(dir, 'agent-a-named')?.rounds[0]?.picked?.how, { by: 'line', line: 'Assignee' })
       } finally {
         await reloaded.request('board.load', { force: true }).catch(() => undefined)
         await reloaded.deactivate()
@@ -9443,21 +9445,21 @@ test('a kept suggestion queued beyond the free slots keeps its pick across a rel
 test('Start next reuses the pick a queued card kept, and records chosen by you for a queued worker changed in its row', () =>
   withBoard(
     {
-      'bagas-busy-a.md': slotSpec('Busy A'),
-      'bagas-busy-b.md': slotSpec('Busy B'),
-      'unassigned-named.md': slotSpec('Named', 'P2', '**Assignee:** Bagas\n'),
-      'unassigned-swapped.md': slotSpec('Swapped', 'P2', '**Assignee:** Bagas\n')
+      'agent-a-busy-a.md': slotSpec('Busy A'),
+      'agent-a-busy-b.md': slotSpec('Busy B'),
+      'unassigned-named.md': slotSpec('Named', 'P2', '**Assignee:** Agent A\n'),
+      'unassigned-swapped.md': slotSpec('Swapped', 'P2', '**Assignee:** Agent A\n')
     },
     async ({ dir, bin, fake, worker }) => {
-      await worker.request('task.move', { key: 'spec:bagas-busy-a', to: 'In Progress' })
-      await worker.request('task.move', { key: 'spec:bagas-busy-b', to: 'In Progress' })
+      await worker.request('task.move', { key: 'spec:agent-a-busy-a', to: 'In Progress' })
+      await worker.request('task.move', { key: 'spec:agent-a-busy-b', to: 'In Progress' })
       // The read shows both tasks working: the two slots are taken, so the next tick queues.
       boardSees(bin, fake.tasks)
       await agedSpecs(worker, dir, ['unassigned-named.md', 'unassigned-swapped.md'])
       assert.equal(slotLine(await readyOf(worker)), '2 of 2 workers busy: 0 free')
       const queued = await startNextOf(worker, [
-        { key: 'spec:unassigned-named', agent: 'bagas', kept: true },
-        { key: 'spec:unassigned-swapped', agent: 'tris', kept: false }
+        { key: 'spec:unassigned-named', agent: 'agent-a', kept: true },
+        { key: 'spec:unassigned-swapped', agent: 'agent-b', kept: false }
       ])
       assert.equal(queued.message, 'Queued "Named" (1st in line), "Swapped" (2nd in line).')
       await settle(worker)
@@ -9468,28 +9470,28 @@ test('Start next reuses the pick a queued card kept, and records chosen by you f
         { key: 'spec:unassigned-named', agent: null },
         { key: 'spec:unassigned-swapped', agent: null }
       ])
-      assert.equal(result.message, 'Started "Named" by Bagas, "Swapped" by Tris.')
-      assert.deepEqual(historyOf(dir, 'bagas-named')?.rounds[0]?.picked?.how, { by: 'line', line: 'Assignee' }, 'the queued suggestion pick is kept')
-      assert.deepEqual(historyOf(dir, 'tris-swapped')?.rounds[0]?.picked?.how, { by: 'person' }, "a worker changed in its row is the person's")
+      assert.equal(result.message, 'Started "Named" by Agent A, "Swapped" by Agent B.')
+      assert.deepEqual(historyOf(dir, 'agent-a-named')?.rounds[0]?.picked?.how, { by: 'line', line: 'Assignee' }, 'the queued suggestion pick is kept')
+      assert.deepEqual(historyOf(dir, 'agent-b-swapped')?.rounds[0]?.picked?.how, { by: 'person' }, "a worker changed in its row is the person's")
     },
-    { board: { maxWorkers: 2 }, agents: [TRIS] }
+    { board: { maxWorkers: 2 }, agents: [AGENT_B] }
   ))
 
 test('a suggestion that changes before the press starts the worker the row showed, and History reads chosen by you', () =>
   withBoard(
-    { 'unassigned-switch.md': slotSpec('Switch', 'P2', '**Assignee:** Tris\n') },
+    { 'unassigned-switch.md': slotSpec('Switch', 'P2', '**Assignee:** Agent B\n') },
     async ({ dir, fake, worker }) => {
       await agedSpecs(worker, dir, ['unassigned-switch.md'])
-      assert.deepEqual((await readyOf(worker)).cards.map((card) => [card.agent, card.suggested]), [['tris', true]], 'the row showed Tris')
-      writeFileSync(join(dir, 'tasks', 'unassigned-switch.md'), slotSpec('Switch', 'P2', '**Assignee:** Bagas\n'))
+      assert.deepEqual((await readyOf(worker)).cards.map((card) => [card.agent, card.suggested]), [['agent-b', true]], 'the row showed Agent B')
+      writeFileSync(join(dir, 'tasks', 'unassigned-switch.md'), slotSpec('Switch', 'P2', '**Assignee:** Agent A\n'))
       await worker.request('board.load', { force: true })
-      assert.deepEqual((await readyOf(worker)).cards.map((card) => card.agent), ['bagas'], 'a newer suggestion names Bagas')
-      const result = await startNextOf(worker, [{ key: 'spec:unassigned-switch', agent: 'tris', kept: true }])
-      assert.equal(result.message, 'Started "Switch" by Tris.')
-      assert.deepEqual(fake.starts.map(specArg), ['tris-switch.md'])
-      assert.deepEqual(historyOf(dir, 'tris-switch')?.rounds[0]?.picked?.how, { by: 'person' })
+      assert.deepEqual((await readyOf(worker)).cards.map((card) => card.agent), ['agent-a'], 'a newer suggestion names Agent A')
+      const result = await startNextOf(worker, [{ key: 'spec:unassigned-switch', agent: 'agent-b', kept: true }])
+      assert.equal(result.message, 'Started "Switch" by Agent B.')
+      assert.deepEqual(fake.starts.map(specArg), ['agent-b-switch.md'])
+      assert.deepEqual(historyOf(dir, 'agent-b-switch')?.rounds[0]?.picked?.how, { by: 'person' })
     },
-    { agents: [TRIS] }
+    { agents: [AGENT_B] }
   ))
 
 /** The board's event log (state/events.ndjson), line by line. */
@@ -10953,8 +10955,8 @@ function answeredQuestion(card: { key: string; title: string; spec: string }, n 
     closed: null
   }
 }
-const SHIP_IT = { key: 'spec:bagas-ship-it', title: 'Ship it', spec: 'tasks/bagas-ship-it.md' }
-const MANUAL_SHIP_IT = { 'bagas-ship-it.md': slotSpec('Ship it', 'P2', '**Start:** manual\n') }
+const SHIP_IT = { key: 'spec:agent-a-ship-it', title: 'Ship it', spec: 'tasks/agent-a-ship-it.md' }
+const MANUAL_SHIP_IT = { 'agent-a-ship-it.md': slotSpec('Ship it', 'P2', '**Start:** manual\n') }
 
 /** state/questions.md is a folder: the board cannot write the questions file, so no answer can be recorded. */
 function blockQuestionsFile(dir: string): void {
@@ -10981,7 +10983,7 @@ const untilAnswersFail = (worker: MountedWorker, dir: string) =>
     holdQuestions(dir, answeredQuestion(SHIP_IT))
     return failedStep(worker, 'startAnswers')[0]
   })
-/** The lead is Agent C, who is inactive; the picker is the lead, so Bagas gets the cards the lead's Assignee lines name. */
+/** The lead is Agent C, who is inactive; the picker is the lead, so Agent A gets the cards the lead's Assignee lines name. */
 const INACTIVE_LEAD = {
   agents: [{ ...AGENT_C, active: false }],
   board: { picker: 'lead', lead: 'agent-c', reviews: 'ask', reviewRounds: 3, maxWorkers: 1 }
@@ -10992,7 +10994,7 @@ test("a step that throws on every pass is logged with its name and its error; in
   withBoard(
     MANUAL_SHIP_IT,
     async ({ dir, bin, fake, worker }) => {
-      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Bagas. Assigned and queued (1 of 1 workers busy): "Next" for Bagas.'))
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Busy" by Agent A. Assigned and queued (1 of 1 workers busy): "Next" for Agent A.'))
       // The lead is inactive, so the person's answer waits for it; the questions file cannot be written, so recording
       // that throws inside startAnswers, before it looks at any card.
       blockQuestionsFile(dir)
@@ -11001,15 +11003,15 @@ test("a step that throws on every pass is logged with its name and its error; in
 
       // The step keeps failing; the passes still import inbox/.
       dropInbox(dir, { 'c.md': slotTask('Third') })
-      const imported = await refreshUntil(worker, () => notices(worker).find((message) => message === 'New tasks from inbox/. Assigned and queued (1 of 1 workers busy): "Third" for Bagas.'))
-      assert.ok(existsSync(join(dir, 'tasks', 'bagas-third.md')), 'a card')
+      const imported = await refreshUntil(worker, () => notices(worker).find((message) => message === 'New tasks from inbox/. Assigned and queued (1 of 1 workers busy): "Third" for Agent A.'))
+      assert.ok(existsSync(join(dir, 'tasks', 'agent-a-third.md')), 'a card')
       assert.ok(worker.logs.indexOf(failure) < worker.logs.indexOf(imported), 'the failing step ran in the passes before the import')
 
       // A slot frees up: the queued card starts, in a pass whose startAnswers failed again.
       const before = failedStep(worker, 'startAnswers').length
       reported(fake, bin, 'Busy')
       await refreshUntil(worker, () => freedUp(worker, 'Next'))
-      assert.deepEqual(startedSpecs(fake), ['bagas-busy.md', 'bagas-next.md'])
+      assert.deepEqual(startedSpecs(fake), ['agent-a-busy.md', 'agent-a-next.md'])
       assert.ok(failedStep(worker, 'startAnswers').length > before, 'the step failed again in that pass')
       assert.deepEqual((await queuedCards(worker)).map((item) => item.title), ['Third'])
     },
@@ -11048,9 +11050,9 @@ test('startAnswers that throws while it records an answer kept for the person is
       blockQuestionsFile(dir)
       dropInbox(dir, { 'c.md': slotTask('Third') })
       assert.match(await untilAnswersFail(worker, dir), ANSWERS_FAIL)
-      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Third" by Bagas.'))
-      assert.deepEqual(startedSpecs(fake), ['bagas-third.md'])
-      assert.ok(existsSync(join(dir, 'tasks', 'bagas-third.md')))
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Third" by Agent A.'))
+      assert.deepEqual(startedSpecs(fake), ['agent-a-third.md'])
+      assert.ok(existsSync(join(dir, 'tasks', 'agent-a-third.md')))
     },
     { board: { picker: 'lead', lead: null, reviews: 'ask' } }
   ))
@@ -11060,7 +11062,7 @@ test('a worker that stops while a step runs runs no step after it: no inbox impo
   return withBoard(
     MANUAL_SHIP_IT,
     async ({ dir, bin, fake, worker }) => {
-      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Task 1" by Bagas.'))
+      await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Task 1" by Agent A.'))
       // Passes run startAnswers, which fails, while the worker lives.
       blockQuestionsFile(dir)
       assert.match(await untilAnswersFail(worker, dir), ANSWERS_FAIL)
@@ -11077,8 +11079,8 @@ test('a worker that stops while a step runs runs no step after it: no inbox impo
       await new Promise((resolve) => setTimeout(resolve, 1500))
       assert.equal(failedStep(worker, 'startAnswers').length, failures, 'startAnswers did not run')
       assert.ok(existsSync(join(dir, 'inbox', 'c.md')), 'inbox/ was not imported')
-      assert.ok(!existsSync(join(dir, 'tasks', 'bagas-third.md')))
+      assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-third.md')))
     },
-    { ...INACTIVE_LEAD, board: { ...INACTIVE_LEAD.board, reviews: 'auto', maxWorkers: 3 }, agents: [TRIS, ...INACTIVE_LEAD.agents], inbox: { 'a.md': reviewedTask('Task 1') } }
+    { ...INACTIVE_LEAD, board: { ...INACTIVE_LEAD.board, reviews: 'auto', maxWorkers: 3 }, agents: [AGENT_B, ...INACTIVE_LEAD.agents], inbox: { 'a.md': reviewedTask('Task 1') } }
   )
 })

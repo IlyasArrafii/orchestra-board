@@ -281,7 +281,7 @@ export type BoardItem = {
   triageItems?: TriageListed[] | null
   /** A task a lead's triage wrote: the title of the task it follows up (`**Follow-up of:**`). */
   followUpOf?: string | null
-  /** A follow-up's `**From:**` line, as written ("Budi (budi), through inbox/"): the lead whose triage wrote it. */
+  /** A follow-up's `**From:**` line, as written ("Agent Lead (agent-lead), through inbox/"): the lead whose triage wrote it. */
   followUpFrom?: string | null
   /** `**Start:** manual`: never started by the import, the picker or a dependency; only by a person's Start. */
   startManual?: boolean

@@ -30,10 +30,10 @@ test('merge check edits survive a changed saved list', () => {
 })
 
 test('an agent ID follows its name; a spec belongs to the longest ID its name starts with', () => {
-  assert.equal(nextAgentId(['bagas'], null, 'Dewi Lestari'), 'dewi-lestari')
+  assert.equal(nextAgentId(['agent-a'], null, 'Dewi Lestari'), 'dewi-lestari')
   assert.equal(nextAgentId(['dewi-lestari'], null, 'Dewi Lestari'), 'dewi-lestari-2')
-  assert.equal(nextAgentId(['krisna', 'bagas'], 'krisna', 'Budi'), 'budi', 'a rename brings a new ID')
-  assert.equal(nextAgentId(['krisna', 'bagas'], 'krisna', 'KRISNA'), 'krisna', 'the same slug keeps the ID')
+  assert.equal(nextAgentId(['krisna', 'agent-a'], 'krisna', 'Agent Lead'), 'agent-lead', 'a rename brings a new ID')
+  assert.equal(nextAgentId(['krisna', 'agent-a'], 'krisna', 'KRISNA'), 'krisna', 'the same slug keeps the ID')
   assert.equal(nextAgentId(['dewi-2', 'dewi'], 'dewi-2', 'Dewi'), 'dewi-2', 'a numbered ID still fits its name')
   assert.equal(nextAgentId(['krisna'], 'krisna', '  '), 'krisna')
   assert.equal(specOwner('dewi-lestari-fix-login', ['dewi', 'dewi-lestari']), 'dewi-lestari')
@@ -48,7 +48,7 @@ function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
     state: 'approved',
     label: 'Approved',
     priority: '-',
-    persona: 'bagas',
+    persona: 'agent-a',
     name: patch.key,
     title: patch.key,
     specFile: null,
@@ -102,20 +102,20 @@ test('columns follow the reader order: Done newest first, the rest by priority t
 
 test('filters by assignee, priority and text', () => {
   const items = [
-    item({ key: 'a', persona: 'bagas', priority: 'P1', title: 'Endpoint login' }),
-    item({ key: 'b', persona: 'rizki', priority: 'P2', title: 'Review', taskId: 'task_abc' })
+    item({ key: 'a', persona: 'agent-a', priority: 'P1', title: 'Endpoint login' }),
+    item({ key: 'b', persona: 'agent-archive', priority: 'P2', title: 'Review', taskId: 'task_abc' })
   ]
-  assert.deepEqual(filterItems(items, { persona: 'rizki', priority: 'all', query: '' }).map((entry) => entry.key), ['b'])
+  assert.deepEqual(filterItems(items, { persona: 'agent-archive', priority: 'all', query: '' }).map((entry) => entry.key), ['b'])
   assert.deepEqual(filterItems(items, { persona: 'all', priority: 'P1', query: '' }).map((entry) => entry.key), ['a'])
   assert.deepEqual(filterItems(items, { persona: 'all', priority: 'all', query: 'TASK_ABC' }).map((entry) => entry.key), ['b'])
 })
 
 test('one card per task: its reviews live inside it, and a review whose task is gone stays a card', () => {
-  const task = item({ key: 'tasks/bagas-board-actions.md', column: 'Under Review', state: 'reviewed', label: 'Reviewed by Rizki', specFile: 'tasks/bagas-board-actions.md', title: 'Board actions', taskId: 'task_t3', priority: 'P2' })
+  const task = item({ key: 'tasks/agent-a-board-actions.md', column: 'Under Review', state: 'reviewed', label: 'Reviewed by Agent Archive', specFile: 'tasks/agent-a-board-actions.md', title: 'Board actions', taskId: 'task_t3', priority: 'P2' })
   const review = (round: number) =>
-    item({ key: `tasks/rizki-review-board-actions-r${round}.md`, column: 'Done', state: 'review-done', persona: 'rizki', specFile: `tasks/rizki-review-board-actions-r${round}.md`, title: `Review — Board actions (round ${round})`, taskId: `task_r${round}`, reviews: 'tasks/bagas-board-actions.md', reviewRound: round })
-  const orphan = item({ key: 'tasks/rizki-review-gone.md', column: 'Done', state: 'review-done', persona: 'rizki', specFile: 'tasks/rizki-review-gone.md', title: 'Review — Gone', taskId: 'task_gone', reviews: 'tasks/bagas-gone.md', reviewRound: 1 })
-  const done = item({ key: 'tasks/bagas-login.md', specFile: 'tasks/bagas-login.md', title: 'Login', taskId: 'task_login' })
+    item({ key: `tasks/agent-archive-review-board-actions-r${round}.md`, column: 'Done', state: 'review-done', persona: 'agent-archive', specFile: `tasks/agent-archive-review-board-actions-r${round}.md`, title: `Review — Board actions (round ${round})`, taskId: `task_r${round}`, reviews: 'tasks/agent-a-board-actions.md', reviewRound: round })
+  const orphan = item({ key: 'tasks/agent-archive-review-gone.md', column: 'Done', state: 'review-done', persona: 'agent-archive', specFile: 'tasks/agent-archive-review-gone.md', title: 'Review — Gone', taskId: 'task_gone', reviews: 'tasks/agent-a-gone.md', reviewRound: 1 })
+  const done = item({ key: 'tasks/agent-a-login.md', specFile: 'tasks/agent-a-login.md', title: 'Login', taskId: 'task_login' })
   const items = [task, review(1), review(2), review(3), orphan, done]
   const all = { persona: 'all', priority: 'all', query: '' }
 
@@ -139,74 +139,74 @@ test('one card per task: its reviews live inside it, and a review whose task is 
   assert.deepEqual(boardCards(items, { ...all, query: 'task_gone' }).cards.map((entry) => entry.key), [orphan.key])
 
   // Filters look at tasks: a reviewer's filter shows only their own cards, and a review never passes for its task.
-  assert.deepEqual(boardCards(items, { ...all, persona: 'rizki' }).cards.map((entry) => entry.key), [orphan.key])
+  assert.deepEqual(boardCards(items, { ...all, persona: 'agent-archive' }).cards.map((entry) => entry.key), [orphan.key])
   assert.deepEqual(boardCards(items, { ...all, priority: 'P2', query: 'task_r1' }).cards.map((entry) => entry.key), [task.key])
   assert.deepEqual(boardCards(items, { ...all, priority: 'P1', query: 'task_r1' }).cards, [])
 })
 
 test('a search that matches several rounds of a review opens the latest, whatever the file order', () => {
-  const task = item({ key: 'tasks/bagas-board-actions.md', specFile: 'tasks/bagas-board-actions.md', title: 'Board actions', taskId: 'task_t3' })
+  const task = item({ key: 'tasks/agent-a-board-actions.md', specFile: 'tasks/agent-a-board-actions.md', title: 'Board actions', taskId: 'task_t3' })
   const review = (round: number, file: string, time: string) =>
-    item({ key: `tasks/rizki-review-board-actions${file}.md`, column: 'Done', state: 'review-done', persona: 'rizki', specFile: `tasks/rizki-review-board-actions${file}.md`, title: 'Review — Board actions', taskId: `task_r${round}`, reviews: 'tasks/bagas-board-actions.md', reviewRound: round, time })
+    item({ key: `tasks/agent-archive-review-board-actions${file}.md`, column: 'Done', state: 'review-done', persona: 'agent-archive', specFile: `tasks/agent-archive-review-board-actions${file}.md`, title: 'Review — Board actions', taskId: `task_r${round}`, reviews: 'tasks/agent-a-board-actions.md', reviewRound: round, time })
   // File order: -r2, -r3, then the first round with no suffix.
   const items = [task, review(2, '-r2', '2026-11-08T10:00:00Z'), review(3, '-r3', '2026-11-09T10:00:00Z'), review(1, '', '2026-11-07T10:00:00Z')]
   const found = boardCards(items, { persona: 'all', priority: 'all', query: 'review — board' })
   assert.deepEqual(found.cards.map((entry) => entry.key), [task.key])
-  assert.equal(found.foundBy[task.key], 'tasks/rizki-review-board-actions-r3.md')
+  assert.equal(found.foundBy[task.key], 'tasks/agent-archive-review-board-actions-r3.md')
 })
 
 test('a failed review stays a card of its own until it is resolved', () => {
-  const task = item({ key: 'tasks/bagas-login.md', column: 'Under Review', state: 'reviewing', label: 'In review: Rizki', specFile: 'tasks/bagas-login.md', title: 'Login', taskId: 'task_login' })
-  const failed = item({ key: 'tasks/rizki-review-login.md', column: 'In Progress', state: 'failed', label: 'Failed: needs a look', persona: 'rizki', specFile: 'tasks/rizki-review-login.md', title: 'Review — Login', taskId: 'task_rv', reviews: 'tasks/bagas-login.md', reviewRound: 1 })
+  const task = item({ key: 'tasks/agent-a-login.md', column: 'Under Review', state: 'reviewing', label: 'In review: Agent Archive', specFile: 'tasks/agent-a-login.md', title: 'Login', taskId: 'task_login' })
+  const failed = item({ key: 'tasks/agent-archive-review-login.md', column: 'In Progress', state: 'failed', label: 'Failed: needs a look', persona: 'agent-archive', specFile: 'tasks/agent-archive-review-login.md', title: 'Review — Login', taskId: 'task_rv', reviews: 'tasks/agent-a-login.md', reviewRound: 1 })
   const items = [task, failed]
   assert.equal(ownerOf(failed, items), null)
   assert.deepEqual(boardCards(items, { persona: 'all', priority: 'all', query: '' }).cards.map((entry) => entry.key), [task.key, failed.key])
-  assert.deepEqual(personasOf(taskItems(items)), ['bagas', 'rizki'], 'the reviewer stays in the assignee list while the failed review shows')
+  assert.deepEqual(personasOf(taskItems(items)), ['agent-a', 'agent-archive'], 'the reviewer stays in the assignee list while the failed review shows')
   // Moved to Done with a verdict, the reader reads it as Failed, resolved: it joins its task again.
   const resolved = { ...failed, state: 'failed-resolved' as const, column: 'Done' as const }
   assert.equal(ownerOf(resolved, [task, resolved])?.key, task.key)
 })
 
 test("a spec file named by an agent's old ID reaches its card under the new one", () => {
-  const renamed = { bagas: 'bagus', dewi: 'sari' }
-  assert.equal(renamedSpecFile('tasks/bagas-board-actions.md', renamed), 'tasks/bagus-board-actions.md')
-  assert.equal(renamedSpecFile('tasks/Bagas-Board.md', renamed), 'tasks/bagus-Board.md', 'the ID matches in any case')
+  const renamed = { 'agent-a': 'bagus', dewi: 'sari' }
+  assert.equal(renamedSpecFile('tasks/agent-a-board-actions.md', renamed), 'tasks/bagus-board-actions.md')
+  assert.equal(renamedSpecFile('tasks/Agent-A-Board.md', renamed), 'tasks/bagus-Board.md', 'the ID matches in any case')
   assert.equal(renamedSpecFile('tasks/dewi-lestari-x.md', { dewi: 'sari', 'dewi-lestari': 'lena' }), 'tasks/lena-x.md', 'the longest old ID wins')
-  assert.equal(renamedSpecFile('tasks/rizki-x.md', renamed), null)
-  assert.equal(renamedSpecFile('tasks/bagas.md', renamed), null, 'an ID alone names no spec of the agent')
+  assert.equal(renamedSpecFile('tasks/agent-archive-x.md', renamed), null)
+  assert.equal(renamedSpecFile('tasks/agent-a.md', renamed), null, 'an ID alone names no spec of the agent')
   assert.equal(renamedSpecFile('Board actions', renamed), null, 'a title is not a file')
-  const has = (file: string) => file === 'tasks/bagus-x.md' || file === 'tasks/bagas-y.md'
-  assert.equal(linkedSpecFile('tasks/bagas-x.md', has, renamed), 'tasks/bagus-x.md')
-  assert.equal(linkedSpecFile('tasks/bagas-y.md', has, renamed), 'tasks/bagas-y.md', 'a file still there wins')
-  assert.equal(linkedSpecFile('tasks/bagas-z.md', has, renamed), null)
-  assert.equal(linkedSpecFile('tasks/bagas-x.md', has), null, 'without the map the old file reaches nothing')
+  const has = (file: string) => file === 'tasks/bagus-x.md' || file === 'tasks/agent-a-y.md'
+  assert.equal(linkedSpecFile('tasks/agent-a-x.md', has, renamed), 'tasks/bagus-x.md')
+  assert.equal(linkedSpecFile('tasks/agent-a-y.md', has, renamed), 'tasks/agent-a-y.md', 'a file still there wins')
+  assert.equal(linkedSpecFile('tasks/agent-a-z.md', has, renamed), null)
+  assert.equal(linkedSpecFile('tasks/agent-a-x.md', has), null, 'without the map the old file reaches nothing')
 })
 
 test('after a rename, each review round still belongs to its task and a Depends on line still finds it', () => {
-  // Bagas became Bagus: his spec moved, the reviews and the dependant started before the rename kept their lines.
-  const renamed = { bagas: 'bagus' }
+  // Agent A became Bagus: its spec moved, the reviews and the dependant started before the rename kept their lines.
+  const renamed = { 'agent-a': 'bagus' }
   const task = item({ key: 'spec:bagus-wrap', column: 'Under Review', state: 'reviewed', persona: 'bagus', specFile: 'tasks/bagus-wrap.md', title: 'Wrap', taskId: 'task_3', olderTaskIds: ['task_1', 'task_2'] })
   const review = (round: number) =>
-    item({ key: `spec:tris-review-wrap-r${round}`, column: 'Done', state: 'review-done', persona: 'tris', specFile: `tasks/tris-review-wrap-r${round}.md`, title: 'Review — Wrap', taskId: `task_r${round}`, reviews: 'tasks/bagas-wrap.md', reviewRound: round })
+    item({ key: `spec:agent-b-review-wrap-r${round}`, column: 'Done', state: 'review-done', persona: 'agent-b', specFile: `tasks/agent-b-review-wrap-r${round}.md`, title: 'Review — Wrap', taskId: `task_r${round}`, reviews: 'tasks/agent-a-wrap.md', reviewRound: round })
   const items = [task, review(1), review(2), review(3)]
   for (const round of [1, 2, 3]) assert.equal(ownerOf(review(round), items, renamed)?.key, task.key, `round ${round}`)
   assert.equal(ownerOf(review(1), items), null, 'without the map the review is a card of its own')
   assert.deepEqual(taskItems(items, renamed).map((entry) => entry.key), [task.key])
   assert.deepEqual(boardCards(items, { persona: 'all', priority: 'all', query: '' }, renamed).cards.map((entry) => entry.key), [task.key])
 
-  const next = item({ key: 'spec:tris-next', column: 'Backlog', state: 'waiting', persona: 'tris', title: 'Next', specFile: 'tasks/tris-next.md', dependsOn: ['tasks/bagas-wrap.md'] })
-  assert.equal(dependencyCard('tasks/bagas-wrap.md', next, [next, task], renamed)?.key, task.key)
-  assert.equal(dependencyCard('bagas-wrap', next, [next, task], renamed)?.key, task.key, 'a file named without tasks/ and .md')
-  assert.equal(dependencyCard('tasks/bagas-wrap.md', next, [next, task]), null)
-  const agents = [agent('tris', 'Tris'), agent('bagus', 'Bagus')]
-  assert.deepEqual(teamProblems([next, task], agents, renamed, { tris: '# Tris', bagus: '# Bagus' }), [], 'the team check no longer flags it')
-  assert.deepEqual(teamProblems([next, task], agents, {}, { tris: '# Tris', bagus: '# Bagus' }).flatMap((problem) => problem.issues.map((issue) => issue.line)), ['Depends on'])
+  const next = item({ key: 'spec:agent-b-next', column: 'Backlog', state: 'waiting', persona: 'agent-b', title: 'Next', specFile: 'tasks/agent-b-next.md', dependsOn: ['tasks/agent-a-wrap.md'] })
+  assert.equal(dependencyCard('tasks/agent-a-wrap.md', next, [next, task], renamed)?.key, task.key)
+  assert.equal(dependencyCard('agent-a-wrap', next, [next, task], renamed)?.key, task.key, 'a file named without tasks/ and .md')
+  assert.equal(dependencyCard('tasks/agent-a-wrap.md', next, [next, task]), null)
+  const agents = [agent('agent-b', 'Agent B'), agent('bagus', 'Bagus')]
+  assert.deepEqual(teamProblems([next, task], agents, renamed, { 'agent-b': '# Agent B', bagus: '# Bagus' }), [], 'the team check no longer flags it')
+  assert.deepEqual(teamProblems([next, task], agents, {}, { 'agent-b': '# Agent B', bagus: '# Bagus' }).flatMap((problem) => problem.issues.map((issue) => issue.line)), ['Depends on'])
 })
 
 test('agents come in team.json order, unknown ids after, unassigned last', () => {
-  const agents = [agent('rizki', 'Rizki'), agent('bagas', 'Bagas')]
-  const order = personasOf([item({ key: '1', persona: '-' }), item({ key: '2', persona: 'bagas' }), item({ key: '3', persona: 'zed' }), item({ key: '4', persona: 'rizki' })], agents)
-  assert.deepEqual(order, ['rizki', 'bagas', 'zed', '-'])
+  const agents = [agent('agent-archive', 'Agent Archive'), agent('agent-a', 'Agent A')]
+  const order = personasOf([item({ key: '1', persona: '-' }), item({ key: '2', persona: 'agent-a' }), item({ key: '3', persona: 'zed' }), item({ key: '4', persona: 'agent-archive' })], agents)
+  assert.deepEqual(order, ['agent-archive', 'agent-a', 'zed', '-'])
   assert.equal(personaName('-', agents), 'Unassigned')
   assert.equal(personaName('zed', agents), 'Zed')
 })
@@ -222,17 +222,17 @@ test('state tones', () => {
 test('flow keeps time order, shares columns across lanes, puts dependents after their dependency, and keeps dragged cards', () => {
   const at = (minute: number) => `2026-11-07T10:${String(minute).padStart(2, '0')}:00Z`
   const items = [
-    item({ key: 'audit', persona: 'rizki', taskId: 't1', createdAt: at(0) }),
-    item({ key: 'fix', persona: 'bagas', taskId: 't2', createdAt: at(1) }),
-    item({ key: 'engine', persona: 'bagas', taskId: 't3', createdAt: at(2) }),
-    item({ key: 'review1', persona: 'rizki', taskId: 't4', createdAt: at(3) }),
-    item({ key: 'review2', persona: 'rizki', taskId: 't5', createdAt: at(4), deps: ['t3'] }),
-    item({ key: 'later', persona: 'bagas', specFile: 'tasks/bagas-later.md', priority: 'P1', column: 'Backlog' })
+    item({ key: 'audit', persona: 'agent-archive', taskId: 't1', createdAt: at(0) }),
+    item({ key: 'fix', persona: 'agent-a', taskId: 't2', createdAt: at(1) }),
+    item({ key: 'engine', persona: 'agent-a', taskId: 't3', createdAt: at(2) }),
+    item({ key: 'review1', persona: 'agent-archive', taskId: 't4', createdAt: at(3) }),
+    item({ key: 'review2', persona: 'agent-archive', taskId: 't5', createdAt: at(4), deps: ['t3'] }),
+    item({ key: 'later', persona: 'agent-a', specFile: 'tasks/agent-a-later.md', priority: 'P1', column: 'Backlog' })
   ]
-  const layout = layoutFlow(items, [agent('bagas', 'Bagas'), agent('rizki', 'Rizki')])
+  const layout = layoutFlow(items, [agent('agent-a', 'Agent A'), agent('agent-archive', 'Agent Archive')])
   const slot = (key: string) => layout.nodes.find((node) => node.item.key === key)?.slot
   assert.deepEqual(['audit', 'fix', 'engine', 'review1', 'review2', 'later'].map(slot), [0, 0, 1, 1, 2, 4])
-  assert.deepEqual(layout.lanes.map((lane) => lane.persona), ['bagas', 'rizki'])
+  assert.deepEqual(layout.lanes.map((lane) => lane.persona), ['agent-a', 'agent-archive'])
   assert.deepEqual(layout.edges.map((edge) => `${edge.from.item.key}->${edge.to.item.key}`), ['engine->review2'])
 
   const moved = layoutFlow(items, [], { review2: { x: 4000, y: 600 } })
@@ -246,34 +246,34 @@ test('history: spec, every round, every review and the review lines, oldest firs
   const round = (n: number, start: string, end: string, subject: string) => ({
     round: n,
     taskId: `t${n}`,
-    title: `Bagas: x`,
+    title: `Agent A: x`,
     status: 'completed',
     createdAt: start,
     completedAt: end,
     report: { outcome: 'succeeded', subject, body: '', filesModified: [] },
-    persona: 'bagas'
+    persona: 'agent-a'
   })
   const review = (n: number, start: string, end: string, subject: string) =>
-    item({ key: `spec:rizki-review-x-r${n}`, persona: 'rizki', reviews: 'tasks/bagas-x.md', reviewRound: n, status: 'completed', createdAt: start, completedAt: end, report: { outcome: 'succeeded', subject, body: '', filesModified: [] } })
+    item({ key: `spec:agent-archive-review-x-r${n}`, persona: 'agent-archive', reviews: 'tasks/agent-a-x.md', reviewRound: n, status: 'completed', createdAt: start, completedAt: end, report: { outcome: 'succeeded', subject, body: '', filesModified: [] } })
   const card = item({
-    key: 'spec:bagas-x',
-    specFile: 'tasks/bagas-x.md',
+    key: 'spec:agent-a-x',
+    specFile: 'tasks/agent-a-x.md',
     specModified: '2026-11-09T12:00:00Z',
-    brief: '# Task: X\n\n**Priority:** P2\n**From:** Budi (budi), through inbox/\n\n## Goal\nGo',
+    brief: '# Task: X\n\n**Priority:** P2\n**From:** Agent Lead (agent-lead), through inbox/\n\n## Goal\nGo',
     rounds: [round(1, '2026-11-09T08:00:00Z', '2026-11-09T09:00:00Z', 'Round one done'), round(2, '2026-11-09T10:00:00Z', '2026-11-09T11:00:00Z', 'Round two done')],
     reviewTasks: [review(1, '2026-11-09T09:10:00Z', '2026-11-09T09:40:00Z', 'Request changes: two findings'), review(2, '2026-11-09T11:10:00Z', '2026-11-09T11:30:00Z', 'Approve — clean')],
     review: {
       verdict: 'Approved',
       lines: [
-        'Changes requested — 2026-11-09 (user via Budi). Fix these:',
+        'Changes requested — 2026-11-09 (user via Agent Lead). Fix these:',
         '  1. The header wraps.',
         '  2. Approved — this continuation line is not a verdict.',
-        'Rework — 2026-11-09 (user via Orchestra Board). Bagas restarted with the changes above.',
+        'Rework — 2026-11-09 (user via Orchestra Board). Agent A restarted with the changes above.',
         'Approved — 2026-11-09 11:45 UTC (user via Orchestra Board). Ship it'
       ]
     }
   })
-  const steps = historySteps(card, [agent('bagas', 'Bagas'), agent('rizki', 'Rizki')])
+  const steps = historySteps(card, [agent('agent-a', 'Agent A'), agent('agent-archive', 'Agent Archive')])
   assert.deepEqual(
     steps.map((step) => step.title),
     [
@@ -291,27 +291,27 @@ test('history: spec, every round, every review and the review lines, oldest firs
       'Approved'
     ]
   )
-  assert.equal(steps[0].by, 'Budi')
+  assert.equal(steps[0].by, 'Agent Lead')
   assert.equal(steps[0].estimated, true, 'the spec was saved again after the start')
-  assert.deepEqual([steps[1].by, steps[3].by], ['Bagas', 'Rizki'])
+  assert.deepEqual([steps[1].by, steps[3].by], ['Agent A', 'Agent Archive'])
   assert.equal(steps[2].aside, 'took 1h')
   assert.deepEqual([steps[4].aside, steps[4].tone, steps[10].aside], ['Request changes', 'danger', 'Approve'])
   // A note over several lines is one step; a date-only line keeps its date and has no exact time.
   const changes = steps[5]
   assert.equal(changes.detail, 'Fix these:\n1. The header wraps.\n2. Approved — this continuation line is not a verdict.')
-  assert.deepEqual([changes.when, changes.date, changes.by], [null, '2026-11-09', 'user via Budi'])
+  assert.deepEqual([changes.when, changes.date, changes.by], [null, '2026-11-09', 'user via Agent Lead'])
   assert.equal(steps[11].when, Date.parse('2026-11-09T11:45:00Z'))
   assert.equal(steps[11].date, null)
 })
 
 test('history: date-only Changes requested lines without Rework lines sit before the rounds they started, in order', () => {
-  const round = (n: number, start: string, end: string) => ({ round: n, taskId: `t${n}`, title: 'Bagas: x', status: 'completed', createdAt: start, completedAt: end, report: null, persona: 'bagas' })
+  const round = (n: number, start: string, end: string) => ({ round: n, taskId: `t${n}`, title: 'Agent A: x', status: 'completed', createdAt: start, completedAt: end, report: null, persona: 'agent-a' })
   const card = item({
-    key: 'spec:bagas-y',
-    specFile: 'tasks/bagas-y.md',
+    key: 'spec:agent-a-y',
+    specFile: 'tasks/agent-a-y.md',
     specModified: '2026-11-07T07:00:00Z',
     rounds: [round(1, '2026-11-07T08:00:00Z', '2026-11-07T09:00:00Z'), round(2, '2026-11-08T08:00:00Z', '2026-11-08T09:00:00Z'), round(3, '2026-11-09T08:00:00Z', '2026-11-09T09:00:00Z')],
-    review: { verdict: 'Approved', lines: ['Changes requested — 2026-11-07 (Budi). One.', 'Changes requested — 2026-11-08 (Budi). Two.', 'Approved — 2026-11-09 (Budi).'] }
+    review: { verdict: 'Approved', lines: ['Changes requested — 2026-11-07 (Agent Lead). One.', 'Changes requested — 2026-11-08 (Agent Lead). Two.', 'Approved — 2026-11-09 (Agent Lead).'] }
   })
   assert.deepEqual(
     historySteps(card).map((step) => step.title),
@@ -321,7 +321,7 @@ test('history: date-only Changes requested lines without Rework lines sit before
   const sameDay = historySteps({
     ...card,
     rounds: [round(1, '2026-11-09T08:00:00Z', '2026-11-09T08:30:00Z'), round(2, '2026-11-09T09:00:00Z', '2026-11-09T09:30:00Z'), round(3, '2026-11-09T10:00:00Z', '2026-11-09T10:30:00Z')],
-    review: { verdict: 'Approved', lines: ['Changes requested — 2026-11-09 (Budi). One.', 'Changes requested — 2026-11-09 (Budi). Two.', 'Approved — 2026-11-09 (Budi).'] }
+    review: { verdict: 'Approved', lines: ['Changes requested — 2026-11-09 (Agent Lead). One.', 'Changes requested — 2026-11-09 (Agent Lead). Two.', 'Approved — 2026-11-09 (Agent Lead).'] }
   })
   assert.deepEqual(
     sameDay.map((step) => step.title).slice(1),
@@ -366,20 +366,20 @@ test('review lines split into verdict, date, time and note; old date-only lines 
 })
 
 test('an indented line continues the review line above it and is never an entry of its own', () => {
-  const entries = reviewEntries(['Changes requested — 2026-11-09 10:00 UTC (user via Budi). Findings:', '  1. Merged — not a verdict', '     still item one', '  2. Closed — not one either', 'Rework — 2026-11-09 10:01 UTC (user via Orchestra Board). Again.'])
+  const entries = reviewEntries(['Changes requested — 2026-11-09 10:00 UTC (user via Agent Lead). Findings:', '  1. Merged — not a verdict', '     still item one', '  2. Closed — not one either', 'Rework — 2026-11-09 10:01 UTC (user via Orchestra Board). Again.'])
   assert.deepEqual(entries.map((entry) => entry.head), ['Changes requested', 'Rework'])
   assert.equal(entries[0].note, 'Findings:\n1. Merged — not a verdict\n   still item one\n2. Closed — not one either')
-  assert.equal(entries[0].by, 'user via Budi')
+  assert.equal(entries[0].by, 'user via Agent Lead')
 })
 
 test('an unindented list under a review line stays with that line instead of disappearing', () => {
-  const entries = reviewEntries(['Changes requested — 2026-11-09 (user via Budi). Fix:', '1. The header wraps.', '2. Merged — still a finding, with no date.', 'Rework — 2026-11-09 (user via Orchestra Board).'])
+  const entries = reviewEntries(['Changes requested — 2026-11-09 (user via Agent Lead). Fix:', '1. The header wraps.', '2. Merged — still a finding, with no date.', 'Rework — 2026-11-09 (user via Orchestra Board).'])
   assert.deepEqual(entries.map((entry) => entry.head), ['Changes requested', 'Rework'])
   assert.equal(entries[0].note, 'Fix:\n1. The header wraps.\n2. Merged — still a finding, with no date.')
 })
 
 test('an unindented list item with a dash and a date stays with the note above it', () => {
-  const entries = reviewEntries(['Changes requested — 2026-11-09 10:00 UTC (Rizki). Fix:', '- Header wraps — 2026-11-08 screenshot', '* Done — 2026-11-09', '3) Closed — 2026-11-09 10:05 UTC still a finding', 'Approved — 2026-11-09 11:00 UTC (Rizki).'])
+  const entries = reviewEntries(['Changes requested — 2026-11-09 10:00 UTC (Agent Archive). Fix:', '- Header wraps — 2026-11-08 screenshot', '* Done — 2026-11-09', '3) Closed — 2026-11-09 10:05 UTC still a finding', 'Approved — 2026-11-09 11:00 UTC (Agent Archive).'])
   assert.deepEqual(entries.map((entry) => entry.head), ['Changes requested', 'Approved'])
   assert.equal(entries[0].note, 'Fix:\n- Header wraps — 2026-11-08 screenshot\n* Done — 2026-11-09\n3) Closed — 2026-11-09 10:05 UTC still a finding')
 })
@@ -397,7 +397,7 @@ test('a review verdict comes from the start of the review report subject', () =>
   assert.equal(reviewVerdict('Approved without changes'), 'approve')
   assert.equal(reviewVerdict('Request changes — 3 findings'), 'request-changes')
   assert.equal(reviewVerdict('Changes requested: header wraps'), 'request-changes')
-  // Words joined by hyphens or commas, as agents/rizki.md writes approve-with-changes.
+  // Words joined by hyphens or commas, as agents/agent-archive.md writes approve-with-changes.
   assert.equal(reviewVerdict('Approve-with-changes: two nits'), 'approve-with-changes')
   assert.equal(reviewVerdict('Request-changes: the copy fails'), 'request-changes')
   assert.equal(reviewVerdict('Verdict: request-changes'), 'request-changes')
@@ -421,13 +421,13 @@ test('the brief is the ticket body: no title, no header lines, no review', () =>
     '# Task: Card details',
     '',
     '**Priority:** P2',
-    '**Branch:** orchestra/bagas-card-details',
-    '**Worktree:** C:/work/orchestra-board/bagas-card-details',
+    '**Branch:** orchestra/agent-a-card-details',
+    '**Worktree:** C:/work/orchestra-board/agent-a-card-details',
     '',
-    '**From:** Budi (budi), through inbox/',
+    '**From:** Agent Lead (agent-lead), through inbox/',
     '',
-    '**Assignee:** bagas',
-    '**Reviewer:** rizki',
+    '**Assignee:** agent-a',
+    '**Reviewer:** agent-archive',
     '**Depends on:** Board actions',
     '**Reviews:** tasks/x.md (round 2)',
     '',
@@ -435,10 +435,10 @@ test('the brief is the ticket body: no title, no header lines, no review', () =>
     'Read like a ticket. **Priority:** stays inside a section.',
     '',
     '## Review',
-    'Approved — 2026-11-09 (Budi).'
+    'Approved — 2026-11-09 (Agent Lead).'
   ].join('\n')
   assert.equal(briefBody(brief), '## Goal\nRead like a ticket. **Priority:** stays inside a section.')
-  assert.equal(briefField(brief, 'From'), 'Budi (budi), through inbox/')
+  assert.equal(briefField(brief, 'From'), 'Agent Lead (agent-lead), through inbox/')
   assert.equal(briefField(brief, 'Depends on'), 'Board actions')
   assert.equal(briefField(brief, 'Owner'), null)
 })
@@ -465,7 +465,7 @@ test('a task Orca leaves blocked after its worker ended counts as failed; one bl
   assert.deepEqual(roundsOf(item({ key: 'z', taskId: 't1', status: 'blocked', workerEnded: true })).map((round) => roundStatus(round)), ['failed'])
 
   const review = (status: string, workerEnded: boolean) =>
-    item({ key: `r-${status}-${workerEnded}`, persona: 'tris', reviews: 'tasks/x.md', reviewRound: 1, status, workerEnded, createdAt: '2026-11-09T09:00:00Z', completedAt: '2026-11-09T09:30:00Z' })
+    item({ key: `r-${status}-${workerEnded}`, persona: 'agent-b', reviews: 'tasks/x.md', reviewRound: 1, status, workerEnded, createdAt: '2026-11-09T09:00:00Z', completedAt: '2026-11-09T09:30:00Z' })
   const titles = (entry: BoardItem) => historySteps(item({ key: 'x', specFile: 'tasks/x.md', reviewTasks: [entry] })).map((step) => [step.title, step.tone])
   assert.deepEqual(titles(review('blocked', true)), titles(review('failed', false)))
   assert.deepEqual(titles(review('blocked', true)).at(-1), ['Review stopped (round 1)', 'danger'])
@@ -519,13 +519,13 @@ test('titles become file names', () => {
 
 test('agent references, waiting cards, and who the board suggests for work and review', () => {
   const team: Agent[] = [
-    { id: 'bagas', name: 'Bagas', role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
-    { id: 'rizki', name: 'Rizki', role: 'Reviewer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
+    { id: 'agent-a', name: 'Agent A', role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
+    { id: 'agent-archive', name: 'Agent Archive', role: 'Reviewer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
     { id: 'lena', name: 'Lena', role: 'Lead', team: null, agent: null, model: null, effort: null, active: true, color: '#000000', note: '' }
   ]
-  assert.equal(resolveAgentRef('bagas', team)?.id, 'bagas')
-  assert.equal(resolveAgentRef('Rizki', team)?.id, 'rizki')
-  assert.equal(resolveAgentRef('Bagas Santoso (bagas)', team)?.id, 'bagas')
+  assert.equal(resolveAgentRef('agent-a', team)?.id, 'agent-a')
+  assert.equal(resolveAgentRef('Agent Archive', team)?.id, 'agent-archive')
+  assert.equal(resolveAgentRef('Agent A Santoso (agent-a)', team)?.id, 'agent-a')
   assert.equal(resolveAgentRef('lena', team), null, 'a lead with no CLI cannot be started')
   assert.equal(resolveAgentRef('', team), null)
 
@@ -535,60 +535,60 @@ test('agent references, waiting cards, and who the board suggests for work and r
   assert.equal(stateTone('waiting'), 'queue')
   assert.equal(editableBeforeStart(waiting).ok, true, 'a waiting card can still be assigned')
 
-  const reported = item({ key: 'r', column: 'Under Review', state: 'not-reviewed', status: 'completed', specFile: 'tasks/r.md', taskId: 't', persona: 'bagas' })
+  const reported = item({ key: 'r', column: 'Under Review', state: 'not-reviewed', status: 'completed', specFile: 'tasks/r.md', taskId: 't', persona: 'agent-a' })
   assert.equal(needsReviewer(reported), true)
-  assert.equal(needsReviewer({ ...reported, reviewer: { key: 'k', persona: 'rizki', round: 1, status: 'dispatched' } }), false)
-  assert.equal(needsReviewer({ ...reported, reviewer: { key: 'k', persona: 'rizki', round: 1, status: null } }), true, 'a review spec no Orca task runs yet still waits')
-  assert.equal(needsReviewer({ ...reported, reviewer: { key: 'k', persona: 'rizki', round: 0, status: 'completed' } }), true, 'an earlier round')
+  assert.equal(needsReviewer({ ...reported, reviewer: { key: 'k', persona: 'agent-archive', round: 1, status: 'dispatched' } }), false)
+  assert.equal(needsReviewer({ ...reported, reviewer: { key: 'k', persona: 'agent-archive', round: 1, status: null } }), true, 'a review spec no Orca task runs yet still waits')
+  assert.equal(needsReviewer({ ...reported, reviewer: { key: 'k', persona: 'agent-archive', round: 0, status: 'completed' } }), true, 'an earlier round')
   assert.equal(needsReviewer({ ...reported, reviews: 'tasks/x.md' }), false, 'a review card needs no reviewer')
-  assert.equal(suggestedReviewer({ ...reported, proposedReviewer: 'Rizki' }, team, undefined), 'rizki')
-  assert.equal(suggestedReviewer({ ...reported, proposedReviewer: 'bagas' }, team, undefined), null, 'never the implementer')
-  const decision = { model: 'm', assessedAt: 0, suggested: { agent: 'rizki', probability: 0.9, anyFits: 0.9, probabilities: {} }, fits: {}, fit: null, reviewer: { agent: 'rizki', probability: 0.8, anyFits: 0.9 }, priority: { suggested: 'P2' as const, score: 0.5, confidence: 0.5 } }
-  assert.equal(suggestedReviewer(reported, team, decision), 'rizki')
-  const open = item({ key: 'o', column: 'Backlog', state: 'not-started', specFile: 'tasks/o.md', persona: '-', proposedAssignee: 'bagas' })
-  assert.equal(suggestedAssignee(open, team, decision), 'bagas', "the task's own line comes before Jev")
-  assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, decision), 'rizki')
+  assert.equal(suggestedReviewer({ ...reported, proposedReviewer: 'Agent Archive' }, team, undefined), 'agent-archive')
+  assert.equal(suggestedReviewer({ ...reported, proposedReviewer: 'agent-a' }, team, undefined), null, 'never the implementer')
+  const decision = { model: 'm', assessedAt: 0, suggested: { agent: 'agent-archive', probability: 0.9, anyFits: 0.9, probabilities: {} }, fits: {}, fit: null, reviewer: { agent: 'agent-archive', probability: 0.8, anyFits: 0.9 }, priority: { suggested: 'P2' as const, score: 0.5, confidence: 0.5 } }
+  assert.equal(suggestedReviewer(reported, team, decision), 'agent-archive')
+  const open = item({ key: 'o', column: 'Backlog', state: 'not-started', specFile: 'tasks/o.md', persona: '-', proposedAssignee: 'agent-a' })
+  assert.equal(suggestedAssignee(open, team, decision), 'agent-a', "the task's own line comes before Jev")
+  assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, decision), 'agent-archive')
   assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, undefined), null)
   const nobody = { ...decision, suggested: { ...decision.suggested, anyFits: 0.2 }, reviewer: { ...decision.reviewer, anyFits: 0.2 } }
   assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, nobody), null, 'no agent fits: no suggestion')
   assert.equal(suggestedReviewer(reported, team, nobody), null, 'no agent fits: no suggestion')
   const unsure = { ...decision, suggested: { ...decision.suggested, anyFits: 0.5 } }
-  assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, unsure), 'rizki', 'unsure whether anyone fits: the pick is still the suggestion')
+  assert.equal(suggestedAssignee({ ...open, proposedAssignee: null }, team, unsure), 'agent-archive', 'unsure whether anyone fits: the pick is still the suggestion')
 })
 
 test('the reviewer the board starts by itself is clear and never the implementer; otherwise it asks you', () => {
   const team: Agent[] = [
-    { id: 'bagas', name: 'Bagas', role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
-    { id: 'rizki', name: 'Rizki', role: 'Reviewer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
+    { id: 'agent-a', name: 'Agent A', role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
+    { id: 'agent-archive', name: 'Agent Archive', role: 'Reviewer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
     { id: 'dewi', name: 'Dewi', role: 'QA', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' }
   ]
-  const reported = item({ key: 'r', column: 'Under Review', state: 'not-reviewed', status: 'completed', specFile: 'tasks/r.md', taskId: 't', persona: 'bagas' })
+  const reported = item({ key: 'r', column: 'Under Review', state: 'not-reviewed', status: 'completed', specFile: 'tasks/r.md', taskId: 't', persona: 'agent-a' })
   const fit = (score: number) => ({ level: score >= 1.5 ? ('Good fit' as const) : ('Poor fit' as const), score, confidence: 0.8 })
   const decision = (reviewer: string | null, fits: Record<string, number>) => ({
     model: 'm',
     assessedAt: 0,
-    suggested: { agent: 'bagas', probability: 0.9, anyFits: 0.9, probabilities: {} },
+    suggested: { agent: 'agent-a', probability: 0.9, anyFits: 0.9, probabilities: {} },
     fits: Object.fromEntries(Object.entries(fits).map(([agent, score]) => [agent, fit(score)])),
     fit: null,
     reviewer: reviewer ? { agent: reviewer, probability: 0.8, anyFits: 0.9 } : null,
     priority: { suggested: 'P2' as const, score: 0.5, confidence: 0.5 }
   })
-  const unsure = (probability: number, anyFits: number) => ({ ...decision('dewi', { rizki: 3 }), reviewer: { agent: 'dewi', probability, anyFits } })
+  const unsure = (probability: number, anyFits: number) => ({ ...decision('dewi', { 'agent-archive': 3 }), reviewer: { agent: 'dewi', probability, anyFits } })
   const auto = { picker: 'jev' as const, reviews: 'auto' as const }
-  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Rizki' }, auto, team, undefined), 'rizki', "the spec's Reviewer line first")
-  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'bagas' }, auto, team, decision('rizki', {})), null, 'a Reviewer line naming the implementer starts nothing')
-  assert.equal(automaticReviewer(reported, auto, team, decision('dewi', { rizki: 3 })), 'dewi', "Jev's reviewer")
+  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Agent Archive' }, auto, team, undefined), 'agent-archive', "the spec's Reviewer line first")
+  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'agent-a' }, auto, team, decision('agent-archive', {})), null, 'a Reviewer line naming the implementer starts nothing')
+  assert.equal(automaticReviewer(reported, auto, team, decision('dewi', { 'agent-archive': 3 })), 'dewi', "Jev's reviewer")
   assert.equal(automaticReviewer(reported, auto, team, unsure(0.5, 0.7)), 'dewi', "Jev's reviewer with a clear Noul")
   assert.equal(automaticReviewer(reported, auto, team, unsure(0.49, 0.9)), 'dewi', "Jev's reviewer at any probability: Jev is clear that some agent can review")
-  assert.equal(automaticReviewer(reported, auto, team, unsure(0.9, 0.69)), 'rizki', 'Jev unsure whether anyone fits: the best clear fit')
+  assert.equal(automaticReviewer(reported, auto, team, unsure(0.9, 0.69)), 'agent-archive', 'Jev unsure whether anyone fits: the best clear fit')
   assert.equal(automaticReviewer(reported, auto, team, unsure(0.9, 0.3)), null, 'Jev says nobody fits: no fallback, you are asked')
-  assert.equal(automaticReviewer(reported, auto, team, decision('bagas', { bagas: 3, rizki: 2 })), 'rizki', 'the implementer is skipped for the best other clear fit')
-  assert.equal(automaticReviewer(reported, auto, team, decision(null, { bagas: 3, rizki: 1 })), null, 'no clear fit: you are asked')
+  assert.equal(automaticReviewer(reported, auto, team, decision('agent-a', { 'agent-a': 3, 'agent-archive': 2 })), 'agent-archive', 'the implementer is skipped for the best other clear fit')
+  assert.equal(automaticReviewer(reported, auto, team, decision(null, { 'agent-a': 3, 'agent-archive': 1 })), null, 'no clear fit: you are asked')
   assert.equal(automaticReviewer(reported, auto, team, undefined), null, 'no Jev decision yet')
-  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Rizki' }, { picker: 'lead', reviews: 'auto' }, team, undefined), 'rizki')
-  assert.equal(automaticReviewer(reported, { picker: 'lead', reviews: 'auto' }, team, decision('rizki', { rizki: 3 })), null, 'the lead named nobody')
-  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Rizki' }, { picker: 'me', reviews: 'auto' }, team, decision('rizki', {})), null, 'you pick')
-  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Rizki' }, { picker: 'jev', reviews: 'ask' }, team, decision('rizki', {})), null, 'reviews ask')
+  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Agent Archive' }, { picker: 'lead', reviews: 'auto' }, team, undefined), 'agent-archive')
+  assert.equal(automaticReviewer(reported, { picker: 'lead', reviews: 'auto' }, team, decision('agent-archive', { 'agent-archive': 3 })), null, 'the lead named nobody')
+  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Agent Archive' }, { picker: 'me', reviews: 'auto' }, team, decision('agent-archive', {})), null, 'you pick')
+  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Agent Archive' }, { picker: 'jev', reviews: 'ask' }, team, decision('agent-archive', {})), null, 'reviews ask')
 })
 
 
@@ -642,26 +642,26 @@ test("the same reviewer pick decides the same way in a team of two, three and si
 })
 
 const team: Agent[] = [
-  { id: 'tris', name: 'Tris', role: 'Principal', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
-  { id: 'bagas', name: 'Bagas', role: 'Senior', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
+  { id: 'agent-b', name: 'Agent B', role: 'Principal', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
+  { id: 'agent-a', name: 'Agent A', role: 'Senior', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000000', note: '' },
   { id: 'lena', name: 'Lena', role: 'Lead', team: null, agent: null, model: null, effort: null, active: true, color: '#000000', note: '' },
   { id: 'old', name: 'Old', role: 'Senior', team: null, agent: 'claude', model: null, effort: null, active: false, color: '#000000', note: '' }
 ]
 
 test('an old ID or name follows team.json renamed to the agent', () => {
-  const renamed = { rizki: 'tris', 'rizki-pratama': 'tris', bagas: 'tris' }
-  for (const ref of ['rizki', 'Rizki', 'Rizki (rizki)', 'Rizki Pratama', 'tris']) assert.equal(resolveAgentRef(ref, team, renamed)?.id, 'tris', ref)
-  assert.equal(resolveAgentRef('rizki', team), null, 'without the map')
-  assert.equal(resolveAgentRef('bagas', team, renamed)?.id, 'bagas', 'an agent that has the ID wins over the map')
+  const renamed = { 'agent-archive': 'agent-b', 'agent-archive-pratama': 'agent-b', 'agent-a': 'agent-b' }
+  for (const ref of ['agent-archive', 'Agent Archive', 'Agent Archive (agent-archive)', 'Agent Archive Pratama', 'agent-b']) assert.equal(resolveAgentRef(ref, team, renamed)?.id, 'agent-b', ref)
+  assert.equal(resolveAgentRef('agent-archive', team), null, 'without the map')
+  assert.equal(resolveAgentRef('agent-a', team, renamed)?.id, 'agent-a', 'an agent that has the ID wins over the map')
   assert.equal(resolveAgentRef('toString', team, renamed), null)
-  assert.equal(currentAgentId('rizki', team, renamed), 'tris')
+  assert.equal(currentAgentId('agent-archive', team, renamed), 'agent-b')
   assert.equal(currentAgentId('ghost', team, renamed), 'ghost')
-  assert.equal(findAgent('RIZKI', team, renamed)?.name, 'Tris')
-  assert.deepEqual(renamedFrom('tris', renamed), ['rizki', 'rizki-pratama', 'bagas'])
-  assert.equal(nameFromId('rizki-pratama'), 'Rizki Pratama')
-  const reviewed = item({ key: 'spec:bagas-x', column: 'Under Review', state: 'not-reviewed', specFile: 'tasks/bagas-x.md', proposedReviewer: 'rizki' })
-  assert.equal(suggestedReviewer(reviewed, team, undefined, { rizki: 'tris' }), 'tris')
-  assert.equal(suggestedAssignee({ ...reviewed, proposedAssignee: 'Rizki' }, team, undefined, { rizki: 'tris' }), 'tris')
+  assert.equal(findAgent('AGENT-ARCHIVE', team, renamed)?.name, 'Agent B')
+  assert.deepEqual(renamedFrom('agent-b', renamed), ['agent-archive', 'agent-archive-pratama', 'agent-a'])
+  assert.equal(nameFromId('agent-archive-pratama'), 'Agent Archive Pratama')
+  const reviewed = item({ key: 'spec:agent-a-x', column: 'Under Review', state: 'not-reviewed', specFile: 'tasks/agent-a-x.md', proposedReviewer: 'agent-archive' })
+  assert.equal(suggestedReviewer(reviewed, team, undefined, { 'agent-archive': 'agent-b' }), 'agent-b')
+  assert.equal(suggestedAssignee({ ...reviewed, proposedAssignee: 'Agent Archive' }, team, undefined, { 'agent-archive': 'agent-b' }), 'agent-b')
 })
 
 test('a line whose first match cannot be started reaches a startable agent of that name; a name reaches the agent by its ID form', () => {
@@ -678,8 +678,8 @@ test('a line whose first match cannot be started reaches a startable agent of th
 })
 
 test('the team check reads the Assignee line only of a card with no owner, and a Depends on entry finds its card', () => {
-  const owned = item({ key: 'spec:o', column: 'Backlog', state: 'not-started', persona: 'bagas', title: 'O', specFile: 'tasks/bagas-o.md', proposedAssignee: 'ghost' })
-  assert.deepEqual(teamProblems([owned], team, {}, { bagas: '# Bagas' }), [], 'the owner does it; the Assignee line is not read')
+  const owned = item({ key: 'spec:o', column: 'Backlog', state: 'not-started', persona: 'agent-a', title: 'O', specFile: 'tasks/agent-a-o.md', proposedAssignee: 'ghost' })
+  assert.deepEqual(teamProblems([owned], team, {}, { 'agent-a': '# Agent A' }), [], 'the owner does it; the Assignee line is not read')
   assert.deepEqual(teamProblems([{ ...owned, persona: '-' }], team, {}, {}).map((problem) => problem.issues.map((issue) => issue.line)), [['Assignee']])
   const design = item({ key: 'spec:d', column: 'Done', state: 'closed', title: 'Design', specFile: 'tasks/design.md' })
   assert.equal(dependencyCard('design', owned, [owned, design])?.key, 'spec:d')
@@ -688,29 +688,29 @@ test('the team check reads the Assignee line only of a card with no owner, and a
 })
 
 test('the team check flags cards not Done naming no active agent, a missing task, or an agent with no prompt', () => {
-  const prompts = { tris: '# Tris', bagas: '', lena: '', old: '# Old' }
+  const prompts = { 'agent-b': '# Agent B', 'agent-a': '', lena: '', old: '# Old' }
   const backlog = { column: 'Backlog' as const, state: 'not-started' as const, persona: '-' }
   const cards = [
-    item({ key: 'spec:a', ...backlog, title: 'A', specFile: 'tasks/a.md', proposedAssignee: 'ghost', proposedReviewer: 'rizki', dependsOn: ['B', 'tasks/b.md', 'Nope'] }),
+    item({ key: 'spec:a', ...backlog, title: 'A', specFile: 'tasks/a.md', proposedAssignee: 'ghost', proposedReviewer: 'agent-archive', dependsOn: ['B', 'tasks/b.md', 'Nope'] }),
     item({ key: 'spec:b', ...backlog, title: 'B', specFile: 'tasks/b.md', proposedReviewer: 'old' }),
-    item({ key: 'spec:c', column: 'In Progress', state: 'working', persona: 'bagas', title: 'C', specFile: 'tasks/c.md', taskId: 't1', proposedReviewer: 'lena' }),
+    item({ key: 'spec:c', column: 'In Progress', state: 'working', persona: 'agent-a', title: 'C', specFile: 'tasks/c.md', taskId: 't1', proposedReviewer: 'lena' }),
     item({ key: 'spec:d', column: 'Done', state: 'closed', title: 'D', specFile: 'tasks/d.md', proposedReviewer: 'ghost' })
   ]
-  const problems = teamProblems(cards, team, { rizki: 'tris' }, prompts)
+  const problems = teamProblems(cards, team, { 'agent-archive': 'agent-b' }, prompts)
   assert.deepEqual(
     problems.map((problem) => [problem.key, problem.fixable, problem.issues.map((issue) => issue.text)]),
     [
       ['spec:a', true, ['Assignee names "ghost", an agent that does not exist', 'Depends on "Nope", which is not on the board']],
       ['spec:b', true, ['Reviewer names Old, who is inactive']],
-      ['spec:c', false, ['Reviewer names Lena, a lead who is never started', 'Bagas has no prompt (agents/bagas.md)']]
+      ['spec:c', false, ['Reviewer names Lena, a lead who is never started', 'Agent A has no prompt (agents/agent-a.md)']]
     ]
   )
-  assert.deepEqual(teamProblems(cards, team, { rizki: 'tris' }, { ...prompts, bagas: '# Bagas' }).length, 3)
-  assert.deepEqual(cardsNaming('tris', cards, team, { rizki: 'tris' }), { notStarted: 1, started: 0 })
+  assert.deepEqual(teamProblems(cards, team, { 'agent-archive': 'agent-b' }, { ...prompts, 'agent-a': '# Agent A' }).length, 3)
+  assert.deepEqual(cardsNaming('agent-b', cards, team, { 'agent-archive': 'agent-b' }), { notStarted: 1, started: 0 })
   assert.deepEqual(cardsNaming('lena', cards, team), { notStarted: 0, started: 1 })
-  assert.deepEqual(cardsNaming('bagas', cards, team), { notStarted: 0, started: 0 })
-  const owned = item({ key: 'spec:e', column: 'In Progress', state: 'working', persona: 'bagas', title: 'E', specFile: 'tasks/e.md', taskId: 't2', proposedAssignee: 'tris' })
-  assert.deepEqual(cardsNaming('tris', [owned], team), { notStarted: 0, started: 0 }, 'the Assignee line of a card with an owner is not read')
+  assert.deepEqual(cardsNaming('agent-a', cards, team), { notStarted: 0, started: 0 })
+  const owned = item({ key: 'spec:e', column: 'In Progress', state: 'working', persona: 'agent-a', title: 'E', specFile: 'tasks/e.md', taskId: 't2', proposedAssignee: 'agent-b' })
+  assert.deepEqual(cardsNaming('agent-b', [owned], team), { notStarted: 0, started: 0 }, 'the Assignee line of a card with an owner is not read')
 })
 
 test('a round header names the model and effort it ran with, when the board kept them', () => {
@@ -746,19 +746,19 @@ test('Effort with a model list: the chosen model levels; a listed model without 
 
 test('history: a merge the board detected is "Merged outside the board" with its merge commit; a person\'s Merged stays as it is', () => {
   const card = item({
-    key: 'spec:bagas-ship',
-    specFile: 'tasks/bagas-ship.md',
+    key: 'spec:agent-a-ship',
+    specFile: 'tasks/agent-a-ship.md',
     state: 'merged',
     review: {
       verdict: 'Merged',
-      lines: ['Approved — 2026-11-10 09:00 UTC (user via Orchestra Board).', 'Merged — 2026-11-10 10:00 UTC (detected by Orchestra Board: orchestra/bagas-ship is in fix/0.5.0 at edb9de8).']
+      lines: ['Approved — 2026-11-10 09:00 UTC (user via Orchestra Board).', 'Merged — 2026-11-10 10:00 UTC (detected by Orchestra Board: orchestra/agent-a-ship is in fix/0.5.0 at edb9de8).']
     }
   })
   const [approved, merged] = historySteps(card)
   assert.deepEqual([approved.title, approved.by], ['Approved', 'user via Orchestra Board'])
   assert.deepEqual(
     { title: merged.title, aside: merged.aside, by: merged.by, detail: merged.detail, tone: merged.tone, when: merged.when },
-    { title: 'Merged outside the board', aside: 'edb9de8', by: 'Orchestra Board', detail: 'orchestra/bagas-ship is in fix/0.5.0 at edb9de8.', tone: 'done', when: Date.parse('2026-11-10T10:00:00Z') }
+    { title: 'Merged outside the board', aside: 'edb9de8', by: 'Orchestra Board', detail: 'orchestra/agent-a-ship is in fix/0.5.0 at edb9de8.', tone: 'done', when: Date.parse('2026-11-10T10:00:00Z') }
   )
   const byPerson = historySteps({ ...card, review: { verdict: 'Merged', lines: ['Merged — 2026-11-10 10:00 UTC (user via Orchestra Board).'] } })
   assert.deepEqual([byPerson[0].title, byPerson[0].aside], ['Merged', ''])
@@ -1997,7 +1997,7 @@ test("Start next's button starts up to the free slots and queues the rest; the t
   assert.deepEqual(startNextPlan(2, 0), { start: 0, queue: 2, label: 'Queue 2' })
   assert.deepEqual(startNextPlan(0, 2), { start: 0, queue: 0, label: 'Start' })
   assert.equal(slotLine({ busy: 1, max: 3, free: 2 }), '1 of 3 workers busy: 2 free')
-  const cards = [{ key: 'a', agent: null }, { key: 'b', agent: 'bagas' }, { key: 'c', agent: 'tris' }, { key: 'd', agent: 'bagas' }]
+  const cards = [{ key: 'a', agent: null }, { key: 'b', agent: 'agent-a' }, { key: 'c', agent: 'agent-b' }, { key: 'd', agent: 'agent-a' }]
   assert.deepEqual(firstTicks(cards, 2), ['b', 'c'], 'a card with no worker is not ticked')
   assert.deepEqual(firstTicks(cards, 0), [])
   assert.equal(readyPriority({ ownPriority: 'P3', as: { priority: 'P1', title: 'Ship the release' } }), 'P3 · as P1 for Ship the release')
@@ -2006,17 +2006,17 @@ test("Start next's button starts up to the free slots and queues the rest; the t
 
 test("a card the person queued says so and offers Take out of the queue; one that waits for a clean checkout says that, with no place", () => {
   const board = { picker: 'me' as const, reviews: 'auto' as const, reviewRounds: 1 }
-  const agents = [{ id: 'tris', name: 'Tris', role: 'Reviewer', agent: 'claude', active: true }] as Agent[]
+  const agents = [{ id: 'agent-b', name: 'Agent B', role: 'Reviewer', agent: 'claude', active: true }] as Agent[]
   const manual = item({ key: 'spec:unassigned-docs', column: 'Backlog', state: 'not-started', persona: '-', specFile: 'tasks/unassigned-docs.md', startManual: true })
-  const slot = { place: 2, busy: 3, max: 3, as: null, waiting: 0, ahead: false, byYou: { agent: 'tris' } }
+  const slot = { place: 2, busy: 3, max: 3, as: null, waiting: 0, ahead: false, byYou: { agent: 'agent-b' } }
   const queued = nextStep({ item: { ...manual, slot }, board, agents, decision: undefined })
-  assert.equal(queued?.text, 'Queued by you: it waits for a free worker slot: 3 of 3 slots are taken, and it is 2nd in line. Tris starts on it by itself once a slot frees up; Start runs it now.')
+  assert.equal(queued?.text, 'Queued by you: it waits for a free worker slot: 3 of 3 slots are taken, and it is 2nd in line. Agent B starts on it by itself once a slot frees up; Start runs it now.')
   assert.deepEqual(queued?.actions.map((action) => action.kind), ['start', 'unqueue', 'done'])
   const checkout = nextStep({ item: { ...manual, slot: { ...slot, place: 0, checkout: true } }, board, agents, decision: undefined })
-  assert.match(checkout?.text ?? '', /^Queued by you, and waits for a clean checkout: .* Tris then starts on it by itself after a refresh, once a worker slot is free\.$/)
+  assert.match(checkout?.text ?? '', /^Queued by you, and waits for a clean checkout: .* Agent B then starts on it by itself after a refresh, once a worker slot is free\.$/)
   assert.deepEqual(checkout?.actions.map((action) => action.kind), ['unqueue', 'done'])
   // A card the board queued by itself offers no Take out.
-  const board_ = nextStep({ item: { ...manual, persona: 'tris', startManual: false, slot: { ...slot, byYou: undefined } }, board, agents, decision: undefined })
+  const board_ = nextStep({ item: { ...manual, persona: 'agent-b', startManual: false, slot: { ...slot, byYou: undefined } }, board, agents, decision: undefined })
   assert.deepEqual(board_?.actions.map((action) => action.kind), ['start', 'done'])
 })
 

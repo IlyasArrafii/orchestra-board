@@ -3,21 +3,21 @@ import type { Agent, BoardItem } from './protocol'
 import { askJev, buildRequest, listModels, parseDecision, requestHash, SYSTEM_ONE_URL, type JevQuestion, type JevResponse } from './jev'
 import { DecisionEngine } from './decisions'
 
-const agent = (patch: Partial<Agent>): Agent => ({ id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', team: 'core', agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '', ...patch })
-const agents = [agent({}), agent({ id: 'rizki', name: 'Rizki', role: 'Principal (read-only)' }), agent({ id: 'krisna', name: 'Krisna', role: 'Lead', agent: null }), agent({ id: 'agus', name: 'Agus', active: false })]
-const prompts = { bagas: 'You implement.', rizki: 'You never edit files.' }
+const agent = (patch: Partial<Agent>): Agent => ({ id: 'agent-a', name: 'Agent A', role: 'Senior Software Engineer', team: 'core', agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '', ...patch })
+const agents = [agent({}), agent({ id: 'agent-archive', name: 'Agent Archive', role: 'Principal (read-only)' }), agent({ id: 'krisna', name: 'Krisna', role: 'Lead', agent: null }), agent({ id: 'agus', name: 'Agus', active: false })]
+const prompts = { 'agent-a': 'You implement.', 'agent-archive': 'You never edit files.' }
 
 const card = (patch: Partial<BoardItem> = {}): BoardItem =>
-  ({ key: 'spec:bagas-x', column: 'Backlog', state: 'not-started', label: '', priority: '-', persona: 'bagas', name: 'x', title: 'Add login', brief: '## Goal\nAdd a login endpoint.', deps: [], olderTaskIds: [], ...patch }) as BoardItem
+  ({ key: 'spec:agent-a-x', column: 'Backlog', state: 'not-started', label: '', priority: '-', persona: 'agent-a', name: 'x', title: 'Add login', brief: '## Goal\nAdd a login endpoint.', deps: [], olderTaskIds: [], ...patch }) as BoardItem
 
 test('the request asks for an assignee and a reviewer among the agents only, each with a Noul whether anyone fits', () => {
   const request = buildRequest(card(), agents, prompts, 'jev-latest')
   assert.ok(request)
   if (!request) return
-  assert.deepEqual(Object.keys(request.questions).sort(), ['assignee', 'assignee_fits', 'fit:bagas', 'fit:rizki', 'priority', 'reviewer_fits'], 'one reviewer candidate: no reviewer Choice')
+  assert.deepEqual(Object.keys(request.questions).sort(), ['assignee', 'assignee_fits', 'fit:agent-a', 'fit:agent-archive', 'priority', 'reviewer_fits'], 'one reviewer candidate: no reviewer Choice')
   const assignee = request.questions.assignee
   assert.ok(assignee.type === 'choice')
-  if (assignee.type === 'choice') assert.deepEqual(Object.keys(assignee.criteria), ['bagas', 'rizki'], 'no none option')
+  if (assignee.type === 'choice') assert.deepEqual(Object.keys(assignee.criteria), ['agent-a', 'agent-archive'], 'no none option')
   for (const id of ['assignee_fits', 'reviewer_fits']) {
     const question: JevQuestion = request.questions[id]
     assert.ok(question.type === 'noul', `${id} is a Noul`)
@@ -25,15 +25,15 @@ test('the request asks for an assignee and a reviewer among the agents only, eac
   }
   const reviewerFits = request.questions.reviewer_fits
   assert.match(reviewerFits.instructions, /other than `implementer`/)
-  assert.deepEqual((request.state.implementer as { id: string }).id, 'bagas')
+  assert.deepEqual((request.state.implementer as { id: string }).id, 'agent-a')
   const unassigned = buildRequest(card({ persona: '-' }), agents, prompts, 'jev-latest')
   assert.equal(unassigned?.state.implementer, undefined)
   const open = unassigned?.questions.reviewer
   assert.ok(open?.type === 'choice')
-  if (open?.type === 'choice') assert.deepEqual(Object.keys(open.criteria), ['bagas', 'rizki'], 'no none option')
+  if (open?.type === 'choice') assert.deepEqual(Object.keys(open.criteria), ['agent-a', 'agent-archive'], 'no none option')
   assert.ok(!JSON.stringify(unassigned).includes('"none"'))
   const alone = buildRequest(card(), [agent({})], prompts, 'jev-latest')
-  assert.deepEqual(Object.keys(alone?.questions ?? {}).sort(), ['assignee_fits', 'fit:bagas', 'priority'], 'a single candidate: no Choice, and nobody else to review')
+  assert.deepEqual(Object.keys(alone?.questions ?? {}).sort(), ['assignee_fits', 'fit:agent-a', 'priority'], 'a single candidate: no Choice, and nobody else to review')
   assert.equal(buildRequest(card({ brief: '' }), agents, prompts, 'jev-latest'), null)
   assert.equal(buildRequest(card(), [agent({ active: false })], prompts, 'jev-latest'), null)
   const other = buildRequest(card({ brief: 'changed' }), agents, prompts, 'jev-latest')
@@ -43,12 +43,12 @@ test('the request asks for an assignee and a reviewer among the agents only, eac
 const reply: JevResponse = {
   model: 'jev-1.14.0',
   answers: {
-    assignee: { type: 'choice', choice: 'bagas', confidence: 0.8, probabilities: { bagas: 0.9, rizki: 0.1 } },
+    assignee: { type: 'choice', choice: 'agent-a', confidence: 0.8, probabilities: { 'agent-a': 0.9, 'agent-archive': 0.1 } },
     assignee_fits: { type: 'noul', noul: 0.92 },
     reviewer_fits: { type: 'noul', noul: 0.81 },
     priority: { type: 'score', score: 1.6, confidence: 0.6 },
-    'fit:bagas': { type: 'score', score: 2.7, confidence: 0.7 },
-    'fit:rizki': { type: 'score', score: 0.8, confidence: 0.6 },
+    'fit:agent-a': { type: 'score', score: 2.7, confidence: 0.7 },
+    'fit:agent-archive': { type: 'score', score: 0.8, confidence: 0.6 },
   },
   usage: { input_tokens: 900, output_tokens: 20 }
 }
@@ -57,10 +57,10 @@ test('answers become a decision', () => {
   const request = buildRequest(card(), agents, prompts, 'jev-latest')
   if (!request) throw new Error('no request')
   const decision = parseDecision(reply, request, 42)
-  assert.deepEqual(decision.suggested, { agent: 'bagas', probability: 0.9, anyFits: 0.92, probabilities: { bagas: 0.9, rizki: 0.1 } })
-  assert.deepEqual(decision.fit, { agent: 'bagas', level: 'Strong fit', score: 2.7, confidence: 0.7 })
-  assert.deepEqual(decision.fits.rizki, { level: 'Partial fit', score: 0.8, confidence: 0.6 })
-  assert.deepEqual(decision.reviewer, { agent: 'rizki', probability: 1, anyFits: 0.81 }, 'the only reviewer candidate is the pick')
+  assert.deepEqual(decision.suggested, { agent: 'agent-a', probability: 0.9, anyFits: 0.92, probabilities: { 'agent-a': 0.9, 'agent-archive': 0.1 } })
+  assert.deepEqual(decision.fit, { agent: 'agent-a', level: 'Strong fit', score: 2.7, confidence: 0.7 })
+  assert.deepEqual(decision.fits['agent-archive'], { level: 'Partial fit', score: 0.8, confidence: 0.6 })
+  assert.deepEqual(decision.reviewer, { agent: 'agent-archive', probability: 1, anyFits: 0.81 }, 'the only reviewer candidate is the pick')
   assert.deepEqual(decision.priority, { suggested: 'P1', score: 1.6, confidence: 0.6 })
   assert.throws(() => parseDecision({ ...reply, answers: { ...reply.answers, assignee_fits: { type: 'noul' } } }, request), /assignee_fits/)
   assert.throws(() => parseDecision({ ...reply, answers: { ...reply.answers, assignee: { type: 'choice', choice: 'none', probabilities: { none: 0.6 } } } }, request), /assignee/)
@@ -68,14 +68,14 @@ test('answers become a decision', () => {
 
   const open = buildRequest(card({ persona: '-' }), agents, prompts, 'jev-latest')
   if (!open) throw new Error('no request')
-  const reviewed = parseDecision({ ...reply, answers: { ...reply.answers, reviewer: { type: 'choice', choice: 'rizki', confidence: 0.49, probabilities: { rizki: 0.66, bagas: 0.34 } } } }, open)
-  assert.deepEqual(reviewed.reviewer, { agent: 'rizki', probability: 0.66, anyFits: 0.81 })
+  const reviewed = parseDecision({ ...reply, answers: { ...reply.answers, reviewer: { type: 'choice', choice: 'agent-archive', confidence: 0.49, probabilities: { 'agent-archive': 0.66, 'agent-a': 0.34 } } } }, open)
+  assert.deepEqual(reviewed.reviewer, { agent: 'agent-archive', probability: 0.66, anyFits: 0.81 })
   assert.equal(parseDecision(reply, open).reviewer, null, 'no reviewer answer: no reviewer pick')
 
   const alone = buildRequest(card(), [agent({})], prompts, 'jev-latest')
   if (!alone) throw new Error('no request')
   const single = parseDecision({ model: 'm', answers: { assignee_fits: { type: 'noul', noul: 0.4 }, priority: { type: 'score', score: 1 } } }, alone)
-  assert.deepEqual(single.suggested, { agent: 'bagas', probability: 1, anyFits: 0.4, probabilities: { bagas: 1 } }, 'a single candidate: the Noul decides alone')
+  assert.deepEqual(single.suggested, { agent: 'agent-a', probability: 1, anyFits: 0.4, probabilities: { 'agent-a': 1 } }, 'a single candidate: the Noul decides alone')
   assert.equal(single.reviewer, null)
 })
 
@@ -124,15 +124,15 @@ test('the engine caches by request, skips current cards, and stops on a bad toke
   })
   await engine.init()
   await engine.setContext([card()], agents, prompts)
-  const result = await engine.assess('spec:bagas-x')
+  const result = await engine.assess('spec:agent-a-x')
   assert.equal(result.error, null)
   assert.equal(changed, 1)
-  assert.ok(engine.current()['spec:bagas-x'])
+  assert.ok(engine.current()['spec:agent-a-x'])
   assert.ok(store.decisions)
   await engine.setContext([card({ brief: 'different brief' })], agents, prompts)
   assert.deepEqual(engine.current(), {}, 'a changed brief makes the decision stale')
   responses.push({ status: 401, body: 'nope' })
-  const denied = await engine.assess('spec:bagas-x')
+  const denied = await engine.assess('spec:agent-a-x')
   assert.ok(denied.fatal)
   assert.equal(calls.length, 2)
   assert.match((await engine.status()).lastError ?? '', /refused the API key/)
@@ -166,7 +166,7 @@ test('a decision that waits past its signal ends as Jev did not answer in time',
   await engine.init()
   await engine.setContext([card()], agents, prompts)
   const started = Date.now()
-  const result = await engine.decide('spec:bagas-x', AbortSignal.timeout(50))
+  const result = await engine.decide('spec:agent-a-x', AbortSignal.timeout(50))
   assert.equal(result.decision, null)
   assert.equal(result.error, 'TypeSafe did not answer in time.')
   assert.ok(Date.now() - started < 5000)

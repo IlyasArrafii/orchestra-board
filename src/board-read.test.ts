@@ -146,85 +146,85 @@ function mainFixture(team: string): Answers {
     JSON.stringify({
       version: 1,
       agents: [
-        { id: 'bagas', name: 'Bagas' },
-        { id: 'Tris', name: 'Tris' },
+        { id: 'agent-a', name: 'Agent A' },
+        { id: 'Reviewer-B', name: 'Reviewer B' },
         { id: 'lead', name: 'Lena' },
         { id: 'dewi', name: 'Dewi' },
         { id: 'dewi-lestari', name: 'Dewi Lestari' }
       ],
-      // bgs is Bagas's old ID; `ghost` points to nobody and is ignored.
-      renamed: { bgs: 'bagas', ghost: 'nobody' }
+      // bgs is Agent A's old ID; `ghost` points to nobody and is ignored.
+      renamed: { bgs: 'agent-a', ghost: 'nobody' }
     })
   )
   const longBrief = `**Priority:** p1\n\n${'Long brief line.\n'.repeat(2_500)}`
   const cards: CardSeed[] = [
-    { file: 'bagas-idle.md', agent: 'Bagas', title: 'Idle', lines: ['**Priority:** P3', '**Start:** manual', '**Assignee:** bagas', '**Reviewer:** tris', '**Branch:** new'] },
-    { file: 'bagas-later.md', agent: 'Bagas', title: 'Later', lines: ['**Priority:** P2', '**Depends on:** Idle; tasks/missing.md', '**Depends on:** none'] },
-    { file: 'bagas-free.md', agent: 'Bagas', title: 'Free', lines: ['**Priority:** P2', '**Depends on:** tasks/bagas-shipped.md'] },
-    { file: 'bagas-renamed-dep.md', agent: 'Bagas', title: 'Renamed dep', lines: ['**Depends on:** tasks/bgs-oldname.md'] },
-    { file: 'bagas-old.md', agent: 'Bagas', title: 'Old', review: ['Approved — 2026-11-08 (user). Fine.'] },
-    { file: 'bagas-pend.md', agent: 'Bagas', title: 'Pend', tasks: [{ id: 'task_pend', status: 'pending' }] },
-    { file: 'bagas-ready.md', agent: 'Bagas', title: 'Ready', crlf: true, tasks: [{ id: 'task_ready', status: 'ready', created: '2026-11-09T12:00:00' }] },
+    { file: 'agent-a-idle.md', agent: 'Agent A', title: 'Idle', lines: ['**Priority:** P3', '**Start:** manual', '**Assignee:** agent-a', '**Reviewer:** reviewer-b', '**Branch:** new'] },
+    { file: 'agent-a-later.md', agent: 'Agent A', title: 'Later', lines: ['**Priority:** P2', '**Depends on:** Idle; tasks/missing.md', '**Depends on:** none'] },
+    { file: 'agent-a-free.md', agent: 'Agent A', title: 'Free', lines: ['**Priority:** P2', '**Depends on:** tasks/agent-a-shipped.md'] },
+    { file: 'agent-a-renamed-dep.md', agent: 'Agent A', title: 'Renamed dep', lines: ['**Depends on:** tasks/bgs-oldname.md'] },
+    { file: 'agent-a-old.md', agent: 'Agent A', title: 'Old', review: ['Approved — 2026-11-08 (user). Fine.'] },
+    { file: 'agent-a-pend.md', agent: 'Agent A', title: 'Pend', tasks: [{ id: 'task_pend', status: 'pending' }] },
+    { file: 'agent-a-ready.md', agent: 'Agent A', title: 'Ready', crlf: true, tasks: [{ id: 'task_ready', status: 'ready', created: '2026-11-09T12:00:00' }] },
     { file: 'dewi-lestari-work.md', agent: 'Dewi Lestari', title: 'Work', run: 'run_2', tasks: [{ id: 'task_work', status: 'dispatched', deps: '["task_pend"]' }] },
-    { file: 'bagas-gated.md', agent: 'Bagas', title: 'Gated', tasks: [{ id: 'task_gated', status: 'blocked' }] },
-    { file: 'bagas-gated2.md', agent: 'Bagas', title: 'Gated two', tasks: [{ id: 'task_gated2', status: 'blocked' }] },
-    { file: 'bagas-live.md', agent: 'Bagas', title: 'Live', tasks: [{ id: 'task_live', status: 'blocked' }] },
-    { file: 'bagas-ended.md', agent: 'Bagas', title: 'Ended', tasks: [{ id: 'task_ended', status: 'blocked' }] },
-    { file: 'bagas-unread.md', agent: 'Bagas', title: 'Unread', run: 'run_3', tasks: [{ id: 'task_unread', status: 'blocked' }] },
-    { file: 'bagas-broke.md', agent: 'Bagas', title: 'Broke', tasks: [{ id: 'task_broke', status: 'failed', result: 'worker crashed' }] },
-    { file: 'bagas-dropped.md', agent: 'Bagas', title: 'Dropped', tasks: [{ id: 'task_dropped', status: 'failed', result: 'Cancelled by the user' }] },
-    { file: 'bagas-dropped-merged.md', agent: 'Bagas', title: 'Dropped merged', review: ['Merged — 2026-11-09 10:00 UTC (user via Orchestra Board).'], tasks: [{ id: 'task_dropped_merged', status: 'failed', result: 'Cancelled by the user' }] },
-    { file: 'bagas-gaveup.md', agent: 'Bagas', title: 'Gave up', review: ['Closed — 2026-11-09 (user). Not needed.'], tasks: [{ id: 'task_gaveup', status: 'failed', result: '{"outcome":"failed","subject":"Could not","body":"No."}' }] },
-    { file: 'bagas-shipped.md', agent: 'Bagas', title: 'Shipped', review: ['Approved — 2026-11-09 (user). Good.'], tasks: [completed('task_shipped', 'Shipped', { result: done('Shipped', { reportPath: '  C:/reports/shipped.md ', filesModified: ['a.ts', '', null, 'b.ts'] }) })] },
-    { file: 'bagas-merged.md', agent: 'Bagas', title: 'Merged', lines: ['**Priority:** P1', '**Branch:** orchestra/bagas-merged'], review: ['Approved — 2026-11-09 (user).', 'Merged — 2026-11-09 10:00 UTC (user via Orchestra Board).'], tasks: [completed('task_merged')] },
-    { file: 'bagas-closed.md', agent: 'Bagas', title: 'Closed', review: ['Closed — 2026-11-09 (user).'], tasks: [completed('task_closed')] },
-    { file: 'tris-review-shipped.md', agent: 'Tris', title: 'Review — Shipped', lines: ['**Priority:** P2', '**Reviews:** tasks/bagas-shipped.md (round 1)'], tasks: [completed('task_rev_shipped', 'Reviewed')] },
-    { file: 'tris-consult-shipped.md', agent: 'Tris', title: 'Consult — Shipped', lines: ['**Consults:** tasks/bagas-shipped.md (1)'], tasks: [completed('task_con_shipped', 'Answered')] },
-    { file: 'lead-triage-shipped.md', agent: 'Lena', title: 'Triage — Shipped', lines: ['**Triages:** tasks/bagas-shipped.md (round 1)'], tasks: [completed('task_tri_shipped', 'Triaged')] },
-    { file: 'bagas-redo.md', agent: 'Bagas', title: 'Redo', review: ['Changes requested — 2026-11-09 (user). Fix it.'], tasks: [completed('task_redo')] },
-    { file: 'bagas-redo2.md', agent: 'Bagas', title: 'Redo two', review: ['Changes requested — 2026-11-09 (user). Fix it.', 'Rework — 2026-11-09 (user via Orchestra Board). Restarted.'], tasks: [completed('task_redo2')] },
-    { file: 'bagas-interim.md', agent: 'Bagas', title: 'Interim', review: ['Interim — 2026-11-09 (user). Notes:', '  1. Approved — part of the note.', '', '  2. Merged — so is this.  '], tasks: [completed('task_interim')] },
-    { file: 'bagas-plain.md', agent: 'Bagas', title: 'Plain', tasks: [completed('task_plain', 'Plain', { result: done('Plain', { body: 'x'.repeat(20_050) }) })] },
-    { file: 'bagas-await.md', agent: 'Bagas', title: 'Await', tasks: [completed('task_await')] },
-    { file: 'tris-review-await.md', agent: 'Tris', title: 'Review — Await', lines: ['**Reviews:** tasks/bagas-await.md'] },
-    { file: 'bagas-inrev.md', agent: 'Bagas', title: 'In rev', tasks: [completed('task_inrev')] },
-    { file: 'tris-review-inrev.md', agent: 'Tris', title: 'Review — In rev', lines: ['**Reviews:** tasks/bagas-inrev.md (round 1)'], tasks: [{ id: 'task_rev_inrev', status: 'dispatched' }] },
-    { file: 'tris-review-inrev-x.md', agent: 'Tris', title: 'Review — In rev', lines: ['**Reviews:** tasks/bagas-inrev.md (round 1)', '**Note:** a second review'] },
-    { file: 'bagas-tri.md', agent: 'Bagas', title: 'Tri', tasks: [completed('task_tri')] },
-    { file: 'tris-review-tri.md', agent: 'Tris', title: 'Review — Tri', lines: ['**Reviews:** tasks/bagas-tri.md (round 1)'], tasks: [completed('task_rev_tri')] },
-    { file: 'lead-triage-tri.md', agent: 'Lena', title: 'Triage — Tri', lines: ['**Triages:** tasks/bagas-tri.md (round 1)'], tasks: [{ id: 'task_tri_tri', status: 'dispatched' }] },
+    { file: 'agent-a-gated.md', agent: 'Agent A', title: 'Gated', tasks: [{ id: 'task_gated', status: 'blocked' }] },
+    { file: 'agent-a-gated2.md', agent: 'Agent A', title: 'Gated two', tasks: [{ id: 'task_gated2', status: 'blocked' }] },
+    { file: 'agent-a-live.md', agent: 'Agent A', title: 'Live', tasks: [{ id: 'task_live', status: 'blocked' }] },
+    { file: 'agent-a-ended.md', agent: 'Agent A', title: 'Ended', tasks: [{ id: 'task_ended', status: 'blocked' }] },
+    { file: 'agent-a-unread.md', agent: 'Agent A', title: 'Unread', run: 'run_3', tasks: [{ id: 'task_unread', status: 'blocked' }] },
+    { file: 'agent-a-broke.md', agent: 'Agent A', title: 'Broke', tasks: [{ id: 'task_broke', status: 'failed', result: 'worker crashed' }] },
+    { file: 'agent-a-dropped.md', agent: 'Agent A', title: 'Dropped', tasks: [{ id: 'task_dropped', status: 'failed', result: 'Cancelled by the user' }] },
+    { file: 'agent-a-dropped-merged.md', agent: 'Agent A', title: 'Dropped merged', review: ['Merged — 2026-11-09 10:00 UTC (user via Orchestra Board).'], tasks: [{ id: 'task_dropped_merged', status: 'failed', result: 'Cancelled by the user' }] },
+    { file: 'agent-a-gaveup.md', agent: 'Agent A', title: 'Gave up', review: ['Closed — 2026-11-09 (user). Not needed.'], tasks: [{ id: 'task_gaveup', status: 'failed', result: '{"outcome":"failed","subject":"Could not","body":"No."}' }] },
+    { file: 'agent-a-shipped.md', agent: 'Agent A', title: 'Shipped', review: ['Approved — 2026-11-09 (user). Good.'], tasks: [completed('task_shipped', 'Shipped', { result: done('Shipped', { reportPath: '  C:/reports/shipped.md ', filesModified: ['a.ts', '', null, 'b.ts'] }) })] },
+    { file: 'agent-a-merged.md', agent: 'Agent A', title: 'Merged', lines: ['**Priority:** P1', '**Branch:** orchestra/agent-a-merged'], review: ['Approved — 2026-11-09 (user).', 'Merged — 2026-11-09 10:00 UTC (user via Orchestra Board).'], tasks: [completed('task_merged')] },
+    { file: 'agent-a-closed.md', agent: 'Agent A', title: 'Closed', review: ['Closed — 2026-11-09 (user).'], tasks: [completed('task_closed')] },
+    { file: 'reviewer-b-review-shipped.md', agent: 'Reviewer B', title: 'Review — Shipped', lines: ['**Priority:** P2', '**Reviews:** tasks/agent-a-shipped.md (round 1)'], tasks: [completed('task_rev_shipped', 'Reviewed')] },
+    { file: 'reviewer-b-consult-shipped.md', agent: 'Reviewer B', title: 'Consult — Shipped', lines: ['**Consults:** tasks/agent-a-shipped.md (1)'], tasks: [completed('task_con_shipped', 'Answered')] },
+    { file: 'lead-triage-shipped.md', agent: 'Lena', title: 'Triage — Shipped', lines: ['**Triages:** tasks/agent-a-shipped.md (round 1)'], tasks: [completed('task_tri_shipped', 'Triaged')] },
+    { file: 'agent-a-redo.md', agent: 'Agent A', title: 'Redo', review: ['Changes requested — 2026-11-09 (user). Fix it.'], tasks: [completed('task_redo')] },
+    { file: 'agent-a-redo2.md', agent: 'Agent A', title: 'Redo two', review: ['Changes requested — 2026-11-09 (user). Fix it.', 'Rework — 2026-11-09 (user via Orchestra Board). Restarted.'], tasks: [completed('task_redo2')] },
+    { file: 'agent-a-interim.md', agent: 'Agent A', title: 'Interim', review: ['Interim — 2026-11-09 (user). Notes:', '  1. Approved — part of the note.', '', '  2. Merged — so is this.  '], tasks: [completed('task_interim')] },
+    { file: 'agent-a-plain.md', agent: 'Agent A', title: 'Plain', tasks: [completed('task_plain', 'Plain', { result: done('Plain', { body: 'x'.repeat(20_050) }) })] },
+    { file: 'agent-a-await.md', agent: 'Agent A', title: 'Await', tasks: [completed('task_await')] },
+    { file: 'reviewer-b-review-await.md', agent: 'Reviewer B', title: 'Review — Await', lines: ['**Reviews:** tasks/agent-a-await.md'] },
+    { file: 'agent-a-inrev.md', agent: 'Agent A', title: 'In rev', tasks: [completed('task_inrev')] },
+    { file: 'reviewer-b-review-inrev.md', agent: 'Reviewer B', title: 'Review — In rev', lines: ['**Reviews:** tasks/agent-a-inrev.md (round 1)'], tasks: [{ id: 'task_rev_inrev', status: 'dispatched' }] },
+    { file: 'reviewer-b-review-inrev-x.md', agent: 'Reviewer B', title: 'Review — In rev', lines: ['**Reviews:** tasks/agent-a-inrev.md (round 1)', '**Note:** a second review'] },
+    { file: 'agent-a-tri.md', agent: 'Agent A', title: 'Tri', tasks: [completed('task_tri')] },
+    { file: 'reviewer-b-review-tri.md', agent: 'Reviewer B', title: 'Review — Tri', lines: ['**Reviews:** tasks/agent-a-tri.md (round 1)'], tasks: [completed('task_rev_tri')] },
+    { file: 'lead-triage-tri.md', agent: 'Lena', title: 'Triage — Tri', lines: ['**Triages:** tasks/agent-a-tri.md (round 1)'], tasks: [{ id: 'task_tri_tri', status: 'dispatched' }] },
     // Three rounds, two started in the same second: board.ps1's Sort-Object put them in an order a stable sort would not.
-    { file: 'bagas-rounds.md', agent: 'Bagas', title: 'Rounds', tasks: [completed('task_r_x', 'X', { created: '2026-11-09 11:00:00' }), completed('task_r_y', 'Y', { created: '2026-11-09 11:00:00' }), completed('task_r_z', 'Z', { created: '2026-11-09 09:00:00' })] },
-    { file: 'tris-review-rounds.md', agent: 'Tris', title: 'Review — Rounds', lines: ['**Reviews:** tasks/bagas-rounds.md (round 1)'], tasks: [completed('task_rev_r1')] },
-    { file: 'tris-review-rounds-r3.md', agent: 'Tris', title: 'Review — Rounds', lines: ['**Reviews:** tasks/bagas-rounds.md (round 3)'], tasks: [completed('task_rev_r3')] },
-    { file: 'bagas-oldname.md', agent: 'Bagas', title: 'Old name', tasks: [completed('task_oldname')] },
-    { file: 'tris-review-oldname.md', agent: 'Tris', title: 'Review — Old name', lines: ['**Reviews:** tasks/bgs-oldname.md (round 1)'], tasks: [completed('task_rev_oldname')] },
+    { file: 'agent-a-rounds.md', agent: 'Agent A', title: 'Rounds', tasks: [completed('task_r_x', 'X', { created: '2026-11-09 11:00:00' }), completed('task_r_y', 'Y', { created: '2026-11-09 11:00:00' }), completed('task_r_z', 'Z', { created: '2026-11-09 09:00:00' })] },
+    { file: 'reviewer-b-review-rounds.md', agent: 'Reviewer B', title: 'Review — Rounds', lines: ['**Reviews:** tasks/agent-a-rounds.md (round 1)'], tasks: [completed('task_rev_r1')] },
+    { file: 'reviewer-b-review-rounds-r3.md', agent: 'Reviewer B', title: 'Review — Rounds', lines: ['**Reviews:** tasks/agent-a-rounds.md (round 3)'], tasks: [completed('task_rev_r3')] },
+    { file: 'agent-a-oldname.md', agent: 'Agent A', title: 'Old name', tasks: [completed('task_oldname')] },
+    { file: 'reviewer-b-review-oldname.md', agent: 'Reviewer B', title: 'Review — Old name', lines: ['**Reviews:** tasks/bgs-oldname.md (round 1)'], tasks: [completed('task_rev_oldname')] },
     // Rounds their worker reported as failed: a review not started yet keeps the failure; a started review, running or
     // finished, shows as it does for a completed round; a merged one reads Merged.
-    { file: 'bagas-flagged.md', agent: 'Bagas', title: 'Flagged', tasks: [reportedFailed('task_flagged')] },
-    { file: 'tris-review-flagged.md', agent: 'Tris', title: 'Review — Flagged', lines: ['**Reviews:** tasks/bagas-flagged.md (round 1)'] },
-    { file: 'bagas-flagged-inrev.md', agent: 'Bagas', title: 'Flagged in rev', tasks: [reportedFailed('task_flagged_inrev')] },
-    { file: 'tris-review-flagged-inrev.md', agent: 'Tris', title: 'Review — Flagged in rev', lines: ['**Reviews:** tasks/bagas-flagged-inrev.md (round 1)'], tasks: [{ id: 'task_rev_flagged_inrev', status: 'dispatched' }] },
-    { file: 'bagas-flagged-rev.md', agent: 'Bagas', title: 'Flagged rev', tasks: [reportedFailed('task_flagged_rev')] },
-    { file: 'tris-review-flagged-rev.md', agent: 'Tris', title: 'Review — Flagged rev', lines: ['**Reviews:** tasks/bagas-flagged-rev.md (round 1)'], tasks: [completed('task_rev_flagged_rev', 'Approve')] },
-    { file: 'bagas-flagged-merged.md', agent: 'Bagas', title: 'Flagged merged', lines: ['**Branch:** orchestra/bagas-flagged-merged'], review: ['Merged — 2026-11-09 10:00 UTC (user via Orchestra Board).'], tasks: [reportedFailed('task_flagged_merged')] },
-    { file: 'bagas-flagged-approved.md', agent: 'Bagas', title: 'Flagged approved', review: ['Approved — 2026-11-09 (user). PR open.'], tasks: [reportedFailed('task_flagged_approved')] },
+    { file: 'agent-a-flagged.md', agent: 'Agent A', title: 'Flagged', tasks: [reportedFailed('task_flagged')] },
+    { file: 'reviewer-b-review-flagged.md', agent: 'Reviewer B', title: 'Review — Flagged', lines: ['**Reviews:** tasks/agent-a-flagged.md (round 1)'] },
+    { file: 'agent-a-flagged-inrev.md', agent: 'Agent A', title: 'Flagged in rev', tasks: [reportedFailed('task_flagged_inrev')] },
+    { file: 'reviewer-b-review-flagged-inrev.md', agent: 'Reviewer B', title: 'Review — Flagged in rev', lines: ['**Reviews:** tasks/agent-a-flagged-inrev.md (round 1)'], tasks: [{ id: 'task_rev_flagged_inrev', status: 'dispatched' }] },
+    { file: 'agent-a-flagged-rev.md', agent: 'Agent A', title: 'Flagged rev', tasks: [reportedFailed('task_flagged_rev')] },
+    { file: 'reviewer-b-review-flagged-rev.md', agent: 'Reviewer B', title: 'Review — Flagged rev', lines: ['**Reviews:** tasks/agent-a-flagged-rev.md (round 1)'], tasks: [completed('task_rev_flagged_rev', 'Approve')] },
+    { file: 'agent-a-flagged-merged.md', agent: 'Agent A', title: 'Flagged merged', lines: ['**Branch:** orchestra/agent-a-flagged-merged'], review: ['Merged — 2026-11-09 10:00 UTC (user via Orchestra Board).'], tasks: [reportedFailed('task_flagged_merged')] },
+    { file: 'agent-a-flagged-approved.md', agent: 'Agent A', title: 'Flagged approved', review: ['Approved — 2026-11-09 (user). PR open.'], tasks: [reportedFailed('task_flagged_approved')] },
     // A round that failed with no report still follows its Done verdict.
-    { file: 'bagas-broke-merged.md', agent: 'Bagas', title: 'Broke merged', review: ['Merged — 2026-11-09 10:00 UTC (user via Orchestra Board).'], tasks: [{ id: 'task_broke_merged', status: 'failed', result: 'worker crashed' }] },
-    { file: 'bagas-broke-approved.md', agent: 'Bagas', title: 'Broke approved', review: ['Approved — 2026-11-09 (user). PR open.'], tasks: [{ id: 'task_broke_approved', status: 'failed', result: 'worker crashed' }] },
-    { file: 'bagas-broke-closed.md', agent: 'Bagas', title: 'Broke closed', review: ['Closed — 2026-11-09 (user).'], tasks: [{ id: 'task_broke_closed', status: 'failed', result: 'worker crashed' }] },
-    { file: 'bagas-odd.md', agent: 'Bagas', title: 'Odd', tasks: [{ id: 'task_odd', status: 'paused' }] },
+    { file: 'agent-a-broke-merged.md', agent: 'Agent A', title: 'Broke merged', review: ['Merged — 2026-11-09 10:00 UTC (user via Orchestra Board).'], tasks: [{ id: 'task_broke_merged', status: 'failed', result: 'worker crashed' }] },
+    { file: 'agent-a-broke-approved.md', agent: 'Agent A', title: 'Broke approved', review: ['Approved — 2026-11-09 (user). PR open.'], tasks: [{ id: 'task_broke_approved', status: 'failed', result: 'worker crashed' }] },
+    { file: 'agent-a-broke-closed.md', agent: 'Agent A', title: 'Broke closed', review: ['Closed — 2026-11-09 (user).'], tasks: [{ id: 'task_broke_closed', status: 'failed', result: 'worker crashed' }] },
+    { file: 'agent-a-odd.md', agent: 'Agent A', title: 'Odd', tasks: [{ id: 'task_odd', status: 'paused' }] },
     // Started as P2, edited to P1 since: linked by its heading.
-    { file: 'bagas-edited.md', agent: 'Bagas', title: 'Edited', lines: ['**Priority:** P1'], startedAs: specText({ agent: 'Bagas', title: 'Edited' }), tasks: [{ id: 'task_edited', status: 'dispatched' }] },
-    { file: 'bagas-follow.md', agent: 'Bagas', title: 'Follow', lines: ['**Priority:** P3', '**Follow-up of:** Shipped', '**From:** Lena (lead), through inbox/'] },
-    { file: 'bagas-long.md', agent: 'Bagas', title: 'Long', lines: [longBrief] },
+    { file: 'agent-a-edited.md', agent: 'Agent A', title: 'Edited', lines: ['**Priority:** P1'], startedAs: specText({ agent: 'Agent A', title: 'Edited' }), tasks: [{ id: 'task_edited', status: 'dispatched' }] },
+    { file: 'agent-a-follow.md', agent: 'Agent A', title: 'Follow', lines: ['**Priority:** P3', '**Follow-up of:** Shipped', '**From:** Lena (lead), through inbox/'] },
+    { file: 'agent-a-long.md', agent: 'Agent A', title: 'Long', lines: [longBrief] },
     { file: 'unassigned-thing.md', agent: 'Nobody', title: 'Thing' },
     { file: 'dewi-solo.md', agent: 'Dewi', title: 'Solo' }
   ]
   const byRun = seed(team, cards, [
-    { id: 'task_inline', run: 'run_1', status: 'completed', spec: '# Task: Inline thing\r\n\r\n---\r\nBelow the divider.', title: 'bagas: Inline thing', completed: '2026-11-09 09:00:00', result: done('Inline') },
+    { id: 'task_inline', run: 'run_1', status: 'completed', spec: '# Task: Inline thing\r\n\r\n---\r\nBelow the divider.', title: 'agent-a: Inline thing', completed: '2026-11-09 09:00:00', result: done('Inline') },
     { id: 'task_inline2', run: 'run_2', status: 'dispatched', spec: 'Do a quick fix.', title: 'Nobody: quick fix' },
-    { id: 'task_resolver', run: 'run_1', status: 'dispatched', spec: '# Task: Resolve\n\n**Resolves:** tasks/bagas-merged.md\n', title: 'Bagas: Resolve' }
+    { id: 'task_resolver', run: 'run_1', status: 'dispatched', spec: '# Task: Resolve\n\n**Resolves:** tasks/agent-a-merged.md\n', title: 'Agent A: Resolve' }
   ])
   writeFileSync(join(team, 'tasks', 'notes.md'), 'just some notes, no heading\n')
   writeFileSync(join(team, 'tasks', 'ignored.txt'), 'not a spec')
@@ -258,17 +258,17 @@ test('the Node reader builds the board board.ps1 built: every column and state, 
     assert.deepEqual([...new Set(snapshot.items.map((item) => item.column))].sort(), ['Backlog', 'Done', 'In Progress', 'Under Review'])
     const card = (key: string) => snapshot.items.find((item) => item.key === key) as BoardItem
     // A few of the cases the fixture is there for.
-    assert.deepEqual(card('spec:bagas-rounds').rounds?.map((round) => round.taskId), ['task_r_z', 'task_r_y', 'task_r_x'])
-    assert.deepEqual([card('spec:bagas-rounds').label, card('spec:bagas-inrev').label, card('spec:bagas-await').label, card('spec:bagas-tri').label], ['Reviewed by Tris', 'In review: Tris', 'Review not started: Tris', 'Triaging: Lena'])
-    assert.deepEqual(card('spec:bagas-later').waitingFor, ['Idle', 'tasks/missing.md (no such task)'])
-    assert.deepEqual([card('spec:bagas-renamed-dep').state, card('spec:bagas-oldname').state], ['waiting', 'reviewed'])
-    assert.deepEqual([card('spec:bagas-gated2').state, card('spec:bagas-unread').state, card('spec:bagas-ended').state], ['blocked', 'blocked', 'failed'])
+    assert.deepEqual(card('spec:agent-a-rounds').rounds?.map((round) => round.taskId), ['task_r_z', 'task_r_y', 'task_r_x'])
+    assert.deepEqual([card('spec:agent-a-rounds').label, card('spec:agent-a-inrev').label, card('spec:agent-a-await').label, card('spec:agent-a-tri').label], ['Reviewed by Reviewer B', 'In review: Reviewer B', 'Review not started: Reviewer B', 'Triaging: Lena'])
+    assert.deepEqual(card('spec:agent-a-later').waitingFor, ['Idle', 'tasks/missing.md (no such task)'])
+    assert.deepEqual([card('spec:agent-a-renamed-dep').state, card('spec:agent-a-oldname').state], ['waiting', 'reviewed'])
+    assert.deepEqual([card('spec:agent-a-gated2').state, card('spec:agent-a-unread').state, card('spec:agent-a-ended').state], ['blocked', 'blocked', 'failed'])
     assert.deepEqual(
-      ['bagas-flagged', 'bagas-flagged-inrev', 'bagas-flagged-rev', 'bagas-flagged-merged', 'bagas-flagged-approved', 'bagas-gaveup'].map((name) => [card(`spec:${name}`).state, card(`spec:${name}`).label]),
+      ['agent-a-flagged', 'agent-a-flagged-inrev', 'agent-a-flagged-rev', 'agent-a-flagged-merged', 'agent-a-flagged-approved', 'agent-a-gaveup'].map((name) => [card(`spec:${name}`).state, card(`spec:${name}`).label]),
       [
         ['failed', 'Failed: needs a look'],
-        ['reviewing', 'In review: Tris'],
-        ['reviewed', 'Reviewed by Tris'],
+        ['reviewing', 'In review: Reviewer B'],
+        ['reviewed', 'Reviewed by Reviewer B'],
         ['merged', 'Merged'],
         ['approved', 'Approved'],
         ['failed-resolved', 'Failed, resolved']
@@ -276,7 +276,7 @@ test('the Node reader builds the board board.ps1 built: every column and state, 
       'a round reported as failed shows its started review and follows its Done verdict'
     )
     assert.deepEqual(
-      ['bagas-broke-merged', 'bagas-broke-approved', 'bagas-broke-closed', 'bagas-dropped', 'bagas-dropped-merged'].map((name) => {
+      ['agent-a-broke-merged', 'agent-a-broke-approved', 'agent-a-broke-closed', 'agent-a-dropped', 'agent-a-dropped-merged'].map((name) => {
         const { column, state, label, report } = card(`spec:${name}`)
         return [column, state, label, report]
       }),
@@ -289,8 +289,8 @@ test('the Node reader builds the board board.ps1 built: every column and state, 
       ],
       'a failed round with no report follows its Done verdict, and a cancelled task still reads Cancelled'
     )
-    assert.equal(card('spec:bagas-dropped-merged').review?.verdict, 'Merged', 'cancellation takes precedence over a Merged verdict')
-    assert.equal(card('task:task_inline').persona, 'bagas')
+    assert.equal(card('spec:agent-a-dropped-merged').review?.verdict, 'Merged', 'cancellation takes precedence over a Merged verdict')
+    assert.equal(card('task:task_inline').persona, 'agent-a')
     assert.ok(!snapshot.items.some((item) => item.key === 'task:task_resolver' || item.key === 'task:task_legacy'))
   })
 )
@@ -387,18 +387,18 @@ test('a card follows the review of its round started last, whatever its reviewer
 
 test('the Node reader builds the board board.ps1 built without a readable team.json, and with no runs at all', () =>
   withFolder(async ({ team, bin }) => {
-    writeFileSync(join(team, 'agents', 'bagas.md'), '# Bagas\n')
-    writeFileSync(join(team, 'agents', 'Tris.md'), '# Tris\n')
+    writeFileSync(join(team, 'agents', 'agent-a.md'), '# Agent A\n')
+    writeFileSync(join(team, 'agents', 'Reviewer-B.md'), '# Reviewer B\n')
     const cards: CardSeed[] = [
-      { file: 'bagas-one.md', agent: 'Bagas', title: 'One', tasks: [completed('task_one')] },
-      { file: 'tris-review-one.md', agent: 'Tris', title: 'Review — One', lines: ['**Reviews:** tasks/bagas-one.md (round 1)'], tasks: [{ id: 'task_rev_one', status: 'dispatched' }] },
-      { file: 'tris-two.md', agent: 'Tris', title: 'Two', lines: ['**Depends on:** one'] }
+      { file: 'agent-a-one.md', agent: 'Agent A', title: 'One', tasks: [completed('task_one')] },
+      { file: 'reviewer-b-review-one.md', agent: 'Reviewer B', title: 'Review — One', lines: ['**Reviews:** tasks/agent-a-one.md (round 1)'], tasks: [{ id: 'task_rev_one', status: 'dispatched' }] },
+      { file: 'reviewer-b-two.md', agent: 'Reviewer B', title: 'Two', lines: ['**Depends on:** one'] }
     ]
     const byRun = seed(team, cards)
     const answers: Answers = { replies: { 'run-list': { runs: [{ id: 'run_1', objective: 'Board' }] }, 'task-list run_1': { tasks: byRun.run_1 } } }
     writeFileSync(join(team, 'team.json'), '{ not json')
     const broken = await assertExpected('team-json-unreadable', team, bin, answers)
-    assert.equal(broken.items.find((item) => item.key === 'spec:bagas-one')?.label, 'In review: tris', 'no names without team.json: the ID')
+    assert.equal(broken.items.find((item) => item.key === 'spec:agent-a-one')?.label, 'In review: reviewer-b', 'no names without team.json: the ID')
     rmSync(join(team, 'team.json'))
     await assertExpected('team-json-missing', team, bin, answers)
     await assertExpected('no-runs', team, bin, { replies: { 'run-list': { runs: [] } } })

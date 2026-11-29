@@ -2,15 +2,15 @@ import { assert, test } from 'orca/testing'
 import { earlierStart, orcaTime, RECENT_START_MS, tasksOfSpec, type StartCheck } from './start-guard'
 import type { OrcaTaskRow, RecordedRun } from './task-actions'
 
-const SPEC = '# Bagas\nYou build.\n\n---\n\n# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n'
+const SPEC = '# Agent A\nYou build.\n\n---\n\n# Task: Build the API\n\n**Priority:** P1\n\nBuild it.\n'
 const NOW = Date.parse('2026-11-09T06:30:00Z')
 
 function run(over: Partial<RecordedRun>): RecordedRun {
-  return { runId: 'run_board', taskId: 'task_1', dispatchId: 'ctx_1', key: 'spec:bagas-build-the-api', agent: 'bagas', kind: 'work', startedAt: '2026-11-09T06:25:00.000Z', ...over }
+  return { runId: 'run_board', taskId: 'task_1', dispatchId: 'ctx_1', key: 'spec:agent-a-build-the-api', agent: 'agent-a', kind: 'work', startedAt: '2026-11-09T06:25:00.000Z', ...over }
 }
 
 function check(over: Partial<StartCheck>): StartCheck {
-  return { kind: 'start', item: { taskId: null }, specText: SPEC, keys: ['spec:bagas-build-the-api'], runs: [], tasks: [], now: NOW, ...over }
+  return { kind: 'start', item: { taskId: null }, specText: SPEC, keys: ['spec:agent-a-build-the-api'], runs: [], tasks: [], now: NOW, ...over }
 }
 
 test('orcaTime reads Orca\'s zone-less UTC times and ISO; junk is null', () => {
@@ -32,10 +32,10 @@ test('tasksOfSpec links tasks as the reader does: Orca\'s copy starts the file, 
 })
 
 test("a review spec links only to Orca's copies of itself, not to another review of the card with the same # Task: line", () => {
-  const review = (reviewer: string) => `# ${reviewer}\n\n---\n\n# Task: Review — Build the API\n\n**Priority:** P1\n**Reviews:** tasks/bagas-build-the-api.md (round 1)\n\nReview it.\n`
-  const tris: OrcaTaskRow = { id: 'a', spec: review('Tris'), status: 'completed' }
-  assert.deepEqual(tasksOfSpec([tris], review('Rizki')), [])
-  assert.deepEqual(tasksOfSpec([tris], review('Tris')).map((task) => task.id), ['a'])
+  const review = (reviewer: string) => `# ${reviewer}\n\n---\n\n# Task: Review — Build the API\n\n**Priority:** P1\n**Reviews:** tasks/agent-a-build-the-api.md (round 1)\n\nReview it.\n`
+  const agentB: OrcaTaskRow = { id: 'a', spec: review('Agent B'), status: 'completed' }
+  assert.deepEqual(tasksOfSpec([agentB], review('Agent Archive')), [])
+  assert.deepEqual(tasksOfSpec([agentB], review('Agent B')).map((task) => task.id), ['a'])
 })
 
 test('a card that never ran: any task of its spec, its own task, or a start in the last 10 minutes refuses', () => {
@@ -44,17 +44,17 @@ test('a card that never ran: any task of its spec, its own task, or a start in t
   assert.equal(earlierStart(check({ tasks: [{ id: 'task_2', spec: SPEC, status: 'completed', created_at: '2026-11-01 10:00:00' }] })), 'Orca task task_2 (completed)')
   assert.equal(earlierStart(check({ runs: [run({})] })), 'Orca task task_1, started 2026-11-09T06:25:00.000Z')
   // Recorded under the name the spec had before an assign renamed it.
-  assert.match(earlierStart(check({ keys: ['spec:unassigned-build-the-api', 'spec:bagas-build-the-api'], runs: [run({ key: 'spec:unassigned-build-the-api' })] })) ?? '', /task_1/)
+  assert.match(earlierStart(check({ keys: ['spec:unassigned-build-the-api', 'spec:agent-a-build-the-api'], runs: [run({ key: 'spec:unassigned-build-the-api' })] })) ?? '', /task_1/)
 })
 
 test('the 10-minute window: an older record, or another card\'s, does not refuse', () => {
   const old = new Date(NOW - RECENT_START_MS - 1000).toISOString()
   assert.equal(earlierStart(check({ runs: [run({ startedAt: old })] })), null)
-  assert.equal(earlierStart(check({ runs: [run({ key: 'spec:bagas-other' })] })), null)
+  assert.equal(earlierStart(check({ runs: [run({ key: 'spec:agent-a-other' })] })), null)
 })
 
 test('a rework follows its own finished task, but not a running one or a recent start Orca does not show finished', () => {
-  const reworked = `${SPEC}\n## Review\nChanges requested — note\nRework — Bagas restarted.\n`
+  const reworked = `${SPEC}\n## Review\nChanges requested — note\nRework — Agent A restarted.\n`
   const finished: OrcaTaskRow = { id: 'task_1', spec: SPEC, status: 'completed', created_at: '2026-11-09 06:25:00' }
   assert.equal(earlierStart(check({ kind: 'rework', item: { taskId: 'task_1' }, specText: reworked, runs: [run({})], tasks: [finished] })), null)
   const second: OrcaTaskRow = { id: 'task_2', spec: reworked, status: 'dispatched', created_at: '2026-11-09 06:29:00' }
@@ -66,7 +66,7 @@ test('a rework follows its own task that Orca left blocked after its worker ende
   const reworked = `${SPEC}
 ## Review
 Changes requested — note
-Rework — Bagas restarted.
+Rework — Agent A restarted.
 `
   const blocked: OrcaTaskRow = { id: 'task_1', spec: SPEC, status: 'blocked', created_at: '2026-11-09 06:25:00' }
   const rework = (over: Partial<StartCheck>) => earlierStart(check({ kind: 'rework', item: { taskId: 'task_1' }, specText: reworked, runs: [run({})], tasks: [blocked], ...over }))
@@ -78,7 +78,7 @@ Rework — Bagas restarted.
 })
 
 test("a rework refuses a read of the card older than the board's own start of it: a recent work start Orca has that is none of the card's rounds", () => {
-  const reworked = `${SPEC}\n## Review\nChanges requested — note\nRework — Bagas restarted.\n`
+  const reworked = `${SPEC}\n## Review\nChanges requested — note\nRework — Agent A restarted.\n`
   const first: OrcaTaskRow = { id: 'task_1', spec: SPEC, status: 'completed', created_at: '2026-11-09 06:20:00' }
   const second: OrcaTaskRow = { id: 'task_2', spec: reworked, status: 'completed', created_at: '2026-11-09 06:26:00' }
   const runs = [run({ startedAt: '2026-11-09T06:20:00.000Z' }), run({ taskId: 'task_2', dispatchId: 'ctx_2', startedAt: '2026-11-09T06:26:00.000Z' })]
@@ -87,5 +87,5 @@ test("a rework refuses a read of the card older than the board's own start of it
   assert.equal(rework({ item: { taskId: 'task_2', olderTaskIds: ['task_1'] } }), null, 'the board shows round 2: its rework may follow')
   assert.equal(rework({ runs: [runs[0], { ...runs[1], kind: 'review' }] }), null, "another kind of start is not the card's round")
   assert.equal(rework({ runs: [runs[0], { ...runs[1], startedAt: new Date(NOW - RECENT_START_MS - 1000).toISOString() }] }), null, 'only a recent start')
-  assert.equal(rework({ runs: [runs[0], { ...runs[1], key: 'spec:bagas-other' }] }), null, "another card's start")
+  assert.equal(rework({ runs: [runs[0], { ...runs[1], key: 'spec:agent-a-other' }] }), null, "another card's start")
 })

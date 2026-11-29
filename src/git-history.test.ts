@@ -21,7 +21,7 @@ test('git log --numstat output becomes commits with their files; a binary file h
 })
 
 test('only a plain branch name reaches git', () => {
-  assert.equal(safeBranch('orchestra/bagas-card-details'), 'orchestra/bagas-card-details')
+  assert.equal(safeBranch('orchestra/agent-a-card-details'), 'orchestra/agent-a-card-details')
   for (const bad of [null, '', 'new', 'current', '--all', 'a..b', 'HEAD@{1}', 'x y', 'main^']) assert.equal(safeBranch(bad), null, String(bad))
 })
 
@@ -110,7 +110,7 @@ test('after a rebase onto a moved base and a --no-ff merge, the Report and the s
 
     const team = join(repo, '.orca-team')
     mkdirSync(team)
-    const card = { key: 'spec:bagas-x', title: 'X', rounds: [{ round: 1, taskId: 't1', title: null, status: 'completed', createdAt: '2026-11-09T08:30:00Z', completedAt: null, report: null }] } as unknown as BoardItem
+    const card = { key: 'spec:agent-a-x', title: 'X', rounds: [{ round: 1, taskId: 't1', title: null, status: 'completed', createdAt: '2026-11-09T08:30:00Z', completedAt: null, report: null }] } as unknown as BoardItem
     const file = await saveCardHistory(team, card, { repoRoot: repo, branch: 'orchestra/x' })
     const saved = JSON.parse(readFileSync(file, 'utf8')) as { rounds: Array<{ commits: RoundCommit[] }> }
     assert.deepEqual(saved.rounds[0].commits.map(({ subject, files }) => ({ subject, files })), expected)

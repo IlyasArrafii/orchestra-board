@@ -10,8 +10,8 @@ function folder(): string {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-team-'))
   mkdirSync(join(dir, 'agents'))
   mkdirSync(join(dir, 'tasks'))
-  writeFileSync(join(dir, 'agents', 'bagas.md'), '# Bagas\n')
-  writeFileSync(join(dir, 'tasks', 'bagas-old-task.md'), 'spec\n')
+  writeFileSync(join(dir, 'agents', 'agent-a.md'), '# Agent A\n')
+  writeFileSync(join(dir, 'tasks', 'agent-a-old-task.md'), 'spec\n')
   return dir
 }
 
@@ -27,16 +27,16 @@ async function withFolder(run: (dir: string) => Promise<void>): Promise<void> {
 test('without team.json, agents come from agents/*.md', () =>
   withFolder(async (dir) => {
     const state = await readTeamState(dir)
-    assert.deepEqual(state.config.agents.map((entry) => entry.id), ['bagas'])
-    assert.equal(state.prompts.agents.bagas, '# Bagas\n')
-    assert.equal(state.specCounts.bagas, 1)
+    assert.deepEqual(state.config.agents.map((entry) => entry.id), ['agent-a'])
+    assert.equal(state.prompts.agents['agent-a'], '# Agent A\n')
+    assert.equal(state.specCounts['agent-a'], 1)
   }))
 
 test('teams and agents save to team.json and their prompt files', () =>
   withFolder(async (dir) => {
     await saveTeam(dir, { id: 'qa', name: 'QA', description: 'Testing' }, 'Write tests first.', true)
     const state = await saveAgent(dir, agent({ team: 'qa' }), '# Dewi — QA\n\nYou test things.', true)
-    assert.deepEqual(state.config.agents.map((entry) => entry.id), ['bagas', 'dewi'])
+    assert.deepEqual(state.config.agents.map((entry) => entry.id), ['agent-a', 'dewi'])
     assert.equal(readFileSync(join(dir, 'agents', 'dewi.md'), 'utf8'), '# Dewi — QA\n\nYou test things.\n')
     assert.equal(readFileSync(join(dir, 'teams', 'qa.md'), 'utf8'), 'Write tests first.\n')
     const saved = JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8'))
@@ -49,7 +49,7 @@ test('validation refuses bad ids, unknown teams, effort without a model, and bad
     await assert.rejects(() => saveAgent(dir, agent({ team: 'nope' }), '', true), /does not exist/)
     await assert.rejects(() => saveAgent(dir, agent({ model: null }), '', true), /Effort needs a model/)
     await assert.rejects(() => saveAgent(dir, agent({ agent: 'Not An Agent' }), '', true), /Orca agent id/)
-    await assert.rejects(() => saveAgent(dir, agent({ id: 'bagas' }), '', true), /already exists/)
+    await assert.rejects(() => saveAgent(dir, agent({ id: 'agent-a' }), '', true), /already exists/)
     await assert.rejects(() => saveAgent(dir, agent({ id: 'ghost' }), '', false), /no agent/)
   }))
 
@@ -71,55 +71,55 @@ test('a new agent gets its ID from its name, a palette colour, and its role join
 test('renaming an agent gives it a new ID and moves its prompt, specs, run records, histories and the review links of specs not started', () =>
   withFolder(async (dir) => {
     await saveAgent(dir, agent({ id: '', name: 'Krisna', role: 'Lead' }), '# Krisna', true)
-    await saveAgent(dir, agent({ id: '', name: 'Rizki', role: 'Reviewer' }), '# Rizki', true)
+    await saveAgent(dir, agent({ id: '', name: 'Agent Archive', role: 'Reviewer' }), '# Agent Archive', true)
     writeFileSync(join(dir, 'tasks', 'krisna-plan.md'), '# Krisna\n\n---\n\n# Task: Plan\n')
-    const startedReview = '# Rizki\n\n---\n\n# Review: Plan\n\n**Reviews:** tasks/krisna-plan.md (round 1)\n'
-    const openReview = '# Rizki\n\n---\n\n# Review: Plan\n\n**Reviews:** tasks/krisna-plan.md (round 2)\n'
+    const startedReview = '# Agent Archive\n\n---\n\n# Review: Plan\n\n**Reviews:** tasks/krisna-plan.md (round 1)\n'
+    const openReview = '# Agent Archive\n\n---\n\n# Review: Plan\n\n**Reviews:** tasks/krisna-plan.md (round 2)\n'
     const ownReview = '# Krisna\n\n---\n\n# Review: Plan\n\n**Reviews:** tasks/krisna-plan.md (round 3)\n'
-    writeFileSync(join(dir, 'tasks', 'rizki-review-krisna-plan.md'), startedReview)
-    writeFileSync(join(dir, 'tasks', 'rizki-review-krisna-plan-r2.md'), openReview)
+    writeFileSync(join(dir, 'tasks', 'agent-archive-review-krisna-plan.md'), startedReview)
+    writeFileSync(join(dir, 'tasks', 'agent-archive-review-krisna-plan-r2.md'), openReview)
     writeFileSync(join(dir, 'tasks', 'krisna-check.md'), ownReview)
     mkdirSync(join(dir, 'state'))
     const run = (key: string, agentId: string) => ({ runId: 'r', taskId: `t-${key}`, dispatchId: 'd', key: `spec:${key}`, agent: agentId, kind: 'work', startedAt: 'x' })
-    writeFileSync(join(dir, 'state', 'orchestra-runs.json'), JSON.stringify({ runs: [run('krisna-plan', 'krisna'), run('rizki-review-krisna-plan', 'rizki')] }))
+    writeFileSync(join(dir, 'state', 'orchestra-runs.json'), JSON.stringify({ runs: [run('krisna-plan', 'krisna'), run('agent-archive-review-krisna-plan', 'agent-archive')] }))
     // A cleaned-up card's commits; a history whose new name is taken stays where it is.
     mkdirSync(join(dir, 'state', 'history'))
     writeFileSync(join(dir, 'state', 'history', 'krisna-plan.json'), '{"plan":1}')
     writeFileSync(join(dir, 'state', 'history', 'krisna-check.json'), '{"check":1}')
-    writeFileSync(join(dir, 'state', 'history', 'budi-santoso-check.json'), '{"taken":1}')
+    writeFileSync(join(dir, 'state', 'history', 'agent-lead-santoso-check.json'), '{"taken":1}')
     const before = (await readTeamState(dir)).config.agents.find((entry) => entry.id === 'krisna') as Agent
-    assert.equal(agentIdAfterSave((await readTeamState(dir)).config, { ...before, name: 'Budi Santoso' }, false), 'budi-santoso')
-    // rizki-review-krisna-plan is listed as not started, but a run record says Orca has it.
-    const notStarted = new Set(['rizki-review-krisna-plan', 'rizki-review-krisna-plan-r2', 'krisna-check'])
-    const state = await saveAgent(dir, { ...before, name: 'Budi Santoso' }, '# Budi', false, notStarted)
-    assert.deepEqual(state.config.agents.map((entry) => entry.id), ['bagas', 'budi-santoso', 'rizki'])
+    assert.equal(agentIdAfterSave((await readTeamState(dir)).config, { ...before, name: 'Agent Lead Santoso' }, false), 'agent-lead-santoso')
+    // agent-archive-review-krisna-plan is listed as not started, but a run record says Orca has it.
+    const notStarted = new Set(['agent-archive-review-krisna-plan', 'agent-archive-review-krisna-plan-r2', 'krisna-check'])
+    const state = await saveAgent(dir, { ...before, name: 'Agent Lead Santoso' }, '# Agent Lead', false, notStarted)
+    assert.deepEqual(state.config.agents.map((entry) => entry.id), ['agent-a', 'agent-lead-santoso', 'agent-archive'])
     assert.equal(state.config.agents[1].color, before.color, 'a rename keeps the colour')
     assert.ok(!existsSync(join(dir, 'agents', 'krisna.md')), 'the old prompt file is gone')
-    assert.equal(readFileSync(join(dir, 'agents', 'budi-santoso.md'), 'utf8'), '# Budi\n')
-    assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['bagas-old-task.md', 'budi-santoso-check.md', 'budi-santoso-plan.md', 'rizki-review-krisna-plan-r2.md', 'rizki-review-krisna-plan.md'])
-    assert.equal(readFileSync(join(dir, 'tasks', 'rizki-review-krisna-plan.md'), 'utf8'), startedReview, 'a review in Orca keeps its text; team.json renamed still reaches the card')
-    assert.equal(readFileSync(join(dir, 'tasks', 'rizki-review-krisna-plan-r2.md'), 'utf8'), openReview.replace('tasks/krisna-plan.md', 'tasks/budi-santoso-plan.md'))
+    assert.equal(readFileSync(join(dir, 'agents', 'agent-lead-santoso.md'), 'utf8'), '# Agent Lead\n')
+    assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-old-task.md', 'agent-archive-review-krisna-plan-r2.md', 'agent-archive-review-krisna-plan.md', 'agent-lead-santoso-check.md', 'agent-lead-santoso-plan.md'])
+    assert.equal(readFileSync(join(dir, 'tasks', 'agent-archive-review-krisna-plan.md'), 'utf8'), startedReview, 'a review in Orca keeps its text; team.json renamed still reaches the card')
+    assert.equal(readFileSync(join(dir, 'tasks', 'agent-archive-review-krisna-plan-r2.md'), 'utf8'), openReview.replace('tasks/krisna-plan.md', 'tasks/agent-lead-santoso-plan.md'))
     assert.equal(
-      readFileSync(join(dir, 'tasks', 'budi-santoso-check.md'), 'utf8'),
-      ownReview.replace('# Krisna', '# Budi Santoso').replace('tasks/krisna-plan.md', 'tasks/budi-santoso-plan.md'),
+      readFileSync(join(dir, 'tasks', 'agent-lead-santoso-check.md'), 'utf8'),
+      ownReview.replace('# Krisna', '# Agent Lead Santoso').replace('tasks/krisna-plan.md', 'tasks/agent-lead-santoso-plan.md'),
       "the agent's own moved spec is looked up by its name before the move"
     )
     const runs = JSON.parse(readFileSync(join(dir, 'state', 'orchestra-runs.json'), 'utf8')).runs
-    assert.deepEqual([runs[0].key, runs[0].agent], ['spec:budi-santoso-plan', 'budi-santoso'])
-    assert.deepEqual(readdirSync(join(dir, 'state', 'history')).sort(), ['budi-santoso-check.json', 'budi-santoso-plan.json', 'krisna-check.json'])
-    assert.equal(readFileSync(join(dir, 'state', 'history', 'budi-santoso-plan.json'), 'utf8'), '{"plan":1}')
-    assert.equal(readFileSync(join(dir, 'state', 'history', 'budi-santoso-check.json'), 'utf8'), '{"taken":1}', 'an existing history is never overwritten')
-    assert.equal(state.specCounts['budi-santoso'], 2, 'a dashed ID still owns its specs')
-    const same = await saveAgent(dir, { ...state.config.agents[1], name: 'Budi santoso', role: 'Lead Engineer' }, '# Budi', false)
-    assert.ok(same.config.agents.some((entry) => entry.id === 'budi-santoso'), 'a name with the same slug keeps the ID')
+    assert.deepEqual([runs[0].key, runs[0].agent], ['spec:agent-lead-santoso-plan', 'agent-lead-santoso'])
+    assert.deepEqual(readdirSync(join(dir, 'state', 'history')).sort(), ['agent-lead-santoso-check.json', 'agent-lead-santoso-plan.json', 'krisna-check.json'])
+    assert.equal(readFileSync(join(dir, 'state', 'history', 'agent-lead-santoso-plan.json'), 'utf8'), '{"plan":1}')
+    assert.equal(readFileSync(join(dir, 'state', 'history', 'agent-lead-santoso-check.json'), 'utf8'), '{"taken":1}', 'an existing history is never overwritten')
+    assert.equal(state.specCounts['agent-lead-santoso'], 2, 'a dashed ID still owns its specs')
+    const same = await saveAgent(dir, { ...state.config.agents[1], name: 'Agent Lead santoso', role: 'Lead Engineer' }, '# Agent Lead', false)
+    assert.ok(same.config.agents.some((entry) => entry.id === 'agent-lead-santoso'), 'a name with the same slug keeps the ID')
   }))
 
 test('an agent with specs cannot be deleted; one without goes, its prompt to .trash', () =>
   withFolder(async (dir) => {
-    await assert.rejects(() => deleteAgent(dir, 'bagas'), /Deactivate the agent/)
+    await assert.rejects(() => deleteAgent(dir, 'agent-a'), /Deactivate the agent/)
     await saveAgent(dir, agent({}), '# Dewi\n', true)
     const state = await deleteAgent(dir, 'dewi')
-    assert.deepEqual(state.config.agents.map((entry) => entry.id), ['bagas'])
+    assert.deepEqual(state.config.agents.map((entry) => entry.id), ['agent-a'])
     assert.ok(!existsSync(join(dir, 'agents', 'dewi.md')))
     assert.equal(readdirSync(join(dir, 'agents', '.trash')).length, 1)
   }))
@@ -134,47 +134,47 @@ test('a team with members cannot be deleted, and an empty team prompt leaves no 
 
 test('a rename rewrites the Assignee and Reviewer lines of specs not started, and leaves started specs byte for byte', () =>
   withFolder(async (dir) => {
-    await saveAgent(dir, agent({ id: '', name: 'Rizki', role: 'Principal Software Engineer' }), '# Rizki — Principal Software Engineer\n\nYou review.', true)
-    const open = '# Bagas\n\n---\n\n# Task: Plan\n\n**Priority:** P1\n**Assignee:** Rizki\n**Reviewer:** rizki\n\nPlan.\n\n## Review\n**Reviewer:** rizki stays in the review\n'
-    const started = '# Bagas\r\n\r\n---\r\n\r\n# Task: Ship\r\n\r\n**Reviewer:** rizki\r\n'
-    const recorded = '# Bagas\n\n---\n\n# Task: Run\n\n**Reviewer:** rizki\n'
-    writeFileSync(join(dir, 'tasks', 'bagas-plan.md'), open)
-    writeFileSync(join(dir, 'tasks', 'bagas-ship.md'), started)
-    writeFileSync(join(dir, 'tasks', 'bagas-run.md'), recorded)
+    await saveAgent(dir, agent({ id: '', name: 'Agent Archive', role: 'Principal Software Engineer' }), '# Agent Archive — Principal Software Engineer\n\nYou review.', true)
+    const open = '# Agent A\n\n---\n\n# Task: Plan\n\n**Priority:** P1\n**Assignee:** Agent Archive\n**Reviewer:** agent-archive\n\nPlan.\n\n## Review\n**Reviewer:** agent-archive stays in the review\n'
+    const started = '# Agent A\r\n\r\n---\r\n\r\n# Task: Ship\r\n\r\n**Reviewer:** agent-archive\r\n'
+    const recorded = '# Agent A\n\n---\n\n# Task: Run\n\n**Reviewer:** agent-archive\n'
+    writeFileSync(join(dir, 'tasks', 'agent-a-plan.md'), open)
+    writeFileSync(join(dir, 'tasks', 'agent-a-ship.md'), started)
+    writeFileSync(join(dir, 'tasks', 'agent-a-run.md'), recorded)
     mkdirSync(join(dir, 'state'))
-    writeFileSync(join(dir, 'state', 'orchestra-runs.json'), JSON.stringify({ runs: [{ runId: 'r', taskId: 't1', dispatchId: 'd', key: 'spec:bagas-run', agent: 'bagas', kind: 'work', startedAt: 'x' }] }))
-    const rizki = (await readConfig(dir)).agents.find((entry) => entry.id === 'rizki') as Agent
-    // bagas-run is listed as not started, but a run record says Orca has it.
-    const state = await saveAgent(dir, { ...rizki, name: 'Tris' }, '# Rizki — Principal Software Engineer\n\nYou review.', false, new Set(['bagas-plan', 'bagas-run']))
-    assert.equal(readFileSync(join(dir, 'tasks', 'bagas-plan.md'), 'utf8'), open.replace('**Assignee:** Rizki', '**Assignee:** Tris').replace('**Reviewer:** rizki\n\nPlan', '**Reviewer:** tris\n\nPlan'))
-    assert.equal(readFileSync(join(dir, 'tasks', 'bagas-ship.md'), 'utf8'), started)
-    assert.equal(readFileSync(join(dir, 'tasks', 'bagas-run.md'), 'utf8'), recorded)
-    assert.equal(readFileSync(join(dir, 'agents', 'tris.md'), 'utf8'), '# Tris — Principal Software Engineer\n\nYou review.\n')
-    assert.deepEqual(state.config.renamed, { rizki: 'tris' })
+    writeFileSync(join(dir, 'state', 'orchestra-runs.json'), JSON.stringify({ runs: [{ runId: 'r', taskId: 't1', dispatchId: 'd', key: 'spec:agent-a-run', agent: 'agent-a', kind: 'work', startedAt: 'x' }] }))
+    const agentArchive = (await readConfig(dir)).agents.find((entry) => entry.id === 'agent-archive') as Agent
+    // agent-a-run is listed as not started, but a run record says Orca has it.
+    const state = await saveAgent(dir, { ...agentArchive, name: 'Agent B' }, '# Agent Archive — Principal Software Engineer\n\nYou review.', false, new Set(['agent-a-plan', 'agent-a-run']))
+    assert.equal(readFileSync(join(dir, 'tasks', 'agent-a-plan.md'), 'utf8'), open.replace('**Assignee:** Agent Archive', '**Assignee:** Agent B').replace('**Reviewer:** agent-archive\n\nPlan', '**Reviewer:** agent-b\n\nPlan'))
+    assert.equal(readFileSync(join(dir, 'tasks', 'agent-a-ship.md'), 'utf8'), started)
+    assert.equal(readFileSync(join(dir, 'tasks', 'agent-a-run.md'), 'utf8'), recorded)
+    assert.equal(readFileSync(join(dir, 'agents', 'agent-b.md'), 'utf8'), '# Agent B — Principal Software Engineer\n\nYou review.\n')
+    assert.deepEqual(state.config.renamed, { 'agent-archive': 'agent-b' })
   }))
 
 test('a spec the rename cannot write is logged and skipped, and the agent still moves', () =>
   withFolder(async (dir) => {
-    await saveAgent(dir, agent({ id: '', name: 'Rizki', role: 'Principal Software Engineer' }), '# Rizki', true)
-    const locked = join(dir, 'tasks', 'bagas-plan.md')
-    const plan = '# Bagas\n\n---\n\n# Task: Plan\n\n**Reviewer:** rizki\n'
-    const own = '# Rizki\n\n---\n\n# Task: Check\n\n**Reviewer:** bagas\n'
+    await saveAgent(dir, agent({ id: '', name: 'Agent Archive', role: 'Principal Software Engineer' }), '# Agent Archive', true)
+    const locked = join(dir, 'tasks', 'agent-a-plan.md')
+    const plan = '# Agent A\n\n---\n\n# Task: Plan\n\n**Reviewer:** agent-archive\n'
+    const own = '# Agent Archive\n\n---\n\n# Task: Check\n\n**Reviewer:** agent-a\n'
     writeFileSync(locked, plan)
-    writeFileSync(join(dir, 'tasks', 'bagas-run.md'), plan)
-    writeFileSync(join(dir, 'tasks', 'rizki-check.md'), own)
+    writeFileSync(join(dir, 'tasks', 'agent-a-run.md'), plan)
+    writeFileSync(join(dir, 'tasks', 'agent-archive-check.md'), own)
     chmodSync(locked, 0o444)
     const logs: string[] = []
     try {
-      const rizki = (await readConfig(dir)).agents.find((entry) => entry.id === 'rizki') as Agent
-      const state = await saveAgent(dir, { ...rizki, name: 'Tris' }, '# Rizki', false, new Set(['bagas-plan', 'bagas-run', 'rizki-check']), (message) => logs.push(message))
+      const agentArchive = (await readConfig(dir)).agents.find((entry) => entry.id === 'agent-archive') as Agent
+      const state = await saveAgent(dir, { ...agentArchive, name: 'Agent B' }, '# Agent Archive', false, new Set(['agent-a-plan', 'agent-a-run', 'agent-archive-check']), (message) => logs.push(message))
       assert.equal(logs.length, 1)
-      assert.match(logs[0], /^Rename Rizki → Tris: tasks\/bagas-plan\.md keeps its old Assignee and Reviewer lines \(/)
+      assert.match(logs[0], /^Rename Agent Archive → Agent B: tasks\/agent-a-plan\.md keeps its old Assignee and Reviewer lines \(/)
       assert.equal(readFileSync(locked, 'utf8'), plan)
-      assert.equal(readFileSync(join(dir, 'tasks', 'bagas-run.md'), 'utf8'), plan.replace('rizki', 'tris'), 'the other specs are still rewritten')
-      assert.ok(!existsSync(join(dir, 'tasks', 'rizki-check.md')))
-      assert.equal(readFileSync(join(dir, 'tasks', 'tris-check.md'), 'utf8'), own.replace('# Rizki', '# Tris'))
-      assert.ok(existsSync(join(dir, 'agents', 'tris.md')) && !existsSync(join(dir, 'agents', 'rizki.md')))
-      assert.deepEqual(state.config.renamed, { rizki: 'tris' })
+      assert.equal(readFileSync(join(dir, 'tasks', 'agent-a-run.md'), 'utf8'), plan.replace('agent-archive', 'agent-b'), 'the other specs are still rewritten')
+      assert.ok(!existsSync(join(dir, 'tasks', 'agent-archive-check.md')))
+      assert.equal(readFileSync(join(dir, 'tasks', 'agent-b-check.md'), 'utf8'), own.replace('# Agent Archive', '# Agent B'))
+      assert.ok(existsSync(join(dir, 'agents', 'agent-b.md')) && !existsSync(join(dir, 'agents', 'agent-archive.md')))
+      assert.deepEqual(state.config.renamed, { 'agent-archive': 'agent-b' })
     } finally {
       chmodSync(locked, 0o644)
     }
@@ -204,45 +204,45 @@ test('renaming twice resolves both old IDs to the last one; deleting the agent d
 
 test('an old ID stays taken: a new or renamed agent with that name gets a suffix, and the started links keep reaching the renamed agent', () =>
   withFolder(async (dir) => {
-    await saveAgent(dir, agent({ id: '', name: 'Rizki' }), '# Rizki', true)
-    const rizki = (await readConfig(dir)).agents.find((entry) => entry.id === 'rizki') as Agent
-    await saveAgent(dir, { ...rizki, name: 'Tris' }, '# Rizki', false)
+    await saveAgent(dir, agent({ id: '', name: 'Agent Archive' }), '# Agent Archive', true)
+    const agentArchive = (await readConfig(dir)).agents.find((entry) => entry.id === 'agent-archive') as Agent
+    await saveAgent(dir, { ...agentArchive, name: 'Agent B' }, '# Agent Archive', false)
     const config = await readConfig(dir)
-    assert.equal(agentIdAfterSave(config, agent({ id: '', name: 'Rizki' }), true), 'rizki-2')
-    const bagas = config.agents.find((entry) => entry.id === 'bagas') as Agent
-    const moved = await saveAgent(dir, { ...bagas, name: 'Rizki' }, '# Bagas', false)
-    assert.deepEqual(moved.config.agents.map((entry) => entry.id), ['rizki-2', 'tris'])
-    assert.deepEqual(moved.config.renamed, { rizki: 'tris', bagas: 'rizki-2' })
-    assert.ok(existsSync(join(dir, 'tasks', 'rizki-2-old-task.md')))
-    const tris = moved.config.agents.find((entry) => entry.id === 'tris') as Agent
-    assert.equal(agentIdAfterSave(moved.config, { ...tris, name: 'Rizki' }, false), 'rizki', 'the agent an old ID leads to may take it back')
+    assert.equal(agentIdAfterSave(config, agent({ id: '', name: 'Agent Archive' }), true), 'agent-archive-2')
+    const agentA = config.agents.find((entry) => entry.id === 'agent-a') as Agent
+    const moved = await saveAgent(dir, { ...agentA, name: 'Agent Archive' }, '# Agent A', false)
+    assert.deepEqual(moved.config.agents.map((entry) => entry.id), ['agent-archive-2', 'agent-b'])
+    assert.deepEqual(moved.config.renamed, { 'agent-archive': 'agent-b', 'agent-a': 'agent-archive-2' })
+    assert.ok(existsSync(join(dir, 'tasks', 'agent-archive-2-old-task.md')))
+    const agentB = moved.config.agents.find((entry) => entry.id === 'agent-b') as Agent
+    assert.equal(agentIdAfterSave(moved.config, { ...agentB, name: 'Agent Archive' }, false), 'agent-archive', 'the agent an old ID leads to may take it back')
   }))
 
 test('a Reviews link the rename cannot rewrite is logged and skipped, and the agent, its run records and its prompt still move', () =>
   withFolder(async (dir) => {
     await saveAgent(dir, agent({ id: '', name: 'Krisna' }), '# Krisna', true)
-    await saveAgent(dir, agent({ id: '', name: 'Rizki' }), '# Rizki', true)
+    await saveAgent(dir, agent({ id: '', name: 'Agent Archive' }), '# Agent Archive', true)
     writeFileSync(join(dir, 'tasks', 'krisna-plan.md'), '# Krisna\n\n---\n\n# Task: Plan\n')
-    const review = '# Rizki\n\n---\n\n# Review: Plan\n\n**Reviews:** tasks/krisna-plan.md (round 2)\n'
-    const locked = join(dir, 'tasks', 'rizki-review-krisna-plan-r2.md')
+    const review = '# Agent Archive\n\n---\n\n# Review: Plan\n\n**Reviews:** tasks/krisna-plan.md (round 2)\n'
+    const locked = join(dir, 'tasks', 'agent-archive-review-krisna-plan-r2.md')
     writeFileSync(locked, review)
-    writeFileSync(join(dir, 'tasks', 'rizki-review-krisna-plan-r3.md'), review.replace('round 2', 'round 3'))
+    writeFileSync(join(dir, 'tasks', 'agent-archive-review-krisna-plan-r3.md'), review.replace('round 2', 'round 3'))
     mkdirSync(join(dir, 'state'))
     writeFileSync(join(dir, 'state', 'orchestra-runs.json'), JSON.stringify({ runs: [{ runId: 'r', taskId: 't', dispatchId: 'd', key: 'spec:krisna-plan', agent: 'krisna', kind: 'work', startedAt: 'x' }] }))
     chmodSync(locked, 0o444)
     const logs: string[] = []
     try {
       const krisna = (await readConfig(dir)).agents.find((entry) => entry.id === 'krisna') as Agent
-      const notStarted = new Set(['rizki-review-krisna-plan-r2', 'rizki-review-krisna-plan-r3'])
-      const state = await saveAgent(dir, { ...krisna, name: 'Budi' }, '# Krisna', false, notStarted, (message) => logs.push(message))
+      const notStarted = new Set(['agent-archive-review-krisna-plan-r2', 'agent-archive-review-krisna-plan-r3'])
+      const state = await saveAgent(dir, { ...krisna, name: 'Agent Lead' }, '# Krisna', false, notStarted, (message) => logs.push(message))
       assert.equal(logs.length, 1)
-      assert.match(logs[0], /^Rename krisna → budi: tasks\/rizki-review-krisna-plan-r2\.md keeps its old Reviews link \(/)
+      assert.match(logs[0], /^Rename krisna → agent-lead: tasks\/agent-archive-review-krisna-plan-r2\.md keeps its old Reviews link \(/)
       assert.equal(readFileSync(locked, 'utf8'), review)
-      assert.equal(readFileSync(join(dir, 'tasks', 'rizki-review-krisna-plan-r3.md'), 'utf8'), review.replace('round 2', 'round 3').replace('krisna-plan', 'budi-plan'), 'the other links are still rewritten')
+      assert.equal(readFileSync(join(dir, 'tasks', 'agent-archive-review-krisna-plan-r3.md'), 'utf8'), review.replace('round 2', 'round 3').replace('krisna-plan', 'agent-lead-plan'), 'the other links are still rewritten')
       const runs = JSON.parse(readFileSync(join(dir, 'state', 'orchestra-runs.json'), 'utf8')).runs
-      assert.deepEqual([runs[0].key, runs[0].agent], ['spec:budi-plan', 'budi'])
-      assert.ok(existsSync(join(dir, 'agents', 'budi.md')) && !existsSync(join(dir, 'agents', 'krisna.md')))
-      assert.deepEqual(state.config.renamed, { krisna: 'budi' })
+      assert.deepEqual([runs[0].key, runs[0].agent], ['spec:agent-lead-plan', 'agent-lead'])
+      assert.ok(existsSync(join(dir, 'agents', 'agent-lead.md')) && !existsSync(join(dir, 'agents', 'krisna.md')))
+      assert.deepEqual(state.config.renamed, { krisna: 'agent-lead' })
     } finally {
       chmodSync(locked, 0o644)
     }
@@ -252,24 +252,24 @@ test('a rename that would move a spec onto an existing file is refused before an
   withFolder(async (dir) => {
     await saveAgent(dir, agent({ id: '', name: 'Krisna' }), '# Krisna', true)
     writeFileSync(join(dir, 'tasks', 'krisna-plan.md'), 'mine\n')
-    writeFileSync(join(dir, 'tasks', 'budi-plan.md'), 'left behind\n')
+    writeFileSync(join(dir, 'tasks', 'agent-lead-plan.md'), 'left behind\n')
     const teamJson = readFileSync(join(dir, 'team.json'), 'utf8')
     const krisna = (await readConfig(dir)).agents.find((entry) => entry.id === 'krisna') as Agent
     await assert.rejects(
-      () => saveAgent(dir, { ...krisna, name: 'Budi' }, '# Budi', false),
-      /Renaming krisna to budi would move a spec onto a file that already exists \(tasks\/krisna-plan\.md → tasks\/budi-plan\.md\)/
+      () => saveAgent(dir, { ...krisna, name: 'Agent Lead' }, '# Agent Lead', false),
+      /Renaming krisna to agent-lead would move a spec onto a file that already exists \(tasks\/krisna-plan\.md → tasks\/agent-lead-plan\.md\)/
     )
     assert.equal(readFileSync(join(dir, 'team.json'), 'utf8'), teamJson)
     assert.equal(readFileSync(join(dir, 'agents', 'krisna.md'), 'utf8'), '# Krisna\n')
-    assert.ok(!existsSync(join(dir, 'agents', 'budi.md')))
+    assert.ok(!existsSync(join(dir, 'agents', 'agent-lead.md')))
     assert.equal(readFileSync(join(dir, 'tasks', 'krisna-plan.md'), 'utf8'), 'mine\n')
-    assert.equal(readFileSync(join(dir, 'tasks', 'budi-plan.md'), 'utf8'), 'left behind\n')
+    assert.equal(readFileSync(join(dir, 'tasks', 'agent-lead-plan.md'), 'utf8'), 'left behind\n')
   }))
 
 test('the rename map keeps only entries that lead to an agent, and follows a chain', () => {
-  const agents = [{ id: 'tris' }, { id: 'bagas' }]
-  assert.deepEqual(normalizeRenamed({ rizki: 'tris', Old: 'TRIS', gone: 'nobody', bagas: 'tris', 'bad id': 'tris' }, agents), { rizki: 'tris', old: 'tris' })
-  assert.deepEqual(normalizeRenamed(['rizki'], agents), {})
+  const agents = [{ id: 'agent-b' }, { id: 'agent-a' }]
+  assert.deepEqual(normalizeRenamed({ 'agent-archive': 'agent-b', Old: 'AGENT-B', gone: 'nobody', 'agent-a': 'agent-b', 'bad id': 'agent-b' }, agents), { 'agent-archive': 'agent-b', old: 'agent-b' })
+  assert.deepEqual(normalizeRenamed(['agent-archive'], agents), {})
   assert.deepEqual(followRename({ a: 'b' }, 'b', 'c'), { a: 'c', b: 'c' })
   assert.deepEqual(followRename({ a: 'b' }, 'b', 'a'), { b: 'a' })
 })
@@ -309,21 +309,21 @@ test('rename hooks observe only committed agent IDs and successfully moved specs
   }))
 
 test('only the first heading of a prompt takes the new name, and only when it names the old one', () => {
-  assert.equal(renamePromptHeading('# Rizki — Principal Software Engineer\n\nRizki reviews.', 'Rizki', 'Tris'), '# Tris — Principal Software Engineer\n\nRizki reviews.')
-  assert.equal(renamePromptHeading('# Rizki\nYou review.', 'Rizki', 'Tris'), '# Tris\nYou review.')
-  assert.equal(renamePromptHeading('# Rizki Pratama - Reviewer\n', 'Rizki Pratama', 'Tris'), '# Tris - Reviewer\n')
-  assert.equal(renamePromptHeading('You are Rizki.\n# Rizki — Reviewer', 'Rizki', 'Tris'), 'You are Rizki.\n# Tris — Reviewer', 'the first heading, not the first line')
-  assert.equal(renamePromptHeading('## Role\n# Rizki — Reviewer', 'Rizki', 'Tris'), '## Role\n# Rizki — Reviewer', 'the first heading names someone else')
-  assert.equal(renamePromptHeading('# Rizkiana — Reviewer', 'Rizki', 'Tris'), '# Rizkiana — Reviewer')
+  assert.equal(renamePromptHeading('# Agent Archive — Principal Software Engineer\n\nAgent Archive reviews.', 'Agent Archive', 'Agent B'), '# Agent B — Principal Software Engineer\n\nAgent Archive reviews.')
+  assert.equal(renamePromptHeading('# Agent Archive\nYou review.', 'Agent Archive', 'Agent B'), '# Agent B\nYou review.')
+  assert.equal(renamePromptHeading('# Agent Archive Pratama - Reviewer\n', 'Agent Archive Pratama', 'Agent B'), '# Agent B - Reviewer\n')
+  assert.equal(renamePromptHeading('You are Agent Archive.\n# Agent Archive — Reviewer', 'Agent Archive', 'Agent B'), 'You are Agent Archive.\n# Agent B — Reviewer', 'the first heading, not the first line')
+  assert.equal(renamePromptHeading('## Role\n# Agent Archive — Reviewer', 'Agent Archive', 'Agent B'), '## Role\n# Agent Archive — Reviewer', 'the first heading names someone else')
+  assert.equal(renamePromptHeading('# Agent Archives — Reviewer', 'Agent Archive', 'Agent B'), '# Agent Archives — Reviewer')
 })
 
 test('renameAgentLines rewrites the brief lines that name the agent in any form, and nothing else', () => {
-  const from = { ids: ['rizki', 'old-rizki'], name: 'Rizki' }
-  const to = { id: 'tris', name: 'Tris' }
-  const spec = '**Reviewer:** rizki\n\n---\n\n**Assignee:** Rizki (rizki)\r\n**Reviewer:** old-rizki\n**Reviewer:** krisna\n**Reviewers:** rizki\n\n## Review\n**Reviewer:** rizki\n'
-  assert.equal(renameAgentLines(spec, from, to, () => true), '**Reviewer:** rizki\n\n---\n\n**Assignee:** Tris (tris)\r\n**Reviewer:** tris\n**Reviewer:** krisna\n**Reviewers:** rizki\n\n## Review\n**Reviewer:** rizki\n')
-  assert.equal(renameAgentLines('---\n\n**reviewer:** RIZKI  \n', from, to, () => true), '---\n\n**reviewer:** Tris  \n', 'an upper-case value reads as the name')
-  assert.equal(renameAgentLines('---\n\n**Reviewer:** Rizki\n**Assignee:** rizki\n', from, to, (ref) => ref !== 'Rizki'), '---\n\n**Reviewer:** Rizki\n**Assignee:** tris\n', 'a line that reached another agent stays')
+  const from = { ids: ['agent-archive', 'old-agent-archive'], name: 'Agent Archive' }
+  const to = { id: 'agent-b', name: 'Agent B' }
+  const spec = '**Reviewer:** agent-archive\n\n---\n\n**Assignee:** Agent Archive (agent-archive)\r\n**Reviewer:** old-agent-archive\n**Reviewer:** krisna\n**Reviewers:** agent-archive\n\n## Review\n**Reviewer:** agent-archive\n'
+  assert.equal(renameAgentLines(spec, from, to, () => true), '**Reviewer:** agent-archive\n\n---\n\n**Assignee:** Agent B (agent-b)\r\n**Reviewer:** agent-b\n**Reviewer:** krisna\n**Reviewers:** agent-archive\n\n## Review\n**Reviewer:** agent-archive\n')
+  assert.equal(renameAgentLines('---\n\n**reviewer:** AGENT ARCHIVE  \n', from, to, () => true), '---\n\n**reviewer:** Agent B  \n', 'an upper-case value reads as the name')
+  assert.equal(renameAgentLines('---\n\n**Reviewer:** Agent Archive\n**Assignee:** agent-archive\n', from, to, (ref) => ref !== 'Agent Archive'), '---\n\n**Reviewer:** Agent Archive\n**Assignee:** agent-b\n', 'a line that reached another agent stays')
 })
 
 test('renaming one of two agents with the same name leaves the lines that reached the other one', () =>
@@ -331,19 +331,19 @@ test('renaming one of two agents with the same name leaves the lines that reache
     await saveAgent(dir, agent({ active: false }), '# Dewi', true)
     await saveAgent(dir, agent({ id: '', name: 'Dewi' }), '# Dewi', true)
     const config = await readConfig(dir)
-    assert.deepEqual(config.agents.map((entry) => entry.id), ['bagas', 'dewi', 'dewi-2'])
+    assert.deepEqual(config.agents.map((entry) => entry.id), ['agent-a', 'dewi', 'dewi-2'])
     // Both lines reach the active dewi-2: the inactive dewi cannot be started, so its name means dewi-2.
-    const spec = '# Bagas\n\n---\n\n# Task: Test\n\n**Assignee:** dewi\n**Reviewer:** Dewi\n'
-    const own = '# Bagas\n\n---\n\n# Task: Mine\n\n**Reviewer:** Dewi\n'
-    writeFileSync(join(dir, 'tasks', 'bagas-test.md'), spec)
-    writeFileSync(join(dir, 'tasks', 'bagas-mine.md'), own)
+    const spec = '# Agent A\n\n---\n\n# Task: Test\n\n**Assignee:** dewi\n**Reviewer:** Dewi\n'
+    const own = '# Agent A\n\n---\n\n# Task: Mine\n\n**Reviewer:** Dewi\n'
+    writeFileSync(join(dir, 'tasks', 'agent-a-test.md'), spec)
+    writeFileSync(join(dir, 'tasks', 'agent-a-mine.md'), own)
     const dewi = config.agents.find((entry) => entry.id === 'dewi') as Agent
-    await saveAgent(dir, { ...dewi, name: 'Dewi Old' }, '# Dewi', false, new Set(['bagas-test']))
-    assert.equal(readFileSync(join(dir, 'tasks', 'bagas-test.md'), 'utf8'), spec)
+    await saveAgent(dir, { ...dewi, name: 'Dewi Old' }, '# Dewi', false, new Set(['agent-a-test']))
+    assert.equal(readFileSync(join(dir, 'tasks', 'agent-a-test.md'), 'utf8'), spec)
     // Renaming dewi-2 itself does rewrite them.
-    const state = await saveAgent(dir, { ...(config.agents[2] as Agent), name: 'Dewi New' }, '# Dewi', false, new Set(['bagas-test', 'bagas-mine']))
-    assert.equal(readFileSync(join(dir, 'tasks', 'bagas-test.md'), 'utf8'), '# Bagas\n\n---\n\n# Task: Test\n\n**Assignee:** Dewi New\n**Reviewer:** Dewi New\n', 'a lower-case value that is not an ID reads as the name')
-    assert.equal(readFileSync(join(dir, 'tasks', 'bagas-mine.md'), 'utf8'), own.replace('Dewi\n', 'Dewi New\n'))
+    const state = await saveAgent(dir, { ...(config.agents[2] as Agent), name: 'Dewi New' }, '# Dewi', false, new Set(['agent-a-test', 'agent-a-mine']))
+    assert.equal(readFileSync(join(dir, 'tasks', 'agent-a-test.md'), 'utf8'), '# Agent A\n\n---\n\n# Task: Test\n\n**Assignee:** Dewi New\n**Reviewer:** Dewi New\n', 'a lower-case value that is not an ID reads as the name')
+    assert.equal(readFileSync(join(dir, 'tasks', 'agent-a-mine.md'), 'utf8'), own.replace('Dewi\n', 'Dewi New\n'))
     assert.deepEqual(state.config.renamed, { dewi: 'dewi-old', 'dewi-2': 'dewi-new' })
   }))
 
@@ -377,8 +377,8 @@ test('max concurrent workers is a whole number from 1 to 10, 3 by default; anyth
 test('a board save of one setting keeps the merge checks, the resolver and every other board setting team.json holds', () =>
   withFolder(async (dir) => {
     const checks = [{ name: 'Worker typecheck', command: 'bun run typecheck' }]
-    const saved = { picker: 'me', branch: 'current', commands: false, reviews: 'ask', consults: 'in-session', reviewRounds: 2, leadTriage: false, checks, resolver: 'bagas' } as const
-    writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, agents: [agent({ id: 'bagas', name: 'Bagas' })], board: { ...DEFAULT_BOARD, ...saved } }))
+    const saved = { picker: 'me', branch: 'current', commands: false, reviews: 'ask', consults: 'in-session', reviewRounds: 2, leadTriage: false, checks, resolver: 'agent-a' } as const
+    writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, agents: [agent({ id: 'agent-a', name: 'Agent A' })], board: { ...DEFAULT_BOARD, ...saved } }))
     const state = await saveBoard(dir, { maxWorkers: 4 })
     const expected = { ...DEFAULT_BOARD, ...saved, maxWorkers: 4 }
     assert.deepEqual(state.config.board, expected, 'the answer holds the saved board with the one field changed')
@@ -390,7 +390,7 @@ test('a board save of one setting keeps a merge check another save wrote after t
     const file = join(dir, 'team.json')
     const first = [{ name: 'Typecheck', command: 'bun run typecheck' }]
     const newer = [{ name: 'Lint', command: 'bun run lint' }]
-    writeFileSync(file, JSON.stringify({ version: 1, agents: [agent({ id: 'bagas', name: 'Bagas' })], board: { ...DEFAULT_BOARD, checks: first } }))
+    writeFileSync(file, JSON.stringify({ version: 1, agents: [agent({ id: 'agent-a', name: 'Agent A' })], board: { ...DEFAULT_BOARD, checks: first } }))
     const read = await readConfig(dir)
     assert.deepEqual(read.board.checks, first, 'the caller holds the checks it read')
     // Another Settings view saves the checks while this caller still holds the team it read.
@@ -406,7 +406,7 @@ test('a board save of one setting keeps a merge check another save wrote after t
 test('a partial board save is checked as merged: an invalid merged board is refused and team.json is unchanged', () =>
   withFolder(async (dir) => {
     const file = join(dir, 'team.json')
-    const agents = [agent({ id: 'bagas', name: 'Bagas' }), agent({ id: 'budi', name: 'Budi', agent: null })]
+    const agents = [agent({ id: 'agent-a', name: 'Agent A' }), agent({ id: 'agent-lead', name: 'Agent Lead', agent: null })]
     writeFileSync(file, JSON.stringify({ version: 1, agents, board: { ...DEFAULT_BOARD, picker: 'me' } }))
     const before = readFileSync(file, 'utf8')
     await assert.rejects(() => saveBoard(dir, { picker: 'lead' }), /Choose the lead agent who names the assignee and the reviewer\./)
@@ -414,8 +414,8 @@ test('a partial board save is checked as merged: an invalid merged board is refu
 
     // The merged board is checked, not the patch alone: team.json's resolver is a lead with no agent CLI, so a save
     // of another setting is refused too, which a save that wrote the patch as the whole board would not catch.
-    writeFileSync(file, JSON.stringify({ version: 1, agents, board: { ...DEFAULT_BOARD, picker: 'me', resolver: 'budi' } }))
+    writeFileSync(file, JSON.stringify({ version: 1, agents, board: { ...DEFAULT_BOARD, picker: 'me', resolver: 'agent-lead' } }))
     const withLeadResolver = readFileSync(file, 'utf8')
-    await assert.rejects(() => saveBoard(dir, { maxWorkers: 4 }), /Budi is the lead, with no agent CLI, so it cannot resolve merge conflicts\./)
+    await assert.rejects(() => saveBoard(dir, { maxWorkers: 4 }), /Agent Lead is the lead, with no agent CLI, so it cannot resolve merge conflicts\./)
     assert.equal(readFileSync(file, 'utf8'), withLeadResolver, 'the second refused save writes nothing')
   }))

@@ -37,7 +37,7 @@ import { normalizeBoard, validateBoard } from './team-store'
 
 const IDENTITY = ['-c', 'user.name=Test', '-c', 'user.email=test@example.com']
 const git = (cwd: string, ...args: string[]) => String(execFileSync('git', ['-C', cwd, ...IDENTITY, ...args], { stdio: 'pipe', encoding: 'utf8' }))
-const BRANCH = 'orchestra/bagas-ship-it'
+const BRANCH = 'orchestra/agent-a-ship-it'
 
 /**
  * A repository on main (README.md, notes.md) inside its own parent folder, with the task branch's worktree next to
@@ -217,8 +217,8 @@ test('the merge in a temporary worktree finds the conflicting files, links the d
     mkdirSync(join(repo, 'node_modules', 'dep'), { recursive: true })
     writeFileSync(join(repo, 'node_modules', 'dep', 'index.js'), 'module.exports = 1\n')
     const commit = await readTaskCommit(gitCall, repo, BRANCH, 'main')
-    const clean = await openCheckWorktree(gitCall, { repoRoot: repo, specName: 'bagas-ship-it', baseTip: commit.baseTip })
-    assert.ok(basename(clean.path).startsWith(`${CHECK_PREFIX}bagas-ship-it-`))
+    const clean = await openCheckWorktree(gitCall, { repoRoot: repo, specName: 'agent-a-ship-it', baseTip: commit.baseTip })
+    assert.ok(basename(clean.path).startsWith(`${CHECK_PREFIX}agent-a-ship-it-`))
     assert.equal(join(clean.path, '..'), parent, 'next to the checkout')
     assert.ok(existsSync(join(clean.path, 'node_modules', 'dep', 'index.js')), "the checkout's dependencies are linked in")
     assert.deepEqual(await trialMerge(gitCall, clean.path, commit.tip), { conflicts: [] })
@@ -231,7 +231,7 @@ test('the merge in a temporary worktree finds the conflicting files, links the d
     writeFileSync(join(repo, 'README.md'), '# Repo, elsewhere\n')
     git(repo, 'commit', '-q', '-am', 'feat: elsewhere')
     const moved = await readTaskCommit(gitCall, repo, BRANCH, 'main')
-    const conflicted = await openCheckWorktree(gitCall, { repoRoot: repo, specName: 'bagas-ship-it', baseTip: moved.baseTip })
+    const conflicted = await openCheckWorktree(gitCall, { repoRoot: repo, specName: 'agent-a-ship-it', baseTip: moved.baseTip })
     assert.deepEqual(await trialMerge(gitCall, conflicted.path, moved.tip), { conflicts: ['README.md'] })
     assert.equal(await closeCheckWorktree(gitCall, repo, conflicted), null)
     assert.ok(!git(repo, 'worktree', 'list').includes(CHECK_PREFIX), 'git forgets the temporary worktrees')
@@ -242,8 +242,8 @@ test('the sweep removes the temporary worktrees a stopped board left, and no oth
   const { repo, wt, cleanup } = repoWithTask(1)
   return runWithCleanup(async () => {
     const commit = await readTaskCommit(gitCall, repo, BRANCH, 'main')
-    const left = await openCheckWorktree(gitCall, { repoRoot: repo, specName: 'bagas-ship-it', baseTip: commit.baseTip })
-    const running = await openCheckWorktree(gitCall, { repoRoot: repo, specName: 'bagas-other', baseTip: commit.baseTip })
+    const left = await openCheckWorktree(gitCall, { repoRoot: repo, specName: 'agent-a-ship-it', baseTip: commit.baseTip })
+    const running = await openCheckWorktree(gitCall, { repoRoot: repo, specName: 'agent-a-other', baseTip: commit.baseTip })
     // A package deep in the tree gets its dependencies linked too; the sweep finds that link and spares the target.
     const deep = join('packages', 'a', 'b', 'c')
     mkdirSync(join(repo, deep, 'node_modules', 'dep'), { recursive: true })
@@ -418,19 +418,19 @@ test('three commits land as one with the latest message and author, and --no-ff 
     const message = mergeMessage(BRANCH, {
       title: 'Ship it',
       report: { subject: 'Shipped it', body: '## Summary\nShips the thing.\n\nBecause it was asked.' },
-      review: { verdict: 'Approve', reviewer: 'Tris', subject: 'Approve: looks good' }
+      review: { verdict: 'Approve', reviewer: 'Agent B', subject: 'Approve: looks good' }
     })
-    assert.equal(message, "Merge branch 'orchestra/bagas-ship-it'\n\nTask: Ship it\n\nShipped it\nSummary\nShips the thing.\nBecause it was asked.\n\nReview: Approve by Tris: Approve: looks good\n")
+    assert.equal(message, "Merge branch 'orchestra/agent-a-ship-it'\n\nTask: Ship it\n\nShipped it\nSummary\nShips the thing.\nBecause it was asked.\n\nReview: Approve by Agent B: Approve: looks good\n")
     const landed = await landBranch(gitCall, { repoRoot: repo, scratchDir, branch: BRANCH, base: 'main', commit, message })
     const graph = git(repo, 'log', '--graph', '--format=%s', 'main')
-    assert.equal(graph.replace(/\s+$/gm, ''), "*   Merge branch 'orchestra/bagas-ship-it'\n|\\\n| * feat: ship it\n|/\n* first")
+    assert.equal(graph.replace(/\s+$/gm, ''), "*   Merge branch 'orchestra/agent-a-ship-it'\n|\\\n| * feat: ship it\n|/\n* first")
     assert.equal(git(repo, 'rev-parse', BRANCH).trim(), landed.landed, 'the branch moved to the one commit')
     assert.equal(git(repo, 'log', '-1', '--format=%B', landed.landed).trim(), 'feat: ship it\n\nWhy it ships.')
     assert.equal(git(repo, 'log', '-1', '--format=%an <%ae> %aI', landed.landed), git(repo, 'log', '-1', '--format=%an <%ae> %aI', commit.tip), "the latest commit's author and date")
     const committer = String(execFileSync('git', ['-C', repo, 'var', 'GIT_COMMITTER_IDENT'], { encoding: 'utf8' })).replace(/ <.*$/s, '')
     assert.equal(git(repo, 'log', '-1', '--format=%cn', landed.landed).trim(), committer, "the checkout's identity commits it")
     assert.equal(git(repo, 'rev-parse', `${landed.landed}^{tree}`).trim(), git(repo, 'rev-parse', `${commit.tip}^{tree}`).trim(), 'the same files')
-    assert.match(git(repo, 'log', '-1', '--format=%B', 'main'), /Task: Ship it[\s\S]*Review: Approve by Tris/)
+    assert.match(git(repo, 'log', '-1', '--format=%B', 'main'), /Task: Ship it[\s\S]*Review: Approve by Agent B/)
     assert.equal(git(wt, 'status', '--porcelain'), '', "the task's worktree stays clean")
     git(repo, 'merge-base', '--is-ancestor', BRANCH, 'main')
     assert.ok(!existsSync(join(scratchDir, 'merge-')), 'the message files are removed')
@@ -452,7 +452,7 @@ test('the landing refuses when the checkout is elsewhere, the base or the branch
     const now = await readTaskCommit(gitCall, repo, BRANCH, 'main')
     writeFileSync(join(wt, 'README.md'), 'again\n')
     git(wt, 'commit', '-q', '-am', 'feat: again')
-    await assert.rejects(() => landBranch(gitCall, { repoRoot: repo, scratchDir, branch: BRANCH, base: 'main', commit: now, message: 'm\n' }), /orchestra\/bagas-ship-it moved while the checks ran/)
+    await assert.rejects(() => landBranch(gitCall, { repoRoot: repo, scratchDir, branch: BRANCH, base: 'main', commit: now, message: 'm\n' }), /orchestra\/agent-a-ship-it moved while the checks ran/)
     assert.equal(git(repo, 'log', '--merges', '--format=%s', 'main'), '', 'nothing was merged')
   }, () => cleanup())
 })
@@ -460,18 +460,18 @@ test('the landing refuses when the checkout is elsewhere, the base or the branch
 test("the resolve brief embeds the procedure, names the conflict and the checks, and is never taken for the card's round", () => {
   const brief = resolveBrief({
     title: 'Ship it',
-    specFile: 'tasks/bagas-ship-it.md',
-    specPath: 'C:\\team\\tasks\\bagas-ship-it.md',
+    specFile: 'tasks/agent-a-ship-it.md',
+    specPath: 'C:\\team\\tasks\\agent-a-ship-it.md',
     branch: BRANCH,
     base: 'main',
     conflicts: ['README.md'],
     checks: [{ name: 'ui: typecheck', command: 'bun run typecheck', cwd: 'ui' }],
-    reviewSpecs: ['C:\\team\\tasks\\tris-review-ship-it.md'],
+    reviewSpecs: ['C:\\team\\tasks\\agent-b-review-ship-it.md'],
     checkout: 'C:\\repo'
   })
   assert.match(brief, /^# Resolve merge conflicts: Ship it$/m)
   assert.ok(!/^# Task:/m.test(brief))
-  assert.match(brief, /^\*\*Resolves:\*\* tasks\/bagas-ship-it\.md$/m)
+  assert.match(brief, /^\*\*Resolves:\*\* tasks\/agent-a-ship-it\.md$/m)
   for (const part of [
     'git rebase main',
     'primary sources',
@@ -481,7 +481,7 @@ test("the resolve brief embeds the procedure, names the conflict and the checks,
     'The task stays one commit (amend if the rebase left more)',
     'Finish the rebase and report with worker_done before you end a turn',
     '`README.md`',
-    'tris-review-ship-it.md'
+    'agent-b-review-ship-it.md'
   ]) {
     assert.ok(brief.includes(part), part)
   }
@@ -556,13 +556,13 @@ test('a run the board stopped while its checks ran reads as failed after a reloa
 test('the Merge section shows only on a final card: its own branch, the latest round reported, its review approves', () => {
   const card = {
     column: 'Under Review',
-    specFile: 'tasks/bagas-ship-it.md',
+    specFile: 'tasks/agent-a-ship-it.md',
     reviews: null,
     branch: BRANCH,
     status: 'completed',
     taskId: 'task_2',
     olderTaskIds: ['task_1'],
-    reviewer: { key: 'spec:tris-review', persona: 'tris', round: 2, status: 'completed' }
+    reviewer: { key: 'spec:agent-b-review', persona: 'agent-b', round: 2, status: 'completed' }
   } as unknown as BoardItem
   const review = (subject: string) => ({ report: { outcome: 'succeeded', subject, body: '', filesModified: [] } })
   assert.equal(mergeBlocker(card, review('Approve'), 1), null)
@@ -635,7 +635,7 @@ test('Approve & merge runs on a rework the board does not review again, and the 
 test('"Approve with changes" shows its subject and first findings from the card details; the snapshot has no body', () => {
   const report = (subject: string, body: string) => ({ outcome: 'succeeded', subject, body, filesModified: [] })
   // The snapshot's review card: lightItem blanked its body.
-  const light = { key: 'spec:tris-review', report: report('Approve with changes: one left', '') } as unknown as BoardItem
+  const light = { key: 'spec:agent-b-review', report: report('Approve with changes: one left', '') } as unknown as BoardItem
   const body = '1. Read the findings from the details.\n\n2. Drop the spinner.\n3. Fix the README.\n4. Plugin types.\n5. Not shown.'
   const detail = [{ ...light, report: report('Approve with changes: one left', body) }] as unknown as BoardItem[]
   assert.deepEqual(approveWithChanges(light, detail), {
@@ -657,13 +657,13 @@ test("the board's own Merged line names its merge commit, as one found outside t
 })
 
 test('Settings keeps the merge checks and the conflict resolver; an unknown resolver is refused', () => {
-  const board = normalizeBoard({ checks: [{ name: '', command: 'tsc -p .\n' }, { name: 'empty', command: '  ' }, 'junk'], resolver: 'Tris' })
+  const board = normalizeBoard({ checks: [{ name: '', command: 'tsc -p .\n' }, { name: 'empty', command: '  ' }, 'junk'], resolver: 'Agent-B' })
   assert.deepEqual(board.checks, [{ name: 'tsc -p .', command: 'tsc -p .' }])
-  assert.equal(board.resolver, 'tris')
+  assert.equal(board.resolver, 'agent-b')
   assert.deepEqual(normalizeBoard({}).checks, [])
   assert.equal(normalizeBoard({}).resolver, null)
-  const config = { version: 1 as const, roles: [], teams: [], renamed: {}, board, agents: [{ id: 'tris', name: 'Tris', role: 'R', team: null, agent: null, model: null, effort: null, active: true, color: '#000000', note: '' }] }
-  assert.match(validateBoard(board, config).join(' '), /Tris is the lead, with no agent CLI/)
+  const config = { version: 1 as const, roles: [], teams: [], renamed: {}, board, agents: [{ id: 'agent-b', name: 'Agent B', role: 'R', team: null, agent: null, model: null, effort: null, active: true, color: '#000000', note: '' }] }
+  assert.match(validateBoard(board, config).join(' '), /Agent B is the lead, with no agent CLI/)
   assert.match(validateBoard({ ...board, resolver: 'nobody' }, config).join(' '), /There is no agent "nobody"/)
 })
 
@@ -671,7 +671,7 @@ test("the Merge section saved with the card's history stays when the cleanup sav
   const { repo, cleanup } = repoWithTask(1)
   return runWithCleanup(async () => {
     const folder = join(repo, '.orca-team')
-    const item = { key: 'spec:bagas-ship-it', title: 'Ship it', rounds: [] } as unknown as BoardItem
+    const item = { key: 'spec:agent-a-ship-it', title: 'Ship it', rounds: [] } as unknown as BoardItem
     const landing = { key: item.key, phase: 'merged' } as MergeView
     await writeLanding(folder, item, BRANCH, landing)
     await saveCardHistory(folder, item, { repoRoot: repo, branch: BRANCH })

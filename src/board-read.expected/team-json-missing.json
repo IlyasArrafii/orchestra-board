@@ -9,16 +9,16 @@
   ],
   "items": [
     {
-      "key": "spec:bagas-one",
+      "key": "spec:agent-a-one",
       "column": "Under Review",
       "state": "reviewing",
-      "label": "In review: tris",
+      "label": "In review: reviewer-b",
       "brief": "# Task: One\n\n**Priority:** P2\n\n## Goal\nDo it.",
       "priority": "P2",
-      "persona": "bagas",
+      "persona": "agent-a",
       "name": "one",
       "title": "One",
-      "specFile": "tasks/bagas-one.md",
+      "specFile": "tasks/agent-a-one.md",
       "reviews": null,
       "reviewRound": null,
       "consults": null,
@@ -29,8 +29,8 @@
       "followUpFrom": null,
       "startManual": false,
       "reviewer": {
-        "key": "spec:tris-review-one",
-        "persona": "tris",
+        "key": "spec:reviewer-b-review-one",
+        "persona": "reviewer-b",
         "round": 1,
         "status": "dispatched",
         "workerEnded": false
@@ -64,7 +64,7 @@
         {
           "round": 1,
           "taskId": "task_one",
-          "title": "Bagas: One",
+          "title": "Agent A: One",
           "status": "completed",
           "createdAt": "2026-11-09T08:00:00Z",
           "completedAt": "2026-11-09T09:30:00Z",
@@ -83,17 +83,17 @@
       "review": null
     },
     {
-      "key": "spec:tris-review-one",
+      "key": "spec:reviewer-b-review-one",
       "column": "In Progress",
       "state": "working",
       "label": "Working",
-      "brief": "# Task: Review — One\n\n**Reviews:** tasks/bagas-one.md (round 1)\n\n## Goal\nDo it.",
+      "brief": "# Task: Review — One\n\n**Reviews:** tasks/agent-a-one.md (round 1)\n\n## Goal\nDo it.",
       "priority": "-",
-      "persona": "tris",
+      "persona": "reviewer-b",
       "name": "review-one",
       "title": "Review — One",
-      "specFile": "tasks/tris-review-one.md",
-      "reviews": "tasks/bagas-one.md",
+      "specFile": "tasks/reviewer-b-review-one.md",
+      "reviews": "tasks/agent-a-one.md",
       "reviewRound": 1,
       "consults": null,
       "consultRound": null,
@@ -124,7 +124,7 @@
         {
           "round": 1,
           "taskId": "task_rev_one",
-          "title": "Tris: Review — One",
+          "title": "Reviewer B: Review — One",
           "status": "dispatched",
           "createdAt": "2026-11-09T08:00:00Z",
           "completedAt": null,
@@ -135,16 +135,16 @@
       "review": null
     },
     {
-      "key": "spec:tris-two",
+      "key": "spec:reviewer-b-two",
       "column": "Backlog",
       "state": "waiting",
       "label": "Waiting for: One",
       "brief": "# Task: Two\n\n**Depends on:** one\n\n## Goal\nDo it.",
       "priority": "-",
-      "persona": "tris",
+      "persona": "reviewer-b",
       "name": "two",
       "title": "Two",
-      "specFile": "tasks/tris-two.md",
+      "specFile": "tasks/reviewer-b-two.md",
       "reviews": null,
       "reviewRound": null,
       "consults": null,
@@ -164,7 +164,7 @@
         "One"
       ],
       "waitsOn": [
-        "spec:bagas-one"
+        "spec:agent-a-one"
       ],
       "branch": null,
       "specModified": "<clock>",

@@ -246,18 +246,18 @@ test('a round reviewed twice shows the review that stood, in the order the board
   })
   const stopped = {
     ...review(1, 'r1', 'Request changes: fix it', { createdAt: '2026-11-10T08:10:00Z' }),
-    key: 'spec:tris-review-1-x',
-    persona: 'tris',
+    key: 'spec:agent-b-review-1-x',
+    persona: 'agent-b',
     status: 'failed',
     report: null,
     rounds: [round(1, 'r1', null, { status: 'failed' })]
   }
   const approved = { ...review(1, 'r2', 'Approve: now it is fine', { createdAt: '2026-11-10T08:20:00Z' }), key: 'spec:dewi-review-1-x' }
   const text = report({ item: card, all: [card, approved, stopped], history: null })
-  // A key sort would put tris (later) last and show its stopped review as the one that stood.
+  // A key sort would put agent-b (later) last and show its stopped review as the one that stood.
   assert.match(text, /#### Review of round 1 · Dewi · Approve\n\n\*\*Review:\*\* Approve: now it is fine/)
-  assert.ok(!/#### Review of round 1 · Tris/.test(text), 'the round shows the review that stood')
-  assert.ok(text.indexOf('- Review of round 1 · Tris · stopped') < text.indexOf('- Review of round 1 · Dewi · Approve'), 'the Summary keeps the board order')
+  assert.ok(!/#### Review of round 1 · Agent B/.test(text), 'the round shows the review that stood')
+  assert.ok(text.indexOf('- Review of round 1 · Agent B · stopped') < text.indexOf('- Review of round 1 · Dewi · Approve'), 'the Summary keeps the board order')
 })
 
 test('the latest round shows the review the card names even when a later review stopped', () => {

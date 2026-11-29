@@ -84,8 +84,8 @@ const config: TeamConfig = {
   roles: [],
   teams: [{ id: 'core', name: 'Core', description: '' }],
   agents: [
-    { id: 'bagas', name: 'Bagas', role: 'Senior Software Engineer', team: 'core', agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' },
-    { id: 'rizki', name: 'Rizki', role: 'Principal', team: null, agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' }
+    { id: 'agent-a', name: 'Agent A', role: 'Senior Software Engineer', team: 'core', agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' },
+    { id: 'agent-archive', name: 'Agent Archive', role: 'Principal', team: null, agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' }
   ],
   board: { picker: 'jev', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null },
   renamed: {}
@@ -94,8 +94,8 @@ const config: TeamConfig = {
 async function withFolder(run: (dir: string) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-tasks-'))
   for (const sub of ['tasks', 'agents', 'teams', 'templates']) mkdirSync(join(dir, sub))
-  writeFileSync(join(dir, 'agents', 'bagas.md'), '# Bagas\nYou build.\n')
-  writeFileSync(join(dir, 'agents', 'rizki.md'), '# Rizki\nYou review.\n')
+  writeFileSync(join(dir, 'agents', 'agent-a.md'), '# Agent A\nYou build.\n')
+  writeFileSync(join(dir, 'agents', 'agent-archive.md'), '# Agent Archive\nYou review.\n')
   writeFileSync(join(dir, 'teams', 'core.md'), '# Core rules\n')
   writeFileSync(join(dir, 'templates', 'task-brief.md'), '# Task: <judul singkat>\n\n**Priority:** <P1|P2|P3>\n\n<!-- fill it in -->\n\n## Goal\n<goal>\n')
   return runWithCleanup(async () => {
@@ -116,12 +116,12 @@ test('the brief template drops its title, priority and comment', () =>
 
 test('a new task is team prompt + agent prompt + --- + brief, or starts at --- when unassigned', () =>
   withFolder(async (dir) => {
-    const made = await createSpec(dir, config, { title: 'Add login endpoint!', priority: 'P1', agentId: 'bagas', brief: '## Goal\nShip it' })
-    assert.equal(made.key, 'spec:bagas-add-login-endpoint')
-    const text = readFileSync(join(dir, 'tasks', 'bagas-add-login-endpoint.md'), 'utf8')
-    assert.ok(text.startsWith('# Core rules\n\n# Bagas\nYou build.\n\n---\n\n# Task: Add login endpoint!\n\n**Priority:** P1\n\n## Goal\nShip it'))
-    const again = await createSpec(dir, config, { title: 'Add login endpoint', priority: 'P2', agentId: 'bagas', brief: '' })
-    assert.equal(again.key, 'spec:bagas-add-login-endpoint-2')
+    const made = await createSpec(dir, config, { title: 'Add login endpoint!', priority: 'P1', agentId: 'agent-a', brief: '## Goal\nShip it' })
+    assert.equal(made.key, 'spec:agent-a-add-login-endpoint')
+    const text = readFileSync(join(dir, 'tasks', 'agent-a-add-login-endpoint.md'), 'utf8')
+    assert.ok(text.startsWith('# Core rules\n\n# Agent A\nYou build.\n\n---\n\n# Task: Add login endpoint!\n\n**Priority:** P1\n\n## Goal\nShip it'))
+    const again = await createSpec(dir, config, { title: 'Add login endpoint', priority: 'P2', agentId: 'agent-a', brief: '' })
+    assert.equal(again.key, 'spec:agent-a-add-login-endpoint-2')
     const open = await createSpec(dir, config, { title: 'Pick a worker', priority: 'P3', agentId: null, brief: 'x' })
     assert.equal(open.key, 'spec:unassigned-pick-a-worker')
     assert.ok(readFileSync(join(dir, 'tasks', 'unassigned-pick-a-worker.md'), 'utf8').startsWith('---\n\n# Task: Pick a worker'))
@@ -138,12 +138,12 @@ test('the first task of a team set up on the board creates tasks/', () =>
 test('assigning swaps the prompts above --- and renames the file; the brief stays', () =>
   withFolder(async (dir) => {
     await createSpec(dir, config, { title: 'Pick a worker', priority: 'P3', agentId: null, brief: '## Goal\nKeep me' })
-    const toRizki = await assignSpec(dir, config, 'spec:unassigned-pick-a-worker', 'rizki')
-    assert.equal(toRizki.key, 'spec:rizki-pick-a-worker')
-    const text = readFileSync(join(dir, 'tasks', 'rizki-pick-a-worker.md'), 'utf8')
-    assert.equal(splitSpec(text).head, '# Rizki\nYou review.')
+    const toArchive = await assignSpec(dir, config, 'spec:unassigned-pick-a-worker', 'agent-archive')
+    assert.equal(toArchive.key, 'spec:agent-archive-pick-a-worker')
+    const text = readFileSync(join(dir, 'tasks', 'agent-archive-pick-a-worker.md'), 'utf8')
+    assert.equal(splitSpec(text).head, '# Agent Archive\nYou review.')
     assert.ok(splitSpec(text).body.includes('## Goal\nKeep me'))
-    const back = await assignSpec(dir, config, toRizki.key, null)
+    const back = await assignSpec(dir, config, toArchive.key, null)
     assert.equal(back.key, 'spec:unassigned-pick-a-worker')
     assert.deepEqual(readdirSync(join(dir, 'tasks')), ['unassigned-pick-a-worker.md'])
     await assert.rejects(() => assignSpec(dir, config, 'spec:unassigned-pick-a-worker', 'ghost'), /no agent/)
@@ -151,8 +151,8 @@ test('assigning swaps the prompts above --- and renames the file; the brief stay
 
 test('priority and review lines', () =>
   withFolder(async (dir) => {
-    const { key } = await createSpec(dir, config, { title: 'Ship', priority: 'P3', agentId: 'bagas', brief: '## Goal\nGo' })
-    const file = join(dir, 'tasks', 'bagas-ship.md')
+    const { key } = await createSpec(dir, config, { title: 'Ship', priority: 'P3', agentId: 'agent-a', brief: '## Goal\nGo' })
+    const file = join(dir, 'tasks', 'agent-a-ship.md')
     await setPriority(dir, key, 'P1')
     let text = readFileSync(file, 'utf8')
     assert.ok(text.includes('# Task: Ship\n\n**Priority:** P1\n'))
@@ -165,10 +165,10 @@ test('priority and review lines', () =>
 
 test('a note over several lines keeps its line breaks, indented under its verdict line', () =>
   withFolder(async (dir) => {
-    const { key } = await createSpec(dir, config, { title: 'Wrap', priority: 'P2', agentId: 'bagas', brief: '## Goal\nGo' })
+    const { key } = await createSpec(dir, config, { title: 'Wrap', priority: 'P2', agentId: 'agent-a', brief: '## Goal\nGo' })
     const line = await appendReview(dir, key, 'Changes requested', 'Fix these:\r\n1. The header wraps.\n\n2. Copy is missing.\n   - on the branch row\n', new Date('2026-11-09T10:30:00Z'))
     assert.equal(line, 'Changes requested — 2026-11-09 10:30 UTC (user via Orchestra Board). Fix these:\n  1. The header wraps.\n  2. Copy is missing.\n     - on the branch row')
-    assert.ok(readFileSync(join(dir, 'tasks', 'bagas-wrap.md'), 'utf8').endsWith(`## Review\n${line}\n`))
+    assert.ok(readFileSync(join(dir, 'tasks', 'agent-a-wrap.md'), 'utf8').endsWith(`## Review\n${line}\n`))
   }))
 
 test('the orca CLI next to the app comes first, never the app itself', () => {
@@ -185,27 +185,27 @@ test('the orca CLI next to the app comes first, never the app itself', () => {
 test('a review spec carries the reviewer prompts, links back to the card and quotes the report read-only', () =>
   withFolder(async (dir) => {
     const target = {
-      name: 'bagas-add-login',
-      specFile: 'tasks/bagas-add-login.md',
+      name: 'agent-a-add-login',
+      specFile: 'tasks/agent-a-add-login.md',
       title: 'Add login',
       priority: 'P1' as const,
-      persona: 'bagas',
+      persona: 'agent-a',
       taskId: 'task_1',
       round: 2,
       reportedFailed: false,
       report: { subject: 'Login added', body: 'Done.\n---\nTests pass.', filesModified: ['apps/api/src/login.ts'] }
     }
-    const spec = await createReviewSpec(dir, config, target, 'rizki')
-    assert.equal(spec.key, 'spec:rizki-review-add-login-r2')
+    const spec = await createReviewSpec(dir, config, target, 'agent-archive')
+    assert.equal(spec.key, 'spec:agent-archive-review-add-login-r2')
     const { head, body } = splitSpec(readFileSync(spec.specPath, 'utf8'))
     assert.ok(head.includes('You review.') && head.includes('# Core rules') === false, 'the reviewer prompt, not the implementer prompt')
-    assert.ok(body.includes('**Reviews:** tasks/bagas-add-login.md (round 2)'))
-    assert.ok(body.includes('Implementer: Bagas (Senior Software Engineer); Orca task task_1.'))
+    assert.ok(body.includes('**Reviews:** tasks/agent-a-add-login.md (round 2)'))
+    assert.ok(body.includes('Implementer: Agent A (Senior Software Engineer); Orca task task_1.'))
     assert.ok(body.includes('> ***'), 'a --- line in the report cannot split the spec')
     assert.ok(body.includes('**Read-only:**'))
     assert.ok(body.includes('`apps/api/src/login.ts`'))
     assert.ok(body.includes(`- ${FOREGROUND_RULE}`), 'a reviewer runs its checks in the foreground and reports before its turn ends')
-    const again = await createReviewSpec(dir, config, target, 'rizki')
+    const again = await createReviewSpec(dir, config, target, 'agent-archive')
     assert.notEqual(again.key, spec.key, 'a second review of the same round gets its own file')
     await assert.rejects(() => createReviewSpec(dir, config, target, 'ghost'), /no agent/)
 
@@ -215,8 +215,8 @@ test('a review spec carries the reviewer prompts, links back to the card and quo
     assert.match(body, /- \*\*Standards:\*\* .*CLAUDE\.md, AGENTS\.md, CONTRIBUTING\.md, CODING_STANDARDS\.md and docs\/.*unclear names, duplicated logic, speculative generality .*scattered edits for one change\. A rule the repository documents always wins over this baseline\./)
     assert.match(body, /## Deliverables\n- A verdict first .*tagged `\[spec\]` or `\[standards\]` and has a severity .*a file, a line and a concrete scenario/)
     assert.ok(body.includes('the branch it left (`git merge-base` finds where), plus any uncommitted change'), 'no base known: the reviewer finds it')
-    const named = readFileSync((await createReviewSpec(dir, config, { ...target, diff: { base: 'main', branch: 'orchestra/bagas-add-login' } }, 'rizki')).specPath, 'utf8')
-    assert.ok(named.includes('- The change: `git diff main...orchestra/bagas-add-login` (the commits of the task\'s branch since it left `main`), plus any uncommitted change'))
+    const named = readFileSync((await createReviewSpec(dir, config, { ...target, diff: { base: 'main', branch: 'orchestra/agent-a-add-login' } }, 'agent-archive')).specPath, 'utf8')
+    assert.ok(named.includes('- The change: `git diff main...orchestra/agent-a-add-login` (the commits of the task\'s branch since it left `main`), plus any uncommitted change'))
     // The board's own review text names no agent and no team: only the spec's data does.
     for (const name of config.agents.flatMap((agent) => [agent.id, agent.name])) {
       assert.ok(![...REVIEW_AXES, REVIEW_FINDINGS].some((line) => line.toLowerCase().includes(name.toLowerCase())), name)
@@ -235,8 +235,8 @@ test('only a round reported as failed asks the reviewer to say whether the chang
       round: 1,
       report: { subject: 'Docs updated', body: 'The docs are ready.', filesModified: ['README.md'] }
     }
-    const failed = await createReviewSpec(dir, config, { ...target, reportedFailed: true }, 'rizki')
-    const completed = await createReviewSpec(dir, config, { ...target, reportedFailed: false }, 'rizki')
+    const failed = await createReviewSpec(dir, config, { ...target, reportedFailed: true }, 'agent-archive')
+    const completed = await createReviewSpec(dir, config, { ...target, reportedFailed: false }, 'agent-archive')
     const failedBrief = readFileSync(failed.specPath, 'utf8')
     const completedBrief = readFileSync(completed.specPath, 'utf8')
     const note = '- The worker reported the round as failed. Check whether what failed comes from the change or from outside it (for example, a check that also fails on the base branch). Say which in the verdict.'
@@ -249,35 +249,35 @@ test('only a round reported as failed asks the reviewer to say whether the chang
   }))
 
 test('launch flags come from team.json, and the lead is never started', () => {
-  const [bagas] = config.agents
-  assert.deepEqual(launchFlags(bagas), ['--agent', 'claude', '--model', 'm'])
-  assert.deepEqual(launchFlags({ ...bagas, effort: 'xhigh' }), ['--agent', 'claude', '--model', 'm', '--effort', 'xhigh'])
-  assert.deepEqual(launchFlags({ ...bagas, model: null, effort: 'xhigh' }), ['--agent', 'claude'], 'Orca refuses --effort without --model')
-  assert.deepEqual(launchSettings({ ...bagas, effort: 'xhigh' }), { cli: 'claude', model: 'm', effort: 'xhigh' })
-  assert.deepEqual(launchSettings({ ...bagas, model: null, effort: 'xhigh' }), { cli: 'claude', model: null, effort: null })
-  assert.throws(() => launchFlags({ ...bagas, name: 'Krisna', agent: null }), /lead/)
+  const [agentA] = config.agents
+  assert.deepEqual(launchFlags(agentA), ['--agent', 'claude', '--model', 'm'])
+  assert.deepEqual(launchFlags({ ...agentA, effort: 'xhigh' }), ['--agent', 'claude', '--model', 'm', '--effort', 'xhigh'])
+  assert.deepEqual(launchFlags({ ...agentA, model: null, effort: 'xhigh' }), ['--agent', 'claude'], 'Orca refuses --effort without --model')
+  assert.deepEqual(launchSettings({ ...agentA, effort: 'xhigh' }), { cli: 'claude', model: 'm', effort: 'xhigh' })
+  assert.deepEqual(launchSettings({ ...agentA, model: null, effort: 'xhigh' }), { cli: 'claude', model: null, effort: null })
+  assert.throws(() => launchFlags({ ...agentA, name: 'Krisna', agent: null }), /lead/)
 })
 
 test("an agent CLI's own flags for a model and an effort; a CLI without an effort flag starts without it", () => {
-  const [bagas] = config.agents
-  assert.deepEqual(launchFlags({ ...bagas, effort: 'xhigh' }, 'cli'), ['claude', '--model', 'm', '--effort', 'xhigh'])
-  assert.deepEqual(launchFlags({ ...bagas, agent: 'codex', effort: 'high' }, 'cli'), ['codex', '--model', 'm', '-c', 'model_reasoning_effort=high'])
-  assert.deepEqual(launchFlags({ ...bagas, agent: 'gemini', effort: 'high' }, 'cli'), ['gemini', '--model', 'm'])
-  assert.deepEqual(launchFlags({ ...bagas, model: null }, 'cli'), ['claude'])
-  assert.deepEqual(launchFlags({ ...bagas, agent: 'aider', effort: 'high' }, 'cli'), ['aider'], 'a CLI the orchestra-board session does not know gets no flags')
+  const [agentA] = config.agents
+  assert.deepEqual(launchFlags({ ...agentA, effort: 'xhigh' }, 'cli'), ['claude', '--model', 'm', '--effort', 'xhigh'])
+  assert.deepEqual(launchFlags({ ...agentA, agent: 'codex', effort: 'high' }, 'cli'), ['codex', '--model', 'm', '-c', 'model_reasoning_effort=high'])
+  assert.deepEqual(launchFlags({ ...agentA, agent: 'gemini', effort: 'high' }, 'cli'), ['gemini', '--model', 'm'])
+  assert.deepEqual(launchFlags({ ...agentA, model: null }, 'cli'), ['claude'])
+  assert.deepEqual(launchFlags({ ...agentA, agent: 'aider', effort: 'high' }, 'cli'), ['aider'], 'a CLI the orchestra-board session does not know gets no flags')
 })
 
 test("Start session launches the agent with its model and effort, in the team's workspace, with the first message", () => {
-  const [bagas] = config.agents
+  const [agentA] = config.agents
   const repo = { kind: 'worktree' as const, id: 'repo1::C:/repo', path: 'C:\\repo' }
-  const args = sessionLaunchArgs({ ...bagas, effort: 'xhigh' }, repo, 'You are Bagas. Topic: plan')
+  const args = sessionLaunchArgs({ ...agentA, effort: 'xhigh' }, repo, 'You are Agent A. Topic: plan')
   const flag = (name: string) => args[args.indexOf(name) + 1]
   assert.deepEqual(args.slice(0, 2), ['agent', 'launch'])
   assert.deepEqual([flag('--agent'), flag('--model'), flag('--effort')], ['claude', 'm', 'xhigh'])
   assert.equal(flag('--worktree'), 'path:C:/repo')
   assert.equal(flag('--surface'), 'terminal')
-  assert.equal(flag('--prompt'), 'You are Bagas. Topic: plan')
-  assert.ok(!sessionLaunchArgs(bagas, repo, 'x').includes('--effort'))
+  assert.equal(flag('--prompt'), 'You are Agent A. Topic: plan')
+  assert.ok(!sessionLaunchArgs(agentA, repo, 'x').includes('--effort'))
 })
 
 test('Start session names a folder workspace by its id and a git worktree by its path', () => {
@@ -298,16 +298,16 @@ test('a Start session launch Orca could not confirm is resumed with --retry-laun
     answer = () => {
       throw new OrcaError('Orca could not confirm the launch outcome', { data: { operationId: '1760000000000-abc' } })
     }
-    await assert.rejects(launchSession({}, 'bagas/w1', args), /may be running already: check the workspace's tabs.*--retry-launch 1760000000000-abc/)
+    await assert.rejects(launchSession({}, 'agent-a/w1', args), /may be running already: check the workspace's tabs.*--retry-launch 1760000000000-abc/)
     answer = () => {
       throw new OrcaError('timed out', { timedOut: true })
     }
-    await assert.rejects(launchSession({}, 'bagas/w1', [...args.slice(0, -1), 'changed topic']), /may be running already/) // a timed-out replay keeps the operationId
+    await assert.rejects(launchSession({}, 'agent-a/w1', [...args.slice(0, -1), 'changed topic']), /may be running already/) // a timed-out replay keeps the operationId
     answer = () => ({})
-    assert.deepEqual(await launchSession({}, 'bagas/w1', ['ignored']), { retried: true })
+    assert.deepEqual(await launchSession({}, 'agent-a/w1', ['ignored']), { retried: true })
     assert.deepEqual(calls[1], [...args, '--retry-launch', '1760000000000-abc'], 'the same command, with the operationId')
     assert.deepEqual(calls[2], calls[1])
-    assert.deepEqual(await launchSession({}, 'bagas/w1', args), { retried: false }, 'a confirmed launch is forgotten')
+    assert.deepEqual(await launchSession({}, 'agent-a/w1', args), { retried: false }, 'a confirmed launch is forgotten')
     assert.deepEqual(calls[3], args)
   } finally {
     setOrcaRunner(null)
@@ -319,7 +319,7 @@ test('a Start session launch that times out without an operationId says the sess
     throw new OrcaError('killed', { timedOut: true })
   })
   try {
-    await assert.rejects(launchSession({}, 'tris/w1', ['agent', 'launch']), /did not answer within 60 s, and the session may have started anyway: check the workspace's tabs/)
+    await assert.rejects(launchSession({}, 'agent-b/w1', ['agent', 'launch']), /did not answer within 60 s, and the session may have started anyway: check the workspace's tabs/)
   } finally {
     setOrcaRunner(null)
   }
@@ -328,8 +328,8 @@ test('a Start session launch that times out without an operationId says the sess
 test('runs the board started are kept in state/orchestra-runs.json', () =>
   withFolder(async (dir) => {
     assert.deepEqual(await readRuns(dir), [])
-    await recordRun(dir, { runId: 'run_1', taskId: 'task_1', dispatchId: 'd_1', key: 'spec:bagas-x', agent: 'bagas', kind: 'work' }, new Date('2026-11-08T00:00:00Z'))
-    await recordRun(dir, { runId: 'run_2', taskId: 'task_2', dispatchId: 'd_2', key: 'spec:rizki-review-x', agent: 'rizki', kind: 'review', model: 'm', effort: 'high' })
+    await recordRun(dir, { runId: 'run_1', taskId: 'task_1', dispatchId: 'd_1', key: 'spec:agent-a-x', agent: 'agent-a', kind: 'work' }, new Date('2026-11-08T00:00:00Z'))
+    await recordRun(dir, { runId: 'run_2', taskId: 'task_2', dispatchId: 'd_2', key: 'spec:agent-archive-review-x', agent: 'agent-archive', kind: 'review', model: 'm', effort: 'high' })
     const runs = await readRuns(dir)
     assert.deepEqual(runs.map((run) => run.taskId), ['task_1', 'task_2'])
     assert.deepEqual([runs[1].model, runs[1].effort], ['m', 'high'], 'what the start ran with')
@@ -464,27 +464,27 @@ test('a rename refused once is tried again, and the change is written', () =>
   }))
 
 test('a start goes to the board Run as the board terminal, never to whichever session is current', () => {
-  const [bagas] = config.agents
-  const args = workerStartArgs({ agent: { ...bagas, effort: 'xhigh' }, specPath: 'C:\\team\\tasks\\bagas-x.md', title: 'Add login', worktree: worktreeSelector(null, 'C:\\repo'), home: { terminal: 'term_board', runId: 'run_board' } })
+  const [agentA] = config.agents
+  const args = workerStartArgs({ agent: { ...agentA, effort: 'xhigh' }, specPath: 'C:\\team\\tasks\\agent-a-x.md', title: 'Add login', worktree: worktreeSelector(null, 'C:\\repo'), home: { terminal: 'term_board', runId: 'run_board' } })
   const flag = (name: string) => args[args.indexOf(name) + 1]
   assert.deepEqual(args.slice(0, 2), ['orchestration', 'worker-start'])
   assert.equal(flag('--run'), 'run_board')
   assert.equal(flag('--from'), 'term_board')
   assert.equal(flag('--worktree'), 'path:C:/repo')
-  assert.equal(flag('--task-title'), 'Bagas: Add login')
+  assert.equal(flag('--task-title'), 'Agent A: Add login')
   assert.equal(flag('--effort'), 'xhigh')
   assert.ok(args.includes('--keep-open'), 'the session stays open after the agent reports, until the card is Done')
   assert.ok(Number(flag('--timeout-ms')) < 110_000, 'the start fits in the editor request timeout')
 })
 
 test('a start in an open terminal names the terminal and its worktree, and no agent, model or effort', () => {
-  const [bagas] = config.agents
-  const args = workerStartArgs({ agent: { ...bagas, effort: 'xhigh' }, specPath: 'C:\\team\\tasks\\bagas-x.md', title: 'Add login', worktree: 'branch:orchestra/bagas-x', home: { terminal: 'term_board', runId: 'run_board' }, terminal: 'term_worker' })
+  const [agentA] = config.agents
+  const args = workerStartArgs({ agent: { ...agentA, effort: 'xhigh' }, specPath: 'C:\\team\\tasks\\agent-a-x.md', title: 'Add login', worktree: 'branch:orchestra/agent-a-x', home: { terminal: 'term_board', runId: 'run_board' }, terminal: 'term_worker' })
   const flag = (name: string) => args[args.indexOf(name) + 1]
   assert.equal(flag('--terminal'), 'term_worker')
-  assert.equal(flag('--worktree'), 'branch:orchestra/bagas-x')
+  assert.equal(flag('--worktree'), 'branch:orchestra/agent-a-x')
   for (const name of ['--agent', '--model', '--effort']) assert.ok(!args.includes(name), name)
-  assert.equal(flag('--spec-file'), 'C:\\team\\tasks\\bagas-x.md')
+  assert.equal(flag('--spec-file'), 'C:\\team\\tasks\\agent-a-x.md')
   assert.ok(args.includes('--keep-open'))
 })
 
@@ -537,13 +537,13 @@ test('a task runs in the checkout, or in the worktree of its branch; the Branch 
   withFolder(async (dir) => {
     assert.equal(worktreeSelector(null, 'C:\\repo'), 'path:C:/repo')
     assert.equal(worktreeSelector('current', 'C:\\repo'), 'path:C:/repo')
-    assert.equal(worktreeSelector('orchestra/bagas-ship', 'C:\\repo'), 'branch:orchestra/bagas-ship')
-    assert.equal(taskBranchName('bagas-ship'), 'orchestra/bagas-ship')
-    const { key } = await createSpec(dir, config, { title: 'Ship', priority: 'P2', agentId: 'bagas', brief: '## Goal\nGo' })
+    assert.equal(worktreeSelector('orchestra/agent-a-ship', 'C:\\repo'), 'branch:orchestra/agent-a-ship')
+    assert.equal(taskBranchName('agent-a-ship'), 'orchestra/agent-a-ship')
+    const { key } = await createSpec(dir, config, { title: 'Ship', priority: 'P2', agentId: 'agent-a', brief: '## Goal\nGo' })
     assert.equal(await readSpecBranch(dir, key), null)
-    await setSpecBranch(dir, key, 'orchestra/bagas-ship')
-    assert.equal(await readSpecBranch(dir, key), 'orchestra/bagas-ship')
-    assert.ok(readFileSync(join(dir, 'tasks', 'bagas-ship.md'), 'utf8').includes('**Priority:** P2\n**Branch:** orchestra/bagas-ship\n'))
+    await setSpecBranch(dir, key, 'orchestra/agent-a-ship')
+    assert.equal(await readSpecBranch(dir, key), 'orchestra/agent-a-ship')
+    assert.ok(readFileSync(join(dir, 'tasks', 'agent-a-ship.md'), 'utf8').includes('**Priority:** P2\n**Branch:** orchestra/agent-a-ship\n'))
     await setSpecBranch(dir, key, 'current')
     assert.equal(await readSpecBranch(dir, key), 'current', 'a second write replaces the line')
   }))
@@ -826,33 +826,33 @@ test('a board terminal that will not close does not stop the start', () =>
 test("a task's own worktree is a child of the team's checkout, made from the branch it is on", () => {
   const rows = [
     { id: 'repo1::C:/repo', repoId: 'repo1', path: 'C:/repo', branch: 'refs/heads/feature/billing' },
-    { id: 'repo1::C:/repo-old', repoId: 'repo1', path: 'C:/repo-old', branch: 'refs/heads/orchestra/bagas-old' }
+    { id: 'repo1::C:/repo-old', repoId: 'repo1', path: 'C:/repo-old', branch: 'refs/heads/orchestra/agent-a-old' }
   ]
-  const plan = worktreePlan(rows, 'C:\\repo\\', 'bagas-ship')
-  assert.equal(plan.branch, 'orchestra/bagas-ship')
+  const plan = worktreePlan(rows, 'C:\\repo\\', 'agent-a-ship')
+  assert.equal(plan.branch, 'orchestra/agent-a-ship')
   const flag = (name: string) => plan.args?.[plan.args.indexOf(name) + 1]
   assert.deepEqual(plan.args?.slice(0, 2), ['worktree', 'create'])
-  assert.equal(flag('--name'), 'bagas-ship')
+  assert.equal(flag('--name'), 'agent-a-ship')
   assert.equal(flag('--repo'), 'id:repo1')
   assert.equal(flag('--parent-worktree'), 'id:repo1::C:/repo')
   assert.equal(flag('--base-branch'), 'feature/billing', 'a branch the user made in the workspace is the base, so tasks are its children')
-  assert.deepEqual(worktreePlan(rows, 'C:/repo', 'bagas-old'), { branch: 'orchestra/bagas-old', args: null }, 'an existing worktree of the branch is reused')
+  assert.deepEqual(worktreePlan(rows, 'C:/repo', 'agent-a-old'), { branch: 'orchestra/agent-a-old', args: null }, 'an existing worktree of the branch is reused')
   assert.throws(() => worktreePlan(rows, 'C:/elsewhere', 'x'), /No Orca worktree holds/)
 })
 
 test('the Worktree line sits under the Branch line, is written once, keeps a $ in the path, and can be removed', () =>
   withFolder(async (dir) => {
-    const { key } = await createSpec(dir, config, { title: 'Ship', priority: 'P2', agentId: 'bagas', brief: '## Goal\nGo' })
-    await setSpecBranch(dir, key, 'orchestra/bagas-ship')
+    const { key } = await createSpec(dir, config, { title: 'Ship', priority: 'P2', agentId: 'agent-a', brief: '## Goal\nGo' })
+    await setSpecBranch(dir, key, 'orchestra/agent-a-ship')
     await setSpecLine(dir, key, 'Worktree', worktreeLine('C:\\repo$1'))
     await setSpecLine(dir, key, 'Worktree', worktreeLine('C:\\repo$1'))
-    const text = readFileSync(join(dir, 'tasks', 'bagas-ship.md'), 'utf8')
+    const text = readFileSync(join(dir, 'tasks', 'agent-a-ship.md'), 'utf8')
     assert.ok(
-      text.includes("**Priority:** P2\n**Branch:** orchestra/bagas-ship\n**Worktree:** work only in the current folder, this task's worktree. Do not edit the team's checkout (C:\\repo$1).\n\n## Goal"),
+      text.includes("**Priority:** P2\n**Branch:** orchestra/agent-a-ship\n**Worktree:** work only in the current folder, this task's worktree. Do not edit the team's checkout (C:\\repo$1).\n\n## Goal"),
       text
     )
     await removeSpecLine(dir, key, 'Worktree')
-    assert.ok(readFileSync(join(dir, 'tasks', 'bagas-ship.md'), 'utf8').includes('**Branch:** orchestra/bagas-ship\n\n## Goal'))
+    assert.ok(readFileSync(join(dir, 'tasks', 'agent-a-ship.md'), 'utf8').includes('**Branch:** orchestra/agent-a-ship\n\n## Goal'))
     await removeSpecLine(dir, key, 'Worktree')
   }))
 
@@ -868,7 +868,7 @@ async function withRepo(run: (repo: string, team: string) => Promise<void>): Pro
     git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'first')
     const team = join(repo, '.orca-team')
     mkdirSync(join(team, 'tasks'), { recursive: true })
-    writeFileSync(join(team, 'tasks', 'bagas-ship.md'), '---\n\n# Task: Ship\n')
+    writeFileSync(join(team, 'tasks', 'agent-a-ship.md'), '---\n\n# Task: Ship\n')
     mkdirSync(join(repo, '.claude', 'skills', 'orchestra-board'), { recursive: true })
     writeFileSync(join(repo, '.claude', 'skills', 'orchestra-board', 'SKILL.md'), 'skill\n')
     await run(repo, team)
@@ -965,10 +965,10 @@ test('a new task worktree is made only from a clean checkout; with uncommitted w
     })
     try {
       writeFileSync(join(repo, 'plugin.json'), '{"version":"0.5.0"}\n')
-      await assert.rejects(() => createTaskWorktree({}, { repoRoot: repo, teamFolder: team, specName: 'bagas-ship' }), /uncommitted changes in 1 file \(plugin\.json\).*so nothing was created/)
+      await assert.rejects(() => createTaskWorktree({}, { repoRoot: repo, teamFolder: team, specName: 'agent-a-ship' }), /uncommitted changes in 1 file \(plugin\.json\).*so nothing was created/)
       assert.deepEqual(calls.map((args) => args.slice(0, 2).join(' ')), ['worktree list'], 'no worktree create')
       rmSync(join(repo, 'plugin.json'))
-      assert.equal(await createTaskWorktree({}, { repoRoot: repo, teamFolder: team, specName: 'bagas-ship' }), 'orchestra/bagas-ship')
+      assert.equal(await createTaskWorktree({}, { repoRoot: repo, teamFolder: team, specName: 'agent-a-ship' }), 'orchestra/agent-a-ship')
       assert.deepEqual(calls.map((args) => args.slice(0, 2).join(' ')), ['worktree list', 'worktree list', 'worktree create'])
     } finally {
       setOrcaRunner(null)
@@ -1097,7 +1097,7 @@ const teamOf = (teamFolder: string) => ({ teamFolder, saveHistory: async () => u
 const TEAM_INPUT = teamOf(TEAM)
 const TASK_WORKTREES: WorktreeRow[] = [
   { id: 'r::C:/repo', repoId: 'r', path: 'C:/repo', branch: 'refs/heads/fix/0.5.0' },
-  { id: 'r::C:/wt/ship', repoId: 'r', path: 'C:/wt/ship', branch: 'refs/heads/orchestra/bagas-ship', baseRef: 'fix/0.5.0' }
+  { id: 'r::C:/wt/ship', repoId: 'r', path: 'C:/wt/ship', branch: 'refs/heads/orchestra/agent-a-ship', baseRef: 'fix/0.5.0' }
 ]
 /** Round 1 (started by a lead in its own Run), round 2, the review, a review released already, and another card's worker. */
 const CARD_WORKERS = [workerRow('task_lead', 'retained'), workerRow('task_2', 'retained'), workerRow('task_review', 'active'), workerRow('task_old_review', 'released'), workerRow('task_other', 'retained')]
@@ -1109,14 +1109,14 @@ const gone = (args: string[]): GitAnswer => (args[0] === 'rev-parse' ? (args.inc
 
 test('Merged with a merged branch closes every open session of the card, removes its worktree and deletes the branch, naming its last commit', async () => {
   const { deps, orcaCalls, timeouts, gitCalls } = fakeCleanup({ workers: CARD_WORKERS, worktrees: TASK_WORKTREES, git: gone })
-  const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: true })
+  const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/agent-a-ship', merged: true })
   assert.deepEqual(released(orcaCalls), ['ctx_task_lead', 'ctx_task_2', 'ctx_task_review'])
   assert.deepEqual(removes(orcaCalls), [['worktree', 'rm', '--worktree', 'id:r::C:/wt/ship', '--delete-branch']])
   assert.equal(timeouts[orcaCalls.findIndex((args) => args[1] === 'rm')], 60_000, "inside the editor's 110 s request")
-  assert.ok(gitCalls.some((call) => call.args.join(' ') === 'merge-base --is-ancestor orchestra/bagas-ship fix/0.5.0' && call.cwd === CHECKOUT))
+  assert.ok(gitCalls.some((call) => call.args.join(' ') === 'merge-base --is-ancestor orchestra/agent-a-ship fix/0.5.0' && call.cwd === CHECKOUT))
   assert.ok(gitCalls.some((call) => call.args[0] === 'status' && call.cwd === 'C:/wt/ship'), 'the worktree is checked for uncommitted work')
   assert.ok(!gitCalls.some((call) => call.args[0] === 'branch'), 'Orca deleted the branch')
-  assert.equal(message, 'Closed 3 sessions of the task. Removed the worktree and deleted the branch orchestra/bagas-ship, was abc1234 (merged into fix/0.5.0).')
+  assert.equal(message, 'Closed 3 sessions of the task. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into fix/0.5.0).')
 })
 
 test('Merged with a branch that is not merged closes the sessions but keeps the worktree and the branch, naming the file that does not apply', async () => {
@@ -1132,7 +1132,7 @@ test('Merged with a branch that is not merged closes the sessions but keeps the 
         return undefined
       }
     })
-    const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: true })
+    const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/agent-a-ship', merged: true })
     assert.deepEqual(released(orcaCalls), ['ctx_task_lead', 'ctx_task_2', 'ctx_task_review'])
     assert.deepEqual(removes(orcaCalls), [], 'the worktree stays')
     assert.ok(!gitCalls.some((call) => call.args[0] === 'branch'), 'the branch stays')
@@ -1141,13 +1141,13 @@ test('Merged with a branch that is not merged closes the sessions but keeps the 
     assert.deepEqual(check?.args.slice(0, 3), ['apply', '--check', '--reverse'], 'read-only')
     assert.ok(check?.args[3]?.startsWith(join(TEAM, 'state', 'landing-')), "the patch is written under the team folder's state/")
     assert.deepEqual(readdirSync(join(TEAM, 'state')), [], 'and removed after the check')
-    assert.equal(message, "Closed 3 sessions of the task. Kept the worktree and the branch orchestra/bagas-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
+    assert.equal(message, "Closed 3 sessions of the task. Kept the worktree and the branch orchestra/agent-a-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
   }, () => removeTempFolder(TEAM))
 })
 
 test('Closed closes the sessions only: the worktree and the branch are not looked at', async () => {
   const { deps, orcaCalls, gitCalls } = fakeCleanup({ workers: CARD_WORKERS, worktrees: TASK_WORKTREES })
-  const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: false })
+  const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/agent-a-ship', merged: false })
   assert.deepEqual(released(orcaCalls), ['ctx_task_lead', 'ctx_task_2', 'ctx_task_review'])
   assert.deepEqual(orcaCalls.map((args) => args[1]), ['worker-list', 'worker-release', 'worker-release', 'worker-release'])
   assert.deepEqual(gitCalls, [])
@@ -1163,15 +1163,15 @@ test('worker-release: released, already released and pending count as closed; a 
     git: gone,
     release: { ctx_task_lead: { state: 'already_released' }, ctx_task_2: { state: 'release_pending' }, ctx_task_review: { state: 'retained', reason: 'identity_unproven' } }
   })
-  const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: true })
+  const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/agent-a-ship', merged: true })
   assert.equal(
     message,
-    'Closed 2 sessions of the task. Orca kept open: ctx_task_review (retained, identity_unproven). Kept the worktree and the branch orchestra/bagas-ship: a session of the task may still be open in it.'
+    'Closed 2 sessions of the task. Orca kept open: ctx_task_review (retained, identity_unproven). Kept the worktree and the branch orchestra/agent-a-ship: a session of the task may still be open in it.'
   )
   assert.deepEqual(removes(orcaCalls), [])
   const closedOnly = fakeCleanup({ workers: CARD_WORKERS, release: { ctx_task_2: { state: 'retained', reason: 'user_kept' } } })
   assert.equal(
-    await cleanUpTask(closedOnly.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: false }),
+    await cleanUpTask(closedOnly.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/agent-a-ship', merged: false }),
     'Closed 2 sessions of the task. Orca kept open: ctx_task_2 (retained, user_kept).'
   )
 })
@@ -1190,11 +1190,11 @@ test("a session that continued in a later round's terminal is not open: Left ove
   assert.deepEqual(openSessions(MOVED_WORKERS, MOVED_TASKS), [])
   const moved = { ctx_task_r1: { state: 'retained', reason: 'ownership_transferred' }, ctx_task_r1_review: { state: 'retained', reason: 'ownership_transferred' } }
   const left = fakeCleanup({ workers: MOVED_WORKERS, worktrees: TASK_WORKTREES, release: moved })
-  assert.deepEqual(await cleanupLeft(left.deps, { repoRoot: CHECKOUT, taskIds: MOVED_TASKS, branch: 'orchestra/bagas-ship', merged: true }), { sessions: 0, worktree: 'C:/wt/ship', branch: null })
+  assert.deepEqual(await cleanupLeft(left.deps, { repoRoot: CHECKOUT, taskIds: MOVED_TASKS, branch: 'orchestra/agent-a-ship', merged: true }), { sessions: 0, worktree: 'C:/wt/ship', branch: null })
   const { deps, orcaCalls } = fakeCleanup({ workers: MOVED_WORKERS, worktrees: TASK_WORKTREES, git: gone, release: moved })
-  const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: MOVED_TASKS, branch: 'orchestra/bagas-ship', merged: true })
+  const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: MOVED_TASKS, branch: 'orchestra/agent-a-ship', merged: true })
   assert.deepEqual(removes(orcaCalls), [['worktree', 'rm', '--worktree', 'id:r::C:/wt/ship', '--delete-branch']])
-  assert.equal(message, 'No session of the task was open. Removed the worktree and deleted the branch orchestra/bagas-ship, was abc1234 (merged into fix/0.5.0).')
+  assert.equal(message, 'No session of the task was open. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into fix/0.5.0).')
   // The same Dispatch listed twice (in two Runs) is not another Dispatch: it stays open.
   assert.deepEqual(openSessions([onTerminal('task_r1', 'term_work', 'retained'), onTerminal('task_r1', 'term_work', 'active')], ['task_r1']).map((row) => row.dispatchId), ['ctx_task_r1'])
 })
@@ -1204,7 +1204,7 @@ test('when every row on a terminal reads retained, worker-release tells them apa
   const tasks = ['task_r1', 'task_r2']
   assert.deepEqual(openSessions(workers, tasks).map((row) => row.dispatchId), ['ctx_task_r2', 'ctx_task_r1'])
   const left = fakeCleanup({ workers, worktrees: TASK_WORKTREES })
-  assert.deepEqual(await cleanupLeft(left.deps, { repoRoot: CHECKOUT, taskIds: tasks, branch: 'orchestra/bagas-ship', merged: true }), { sessions: 1, worktree: 'C:/wt/ship', branch: null }, 'one terminal, one session')
+  assert.deepEqual(await cleanupLeft(left.deps, { repoRoot: CHECKOUT, taskIds: tasks, branch: 'orchestra/agent-a-ship', merged: true }), { sessions: 1, worktree: 'C:/wt/ship', branch: null }, 'one terminal, one session')
 
   const kept = fakeCleanup({
     workers,
@@ -1213,16 +1213,16 @@ test('when every row on a terminal reads retained, worker-release tells them apa
     release: { ctx_task_r1: { state: 'retained', reason: 'ownership_transferred' }, ctx_task_r2: { state: 'retained', reason: 'user_kept' } }
   })
   assert.equal(
-    await cleanUpTask(kept.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: tasks, branch: 'orchestra/bagas-ship', merged: true }),
-    '1 session had moved to a later round. Orca kept open: ctx_task_r2 (retained, user_kept). Kept the worktree and the branch orchestra/bagas-ship: a session of the task may still be open in it.'
+    await cleanUpTask(kept.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: tasks, branch: 'orchestra/agent-a-ship', merged: true }),
+    '1 session had moved to a later round. Orca kept open: ctx_task_r2 (retained, user_kept). Kept the worktree and the branch orchestra/agent-a-ship: a session of the task may still be open in it.'
   )
   assert.deepEqual(removes(kept.orcaCalls), [])
 
   const closed = fakeCleanup({ workers, worktrees: TASK_WORKTREES, git: gone, release: { ctx_task_r1: { state: 'retained', reason: 'ownership_transferred' } } })
-  const result = await cleanUpTaskResult(closed.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: tasks, branch: 'orchestra/bagas-ship', merged: true })
+  const result = await cleanUpTaskResult(closed.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: tasks, branch: 'orchestra/agent-a-ship', merged: true })
   assert.equal(
     result.message,
-    'Closed 1 session of the task. 1 session had moved to a later round. Removed the worktree and deleted the branch orchestra/bagas-ship, was abc1234 (merged into fix/0.5.0).'
+    'Closed 1 session of the task. 1 session had moved to a later round. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into fix/0.5.0).'
   )
   // The Cleanup step shows the moved session next to the closed one.
   assert.deepEqual(result.result.sessions, { closed: 1, moved: 1, kept: [], error: null })
@@ -1234,8 +1234,8 @@ test('a retained session whose terminal no other Dispatch owns stays open and ke
   assert.deepEqual(openSessions(workers, ['task_r1', 'task_r2']).map((row) => row.dispatchId), ['ctx_task_r1'])
   const { deps, orcaCalls } = fakeCleanup({ workers, worktrees: TASK_WORKTREES, git: gone, release: { ctx_task_r1: { state: 'retained', reason: 'external_terminal' } } })
   assert.equal(
-    await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: ['task_r1', 'task_r2'], branch: 'orchestra/bagas-ship', merged: true }),
-    'Orca kept open: ctx_task_r1 (retained, external_terminal). Kept the worktree and the branch orchestra/bagas-ship: a session of the task may still be open in it.'
+    await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: ['task_r1', 'task_r2'], branch: 'orchestra/agent-a-ship', merged: true }),
+    'Orca kept open: ctx_task_r1 (retained, external_terminal). Kept the worktree and the branch orchestra/agent-a-ship: a session of the task may still be open in it.'
   )
   assert.deepEqual(removes(orcaCalls), [])
 })
@@ -1245,16 +1245,16 @@ test('the cleanup returns what it did part by part next to its sentence: session
     ...TEAM_INPUT,
     repoRoot: CHECKOUT,
     taskIds: CARD_TASKS,
-    branch: 'orchestra/bagas-ship',
+    branch: 'orchestra/agent-a-ship',
     merged: true
   })
-  assert.equal(removed.message, 'Closed 3 sessions of the task. Removed the worktree and deleted the branch orchestra/bagas-ship, was abc1234 (merged into fix/0.5.0).')
+  assert.equal(removed.message, 'Closed 3 sessions of the task. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into fix/0.5.0).')
   assert.deepEqual(removed.result.sessions, { closed: 3, moved: 0, kept: [], error: null })
   assert.deepEqual([removed.result.worktree.state, removed.result.branch.state, removed.result.branch.reason], ['done', 'done', 'was abc1234, merged into fix/0.5.0'])
 
   const kept = await cleanUpTaskResult(
     fakeCleanup({ workers: CARD_WORKERS, worktrees: TASK_WORKTREES, git: gone, release: { ctx_task_review: { state: 'retained', reason: 'identity_unproven' } }, failRelease: 'ctx_task_2' }).deps,
-    { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: true }
+    { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/agent-a-ship', merged: true }
   )
   assert.deepEqual(kept.result.sessions, {
     closed: 1,
@@ -1283,7 +1283,7 @@ test('the cleanup returns what it did part by part next to its sentence: session
     ...TEAM_INPUT,
     repoRoot: CHECKOUT,
     taskIds: [],
-    branch: 'orchestra/bagas-ship',
+    branch: 'orchestra/agent-a-ship',
     merged: true
   })
   assert.equal(busy.result.worktree.reason, "a session that is not this card's is open in it")
@@ -1294,21 +1294,21 @@ test('the cleanup returns what it did part by part next to its sentence: session
   unread.deps.orca = async () => {
     throw new Error('orca is not running')
   }
-  const closed = await cleanUpTaskResult(unread.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: false })
+  const closed = await cleanUpTaskResult(unread.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/agent-a-ship', merged: false })
   assert.deepEqual(closed.result, { sessions: { closed: 0, moved: 0, kept: [], error: 'orca is not running' }, worktree: { state: 'none', reason: '', detail: '' }, branch: { state: 'none', reason: '', detail: '' } })
   assert.deepEqual(cleanupLines(closed.result).map((line) => [line.state, line.text]), [['kept', "kept open: Orca's worker list could not be read"], ['none', 'none'], ['none', 'none']])
 
   // No worktree left, and the branch is gone too.
-  const nothing = await cleanUpTaskResult(fakeCleanup({ worktrees: [TASK_WORKTREES[0]], git: gone }).deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true })
+  const nothing = await cleanUpTaskResult(fakeCleanup({ worktrees: [TASK_WORKTREES[0]], git: gone }).deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true })
   assert.deepEqual([nothing.result.worktree.state, nothing.result.branch.state], ['none', 'none'])
   assert.deepEqual(cleanupLines(nothing.result).map((line) => line.text), ['none was open', 'none was left', 'none was left'])
 })
 
 test('a worktree with uncommitted changes is never removed, even when its branch is merged', async () => {
   const { deps, orcaCalls } = fakeCleanup({ worktrees: TASK_WORKTREES, git: (args) => (args[0] === 'status' ? ' M src/a.ts\u0000?? notes.txt\u0000' : gone(args)) })
-  const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: ['task_2'], branch: 'orchestra/bagas-ship', merged: true })
+  const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: ['task_2'], branch: 'orchestra/agent-a-ship', merged: true })
   assert.deepEqual(removes(orcaCalls), [])
-  assert.equal(message, 'No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: its worktree has uncommitted changes (src/a.ts, notes.txt).')
+  assert.equal(message, 'No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes (src/a.ts, notes.txt).')
 })
 
 /** Orca deleted the files of the task's worktree, but another program holds its folder open: Orca keeps it, with why. */
@@ -1329,20 +1329,20 @@ const unlanded = (args: string[]): GitAnswer => {
   if (args[0] === 'apply') return { code: 1, stderr: 'error: src/b.ts: patch does not apply' }
   return keptBranch(args)
 }
-const SHIP_INPUT = { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: ['task_2'], branch: 'orchestra/bagas-ship', merged: true }
+const SHIP_INPUT = { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: ['task_2'], branch: 'orchestra/agent-a-ship', merged: true }
 const inFolder = (calls: Array<{ args: string[]; cwd: string }>) => calls.filter((call) => call.cwd === 'C:/wt/ship')
 
 test("a worktree whose folder another program holds open: Clean up runs no git in it, retries Orca's removal and gives Orca's reason", async () => {
   const { deps, orcaCalls, gitCalls } = fakeCleanup({ worktrees: HELD_WORKTREES, emptied: ['C:/wt/ship'], heldOpen: HELD, git: notARepo(keptBranch) })
   const { message, result } = await cleanUpTaskResult(deps, SHIP_INPUT)
   assert.deepEqual(inFolder(gitCalls), [], 'no git command in the emptied folder')
-  assert.ok(gitCalls.some((call) => call.args.join(' ') === 'merge-base --is-ancestor orchestra/bagas-ship fix/0.5.0' && call.cwd === CHECKOUT), 'the landing check still runs')
+  assert.ok(gitCalls.some((call) => call.args.join(' ') === 'merge-base --is-ancestor orchestra/agent-a-ship fix/0.5.0' && call.cwd === CHECKOUT), 'the landing check still runs')
   assert.deepEqual(removes(orcaCalls), [['worktree', 'rm', '--worktree', 'id:r::C:/wt/ship', '--delete-branch']])
   assert.ok(!gitCalls.some((call) => call.args[0] === 'branch'), 'the branch waits for its worktree')
   assert.equal(
     message,
-    `No session of the task was open. The worktree of orchestra/bagas-ship was not removed: its folder is held open by another program. Orca says: ${HELD} ` +
-      'Clean up can be pressed again once that program is closed; it finishes the removal then. The branch orchestra/bagas-ship waits for its worktree; it is at abc1234.'
+    `No session of the task was open. The worktree of orchestra/agent-a-ship was not removed: its folder is held open by another program. Orca says: ${HELD} ` +
+      'Clean up can be pressed again once that program is closed; it finishes the removal then. The branch orchestra/agent-a-ship waits for its worktree; it is at abc1234.'
   )
   assert.deepEqual(
     cleanupLines(result)
@@ -1376,8 +1376,8 @@ test('Clean up once the held folder is free removes the worktree and deletes the
   const { message, result } = await cleanUpTaskResult(deps, SHIP_INPUT)
   assert.deepEqual(inFolder(gitCalls), [])
   assert.deepEqual(removes(orcaCalls), [['worktree', 'rm', '--worktree', 'id:r::C:/wt/ship', '--delete-branch']])
-  assert.ok(gitCalls.some((call) => call.args.join(' ') === 'branch -D orchestra/bagas-ship' && call.cwd === CHECKOUT), 'Orca kept the branch; the board deletes it')
-  assert.equal(message, 'No session of the task was open. Removed the worktree and deleted the branch orchestra/bagas-ship, was abc1234 (merged into fix/0.5.0).')
+  assert.ok(gitCalls.some((call) => call.args.join(' ') === 'branch -D orchestra/agent-a-ship' && call.cwd === CHECKOUT), 'Orca kept the branch; the board deletes it')
+  assert.equal(message, 'No session of the task was open. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into fix/0.5.0).')
   assert.deepEqual(
     cleanupLines(result)
       .slice(1)
@@ -1392,20 +1392,20 @@ test('Clean up once the held folder is free removes the worktree and deletes the
 test("a worktree that is still a git worktree is checked as before, also when Orca's last removal of it failed", async () => {
   return runWithCleanup(async () => {
     const changed = fakeCleanup({ worktrees: HELD_WORKTREES, git: (args) => (args[0] === 'status' ? ' M src/a.ts\u0000' : keptBranch(args)) })
-    assert.equal(await cleanUpTask(changed.deps, SHIP_INPUT), 'No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: its worktree has uncommitted changes (src/a.ts).')
+    assert.equal(await cleanUpTask(changed.deps, SHIP_INPUT), 'No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes (src/a.ts).')
     assert.ok(changed.gitCalls.some((call) => call.args[0] === 'status' && call.cwd === 'C:/wt/ship'))
     assert.deepEqual(removes(changed.orcaCalls), [])
 
     const open = fakeCleanup({ workers: [workerRow('task_2', 'retained')], worktrees: HELD_WORKTREES, git: keptBranch, release: { ctx_task_2: { state: 'retained', reason: 'user_kept' } } })
     assert.equal(
       await cleanUpTask(open.deps, SHIP_INPUT),
-      'Orca kept open: ctx_task_2 (retained, user_kept). Kept the worktree and the branch orchestra/bagas-ship: a session of the task may still be open in it.'
+      'Orca kept open: ctx_task_2 (retained, user_kept). Kept the worktree and the branch orchestra/agent-a-ship: a session of the task may still be open in it.'
     )
     assert.deepEqual(removes(open.orcaCalls), [])
 
     const notMerged = fakeCleanup({ worktrees: HELD_WORKTREES, git: unlanded })
     const message = await cleanUpTask(notMerged.deps, SHIP_INPUT)
-    assert.equal(message, "No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
+    assert.equal(message, "No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
     assert.deepEqual(removes(notMerged.orcaCalls), [])
   }, () => removeTempFolder(TEAM))
 })
@@ -1417,29 +1417,29 @@ test('a branch that did not land is never deleted, also when Orca already emptie
     assert.deepEqual(inFolder(gitCalls), [])
     assert.deepEqual(removes(orcaCalls), [], 'the worktree stays')
     assert.ok(!gitCalls.some((call) => call.args[0] === 'branch'), 'the branch stays')
-    assert.equal(message, "No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
+    assert.equal(message, "No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout).")
     assert.deepEqual([result.worktree.state, result.branch.state], ['kept', 'kept'])
   }, () => removeTempFolder(TEAM))
 })
 
 test("another repository's worktree of a branch with the same name is never touched", async () => {
-  const other: WorktreeRow = { id: 'elysia::C:/elysia/ship', repoId: 'elysia', path: 'C:/elysia/ship', branch: 'refs/heads/orchestra/bagas-ship', baseRef: 'main' }
+  const other: WorktreeRow = { id: 'elysia::C:/elysia/ship', repoId: 'elysia', path: 'C:/elysia/ship', branch: 'refs/heads/orchestra/agent-a-ship', baseRef: 'main' }
   const elysiaHome: WorktreeRow = { id: 'elysia::C:/elysia', repoId: 'elysia', path: 'C:/elysia', branch: 'refs/heads/main' }
   // The other repository's row comes first.
   const both = [elysiaHome, other, ...TASK_WORKTREES]
-  assert.equal(findTaskWorktree(both, CHECKOUT, 'orchestra/bagas-ship')?.id, 'r::C:/wt/ship')
+  assert.equal(findTaskWorktree(both, CHECKOUT, 'orchestra/agent-a-ship')?.id, 'r::C:/wt/ship')
   const onlyOther = [elysiaHome, other, TASK_WORKTREES[0]]
-  assert.equal(findTaskWorktree(onlyOther, CHECKOUT, 'orchestra/bagas-ship'), null)
+  assert.equal(findTaskWorktree(onlyOther, CHECKOUT, 'orchestra/agent-a-ship'), null)
   // Orca names no repository for the checkout: nothing is matched.
-  assert.equal(findTaskWorktree([{ path: CHECKOUT, branch: 'refs/heads/fix/0.5.0' }, other], CHECKOUT, 'orchestra/bagas-ship'), null)
+  assert.equal(findTaskWorktree([{ path: CHECKOUT, branch: 'refs/heads/fix/0.5.0' }, other], CHECKOUT, 'orchestra/agent-a-ship'), null)
 
   const first = fakeCleanup({ worktrees: both, git: gone })
-  await cleanUpTask(first.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true })
+  await cleanUpTask(first.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true })
   assert.deepEqual(removes(first.orcaCalls), [['worktree', 'rm', '--worktree', 'id:r::C:/wt/ship', '--delete-branch']])
   const second = fakeCleanup({ worktrees: onlyOther, git: gone })
-  assert.equal(await cleanUpTask(second.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true }), 'No worktree of orchestra/bagas-ship is left to remove.')
+  assert.equal(await cleanUpTask(second.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true }), 'No worktree of orchestra/agent-a-ship is left to remove.')
   assert.deepEqual(removes(second.orcaCalls), [])
-  assert.equal(await cleanupLeft(second.deps, { repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true }), null)
+  assert.equal(await cleanupLeft(second.deps, { repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true }), null)
 })
 
 test("a worktree where a session that is not the card's is open is kept, and the message says whose", async () => {
@@ -1447,10 +1447,10 @@ test("a worktree where a session that is not the card's is open is kept, and the
   // Another card's agent on the same branch, retained; and one whose terminal Orca released (does not count).
   const workers = [inShip(workerRow('task_2', 'retained')), inShip(workerRow('task_other', 'retained')), inShip(workerRow('task_done', 'released'))]
   const busy = fakeCleanup({ workers, worktrees: TASK_WORKTREES, git: gone })
-  const message = await cleanUpTask(busy.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: ['task_2'], branch: 'orchestra/bagas-ship', merged: true })
+  const message = await cleanUpTask(busy.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: ['task_2'], branch: 'orchestra/agent-a-ship', merged: true })
   assert.equal(
     message,
-    "Closed 1 session of the task. Kept the worktree and the branch orchestra/bagas-ship: a session that is not this card's is open in it (task_other's worker ctx_task_other)."
+    "Closed 1 session of the task. Kept the worktree and the branch orchestra/agent-a-ship: a session that is not this card's is open in it (task_other's worker ctx_task_other)."
   )
   assert.deepEqual(removes(busy.orcaCalls), [])
   assert.deepEqual(released(busy.orcaCalls), ['ctx_task_2'], "the other card's session is left alone")
@@ -1458,19 +1458,19 @@ test("a worktree where a session that is not the card's is open is kept, and the
   // An agent someone started in a terminal of the worktree blocks; Orca's idle shell and the card's own terminal do not.
   const terminals: TerminalRow[] = [
     { handle: 'term_idle', title: 'Terminal 1', worktreePath: 'C:\\wt\\ship', connected: true },
-    { handle: 'term_task_2', title: 'Bagas', agentIdentity: 'claude', worktreePath: 'C:/wt/ship', connected: true },
+    { handle: 'term_task_2', title: 'Agent A', agentIdentity: 'claude', worktreePath: 'C:/wt/ship', connected: true },
     { handle: 'term_person', title: 'Fixing tests', agentIdentity: 'codex', worktreePath: 'C:/wt/ship/', connected: true },
     { handle: 'term_elsewhere', title: 'Other', agentIdentity: 'claude', worktreePath: 'C:/wt/other', connected: true }
   ]
   assert.deepEqual(otherSessionsIn([workerRow('task_2', 'released')], terminals, 'C:/wt/ship', ['task_2']), { sessions: ['codex in "Fixing tests"'], activeShells: [] })
   const person = fakeCleanup({ workers: [workerRow('task_2', 'released')], worktrees: TASK_WORKTREES, terminals, git: gone })
   assert.equal(
-    await cleanUpTask(person.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: ['task_2'], branch: 'orchestra/bagas-ship', merged: true }),
-    'No session of the task was open. Kept the worktree and the branch orchestra/bagas-ship: a session that is not this card\'s is open in it (codex in "Fixing tests").'
+    await cleanUpTask(person.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: ['task_2'], branch: 'orchestra/agent-a-ship', merged: true }),
+    'No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: a session that is not this card\'s is open in it (codex in "Fixing tests").'
   )
   assert.deepEqual(removes(person.orcaCalls), [])
   const idle = fakeCleanup({ worktrees: TASK_WORKTREES, terminals: terminals.slice(0, 1), git: gone })
-  await cleanUpTask(idle.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true })
+  await cleanUpTask(idle.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true })
   assert.equal(removes(idle.orcaCalls).length, 1, 'an idle shell does not keep the worktree')
 
   // Without Orca's worker list nothing is known about the worktree's sessions: kept.
@@ -1480,8 +1480,8 @@ test("a worktree where a session that is not the card's is open is kept, and the
     return fakeCleanup({ worktrees: TASK_WORKTREES }).deps.orca(args)
   }
   assert.equal(
-    await cleanUpTask(blind.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true }),
-    "Kept the worktree and the branch orchestra/bagas-ship: Orca's worker list could not be read, so a session may be open in it."
+    await cleanUpTask(blind.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true }),
+    "Kept the worktree and the branch orchestra/agent-a-ship: Orca's worker list could not be read, so a session may be open in it."
   )
 })
 
@@ -1496,21 +1496,21 @@ test("the card's history is saved before the branch can be deleted; when it cann
   const saveHistory = async (branch: string) => {
     order.push(`save ${branch}`)
   }
-  await cleanUpTask(saved.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true, saveHistory })
-  assert.deepEqual(order, ['save orchestra/bagas-ship', 'rm'])
+  await cleanUpTask(saved.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true, saveHistory })
+  assert.deepEqual(order, ['save orchestra/agent-a-ship', 'rm'])
 
   const failed = fakeCleanup({ worktrees: TASK_WORKTREES, git: gone })
   const message = await cleanUpTask(failed.deps, {
     ...TEAM_INPUT,
     repoRoot: CHECKOUT,
     taskIds: [],
-    branch: 'orchestra/bagas-ship',
+    branch: 'orchestra/agent-a-ship',
     merged: true,
     saveHistory: async () => {
       throw new Error('EACCES: state/history is read-only')
     }
   })
-  assert.equal(message, "Kept the worktree and the branch orchestra/bagas-ship: the card's commits could not be saved to its history first (EACCES: state/history is read-only).")
+  assert.equal(message, "Kept the worktree and the branch orchestra/agent-a-ship: the card's commits could not be saved to its history first (EACCES: state/history is read-only).")
   assert.deepEqual(removes(failed.orcaCalls), [])
   assert.ok(!failed.gitCalls.some((call) => call.args[0] === 'branch'))
 })
@@ -1520,15 +1520,15 @@ test('a branch that will not delete after its worktree is removed gets its own m
     worktrees: TASK_WORKTREES,
     git: (args) => {
       if (args[0] === 'rev-parse') return args.includes('--short') ? 'abc1234\n' : ''
-      if (args[0] === 'branch') return { code: 1, stderr: "error: cannot delete branch 'orchestra/bagas-ship' used by worktree" }
+      if (args[0] === 'branch') return { code: 1, stderr: "error: cannot delete branch 'orchestra/agent-a-ship' used by worktree" }
       return undefined
     }
   })
-  const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true })
+  const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true })
   assert.equal(removes(orcaCalls).length, 1)
   assert.equal(
     message,
-    "Removed the worktree of orchestra/bagas-ship (merged into fix/0.5.0), but the branch was not deleted: error: cannot delete branch 'orchestra/bagas-ship' used by worktree. It is at abc1234; `git branch -D orchestra/bagas-ship` deletes it."
+    "Removed the worktree of orchestra/agent-a-ship (merged into fix/0.5.0), but the branch was not deleted: error: cannot delete branch 'orchestra/agent-a-ship' used by worktree. It is at abc1234; `git branch -D orchestra/agent-a-ship` deletes it."
   )
 })
 
@@ -1542,8 +1542,8 @@ test('a session that will not close and a task that ran in the checkout are said
   // A session that would not close may still have an agent working in the worktree.
   const busy = fakeCleanup({ workers: CARD_WORKERS, worktrees: TASK_WORKTREES, failRelease: 'ctx_task_review', git: gone })
   assert.equal(
-    await cleanUpTask(busy.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: true }),
-    'Closed 2 sessions of the task. Not closed: ctx_task_review (the worker has not settled). Kept the worktree and the branch orchestra/bagas-ship: a session of the task may still be open in it.'
+    await cleanUpTask(busy.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/agent-a-ship', merged: true }),
+    'Closed 2 sessions of the task. Not closed: ctx_task_review (the worker has not settled). Kept the worktree and the branch orchestra/agent-a-ship: a session of the task may still be open in it.'
   )
   assert.deepEqual(removes(busy.orcaCalls), [])
   // A branch the spec named that the board did not make (someone's own worktree) is never removed.
@@ -1556,15 +1556,15 @@ test('a session that will not close and a task that ran in the checkout are said
   assert.equal(await cleanupLeft(named.deps, { repoRoot: CHECKOUT, taskIds: [], branch: 'feature/login', merged: true }), null)
   assert.deepEqual(removes(named.orcaCalls), [])
   const left = fakeCleanup({ worktrees: TASK_WORKTREES.slice(0, 1), git: gone })
-  assert.equal(await cleanUpTask(left.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true }), 'No worktree of orchestra/bagas-ship is left to remove.')
+  assert.equal(await cleanUpTask(left.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true }), 'No worktree of orchestra/agent-a-ship is left to remove.')
 })
 
 test('what a Done card still holds: its open sessions, and on Merged its worktree, or nothing', async () => {
   const { deps, orcaCalls } = fakeCleanup({ workers: CARD_WORKERS, worktrees: TASK_WORKTREES })
-  assert.deepEqual(await cleanupLeft(deps, { repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: true }), { sessions: 3, worktree: 'C:/wt/ship', branch: null })
+  assert.deepEqual(await cleanupLeft(deps, { repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/agent-a-ship', merged: true }), { sessions: 3, worktree: 'C:/wt/ship', branch: null })
   // Closed or Approved: only the sessions; the worktree is never offered for removal.
-  assert.deepEqual(await cleanupLeft(deps, { repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/bagas-ship', merged: false }), { sessions: 3, worktree: null, branch: null })
-  assert.equal(await cleanupLeft(deps, { repoRoot: CHECKOUT, taskIds: ['task_old_review'], branch: 'orchestra/bagas-ship', merged: false }), null)
+  assert.deepEqual(await cleanupLeft(deps, { repoRoot: CHECKOUT, taskIds: CARD_TASKS, branch: 'orchestra/agent-a-ship', merged: false }), { sessions: 3, worktree: null, branch: null })
+  assert.equal(await cleanupLeft(deps, { repoRoot: CHECKOUT, taskIds: ['task_old_review'], branch: 'orchestra/agent-a-ship', merged: false }), null)
   assert.deepEqual(await cleanupLeft(deps, { repoRoot: CHECKOUT, taskIds: ['task_old_review'], branch: 'current', merged: true }), null)
   assert.ok(orcaCalls.every((args) => args[1] === 'worker-list' || args[1] === 'list'), 'it only reads')
 })
@@ -1586,14 +1586,14 @@ test('a terminal with no agent that printed output in the last 10 minutes keeps 
   const active = fakeCleanup({ worktrees: TASK_WORKTREES, terminals, git: gone })
   active.deps.now = () => NOW
   assert.equal(
-    await cleanUpTask(active.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true }),
-    'Kept the worktree and the branch orchestra/bagas-ship: a terminal in it printed output in the last 10 minutes ("bun run dev"), so a command may be running there; Clean up can be tried again later.'
+    await cleanUpTask(active.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true }),
+    'Kept the worktree and the branch orchestra/agent-a-ship: a terminal in it printed output in the last 10 minutes ("bun run dev"), so a command may be running there; Clean up can be tried again later.'
   )
   assert.deepEqual(removes(active.orcaCalls), [])
 
   const later = fakeCleanup({ worktrees: TASK_WORKTREES, terminals, git: gone })
   later.deps.now = () => NOW + 15 * 60_000
-  await cleanUpTask(later.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true })
+  await cleanUpTask(later.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true })
   assert.equal(removes(later.orcaCalls).length, 1, 'once the shells are quiet, Orca stops them with the worktree')
 })
 
@@ -1605,8 +1605,8 @@ test('a worktree rm that fails after it was sent says Orca may still be removing
     return orca(args, timeoutMs)
   }
   assert.equal(
-    await cleanUpTask(slow.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true }),
-    'The worktree of orchestra/bagas-ship was not removed: orca timed out after 60000 ms. Orca may still be removing it; `orca worktree show --worktree id:r::C:/wt/ship` says whether it did. The branch is at abc1234.'
+    await cleanUpTask(slow.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true }),
+    'The worktree of orchestra/agent-a-ship was not removed: orca timed out after 60000 ms. Orca may still be removing it; `orca worktree show --worktree id:r::C:/wt/ship` says whether it did. The branch is at abc1234.'
   )
   assert.ok(!slow.gitCalls.some((call) => call.args[0] === 'branch'), 'the branch is not deleted while the worktree may still be there')
 })
@@ -1619,16 +1619,16 @@ test('with no worktree left, a landed branch the board made is deleted after its
     return undefined
   }
   const left = fakeCleanup({ worktrees: TASK_WORKTREES.slice(0, 1), git: exists })
-  assert.deepEqual(await cleanupLeft(left.deps, { repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true }), { sessions: 0, worktree: null, branch: 'orchestra/bagas-ship' })
-  assert.equal(await cleanupLeft(left.deps, { repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: false }), null, 'only a Merged card offers its branch')
+  assert.deepEqual(await cleanupLeft(left.deps, { repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true }), { sessions: 0, worktree: null, branch: 'orchestra/agent-a-ship' })
+  assert.equal(await cleanupLeft(left.deps, { repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: false }), null, 'only a Merged card offers its branch')
   const saveHistory = async (branch: string) => {
     order.push(`save ${branch}`)
   }
   assert.equal(
-    await cleanUpTask(left.deps, { ...TEAM_INPUT, saveHistory, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true }),
-    'No worktree of orchestra/bagas-ship was left; deleted the branch orchestra/bagas-ship, was abc1234 (merged into fix/0.5.0).'
+    await cleanUpTask(left.deps, { ...TEAM_INPUT, saveHistory, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true }),
+    'No worktree of orchestra/agent-a-ship was left; deleted the branch orchestra/agent-a-ship, was abc1234 (merged into fix/0.5.0).'
   )
-  assert.deepEqual(order, ['save orchestra/bagas-ship', 'branch -D'])
+  assert.deepEqual(order, ['save orchestra/agent-a-ship', 'branch -D'])
   assert.deepEqual(removes(left.orcaCalls), [])
 
   const notLanded = fakeCleanup({
@@ -1642,8 +1642,8 @@ test('with no worktree left, a landed branch the board made is deleted after its
   })
   await runWithCleanup(async () => {
     assert.equal(
-      await cleanUpTask(notLanded.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true }),
-      "No worktree of orchestra/bagas-ship is left; the branch stays: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout)."
+      await cleanUpTask(notLanded.deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true }),
+      "No worktree of orchestra/agent-a-ship is left; the branch stays: it is not merged into fix/0.5.0 (src/b.ts differs in fix/0.5.0's checkout)."
     )
     assert.ok(!notLanded.gitCalls.some((call) => call.args[0] === 'branch'))
   }, () => removeTempFolder(TEAM))
@@ -1653,8 +1653,8 @@ test('with no worktree left, a landed branch the board made is deleted after its
     throw new Error('EACCES')
   }
   assert.equal(
-    await cleanUpTask(unsaved.deps, { ...TEAM_INPUT, saveHistory: failing, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/bagas-ship', merged: true }),
-    "No worktree of orchestra/bagas-ship is left; the branch stays: the card's commits could not be saved to its history first (EACCES)."
+    await cleanUpTask(unsaved.deps, { ...TEAM_INPUT, saveHistory: failing, repoRoot: CHECKOUT, taskIds: [], branch: 'orchestra/agent-a-ship', merged: true }),
+    "No worktree of orchestra/agent-a-ship is left; the branch stays: the card's commits could not be saved to its history first (EACCES)."
   )
   assert.ok(!unsaved.gitCalls.some((call) => call.args[0] === 'branch'))
 })
@@ -1839,16 +1839,16 @@ test("a review names its card's round; after the implementer's rename its old fi
   return runWithCleanup(() => {
     mkdirSync(join(dir, 'tasks'))
     writeFileSync(join(dir, 'tasks', 'bagus-ship-it.md'), '# Task: Ship it\n')
-    const review = '# Task: Review — Ship it\n\n**Reviews:** tasks/bagas-ship-it.md (round 2)\n\n## Review\n**Reviews:** tasks/other.md\n'
-    const linked = reviewLink(dir, { bagas: 'bagus' })
+    const review = '# Task: Review — Ship it\n\n**Reviews:** tasks/agent-a-ship-it.md (round 2)\n\n## Review\n**Reviews:** tasks/other.md\n'
+    const linked = reviewLink(dir, { 'agent-a': 'bagus' })
     assert.ok(reviewsRound(review, 'tasks/bagus-ship-it.md', 2, linked))
     assert.ok(!reviewsRound(review, 'tasks/bagus-ship-it.md', 1, linked), 'another round')
     assert.ok(!reviewsRound(review, 'tasks/bagus-ship-it.md', 2), 'without the rename map, only the file it names')
-    assert.ok(reviewsRound(review, 'tasks/bagas-ship-it.md', 2))
+    assert.ok(reviewsRound(review, 'tasks/agent-a-ship-it.md', 2))
     assert.ok(!reviewsRound(review, 'tasks/other.md', 1, linked), 'a line under ## Review is not read')
     assert.ok(!reviewsRound('# Task: Ship it\n', 'tasks/bagus-ship-it.md', 1, linked), 'not a review')
     // While the old file is there, the link is that file, as the reader resolves it.
-    writeFileSync(join(dir, 'tasks', 'bagas-ship-it.md'), '# Task: Ship it\n')
+    writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), '# Task: Ship it\n')
     assert.ok(!reviewsRound(review, 'tasks/bagus-ship-it.md', 2, linked))
   }, () => removeTempFolder(dir))
 })
@@ -1870,9 +1870,9 @@ test('a branch merged with --no-ff outside the board is recorded as Merged, nami
     const found = await outsideMerge(gitCall, { repoRoot: repo, branch: 'orchestra/ship', base: () => base })
     assert.deepEqual(found, { branch: 'orchestra/ship', base, merge })
 
-    const line = await recordOutsideMerge(team, 'spec:bagas-ship', found as NonNullable<typeof found>, new Date('2026-11-10T09:15:00Z'))
+    const line = await recordOutsideMerge(team, 'spec:agent-a-ship', found as NonNullable<typeof found>, new Date('2026-11-10T09:15:00Z'))
     assert.equal(line, `Merged — 2026-11-10 09:15 UTC (detected by Orchestra Board: orchestra/ship is in ${base} at ${merge}).`)
-    assert.ok(readFileSync(join(team, 'tasks', 'bagas-ship.md'), 'utf8').endsWith(`\n\n## Review\n${line}\n`))
+    assert.ok(readFileSync(join(team, 'tasks', 'agent-a-ship.md'), 'utf8').endsWith(`\n\n## Review\n${line}\n`))
 
     // The Merged cleanup, as the verdict runs it: the card's session closes, the worktree and the branch go.
     const releasedCalls: string[] = []
@@ -1912,15 +1912,15 @@ test('a branch with no commit of its own, a cherry-picked landing and a squashed
   }))
 
 test('only an Under Review card with a branch the board made is checked for a merge outside the board', () => {
-  const card = { column: 'Under Review', specFile: 'tasks/bagas-ship.md', reviews: null, branch: 'orchestra/bagas-ship' } as const
+  const card = { column: 'Under Review', specFile: 'tasks/agent-a-ship.md', reviews: null, branch: 'orchestra/agent-a-ship' } as const
   assert.ok(checksOutsideMerge(card))
   for (const column of ['Backlog', 'In Progress', 'Done'] as const) assert.ok(!checksOutsideMerge({ ...card, column }), column)
   assert.ok(!checksOutsideMerge({ ...card, branch: 'current' }), 'ran in the checkout')
   assert.ok(!checksOutsideMerge({ ...card, branch: 'feature/x' }), 'a branch the spec named')
-  assert.ok(!checksOutsideMerge({ ...card, reviews: 'tasks/bagas-ship.md' }), 'a review card')
+  assert.ok(!checksOutsideMerge({ ...card, reviews: 'tasks/agent-a-ship.md' }), 'a review card')
   assert.ok(!checksOutsideMerge({ ...card, specFile: null }), 'not a spec')
   const rows: WorktreeRow[] = [{ id: 'r::C:/repo', repoId: 'r', path: 'C:/repo', branch: 'refs/heads/fix/0.5.0' }]
-  assert.equal(taskBase(rows, 'C:/repo', 'orchestra/bagas-ship'), 'fix/0.5.0', "no worktree: the team checkout's branch")
+  assert.equal(taskBase(rows, 'C:/repo', 'orchestra/agent-a-ship'), 'fix/0.5.0', "no worktree: the team checkout's branch")
 })
 
 test('withDependsOn rewrites the first Depends on line where it is, drops the others, adds one under Priority, and leaves the prompts and the Review lines alone', () => {
