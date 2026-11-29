@@ -77,14 +77,18 @@ async function withWorker(
       'agent.launch': { terminalId: 'term-1' }
     }
   })
-  const folderWork = trackBoardWork()
+  const folderWork = trackBoardWork(repo)
   workerModule.setBoardWorkObserverForTests(folderWork.observe)
   const worker = await mountCheckedWorker(workerModule, { host })
   return runWithCleanup(() => run({ dir, worker }), async () => {
     // A refresh still running may have a file open in the repository, which Windows will not delete under it.
     await worker.request('board.load', { force: true }).catch(() => undefined)
     await worker.deactivate()
-  }, () => folderWork.wait(), () => workerModule.setBoardWorkObserverForTests(null), () => {
+  },
+  // After `deactivate`, before the stand-ins are reset and the folders removed. Work still in flight calls the
+  // stand-ins, so resetting them first sends its calls to the real orca CLI; and it writes into the folder, so
+  // removing the folder first lets a late write make it again.
+  () => folderWork.wait(), () => workerModule.setBoardWorkObserverForTests(null), () => {
     setBoardOrca(null)
     process.env.PATH = savedPath
   }, () => removeTempFolderWithRetry(repo), () => removeTempFolderWithRetry(bin))

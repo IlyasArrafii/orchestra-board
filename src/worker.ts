@@ -264,6 +264,10 @@ export function setBoardWorkObserverForTests(observer: typeof boardWorkObserverF
 
 export default function activate(orca: OrcaWorkerApi): void {
   const observeWorkForTests = boardWorkObserverForTests
+  /**
+   * Every promise the board starts without awaiting, and that can write into the team folder, goes through here, so the
+   * tests' wait for the board's work sees it before it removes its folder. With no test observer it does nothing.
+   */
   function detached<T>(work: Promise<T>): Promise<T> {
     observeWorkForTests?.(work)
     return work
@@ -605,7 +609,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     if (stopped) return cache ?? { ok: false, error: 'The board stopped.', teamFolder: null, loadedAt: Date.now() }
     const current = refresh()
     current.then(afterRefresh, () => undefined)
-    detached(current)
+    void detached(current)
     return current
   })
 

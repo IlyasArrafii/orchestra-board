@@ -32,8 +32,14 @@ export async function runWithCleanup<T>(
 
 const BOARD_WORK_TIMEOUT_MS = 20_000
 
-/** Tracks writes across worker reloads, including work started by an already tracked promise. */
-export function trackBoardWork() {
+/**
+ * Tracks writes across worker reloads, including work started by an already tracked promise.
+ *
+ * `folder` is the folder the harness removes once the wait is over, so the one line a run-out writes (below) names the
+ * folder a leftover in the temp folder shows. `boundMs` is the bound of a `wait` that names none: the harnesses keep
+ * 20 seconds for their teardown wait; only this helper's own tests pass a shorter one.
+ */
+export function trackBoardWork(folder: string, boundMs = BOARD_WORK_TIMEOUT_MS) {
   const pending = new Set<Promise<unknown>>()
 
   return {
@@ -42,21 +48,31 @@ export function trackBoardWork() {
       const forget = () => pending.delete(work)
       void work.then(forget, forget)
     },
-    async wait(timeoutMs = BOARD_WORK_TIMEOUT_MS, onTimeout: () => void = () => {}): Promise<void> {
+    /**
+     * Resolves once every observed promise has settled. The bound keeps a hung piece of work from hanging the suite.
+     * A run-out calls `onTimeout` when the caller passes one (a test that fails on it). Otherwise it changes no result:
+     * it writes one line to stderr, the only sign the wait's guarantee did not hold.
+     */
+    async wait(timeoutMs = boundMs, onTimeout?: () => void): Promise<void> {
       if (!pending.size) return
       const timeout = new AbortController()
       const expired = setTimeout(timeoutMs, undefined, { signal: timeout.signal })
       try {
         while (pending.size) {
           const settled = await Promise.race([Promise.allSettled(pending), expired])
-          if (!settled) {
-            onTimeout()
-            return
-          }
+          if (!settled) break
         }
       } finally {
         timeout.abort()
       }
+      if (!pending.size) return
+      if (onTimeout) {
+        onTimeout()
+        return
+      }
+      console.warn(
+        `The wait for the board's work ran out after its bound of ${timeoutMs / 1000} seconds, with ${pending.size} still pending: ${folder} may be written to after it is removed.`
+      )
     }
   }
 }
