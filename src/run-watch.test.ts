@@ -5,61 +5,175 @@ import { PassThrough } from 'node:stream'
 import { assert, test } from 'orca/testing'
 import { AttentionStore, RunWatcher, checkWaitArgs, settleFailedStop, dispatchHealth, parseCheckOutput, readKilledCheck, setWaitSpawner, setWatchTiming, terminalClosed, withAttention, type AttentionEntry, type KilledCheck } from './run-watch'
 import { messagePayload, retryWorkerArgs, type OrcaCall } from './task-actions'
-import type { Agent, BoardItem } from './protocol'
+import type { Agent, BoardItem, WatchStatus } from './protocol'
 
 const HOME = { terminal: 'term_board', runId: 'run_board' }
 
-for (const timer of ['silence timer', 'terminal probe'] as const) {
-  test(`the ${timer} cannot save a killed check after the watcher stops`, async () => {
-    const child = Object.assign(new ChildProcess(), {
-      kill: () => {
-        Object.assign(child, { killed: true })
-        return true
-      }
-    })
-    const saved: (KilledCheck | null)[] = []
-    let requestId: string | undefined
-    let probedAfterStop = false
-    const watcher = new RunWatcher({
-      home: async () => HOME,
-      terminalClosed: async () => {
-        if (timer !== 'terminal probe' || !child.killed) return null
-        probedAfterStop = true
-        return 'not connected'
-      },
-      env: () => ({}),
-      status: () => {},
-      log: () => {},
-      onMessages: () => {},
-      killed: { load: async () => null, save: (check) => saved.push(check) }
-    })
-    const timerMs = 10
-    setWatchTiming(timer === 'silence timer' ? { keepaliveMs: timerMs } : { probeMs: timerMs })
-    setWaitSpawner((args) => {
-      requestId = args.at(-1)
-      return child
-    })
-    try {
-      watcher.start()
-      await new Promise<void>((resolve) => setImmediate(resolve))
-      assert.ok(requestId)
-      assert.ok(watcher.running)
-      watcher.stop()
-      assert.ok(child.killed, 'stop killed the check')
-      const stoppedCheck = { requestId, home: HOME }
-      assert.deepEqual(saved, [stoppedCheck])
-      // A killed process can leave its pipes open, delaying close past the timer.
-      await new Promise<void>((resolve) => setTimeout(resolve, timerMs * 3))
-      if (timer === 'terminal probe') assert.ok(probedAfterStop, 'the probe found the terminal closed after stop')
-      assert.deepEqual(saved, [stoppedCheck], 'stop made the last save')
-    } finally {
-      watcher.stop()
-      child.emit('close', 1)
-      setWaitSpawner(null)
-      setWatchTiming(null)
+test('the silence timer cannot save a killed check after the watcher stops', async () => {
+  const child = Object.assign(new ChildProcess(), {
+    kill: () => {
+      Object.assign(child, { killed: true })
+      return true
     }
   })
-}
+  const saved: (KilledCheck | null)[] = []
+  let requestId: string | undefined
+  const watcher = new RunWatcher({
+    home: async () => HOME,
+    terminalClosed: async () => null,
+    env: () => ({}),
+    status: () => {},
+    log: () => {},
+    onMessages: () => {},
+    killed: { load: async () => null, save: (check) => saved.push(check) }
+  })
+  const timerMs = 10
+  setWatchTiming({ keepaliveMs: timerMs })
+  setWaitSpawner((args) => {
+    requestId = args.at(-1)
+    return child
+  })
+  try {
+    watcher.start()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.ok(requestId)
+    assert.ok(watcher.running)
+    watcher.stop()
+    assert.ok(child.killed, 'stop killed the check')
+    const stoppedCheck = { requestId, home: HOME }
+    assert.deepEqual(saved, [stoppedCheck])
+    // A killed process can leave its pipes open, delaying close past the timer.
+    await new Promise<void>((resolve) => setTimeout(resolve, timerMs * 3))
+    assert.equal(watcher.running, false, 'the silence timer settled the stopped loop')
+    assert.deepEqual(saved, [stoppedCheck], 'stop made the last save')
+  } finally {
+    watcher.stop()
+    child.emit('close', 1)
+    setWaitSpawner(null)
+    setWatchTiming(null)
+  }
+})
+
+test('the terminal probe cannot save a killed check, post a status, or start a new probe after the watcher stops', async () => {
+  let kills = 0
+  const child = Object.assign(new ChildProcess(), {
+    kill: () => {
+      kills += 1
+      Object.assign(child, { killed: true })
+      return true
+    }
+  })
+  const saved: (KilledCheck | null)[] = []
+  const statuses: WatchStatus[] = []
+  let requestId: string | undefined
+  let stopped = false
+  let probesAfterStop = 0
+  let markProbeStarted!: () => void
+  const probeStarted = new Promise<void>((resolve) => (markProbeStarted = resolve))
+  let answerProbe!: (reason: string | null) => void
+  const pendingProbe = new Promise<string | null>((resolve) => (answerProbe = resolve))
+  let probeAsked = false
+  const watcher = new RunWatcher({
+    home: async () => HOME,
+    terminalClosed: async () => {
+      if (!requestId) return null
+      if (stopped) {
+        probesAfterStop += 1
+        return null
+      }
+      if (!probeAsked) {
+        probeAsked = true
+        markProbeStarted()
+        return pendingProbe
+      }
+      return null
+    },
+    env: () => ({}),
+    status: (status) => statuses.push(status),
+    log: () => {},
+    onMessages: () => {},
+    killed: { load: async () => null, save: (check) => saved.push(check) }
+  })
+  const probeMs = 10
+  setWatchTiming({ probeMs })
+  setWaitSpawner((args) => {
+    requestId = args.at(-1)
+    return child
+  })
+  try {
+    watcher.start()
+    await probeStarted
+    assert.ok(requestId)
+    assert.ok(watcher.running)
+    stopped = true
+    watcher.stop()
+    assert.ok(child.killed, 'stop killed the check')
+    const stoppedCheck = { requestId, home: HOME }
+    assert.deepEqual(saved, [stoppedCheck])
+    assert.equal(statuses.at(-1)?.state, 'stopped')
+    const statusesAtStop = statuses.length
+    answerProbe('not connected')
+    // A killed process can leave its pipes open, delaying close past several probe intervals.
+    await new Promise<void>((resolve) => setTimeout(resolve, probeMs * 5))
+    assert.equal(kills, 2, 'the in-flight probe ran its closed answer after stop')
+    assert.equal(probesAfterStop, 0, 'no terminalClosed call starts after stop')
+    assert.deepEqual(saved, [stoppedCheck], 'stop made the last save')
+    assert.equal(statuses.length, statusesAtStop, 'no status follows the stop')
+    assert.equal(watcher.status.state, 'stopped')
+  } finally {
+    answerProbe(null)
+    watcher.stop()
+    child.emit('close', 1)
+    setWaitSpawner(null)
+    setWatchTiming(null)
+  }
+})
+
+test('a keepalive on stderr after the watcher stops changes no status and posts none', async () => {
+  const stderr = new PassThrough()
+  const child = Object.assign(new ChildProcess(), {
+    stderr,
+    kill: () => {
+      Object.assign(child, { killed: true })
+      return true
+    }
+  })
+  const statuses: WatchStatus[] = []
+  let requestId: string | undefined
+  const watcher = new RunWatcher({
+    home: async () => HOME,
+    terminalClosed: async () => null,
+    env: () => ({}),
+    status: (status) => statuses.push(status),
+    log: () => {},
+    onMessages: () => {},
+    killed: { load: async () => null, save: () => {} }
+  })
+  setWaitSpawner((args) => {
+    requestId = args.at(-1)
+    return child
+  })
+  try {
+    watcher.start()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.ok(requestId)
+    assert.ok(watcher.running)
+    watcher.stop()
+    assert.ok(child.killed, 'stop killed the check')
+    assert.equal(statuses.at(-1)?.state, 'stopped')
+    const statusesAtStop = statuses.length
+    const ended = once(stderr, 'end')
+    stderr.end('{"_keepalive":true}\n')
+    await ended
+    assert.equal(statuses.length, statusesAtStop, 'no status follows the stop')
+    assert.equal(statuses.at(-1)?.state, 'stopped')
+    assert.equal(watcher.status.state, 'stopped')
+  } finally {
+    watcher.stop()
+    child.emit('close', 1)
+    setWaitSpawner(null)
+  }
+})
 
 test('a restart that kills an answered check handles its batch without replaying the request', async () => {
   const stdout = new PassThrough()
