@@ -10,7 +10,7 @@ import { PassThrough } from 'node:stream'
 import { test as nodeTest, type TestContext } from 'node:test'
 import { assert, mockHost, test } from 'orca/testing'
 import { assertJsonAnswer, mountCheckedWorker, type MountedWorker } from './test-worker'
-import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup } from './test-temp-folder'
+import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup, trackBoardWork } from './test-temp-folder'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, removeCardSteps, setOrcaRunner, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
@@ -513,6 +513,8 @@ async function withBoard(
   }
   setOrcaRunner(fakeOrca(fake))
   const host = boardHost(dir, options)
+  const folderWork = trackBoardWork()
+  workerModule.setBoardWorkObserverForTests(folderWork.observe)
   const worker = await mountCheckedWorker(workerModule, { host })
   return runWithCleanup(
     () => run({ dir, bin, fake, worker, host }),
@@ -524,6 +526,8 @@ async function withBoard(
       // A test may have stopped the worker itself (a reload).
       await worker.deactivate().catch(() => undefined)
     },
+    () => folderWork.wait(),
+    () => workerModule.setBoardWorkObserverForTests(null),
     () => {
       setOrcaRunner(null)
       setBoardOrca(null)
