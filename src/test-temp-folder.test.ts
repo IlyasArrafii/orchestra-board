@@ -2,7 +2,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup } from './test-temp-folder'
+import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup, trackBoardWork } from './test-temp-folder'
 
 type Fixture = {
   root: string
@@ -161,4 +161,31 @@ test('successful cleanup still runs when a body fails', async () => {
 
 test('successful cleanup preserves the body result', async () => {
   assert.equal(await runWithCleanup(async () => 42, () => {}), 42)
+})
+
+test('board work includes jobs observed by a job that was already running', async () => {
+  const work = trackBoardWork()
+  let finishFollowUp = () => {}
+  const followUp = new Promise<void>((resolve) => { finishFollowUp = resolve })
+  work.observe(Promise.resolve().then(() => { work.observe(followUp) }))
+  let drained = false
+  const waiting = work.wait().then(() => { drained = true })
+  try {
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(drained, false)
+  } finally {
+    finishFollowUp()
+    await waiting
+  }
+  assert.equal(drained, true)
+})
+
+test('a timed out board drain can report the timeout and retry', async () => {
+  const work = trackBoardWork()
+  let finishJob = () => {}
+  work.observe(new Promise<void>((resolve) => { finishJob = resolve }))
+  const expired = new Error('The job is still running')
+  await assert.rejects(() => work.wait(0, () => { throw expired }), (error: unknown) => error === expired)
+  finishJob()
+  await work.wait(0, () => { throw new Error('Completed work stayed pending') })
 })

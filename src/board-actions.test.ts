@@ -1,9 +1,10 @@
 // Card actions end to end on the mock host: two at once on one card, and a start repeated after it was cut off.
-// The Node reader reads the board through a stand-in `orca` that shows no tasks, as the board does right after a start,
-// before it sees the new Orca task. The worker's own orca calls go to an in-memory Orca (setOrcaRunner).
+// The Node reader sees list responses supplied by the fixtures, separately from the worker's own Orca calls.
+// A fixture can show an older list after a start, or use a stand-in executable for CLI failures and delays.
 import { ChildProcess, execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -15,7 +16,7 @@ import { testNodeCommand } from './test-node-command'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, removeCardSteps, setOrcaRunner, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
-import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca } from './board-read'
+import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca, type OrcaCall } from './board-read'
 import { BOARD_LOAD_BUDGET_BYTES, BOARD_LOAD_BUDGET_OBJECTS, panelCost } from './board-source'
 import { CardQueue, type CardLock, type CardRequest } from './card-queue'
 import { setWaitSpawner, setWatchTiming, type AttentionEntry, type WatchTiming } from './run-watch'
@@ -245,6 +246,8 @@ type BoardOptions = {
   failStart?: string
   /** FakeOrca.workers from the start. */
   workers?: WorkerRow[]
+  /** Exercise the stand-in executable when a scenario depends on CLI errors or latency. */
+  readThroughCli?: boolean
   /** Reviews the plugin's storage holds as waiting to start, by card key (a start cut off before the worker started). */
   reviewWait?: Record<string, { round: number; reviewer: string; since?: string }>
   /** The watcher's timing for the test (see setWatchTiming). */
@@ -391,6 +394,48 @@ function boardHost(dir: string, options: BoardOptions = {}) {
   })
 }
 
+/** The same list fixtures the stand-in executable serves, at the reader's Orca call boundary. */
+function fixtureLists(bin: string): OrcaCall {
+  const names = new Map([['run-list', 'runs.json'], ['task-list', 'tasks.json'], ['worker-list', 'workers.json']])
+  return async (args) => {
+    for (const flag of ['fail.flag', 'slow.flag']) {
+      if (existsSync(join(bin, flag))) throw new Error(`${flag} requires readThroughCli in the board fixture`)
+    }
+    const name = names.get(args[1])
+    if (!name) return { runs: [] }
+    let contents: string
+    try {
+      contents = await readFile(join(bin, name), 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      return { runs: [] }
+    }
+    const reply = JSON.parse(contents) as { ok?: unknown; result?: unknown } | null
+    if (reply?.ok !== true) throw new Error(`The board fixture ${name} did not answer ok: true`)
+    return reply.result
+  }
+}
+
+test('ordinary board list fixtures reject flags that require a CLI subprocess', () => {
+  const bin = mkdtempSync(join(tmpdir(), 'board-list-fixture-'))
+  return runWithCleanup(async () => {
+    const list = fixtureLists(bin)
+    const args = ['orchestration', 'run-list']
+    for (const flag of ['fail.flag', 'slow.flag']) {
+      writeFileSync(join(bin, flag), '')
+      try {
+        await assert.rejects(() => list(args), new Error(`${flag} requires readThroughCli in the board fixture`))
+      } finally {
+        rmSync(join(bin, flag))
+      }
+    }
+    assert.deepEqual(await list(args), { runs: [] })
+  }, () => removeTempFolderWithRetry(bin))
+})
+
+// One fixture at a time, including its reloads, like the worker's other test hooks.
+let boardWork: ReturnType<typeof trackBoardWork> | undefined
+
 /** A repository whose .orca-team holds `specs` in tasks/ and the board's Run in state/, with the worker mounted. */
 async function withBoard(
   specs: Record<string, string>,
@@ -401,10 +446,8 @@ async function withBoard(
   const dir = join(repo, '.orca-team')
   const bin = mkdtempSync(join(tmpdir(), 'orchestra-bin-'))
   const savedPath = process.env.PATH
-  // The stand-in fails while bin/fail.flag exists, as Orca's CLI does when it errors for a moment, and answers after
-  // a few seconds while bin/slow.flag exists, as a busy machine does. With
-  // bin/runs.json and bin/tasks.json (boardSees) it answers run-list and task-list from them, and with
-  // bin/workers.json (boardSeesWorkers) worker-list.
+  // With readThroughCli, the stand-in fails while bin/fail.flag exists and answers after a few seconds while
+  // bin/slow.flag exists. Both reader modes use runs.json and tasks.json (boardSees) and workers.json (boardSeesWorkers).
   if (process.platform === 'win32') {
     const lines = [
       '@echo off',
@@ -441,17 +484,18 @@ async function withBoard(
     chmodSync(join(bin, 'orca'), 0o755)
   }
   process.env.PATH = `${bin}${delimiter}${savedPath ?? ''}`
-  // The worker's board reads ask the stand-in on PATH, never an orca CLI next to the test runner.
-  setBoardOrca(pathOrca())
+  setBoardOrca(options.readThroughCli ? pathOrca() : fixtureLists(bin))
   // The watcher's `check --wait` runs the stand-in script as a process of its own, never the real CLI.
   writeFileSync(join(bin, 'orca-wait.cjs'), WAIT_SCRIPT)
   setWatchTiming(options.timing ?? null)
   setMergeTiming(null)
   setCheckWorktreeRemovalGate(null)
+  const watchChildren = trackBoardWork()
   setWaitSpawner((args, env) => {
     const controlled = options.waitChild?.(args)
     if (controlled) return controlled
     const child = spawn(process.execPath, [join(bin, 'orca-wait.cjs'), ...args], { env: { ...env, ELECTRON_RUN_AS_NODE: '1', FAKE_ORCA_DIR: bin }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    watchChildren.observe(new Promise<void>((resolve) => child.once('close', () => resolve())))
     // Kept at spawn, before the script writes wait-pids.txt: a check started just before a deactivate counts too.
     appendFileSync(join(bin, 'spawned-pids.txt'), `${child.pid}\n`)
     return child
@@ -520,19 +564,21 @@ async function withBoard(
   const host = boardHost(dir, options)
   const folderWork = trackBoardWork()
   workerModule.setBoardWorkObserverForTests(folderWork.observe)
+  boardWork = folderWork
   const worker = await mountCheckedWorker(workerModule, { host })
   return runWithCleanup(
     () => run({ dir, bin, fake, worker, host }),
     () => rmSync(join(bin, 'fail.flag'), { force: true }),
     () => rmSync(join(bin, 'slow.flag'), { force: true }),
     async () => {
-      // A refresh still running may have a file open in the repository, which Windows will not delete under it.
-      await worker.request('board.load', { force: true }).catch(() => undefined)
       // A test may have stopped the worker itself (a reload).
       await worker.deactivate().catch(() => undefined)
     },
     () => folderWork.wait(),
-    () => workerModule.setBoardWorkObserverForTests(null),
+    () => {
+      boardWork = undefined
+      workerModule.setBoardWorkObserverForTests(null)
+    },
     () => {
       setOrcaRunner(null)
       setBoardOrca(null)
@@ -541,11 +587,8 @@ async function withBoard(
       setMergeTiming(null)
       setCheckWorktreeRemovalGate(null)
     },
-    async () => {
-      // The watcher's last check process ends with the worker; wait for it before removing its folder.
-      const end = Date.now() + WAIT_MS
-      while (waitPids(bin).some(alive) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 100))
-    },
+    // The watcher may stop a child before its script logs a PID. Wait for the children this fixture actually spawned.
+    () => watchChildren.wait(WAIT_MS),
     () => { process.env.PATH = savedPath },
     () => removeTempFolderWithRetry(repo),
     () => removeTempFolderWithRetry(bin)
@@ -623,6 +666,12 @@ async function refreshUntil<T>(worker: MountedWorker, read: () => T | undefined 
     await worker.request('board.load', { force: true })
     await new Promise((resolve) => setTimeout(resolve, 500))
   }
+}
+
+/** Wait for all detached work observed by the fixture, including any work it starts. */
+function waitForBoardWork(): Promise<void> {
+  if (!boardWork) throw new Error('No board fixture is mounted')
+  return boardWork.wait(WAIT_MS, () => { throw new Error('Timed out waiting for detached work in the board fixture to finish') })
 }
 
 /**
@@ -1337,7 +1386,7 @@ test('a board that cannot be read during the import leaves the next card needing
       assert.equal(fake.starts.length, 2)
       assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-write-docs.md', 'agent-a-write-tests.md'])
     },
-    { board: { picker: 'lead', lead: 'agent-a' }, inbox: TWO_INBOX_TASKS, holds: { 'orchestration worker-start': hold.promise } }
+    { readThroughCli: true, board: { picker: 'lead', lead: 'agent-a' }, inbox: TWO_INBOX_TASKS, holds: { 'orchestration worker-start': hold.promise } }
   )
 })
 
@@ -2021,7 +2070,7 @@ test('an inbox card refused for uncommitted work is reported as not started, and
 
       // A refresh while the work is still uncommitted starts nothing and says nothing more.
       await worker.request('board.load', { force: true })
-      await new Promise((resolve) => setTimeout(resolve, 1500))
+      await waitForBoardWork()
       assert.equal(fake.starts.length, 0)
       assert.equal(notices(worker).filter((message) => message.includes('Not started')).length, 1)
 
@@ -2067,8 +2116,9 @@ test('an inbox card waiting for a clean checkout starts once after a reload betw
         assert.deepEqual(host.data().storage.checkoutWait, {})
         // Later refreshes do not start it again.
         await reloaded.request('board.load', { force: true })
-        await new Promise((resolve) => setTimeout(resolve, 1500))
+        await waitForBoardWork()
         await reloaded.request('board.load', { force: true })
+        await waitForBoardWork()
         assert.equal(fake.starts.length, 1)
       } finally {
         await reloaded.request('board.load', { force: true }).catch(() => undefined)
@@ -2244,7 +2294,7 @@ async function afterJev(worker: MountedWorker, asked: () => number): Promise<voi
     await new Promise((resolve) => setTimeout(resolve, 100))
   }
   await worker.request('board.load', { force: true })
-  await new Promise((resolve) => setTimeout(resolve, 1000))
+  await waitForBoardWork()
 }
 
 /** A spec as the inbox import writes it, before the picker chose a worker. */
@@ -2363,7 +2413,7 @@ test('the retry leaves alone an inbox card a person closed after the board last 
       await close
       startHold.resolve()
       await waitFor(() => notices(worker).find((message) => message.startsWith('Tasks from inbox/ have their worker.')))
-      await new Promise((resolve) => setTimeout(resolve, 1500))
+      await waitForBoardWork()
       assert.deepEqual(fake.starts.map(specArg), ['agent-a-write-docs.md'])
       assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-write-docs.md', 'unassigned-write-tests.md'])
       assert.match(readFileSync(join(dir, 'tasks', 'unassigned-write-tests.md'), 'utf8'), /\nClosed — /)
@@ -2372,7 +2422,7 @@ test('the retry leaves alone an inbox card a person closed after the board last 
       await refreshUntil(worker, () => JSON.stringify(host.data().storage.pickWait) === '{}' || undefined)
       assert.deepEqual(fake.starts.map(specArg), ['agent-a-write-docs.md'])
     },
-    { board: { picker: 'lead', lead: 'agent-a' }, pickWait: ['spec:unassigned-write-docs', 'spec:unassigned-write-tests'], holds: { 'orchestration worker-start': startHold.promise } }
+    { readThroughCli: true, board: { picker: 'lead', lead: 'agent-a' }, pickWait: ['spec:unassigned-write-docs', 'spec:unassigned-write-tests'], holds: { 'orchestration worker-start': startHold.promise } }
   )
 })
 
@@ -2385,7 +2435,7 @@ test('a reload during the retry assigns nothing more; the reloaded worker starts
       // The worker stops (a dev reload) while its first retried start is inside worker-start.
       await worker.deactivate()
       startHold.resolve()
-      await new Promise((resolve) => setTimeout(resolve, 3000))
+      await waitForBoardWork()
       assert.deepEqual(fake.starts.map(specArg), ['agent-a-write-docs.md'])
       assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-write-docs.md', 'unassigned-write-tests.md'])
       assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:unassigned-write-tests'] })
@@ -2393,7 +2443,7 @@ test('a reload during the retry assigns nothing more; the reloaded worker starts
       try {
         await refreshUntil(reloaded, () => notices(reloaded).find((message) => message === 'Tasks from inbox/ have their worker. Started "Write tests" by Agent A.'))
         await reloaded.request('board.load', { force: true })
-        await new Promise((resolve) => setTimeout(resolve, 1500))
+        await waitForBoardWork()
         assert.deepEqual(fake.starts.map(specArg), ['agent-a-write-docs.md', 'agent-a-write-tests.md'])
         assert.deepEqual(host.data().storage.pickWait, {})
       } finally {
@@ -2453,7 +2503,7 @@ test('inbox cards imported while you pick the assignees are not retried, also af
         await worker.request('jev.setToken', { token: 'test-token' })
         await afterJev(worker, jev.asked)
         await worker.request('board.load', { force: true })
-        await new Promise((resolve) => setTimeout(resolve, 1500))
+        await waitForBoardWork()
         assert.equal(fake.starts.length, 0)
         assert.deepEqual(readdirSync(join(dir, 'tasks')), ['unassigned-write-docs.md'])
       },
@@ -2497,7 +2547,7 @@ test('an inbox card the picker assigned whose start failed stays assigned and li
       assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:agent-a-write-docs'] })
       // The same error again: the import said it already.
       await refreshUntil(worker, () => fake.starts.length >= 2 || undefined)
-      await new Promise((resolve) => setTimeout(resolve, 1000))
+      await waitForBoardWork()
       assert.equal(notices(worker).length, 1)
       // Another error is said once.
       fake.failStart = 'The worktree could not be made.'
@@ -2506,7 +2556,7 @@ test('an inbox card the picker assigned whose start failed stays assigned and li
       await refreshUntil(worker, () => fake.starts.length > tries + 1 || undefined)
       // The board says a failed start after worker-start failed; then a second for nothing said twice.
       await waitFor(() => notices(worker).length > 1 || undefined)
-      await new Promise((resolve) => setTimeout(resolve, 1000))
+      await waitForBoardWork()
       assert.deepEqual(notices(worker).slice(1), ['"Write docs" is assigned to Agent A but did not start: The worktree could not be made. The board starts it again with its next refresh.'])
       assert.deepEqual(host.data().storage.pickWait, { [dir]: ['spec:agent-a-write-docs'] })
       // Orca works again: the next refresh starts the card.
@@ -2787,7 +2837,7 @@ for (const failure of ['launch rejected', 'review failed'] as const) {
         fake.failStart = undefined
         for (let pass = 0; pass < 2; pass += 1) {
           await taskACard(worker)
-          await sleep(1500)
+          await waitForBoardWork()
         }
         assert.equal(fake.starts.length, 3, 'the board leaves the next review to the person')
         assert.equal(fake.tasks.length, 3, 'the rejected start made no review task')
@@ -3042,7 +3092,7 @@ test('Approve & merge runs the checks on the merge in a temporary worktree, land
       // After the cleanup the Report tab and the Merge section read the card's history.
       await worker.request('board.load', { force: true })
       await worker.request('board.load', { force: true })
-      await sleep(1000)
+      await waitForBoardWork()
       // One Done notification: the merge's own; a refresh that finds the merged card (as a merge made outside the
       // board, or a Done card) tells nothing again.
       assert.deepEqual(doneShown().map((entry) => [entry.title, entry.body.startsWith(told)]), [['Done · Merged', true]])
@@ -3089,7 +3139,7 @@ test('a round its worker reported as failed starts no review by itself; once its
       const failed = await shipItCard(worker)
       assert.deepEqual([failed?.column, failed?.state, failed?.label], ['Under Review', 'failed', 'Failed: needs a look'])
       await worker.request('board.load', { force: true })
-      await sleep(1500)
+      await waitForBoardWork()
       assert.equal(fake.tasks.length, 1, 'the board starts no review of it by itself')
       assert.equal(((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView | null }).view, null)
       await assert.rejects(() => worker.request('task.merge', { key: SHIP_KEY }), /is not ready to merge\. Round 1 has no review yet\./)
@@ -4225,9 +4275,8 @@ test('with reviews automatic, a report starts one review by the picked reviewer 
       const card = await shipItCard(worker)
       assert.equal(card?.reviewer?.persona, 'agent-b')
       assert.equal(card?.state, 'reviewing')
-      await new Promise((resolve) => setTimeout(resolve, 1500))
-      await worker.request('board.load', { force: true })
-      await new Promise((resolve) => setTimeout(resolve, 1500))
+      await waitForBoardWork()
+      await settle(worker, 1)
       assert.equal(fake.starts.length, 1)
       assert.equal(reviewStarted(worker).length, 1)
       assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-ship-it.md', 'agent-b-review-ship-it.md'])
@@ -4242,10 +4291,7 @@ test('with reviews ask, a report waits for you; switching to automatically start
       const round1 = shippedTask('task_1', '2026-11-09 08:00:00')
       fake.tasks.push(round1)
       boardSees(bin, [round1])
-      await worker.request('board.load', { force: true })
-      await new Promise((resolve) => setTimeout(resolve, 2000))
-      await worker.request('board.load', { force: true })
-      await new Promise((resolve) => setTimeout(resolve, 1500))
+      await settle(worker, 2)
       assert.equal(fake.starts.length, 0)
       assert.deepEqual(readdirSync(join(dir, 'tasks')), ['agent-a-ship-it.md'])
       assert.equal((await shipItCard(worker))?.state, 'not-reviewed')
@@ -4268,10 +4314,7 @@ test('with you as picker, a completed round waits for you and its review brief h
       }
       fake.tasks.push(round1)
       boardSees(bin, [round1])
-      await worker.request('board.load', { force: true })
-      await new Promise((resolve) => setTimeout(resolve, 2000))
-      await worker.request('board.load', { force: true })
-      await new Promise((resolve) => setTimeout(resolve, 1500))
+      await settle(worker, 2)
       assert.equal(fake.starts.length, 0)
       assert.equal((await shipItCard(worker))?.state, 'not-reviewed')
       await worker.request('task.review', { key: SHIP_KEY, reviewer: 'agent-b' })
@@ -4312,9 +4355,8 @@ test('a restart after the review spec is written and before the reviewer starts 
         assert.deepEqual(host.data().storage.reviewWait, {})
         boardSees(bin, fake.tasks)
         assert.equal((await shipItCard(reloaded))?.state, 'reviewing')
-        await new Promise((resolve) => setTimeout(resolve, 1500))
-        await reloaded.request('board.load', { force: true })
-        await new Promise((resolve) => setTimeout(resolve, 1500))
+        await waitForBoardWork()
+        await settle(reloaded, 1)
         assert.equal(fake.tasks.length, 2)
         assert.equal(reviewStarted(reloaded).length, 1)
       } finally {
@@ -4447,11 +4489,8 @@ function reviewCutOff(reviewStatus: 'completed' | 'failed', reviewer: string, sp
       const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         assert.deepEqual(await waitFor(() => (reviewStarted(reloaded).length ? reviewStarted(reloaded) : undefined)), [`Review started: ${name} reviews "Ship it".`])
-        for (let pass = 0; pass < 2; pass += 1) {
-          await new Promise((resolve) => setTimeout(resolve, 1500))
-          await reloaded.request('board.load', { force: true })
-        }
-        await new Promise((resolve) => setTimeout(resolve, 1500))
+        await waitForBoardWork()
+        await settle(reloaded, 2)
         assert.deepEqual(fake.starts.map(specArg), [spec, spec], 'one new start, of the spec already there')
         assert.deepEqual(fake.tasks.map((task) => task.id), ['task_1', 'task_2', 'task_3'])
         assert.equal(fake.tasks[2].spec, readFileSync(join(dir, 'tasks', spec), 'utf8'))
@@ -4501,7 +4540,7 @@ function renameUnderReview(reviewStatus: 'completed' | 'dispatched', label: stri
       let loaded: BoardResult | undefined
       for (let pass = 0; pass < 3; pass += 1) {
         loaded = (await worker.request('board.load', { force: true })) as BoardResult
-        await new Promise((resolve) => setTimeout(resolve, 1500))
+        await waitForBoardWork()
       }
       assert.ok(loaded?.ok)
       assert.equal(fake.starts.length, 0, 'nothing is launched')
@@ -4586,10 +4625,8 @@ test("after a rename, a review spec the board wrote but never started is started
       await worker.request('board.load', { force: true })
       await waitFor(() => fake.tasks.find((task) => task.id === 'task_2'))
       await startRecorded(dir, 'task_2')
-      for (let pass = 0; pass < 2; pass += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 1500))
-        await worker.request('board.load', { force: true })
-      }
+      await waitForBoardWork()
+      await settle(worker, 2)
       // Counted by the tasks Orca made: a retry already on its way when the start stopped failing succeeds too.
       assert.deepEqual(fake.made.map(specArg), ['agent-b-review-ship-it.md'], 'one start, of the spec already there')
       assert.deepEqual(fake.tasks.map((task) => task.id), ['task_1', 'task_2'])
@@ -4613,7 +4650,7 @@ test('a review Orca left blocked after its worker stopped counts as stopped: not
       boardSeesWorkers(bin, [{ dispatchId: 'ctx_task_2', taskId: 'task_2', state: 'stopped', liveness: 'exited', terminalState: 'released' }])
       for (let pass = 0; pass < 3; pass += 1) {
         await worker.request('board.load', { force: true })
-        await new Promise((resolve) => setTimeout(resolve, 1500))
+        await waitForBoardWork()
       }
       const card = await shipItCard(worker)
       assert.deepEqual([card?.reviewer?.status, card?.reviewer?.workerEnded], ['blocked', true])
@@ -4638,7 +4675,7 @@ test('a waiting review whose reviewer started before a reload and failed since i
       boardSees(bin, fake.tasks)
       for (let pass = 0; pass < 3; pass += 1) {
         await worker.request('board.load', { force: true })
-        await new Promise((resolve) => setTimeout(resolve, 1500))
+        await waitForBoardWork()
       }
       assert.equal(fake.starts.length, 0)
       assert.deepEqual(reviewStarted(worker), [])
@@ -6075,7 +6112,7 @@ test('a report, a verdict, a card that waits for you and a Done card each give o
       assert.equal(new Set(told).size, told.length, 'each event once')
       for (let round = 0; round < 2; round += 1) {
         await worker.request('board.load', { force: true })
-        await sleep(1000)
+        await waitForBoardWork()
       }
       assert.deepEqual(shownBodies(host), told)
 
@@ -6084,9 +6121,9 @@ test('a report, a verdict, a card that waits for you and a Done card each give o
       const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         await reloaded.request('board.load', { force: true })
-        await sleep(1500)
+        await waitForBoardWork()
         await reloaded.request('board.load', { force: true })
-        await sleep(1000)
+        await waitForBoardWork()
         assert.deepEqual(shownBodies(host), told)
       } finally {
         await reloaded.request('board.load', { force: true }).catch(() => undefined)
@@ -6570,6 +6607,7 @@ test("a report file is kept whole in the card's history, so Full report reads it
           'the missing review report to be recorded in history'
         )
         assert.deepEqual([gone.missing, gone.text], [true, null])
+        await waitFor(() => worker.logs.find((line) => line.includes('was gone when the agent reported')), WAIT_MS, 'the missing report to be logged')
         assert.ok(worker.logs.some((line) => line.includes('was gone when the agent reported')))
         // The review's own card reads its report through the card it belongs to.
         const reviewFull = (await worker.request('task.fullReport', { key: 'spec:agent-b-review-ship-it', taskId: reviewTask.id })) as { text: string | null; info: { missing: boolean } }
@@ -6725,11 +6763,11 @@ async function approvedRound(ctx: { bin: string; fake: FakeOrca; worker: Mounted
   boardSees(bin, fake.tasks)
 }
 
-/** A few refreshes, each with time for the board's pass after it. */
+/** Run the requested refreshes, draining the fixture's detached work after each one. */
 async function settle(worker: MountedWorker, passes = 3): Promise<void> {
   for (let pass = 0; pass < passes; pass += 1) {
     await worker.request('board.load', { force: true })
-    await new Promise((resolve) => setTimeout(resolve, 700))
+    await waitForBoardWork()
   }
 }
 
@@ -6837,7 +6875,7 @@ function approveDuringSendBackPass(via: 'review' | 'triage'): Promise<void> {
     specs,
     async ({ dir, bin, fake, worker }) => {
       const release = deferred()
-      const boardOrca = pathOrca()
+      const boardOrca = fixtureLists(bin)
       let lastReadAt = Date.now()
       setBoardOrca((args) => {
         if (args[1] === 'run-list') lastReadAt = Date.now()
@@ -8502,7 +8540,7 @@ test("limit 3, automatic reviews: a review started in a pass holds its card's sl
       assert.ok(!startedSpecs(fake).includes('agent-a-later.md'), 'and once the read lists it')
       assert.deepEqual((await queuedCards(worker)).map((item) => [item.title, item.slot?.busy]), [['Later', 3]])
     },
-    { agents: [AGENT_B], board: AUTO_REVIEWS, inbox: Object.fromEntries([1, 2, 3].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
+    { readThroughCli: true, agents: [AGENT_B], board: AUTO_REVIEWS, inbox: Object.fromEntries([1, 2, 3].map((n) => [`t${n}.md`, reviewedTask(`Task ${n}`)])) }
   ))
 
 test('limit 3, automatic reviews: two workers that report in the same pass both get their review, and neither of two queued cards starts', () =>
@@ -9535,6 +9573,7 @@ test("the event log holds a card's way from its start through its report, review
       finish(fake.tasks[0], 'feat: ship it', TWO_FOLLOW_UPS)
       boardSees(bin, fake.tasks)
       await refreshUntil(worker, () => logLines(dir).find((line) => line.type === 'reported'))
+      await waitForBoardWork()
 
       // The board reloads in the middle; the reloaded board reads the same cards and writes none of it again.
       await worker.deactivate()
@@ -9544,15 +9583,19 @@ test("the event log holds a card's way from its start through its report, review
         await reloaded.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
         boardSees(bin, fake.tasks)
         await refreshUntil(reloaded, () => logLines(dir).find((line) => line.type === 'review-started'))
+        // Let the pass that still sees the running review finish before the verdict reaches the board.
+        await waitForBoardWork()
         finish(fake.tasks[1], 'Approve: clean', NO_FOLLOW_UPS)
         boardSees(bin, fake.tasks)
         // The approving review leaves two follow-ups over: the lead triages them.
         await refreshUntil(reloaded, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
         await startRecorded(dir, fake.tasks[2].id)
+        await waitForBoardWork()
         boardSees(bin, fake.tasks)
         finish(fake.tasks[2], 'Triaged: 1 task, 1 wontfix', '- [ready-for-agent] Retry on timeout — enhancement — task: Retry the upload on a timeout\n- [wontfix] Cache the list — not worth it')
         boardSees(bin, fake.tasks)
         await refreshUntil(reloaded, () => logLines(dir).find((line) => line.type === 'triaged'))
+        await waitForBoardWork()
 
         await reloaded.request('task.merge', { key: TASK_A_KEY })
         const done = await mergeEnd(reloaded)
@@ -9787,6 +9830,7 @@ async function triageAsked(ctx: Ctx, lines = ASKS): Promise<void> {
   boardSees(bin, fake.tasks)
   const asked = lines.filter((line) => /\[(ready-for-human|needs-info)\]/.test(line)).length
   await refreshUntil(worker, () => questionLines(dir).length === asked || undefined)
+  await waitForBoardWork()
 }
 
 /** Sends an answer request as `orchestra-board answer` writes it, and waits for the board's outcome. */
@@ -9815,7 +9859,18 @@ async function answerRun(ctx: Ctx, count: number): Promise<OrcaTaskRow> {
 async function leadActs(ctx: Ctx, task: OrcaTaskRow, line: string, acted: number): Promise<Record<string, any>> {
   Object.assign(finish(task, 'Answer', `Done.\n\n${line}`), { completed_at: orcaNow() })
   boardSees(ctx.bin, ctx.fake.tasks)
-  return refreshUntil(ctx.worker, () => eventLines(ctx.dir).filter((entry) => entry.type === 'acted')[acted - 1])
+  const entry = await refreshUntil(ctx.worker, () => eventLines(ctx.dir).filter((line) => line.type === 'acted')[acted - 1])
+  await waitForRecordedAnswer(ctx.dir, task.id)
+  return entry
+}
+
+/** The event log can show an outcome before questions.json records it. */
+function waitForRecordedAnswer(dir: string, taskId: string): Promise<QuestionRecord> {
+  return waitFor(
+    () => storedQuestions(dir).find((question) => question.run?.taskId === taskId && question.acted),
+    WAIT_MS,
+    'the saved answer outcome'
+  )
 }
 
 const questionHistory = async (worker: Ctx['worker']) => {
@@ -10771,6 +10826,7 @@ test('a failed answer run records its report subject and the question can be ans
         boardSees(ctx.bin, fake.tasks)
         const line = await refreshUntil(worker, () => eventLines(dir).filter((entry) => entry.type === 'acted')[index])
         assert.equal(line.text, text)
+        await waitForRecordedAnswer(dir, run.id)
         assert.equal(storedQuestions(dir)[0].acted?.outcome, 'not-acted')
         assert.equal(storedQuestions(dir)[0].acted?.text, text)
         await waitFor(() => readFileSync(join(dir, 'state', 'questions.md'), 'utf8').includes(text) || undefined)
@@ -11077,7 +11133,7 @@ test('a worker that stops while a step runs runs no step after it: no inbox impo
       const failures = failedStep(worker, 'startAnswers').length
       gate.resolve()
       await waitFor(() => (fake.tasks.length === 2 ? true : undefined))
-      await new Promise((resolve) => setTimeout(resolve, 1500))
+      await waitForBoardWork()
       assert.equal(failedStep(worker, 'startAnswers').length, failures, 'startAnswers did not run')
       assert.ok(existsSync(join(dir, 'inbox', 'c.md')), 'inbox/ was not imported')
       assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-third.md')))
