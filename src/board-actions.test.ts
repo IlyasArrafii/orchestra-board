@@ -1630,7 +1630,14 @@ test('a send-back whose worker start failed is retried, not counted as a review 
       fake.failStart = 'Orca could not open a terminal.'
       finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.')
       boardSees(bin, fake.tasks)
-      await waitFor(() => (/^Changes requested —/m.test(spec()) ? true : undefined))
+      // The hand-back is two entries, one write each (reworkCard in src/worker.ts): a load that reads the spec between
+      // the writes sees the Changes requested line without its Rework and finds no pending pair, so wait for both.
+      const handBackWritten = () => {
+        const text = spec()
+        const asked = text.lastIndexOf('Changes requested — ')
+        return asked >= 0 && text.lastIndexOf('Rework — ') > asked ? true : undefined
+      }
+      await waitFor(handBackWritten, WAIT_MS, "the hand-back's Changes requested and Rework entries")
       const result = (await worker.request('board.load', { force: true })) as BoardResult
       assert.ok(result.ok)
       assert.deepEqual(result.snapshot.pendingSendBacks, [TASK_A_KEY], 'the snapshot names the pending hand-back')
