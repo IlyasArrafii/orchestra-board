@@ -94,13 +94,13 @@ test('a new board file is named Orchestra Board; a folder that has only the old 
 })
 
 test('Settings → Board warns when the team folder is inside the plugin folder, and not when it is outside or the board is installed', () => {
-  const checkout = String.raw`C:\code\orchestra-board`
-  const runtime = String.raw`C:\code\orchestra-board-runtime`
-  assert.equal(pluginFolderWarning(String.raw`C:\code\orchestra-board\.orca-team`, checkout, 'win32'), PLUGIN_FOLDER_WARNING, 'dev-loaded checkout')
-  assert.equal(pluginFolderWarning('c:/Code/Orchestra-Board/.orca-team/', checkout, 'win32'), PLUGIN_FOLDER_WARNING, 'case and slashes do not hide it')
+  const checkout = String.raw`C:\code\repo`
+  const runtime = String.raw`C:\code\repo-runtime`
+  assert.equal(pluginFolderWarning(String.raw`C:\code\repo\.orca-team`, checkout, 'win32'), PLUGIN_FOLDER_WARNING, 'dev-loaded checkout')
+  assert.equal(pluginFolderWarning('c:/Code/Repo/.orca-team/', checkout, 'win32'), PLUGIN_FOLDER_WARNING, 'case and slashes do not hide it')
   assert.equal(pluginFolderWarning(checkout, checkout, 'win32'), PLUGIN_FOLDER_WARNING, 'the plugin folder itself')
-  assert.equal(pluginFolderWarning(String.raw`C:\code\orchestra-board\.orca-team`, runtime, 'win32'), null, 'runtime folder next to the checkout')
-  assert.equal(pluginFolderWarning(String.raw`C:\code\orchestra-board-runtime-team\.orca-team`, runtime, 'win32'), null, 'a sibling that shares the name prefix')
+  assert.equal(pluginFolderWarning(String.raw`C:\code\repo\.orca-team`, runtime, 'win32'), null, 'runtime folder next to the checkout')
+  assert.equal(pluginFolderWarning(String.raw`C:\code\repo-runtime-team\.orca-team`, runtime, 'win32'), null, 'a sibling that shares the name prefix')
   const installed = String.raw`C:\Users\me\AppData\Roaming\orca\plugins\orchestra-board`
   assert.equal(pluginFolderWarning(String.raw`C:\code\app\.orca-team`, installed, 'win32'), null, 'installed board')
   assert.equal(pluginFolderWarning('/home/me/app/.orca-team', '/home/me/.config/orca/plugins/orchestra-board', 'linux'), null, 'installed board on Linux')
