@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { basename, delimiter, dirname, join } from 'node:path'
@@ -580,8 +580,11 @@ async function answer(dir: string, started: { child: ChildProcess; done: Promise
       request = JSON.parse(readFileSync(join(requests, name), 'utf8'))
       rmSync(join(requests, name))
       if (outcome) {
-        mkdirSync(join(requests, 'done'), { recursive: true })
-        writeFileSync(join(requests, 'done', name), JSON.stringify(outcome))
+        const done = join(requests, 'done')
+        mkdirSync(done, { recursive: true })
+        const temp = join(done, `${name}.tmp`)
+        writeFileSync(temp, JSON.stringify(outcome))
+        renameSync(temp, join(done, name))
       }
     } else if (started.child.exitCode !== null) break
     else await new Promise((resolve) => setTimeout(resolve, 50))
@@ -842,12 +845,12 @@ test('ready prints Start next…\'s list as the board wrote it; start --next [n]
     assert.equal(printed.stdout.replace(/^As the board wrote it at [^\n]+\n\n/, ''), expected.trimEnd())
 
     const next = await runRequest(dir, ['start', '--next'], { ok: true, message: 'Started "Groundwork" by Ana, "Write docs" by Agent A.' })
-    assert.deepEqual([next.code, next.stdout, next.request], [0, 'Started "Groundwork" by Ana, "Write docs" by Agent A.', { action: 'next', count: null }])
+    assert.deepEqual([next.code, next.stdout, next.request], [0, 'Started "Groundwork" by Ana, "Write docs" by Agent A.', { action: 'next', count: null }], next.stderr)
     const four = await runRequest(dir, ['start', '--next', '4'], { ok: true, message: 'Started "A" by Ana. Queued "B" (1st in line).' })
-    assert.deepEqual([four.code, four.request], [0, { action: 'next', count: 4 }])
+    assert.deepEqual([four.code, four.request], [0, { action: 'next', count: 4 }], four.stderr)
     for (const bad of [['start', '--next', '0'], ['start', '--next', 'two'], ['start', '--next', '1', '2']]) {
       const refused = await runRequest(dir, bad, null)
-      assert.deepEqual([refused.code, refused.request], [1, null], bad.join(' '))
+      assert.deepEqual([refused.code, refused.request], [1, null], `${bad.join(' ')}\n${refused.stderr}`)
     }
     const usage = await cli(dir, ['help']).done
     assert.match(usage.stdout, /\n {2}ready {3,}the cards that can start now/)
