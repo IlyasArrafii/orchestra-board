@@ -42,14 +42,17 @@ export function trackBoardWork() {
       const forget = () => pending.delete(work)
       void work.then(forget, forget)
     },
-    async wait(): Promise<void> {
+    async wait(timeoutMs = BOARD_WORK_TIMEOUT_MS, onTimeout: () => void = () => {}): Promise<void> {
       if (!pending.size) return
       const timeout = new AbortController()
-      const expired = setTimeout(BOARD_WORK_TIMEOUT_MS, undefined, { signal: timeout.signal })
+      const expired = setTimeout(timeoutMs, undefined, { signal: timeout.signal })
       try {
         while (pending.size) {
           const settled = await Promise.race([Promise.allSettled(pending), expired])
-          if (!settled) return
+          if (!settled) {
+            onTimeout()
+            return
+          }
         }
       } finally {
         timeout.abort()
