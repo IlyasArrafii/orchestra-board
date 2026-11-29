@@ -520,6 +520,17 @@ test('the launchers run the CLI on Orca\'s executable with ELECTRON_RUN_AS_NODE,
   })
 })
 
+/**
+ * The name the Windows launcher gives its arguments folder, %RANDOM% still in it, read from the launcher's own text.
+ * The cleanup test builds its folders from it, so a change to the folder name in windowsLauncher (src/node-launcher.ts)
+ * fails that test until the rule in removeOldArgsFolders (scripts/orchestra-board.mjs) matches it.
+ */
+function launcherArgsFolder(launcher: string): string {
+  const found = /^set "ORCHESTRA_ARGS_DIR=%TEMP%\\([^"\r\n]+)"$/m.exec(launcher)
+  assert.ok(found, 'The Windows launcher text names no arguments folder (ORCHESTRA_ARGS_DIR), so the cleanup test cannot build the names the command line removes by.')
+  return found[1]
+}
+
 test('the Windows launcher clears old empty arguments folders from its temp folder', async () => {
   if (process.platform !== 'win32') return
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-launcher-cleanup-'))
@@ -536,14 +547,16 @@ test('the Windows launcher clears old empty arguments folders from its temp fold
     assert.match(baseline.stdout, /^Usage: orchestra-board <command>/)
     assert.deepEqual(readdirSync(temp), [], 'the launcher removes its own arguments folder')
 
-    const oldEmpty = 'orchestra-board-100'
-    const recent = 'orchestra-board-200'
-    const occupied = 'orchestra-board-300'
+    const folderName = launcherArgsFolder(launcherText(orcaApp(), CLI_SCRIPT, 'windows'))
+    const argsFolder = (number: number) => folderName.replace(/%RANDOM%/g, String(number))
+    const oldEmpty = argsFolder(100)
+    const recent = argsFolder(200)
+    const occupied = argsFolder(300)
     const unrelated = 'unrelated'
-    const keptFolders = [recent, occupied, 'orchestra-board-400x', unrelated]
+    const keptFolders = [recent, occupied, `${argsFolder(400)}x`, unrelated]
     const contents = join(temp, occupied, 'keep.txt')
-    const file = 'orchestra-board-500'
-    const link = 'orchestra-board-600'
+    const file = argsFolder(500)
+    const link = argsFolder(600)
     const now = Date.now()
     const old = new Date(now - 7_200_000)
     const fresh = new Date(now - 60_000)

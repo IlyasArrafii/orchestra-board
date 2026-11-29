@@ -3,7 +3,8 @@
 // run it (orchestra-board.cmd on Windows, orchestra-board.sh elsewhere), and rewrites them when they change.
 // It reads the board files the worker keeps current in the team folder (state/board.md, state/tasks.md, state/ready.md,
 // state/questions.md, state/cards.json, the event log state/events.ndjson, state/alive, team.json, sessions/<id>.md)
-// and the requests/ the worker serves. Plain JavaScript, no dependencies. ORCHESTRA_WATCH_POLL_MS and
+// and the requests/ the worker serves, and, when the Windows launcher started it, removes old empty arguments folders
+// next to its own in the temp folder. Plain JavaScript, no dependencies. ORCHESTRA_WATCH_POLL_MS and
 // ORCHESTRA_WATCH_QUIET_SECONDS set how often `watch` reads the log and how long it waits for a sign of life;
 // ORCHESTRA_DEV_POLL_MS, ORCHESTRA_DEV_GIT_MS and ORCHESTRA_DEV_BACK_SECONDS do the same for `dev`, which also runs
 // git and, for a board run from a runtime folder (BOARD.runtime), the checkout's scripts/dev-runtime.mjs.
@@ -88,7 +89,8 @@ function commandLine() {
   const file = process.env.ORCHESTRA_ARGS_FILE
   if (!file) return process.argv.slice(2)
   const text = readFileSync(file, 'utf8')
-  // Remove the arguments as soon as they're read. The launcher removes its folder when it exits normally.
+  // Removed at once, so a stopped launcher leaves only an empty folder, which a later run removes. A launcher that
+  // exits normally removes its folder itself.
   rmSync(file, { force: true })
   removeOldArgsFolders(dirname(file))
   // cmd echoed `rem * #<arguments>#`, after its prompt.
@@ -111,6 +113,9 @@ function removeOldArgsFolders(ownFolder) {
     return // The command still runs if the temp folder cannot be listed.
   }
   for (const name of names) {
+    // This rule matches the folder the Windows launcher makes (windowsLauncher in src/node-launcher.ts). The cleanup
+    // test in src/inbox.test.ts takes its folder names from that launcher's text: a change there fails that test
+    // until this rule matches.
     if (name === ownName || !/^orchestra-board-[0-9]+$/.test(name)) continue
     const folder = join(temp, name)
     try {

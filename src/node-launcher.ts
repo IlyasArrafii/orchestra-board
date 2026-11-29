@@ -26,7 +26,9 @@ export function launcherName(script: string, platform: LauncherPlatform = launch
  *
  * - Each run makes a folder of its own for that file: %RANDOM% is seeded by the second, so launchers started in the
  *   same second would share a file name. `md` fails on a folder that exists, so the folder is the run's lock.
- *   The launcher releases it when it exits normally. The command-line script clears old empty folders on later runs.
+ *   The launcher releases it when it exits normally. The command-line script clears old empty folders on later runs,
+ *   finding them by this folder name (removeOldArgsFolders in scripts/orchestra-board.mjs): a change to the name
+ *   here needs the same change there.
  * - The FOR loop variable is U+0001, which typed text never holds: cmd expands FOR variables in the DO command after
  *   %* is in it, so `%%a` would turn an argument's `%a` (or `%~fa`) into the loop's value.
  * - `rem *` keeps a first argument of `/?` from asking REM for its help.
