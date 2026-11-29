@@ -11,6 +11,7 @@ import { test as nodeTest, type TestContext } from 'node:test'
 import { assert, mockHost, test } from 'orca/testing'
 import { assertJsonAnswer, mountCheckedWorker, type MountedWorker } from './test-worker'
 import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup, trackBoardWork } from './test-temp-folder'
+import { testNodeCommand } from './test-node-command'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, removeCardSteps, setOrcaRunner, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
@@ -2730,13 +2731,9 @@ const checkWorktreesOf = (repo: string) => String(git(repo, 'worktree', 'list'))
  * phase (the finally around the checks), so a test that saw that phase waits for the removal.
  */
 const checksCleanedUp = (repo: string) => waitFor(() => checkWorktreesOf(repo).length === 0 || undefined)
-// Check commands run through cmd.exe on Windows and sh elsewhere.
-const nodeCommand = process.platform === 'win32'
-  ? `set "ELECTRON_RUN_AS_NODE=1" && "${process.execPath}"`
-  : `ELECTRON_RUN_AS_NODE=1 exec '${process.execPath.replace(/'/g, `'\\''`)}'`
 
 /** A check that passes only when the merged README.md holds `text`; it runs from the temporary worktree's root. */
-const readmeHas = (text: string) => `${nodeCommand} -e "process.exit(require('fs').readFileSync('README.md','utf8').includes('${text}')?0:1)"`
+const readmeHas = (text: string) => `${testNodeCommand()} -e "process.exit(require('fs').readFileSync('README.md','utf8').includes('${text}')?0:1)"`
 
 function withHeldRework(run: Parameters<typeof withBoard>[1], merge = false): Promise<void> {
   return withBoard(
@@ -2895,7 +2892,7 @@ const mergeRunningAlready = /Approve & merge of "Ship it" is running already\./
 
 for (const phase of ['failed', 'conflict'] as const) {
   test(`Approve & merge retries after temporary worktree removal following a ${phase} phase`, () =>
-    withMergeRetryBoard(`${nodeCommand} -e "process.exit(1)"`, async ({ repo, worker, approve }) => {
+    withMergeRetryBoard(`${testNodeCommand()} -e "process.exit(1)"`, async ({ repo, worker, approve }) => {
       const removal = holdCheckWorktreeRemoval()
       const requests: Promise<{ view: MergeView }>[] = []
       try {
@@ -2940,7 +2937,7 @@ for (const phase of ['failed', 'conflict'] as const) {
 
 test('Approve & merge still refuses a second click while a check runs', () => {
   const releaseFile = '.orca-team/state/release-check'
-  const command = `${nodeCommand} -e "setInterval(() => { if (require('node:fs').existsSync(require('node:path').join(process.env.ORCHESTRA_CHECKOUT, '${releaseFile}'))) process.exit(1) }, 50)"`
+  const command = `${testNodeCommand()} -e "setInterval(() => { if (require('node:fs').existsSync(require('node:path').join(process.env.ORCHESTRA_CHECKOUT, '${releaseFile}'))) process.exit(1) }, 50)"`
   return withMergeRetryBoard(command, async ({ repo, worker, approve }) => {
     await approve()
     try {
@@ -2955,7 +2952,7 @@ test('Approve & merge still refuses a second click while a check runs', () => {
 })
 
 test('Approve & merge refuses a retry at the temporary worktree removal cap and accepts the next click', () =>
-  withMergeRetryBoard(`${nodeCommand} -e "process.exit(1)"`, async ({ repo, worker, approve }) => {
+  withMergeRetryBoard(`${testNodeCommand()} -e "process.exit(1)"`, async ({ repo, worker, approve }) => {
     setMergeTiming({ cleanupWaitMs: 250 })
     const removal = holdCheckWorktreeRemoval()
     try {
@@ -3230,7 +3227,7 @@ test("a task with a commit in each of two rounds lands as one commit, and after 
 })
 
 test('Approve & merge merges nothing when a check fails, the checkout is dirty or on another branch, or the review asks for changes', () => {
-  const command = `${nodeCommand} -e "console.error('src/worker.ts(1,1): error TS2304'); process.exit(2)"`
+  const command = `${testNodeCommand()} -e "console.error('src/worker.ts(1,1): error TS2304'); process.exit(2)"`
   let wt = ''
   return runWithCleanup(() => withBoard(
     { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
@@ -3355,7 +3352,7 @@ test('a file that appears while the checks run stops the merge with the same lis
       const merged = await mergeEnd(worker, before)
       assert.equal(merged.phase, 'merged', merged.message ?? '')
     },
-    { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { checks: [{ name: 'Drop a stray file', command: `${nodeCommand} "${script}"` }] } }
+    { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { checks: [{ name: 'Drop a stray file', command: `${testNodeCommand()} "${script}"` }] } }
   ), () => removeTempFolder(wt), () => removeTempFolder(scripts))
 })
 
@@ -3407,7 +3404,7 @@ test("a failed check whose output holds the failing-tests block names the test i
       const saved = ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
       assert.equal(saved.steps.find((entry) => entry.state === 'failed')?.failing, step?.failing, 'kept with the Merge section')
     },
-    { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { checks: [{ name: 'Plugin tests', command: `${nodeCommand} "${script}"` }] } }
+    { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { checks: [{ name: 'Plugin tests', command: `${testNodeCommand()} "${script}"` }] } }
   ), () => removeTempFolder(wt), () => removeTempFolder(scripts))
 })
 
@@ -3517,7 +3514,7 @@ for (const reported of [true, false]) {
   test(`Approve & merge answers JSON after a resolver ${reported ? 'reports success' : 'exits without reporting'}`, () => {
     let wt = ''
     const releaseFile = '.orca-team/state/release-check'
-    const command = `${nodeCommand} -e "setInterval(() => { if (require('node:fs').existsSync(require('node:path').join(process.env.ORCHESTRA_CHECKOUT, '${releaseFile}'))) process.exit(1) }, 50)"`
+    const command = `${testNodeCommand()} -e "setInterval(() => { if (require('node:fs').existsSync(require('node:path').join(process.env.ORCHESTRA_CHECKOUT, '${releaseFile}'))) process.exit(1) }, 50)"`
     return runWithCleanup(() => withBoard(
       resolverSpecs,
       async ({ dir, bin, fake, worker }) => {
