@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout } from 'node:timers/promises'
 import { assert, test } from 'orca/testing'
 import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup, trackBoardWork } from './test-temp-folder'
 
@@ -164,7 +165,7 @@ test('successful cleanup preserves the body result', async () => {
 })
 
 test('board work includes jobs observed by a job that was already running', async () => {
-  const work = trackBoardWork()
+  const work = trackBoardWork(join(tmpdir(), 'test-cleanup-follow-up'))
   let finishFollowUp = () => {}
   const followUp = new Promise<void>((resolve) => { finishFollowUp = resolve })
   work.observe(Promise.resolve().then(() => { work.observe(followUp) }))
@@ -181,11 +182,52 @@ test('board work includes jobs observed by a job that was already running', asyn
 })
 
 test('a timed out board drain can report the timeout and retry', async () => {
-  const work = trackBoardWork()
+  const work = trackBoardWork(join(tmpdir(), 'test-cleanup-timed-out'))
   let finishJob = () => {}
   work.observe(new Promise<void>((resolve) => { finishJob = resolve }))
   const expired = new Error('The job is still running')
   await assert.rejects(() => work.wait(0, () => { throw expired }), (error: unknown) => error === expired)
   finishJob()
   await work.wait(0, () => { throw new Error('Completed work stayed pending') })
+})
+
+/** The run-out line goes to stderr, so the runner shows it without it being a result; this keeps it out of the output. */
+async function captureWarnings(body: () => Promise<void>): Promise<string[]> {
+  const lines: string[] = []
+  const original = console.warn
+  console.warn = (...args: unknown[]) => {
+    lines.push(args.map(String).join(' '))
+  }
+  try {
+    await body()
+    return lines
+  } finally {
+    console.warn = original
+  }
+}
+
+test('a wait that runs out writes one line naming its bound, the work still pending and the folder', async () => {
+  const folder = join(tmpdir(), 'test-cleanup-run-out')
+  const lines = await captureWarnings(async () => {
+    const work = trackBoardWork(folder, 100)
+    work.observe(new Promise<void>(() => {}))
+    // The wait resolves anyway: the bound is there so hung work cannot hang the suite.
+    await work.wait()
+  })
+
+  assert.equal(lines.length, 1, `one line was written: ${lines.join(' | ')}`)
+  assert.match(lines[0], /bound of 0\.1 seconds/, 'the line gives the bound in seconds')
+  assert.match(lines[0], /with 1 still pending/, 'the line gives the number of promises still pending')
+  assert.ok(lines[0].includes(folder), `the line names the folder: ${lines[0]}`)
+})
+
+test('a wait whose work settles writes no line', async () => {
+  const lines = await captureWarnings(async () => {
+    const work = trackBoardWork(join(tmpdir(), 'test-cleanup-settled'), 5_000)
+    work.observe(Promise.resolve())
+    work.observe(setTimeout(10))
+    await work.wait()
+  })
+
+  assert.deepEqual(lines, [], 'every promise settled, so the wait kept its guarantee')
 })

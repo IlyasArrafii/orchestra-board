@@ -490,7 +490,7 @@ async function withBoard(
   setWatchTiming(options.timing ?? null)
   setMergeTiming(null)
   setCheckWorktreeRemovalGate(null)
-  const watchChildren = trackBoardWork()
+  const watchChildren = trackBoardWork(bin)
   setWaitSpawner((args, env) => {
     const controlled = options.waitChild?.(args)
     if (controlled) return controlled
@@ -562,7 +562,7 @@ async function withBoard(
   }
   setOrcaRunner(fakeOrca(fake))
   const host = boardHost(dir, options)
-  const folderWork = trackBoardWork()
+  const folderWork = trackBoardWork(repo)
   workerModule.setBoardWorkObserverForTests(folderWork.observe)
   boardWork = folderWork
   const worker = await mountCheckedWorker(workerModule, { host })
@@ -574,6 +574,9 @@ async function withBoard(
       // A test may have stopped the worker itself (a reload).
       await worker.deactivate().catch(() => undefined)
     },
+    // After `deactivate`, before the stand-ins are reset and the folders removed. Work still in flight calls the
+    // stand-ins, so resetting them first sends its calls to the real orca CLI; and it writes into the folder, so
+    // removing the folder first lets a late write make it again.
     () => folderWork.wait(),
     () => {
       boardWork = undefined
