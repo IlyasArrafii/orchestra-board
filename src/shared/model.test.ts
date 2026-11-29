@@ -725,11 +725,22 @@ const catalogModel = (id: string, efforts: string[]): CatalogModel => ({ id, lab
 test("Effort with no model list: the CLI's known levels next to a typed model, and a saved level is never dropped", () => {
   assert.deepEqual(effortChoices([], 'claude', 'claude-opus-5-5', null).map((entry) => entry.value), ['low', 'medium', 'high', 'xhigh', 'max'])
   assert.deepEqual(effortChoices([], 'codex', 'gpt-6.1-sol', null).map((entry) => entry.value), ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(effortChoices([], 'pi', 'provider-a/model-1', null), [
+    { value: 'off', label: 'Off' },
+    { value: 'minimal', label: 'Minimal' },
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Medium' },
+    { value: 'high', label: 'High' },
+    { value: 'xhigh', label: 'Extra high' },
+    { value: 'max', label: 'Max' }
+  ])
   assert.deepEqual(effortChoices([], 'claude', '  ', 'high'), [], 'no model typed yet: nothing to pick')
+  assert.deepEqual(effortChoices([], 'pi', '  ', 'high'), [], 'no model typed yet for Pi: nothing to pick')
   assert.deepEqual(effortChoices([], 'cursor', 'gpt-x', null), [], 'a CLI the board knows no levels for')
   assert.deepEqual(effortChoices([], 'cursor', 'gpt-x', 'turbo'), [{ value: 'turbo', label: 'turbo' }], 'its saved level stays a choice')
   assert.deepEqual(effortChoices([], 'codex', 'gpt-6.1-sol', 'max').at(-1), { value: 'max', label: 'max' }, 'a saved level outside the known ones is kept')
   assert.equal(effortChoices([], 'claude', 'm', 'high').length, KNOWN_EFFORTS.claude.length, 'a known saved level is not listed twice')
+  assert.equal(effortChoices([], 'pi', 'provider-a/model-1', 'xhigh').length, KNOWN_EFFORTS.pi.length, 'a known saved level is not listed twice for Pi')
   assert.equal(keepsEffort([], 'anything', 'xhigh'), true, 'an empty model list never resets the effort')
 })
 
@@ -742,6 +753,11 @@ test('Effort with a model list: the chosen model levels; a listed model without 
   assert.equal(keepsEffort(models, 'opus', 'high'), true)
   assert.equal(keepsEffort(models, 'opus', 'xhigh'), false)
   assert.equal(keepsEffort(models, 'haiku', 'high'), false)
+
+  const piModels = [catalogModel('provider-a/model-1', ['off', 'low', 'high']), catalogModel('provider-b/model-2', [])]
+  assert.deepEqual(effortChoices(piModels, 'pi', 'provider-a/model-1', null).map((entry) => entry.value), ['off', 'low', 'high'])
+  assert.deepEqual(effortChoices(piModels, 'pi', 'provider-b/model-2', null), [])
+  assert.deepEqual(effortChoices(piModels, 'pi', 'provider-c/unlisted', null), [], 'Pi known levels are only for an empty list')
 })
 
 test('history: a merge the board detected is "Merged outside the board" with its merge commit; a person\'s Merged stays as it is', () => {
