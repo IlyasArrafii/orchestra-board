@@ -5,6 +5,7 @@ import { basename, delimiter, dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { openConsoleInput } from '../scripts/console-input.mjs'
 import { removeTempFolder, runWithCleanup } from './test-temp-folder'
+import { testNodeCommand } from './test-node-command'
 import { BOARD_STATE_FILE, boardText, CLI_MODULES, CLI_SCRIPT, cliCommand, cliScriptText, CONSOLE_INPUT_SCRIPT, ensureCliModules, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, runtimeFolder, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState, writeReadyState } from './board-cli'
 import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, commandsText, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, SESSION_NEW_TAB_RULE, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, skillText, START_RULE, TEXT_RULE } from './inbox'
 import { ARGS_FILE_ENV, ensureLauncher, launcherName, launcherText } from './node-launcher'
@@ -257,9 +258,9 @@ test("session starts the agent's CLI in this terminal with its model, effort and
     const record = join(dir, 'args.json')
     writeFileSync(join(bin, 'record.cjs'), `require('fs').writeFileSync(${JSON.stringify(record)}, JSON.stringify({ args: process.argv.slice(2), console: process.env.STAND_IN_CONSOLE === '1' }))\n`)
     if (process.platform === 'win32') {
-      writeFileSync(join(bin, 'claude.cmd'), `@echo off\r\nset "STAND_IN_CONSOLE="\r\n"%SystemRoot%\\System32\\timeout.exe" /t 0 >nul 2>nul && set "STAND_IN_CONSOLE=1"\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"${process.execPath}" "%~dp0record.cjs" %*\r\n`)
+      writeFileSync(join(bin, 'claude.cmd'), `@echo off\r\nset "STAND_IN_CONSOLE="\r\n"%SystemRoot%\\System32\\timeout.exe" /t 0 >nul 2>nul && set "STAND_IN_CONSOLE=1"\r\n${testNodeCommand()} "%~dp0record.cjs" %*\r\n`)
     } else {
-      writeFileSync(join(bin, 'claude'), `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec '${process.execPath}' "$(dirname "$0")/record.cjs" "$@"\n`)
+      writeFileSync(join(bin, 'claude'), `#!/bin/sh\n${testNodeCommand()} "$(dirname "$0")/record.cjs" "$@"\n`)
       chmodSync(join(bin, 'claude'), 0o755)
     }
     const topicFile = join(dir, 'topic.txt')

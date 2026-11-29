@@ -10,6 +10,7 @@ import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
 import { removeTempFolder, runWithCleanup } from './test-temp-folder'
+import { testNodeCommand } from './test-node-command'
 
 const SCRIPT = fileURLToPath(new URL('../scripts/dev-runtime.mjs', import.meta.url))
 const FINGERPRINT = 'sha256-standin'
@@ -83,9 +84,9 @@ function bench(): Bench {
   writeFileSync(join(bin, 'orca.cjs'), STAND_IN)
   // The script drops ELECTRON_RUN_AS_NODE for the orca it starts, so the stand-in sets it again for itself.
   if (process.platform === 'win32') {
-    writeFileSync(join(bin, 'orca.cmd'), `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "%~dp0orca.cjs" %*\r\n`)
+    writeFileSync(join(bin, 'orca.cmd'), `@echo off\r\n${testNodeCommand()} "%~dp0orca.cjs" %*\r\n`)
   } else {
-    writeFileSync(join(bin, 'orca'), `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec '${process.execPath.replace(/'/g, `'\\''`)}' "$(dirname "$0")/orca.cjs" "$@"\n`)
+    writeFileSync(join(bin, 'orca'), `#!/bin/sh\n${testNodeCommand()} "$(dirname "$0")/orca.cjs" "$@"\n`)
     chmodSync(join(bin, 'orca'), 0o755)
   }
   writeFileSync(join(bin, 'state.json'), JSON.stringify({ loaded: [repo], team, count: 0 }))
