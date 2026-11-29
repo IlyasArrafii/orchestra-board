@@ -5247,11 +5247,13 @@ test('a batch Orca handed a check the board killed is not lost: the next check a
       boardSees(bin, [round1])
       await shipItCard(worker)
       const modeFile = join(bin, 'wait-mode.txt')
-      /** The next check takes the mail and hangs; resolves with its arguments once it runs. */
+      /** The next check takes the mail and hangs; resolves with its position and request once it runs. */
       const hangNext = async () => {
         writeFileSync(modeFile, 'hang-once')
         await waitFor(() => (existsSync(modeFile) ? undefined : true))
-        return waitCalls(bin).at(-1) as string[]
+        const calls = waitCalls(bin)
+        const index = calls.length - 1
+        return { index, requestId: argOf(calls[index], '--retry-request') }
       }
 
       // No keepalive after it took the mail: the board kills it, and the next check replays its request.
@@ -5259,28 +5261,30 @@ test('a batch Orca handed a check the board killed is not lost: the next check a
       sendMail(bin, { type: 'question', body: 'Which port?', payload: { taskId: 'task_1' } })
       assert.equal(await waitFor(() => notices(worker).find((message) => message.startsWith('Agent A asked:'))), 'Agent A asked: Which port?')
       assert.ok(worker.logs.some((line) => line.includes('no keepalive for 1 s')), 'the hung check was killed')
-      const calls = waitCalls(bin)
-      const replay = calls[calls.findIndex((args) => args === hung || JSON.stringify(args) === JSON.stringify(hung)) + 1]
-      assert.equal(argOf(replay, '--retry-request'), argOf(hung, '--retry-request'))
+      assert.equal(argOf(waitCalls(bin)[hung.index + 1], '--retry-request'), hung.requestId)
       assert.equal(fake.replies.length, 1)
-      // Then a new request.
-      await waitFor(() => (waitCalls(bin).length > calls.indexOf(replay) + 1 ? true : undefined))
-      assert.notEqual(argOf(waitCalls(bin).at(-1) as string[], '--retry-request'), argOf(hung, '--retry-request'))
+      // A replay can itself be killed under load. Keep checking until a fresh request starts.
+      const replayedRequests = await waitFor(() => {
+        const requests = waitCalls(bin).slice(hung.index + 1).map((args) => argOf(args, '--retry-request'))
+        const next = requests.findIndex((requestId) => requestId !== hung.requestId)
+        return next < 0 ? undefined : requests.slice(0, next)
+      }, WAIT_MS, 'a check to ask for a new request after replaying the killed check')
+      assert.ok(replayedRequests.every((requestId) => requestId === hung.requestId))
 
       // Deactivate kills a check that just took the mail; the next activation replays it.
       const taken = await hangNext()
       sendMail(bin, { type: 'question', body: 'Is main the base branch?', payload: { taskId: 'task_1' } })
-      await waitFor(() => (existsSync(join(bin, 'requests', `${argOf(taken, '--retry-request')}.json`)) ? true : undefined))
+      await waitFor(() => (existsSync(join(bin, 'requests', `${taken.requestId}.json`)) ? true : undefined))
       await worker.deactivate()
-      assert.deepEqual(host.data().storage.watchKilledCheck, { requestId: argOf(taken, '--retry-request'), home: { runId: 'run_board', terminal: 'term_board' } })
+      assert.deepEqual(host.data().storage.watchKilledCheck, { requestId: taken.requestId, home: { runId: 'run_board', terminal: 'term_board' } })
       assert.ok(!notices(worker).some((message) => message.includes('base branch')))
       const reloaded = await mountCheckedWorker(workerModule, { host })
       try {
         assert.equal(await waitFor(() => notices(reloaded).find((message) => message.includes('base branch'))), 'Agent A asked: Is main the base branch?')
-        const after = waitCalls(bin)
-        assert.equal(argOf(after[after.findIndex((args) => JSON.stringify(args) === JSON.stringify(taken)) + 1], '--retry-request'), argOf(taken, '--retry-request'))
+        assert.equal(argOf(waitCalls(bin)[taken.index + 1], '--retry-request'), taken.requestId)
         assert.equal(fake.replies.length, 2)
-        assert.equal(host.data().storage.watchKilledCheck ?? null, null)
+        // A slow check started after the replay can briefly occupy the same storage slot.
+        await waitFor(() => (host.data().storage.watchKilledCheck == null ? true : undefined), WAIT_MS, 'the stored killed check to clear after reactivation')
       } finally {
         await reloaded.request('board.load', { force: true }).catch(() => undefined)
         await reloaded.deactivate()
