@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
 import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine } from './model'
 import { parseMarkdown } from './markdown'
-import { cardReportBlocker, cardReviewStatus, cardWithDetail, mergeCheckRowsAfterSave } from './model'
+import { cardReportBlocker, cardReviewStatus, cardWithDetail, dependencyResolver, mergeCheckRowsAfterSave } from './model'
 import { lightDoneItem } from '../board-source'
 
 test('merge check edits survive a save that returns the same saved checks in a new array', () => {
@@ -793,6 +793,35 @@ test('linked work tasks: a Depends on reaches its card, a rename included, and O
   assert.deepEqual(linkedCards(card, items).missing, ['tasks/old-docs.md', 'Ghost'], 'without the rename the moved spec is not on the board')
 })
 
+test('linked work tasks: a dependency on an omitted card takes precedence over a loaded card with the same title', () => {
+  const omitted = { key: 'spec:older', title: 'Design' }
+  const design = item({ key: 'spec:newer', specFile: 'tasks/newer.md', title: 'Design', column: 'Done' })
+  const source = item({ key: 'spec:source', specFile: 'tasks/source.md', dependsOn: ['Design'], column: 'Done' })
+  const items = [design, source]
+  const omittedLinks = { titles: { [omitted.key]: omitted.title }, sources: { [source.key]: { refs: { Design: omitted.key } } } }
+  const links = linkedCards(source, items, {}, omittedLinks)
+  assert.deepEqual(links.blockedBy, [])
+  assert.deepEqual(links.missing, [])
+  assert.deepEqual(links.omittedBlockedBy, [omitted])
+  assert.deepEqual(linkedCards(design, items, {}, omittedLinks).blocks, [])
+})
+
+test('linked work tasks: an opened omitted card lists incoming links from loaded cards', () => {
+  const parent = item({ key: 'spec:parent', title: 'Design', column: 'Done' })
+  const dependency = item({ key: 'spec:dependency', title: 'Schema', column: 'Done' })
+  const task = item({ key: 'spec:task', title: 'Fixture', taskId: 'task_fixture', column: 'Done' })
+  const source = item({ key: 'spec:source', specFile: 'tasks/source.md', followUpOf: 'Design', dependsOn: ['Design', 'Schema'], deps: ['task_fixture'], column: 'Done' })
+  const omittedLinks = {
+    titles: { [parent.key]: parent.title, [dependency.key]: dependency.title, [task.key]: task.title },
+    sources: { [source.key]: { refs: { Design: parent.key, Schema: dependency.key }, deps: { task_fixture: task.key } } }
+  }
+  const linksFor = (card: BoardItem) => linkedCards(card, [source], {}, omittedLinks)
+  assert.deepEqual(linksFor(parent).followUps.map((link) => link.item.key), [source.key])
+  assert.deepEqual(linksFor(parent).blocks, [], 'a follow-up appears once even when it also depends on the parent')
+  assert.deepEqual(linksFor(dependency).blocks.map((link) => link.item.key), [source.key])
+  assert.deepEqual(linksFor(task).blocks.map((link) => link.item.key), [source.key])
+})
+
 test('linked work tasks: a card blocks the cards whose Depends on names it and its Orca dependents, each once', () => {
   const base = item({ key: 'spec:base', column: 'In Progress', state: 'working', title: 'Base', specFile: 'tasks/base.md', taskId: 'task_b' })
   const byLine = item({ key: 'spec:one', column: 'Backlog', state: 'waiting', title: 'One', dependsOn: ['base'] })
@@ -802,7 +831,7 @@ test('linked work tasks: a card blocks the cards whose Depends on names it and i
   const links = linkedCards(base, [base, byLine, byOrca, both, other])
   assert.deepEqual(links.blocks.map((entry) => entry.item.key), ['spec:one', 'spec:three', 'spec:two'])
   assert.deepEqual(links.blockedBy, [])
-  assert.deepEqual(linkedCards(other, [base, other]), { blockedBy: [], blocks: [], missing: [], waiting: false, followUpOf: null, followUps: [], followUpsFrom: null }, 'a card with no links')
+  assert.deepEqual(linkedCards(other, [base, other]), { blockedBy: [], omittedBlockedBy: [], blocks: [], missing: [], waiting: false, followUpOf: null, followUps: [], followUpsFrom: null }, 'a card with no links')
 })
 
 test('linked work tasks: only a card that waits to start marks what it waits for; a started or Done card marks none', () => {
@@ -2517,6 +2546,20 @@ test('the links match rule: a title or spec file first, else a card with no spec
   const docs = item({ key: 'spec:docs', column: 'Backlog', state: 'waiting', waitingFor: ['Agent A: Ship it'], title: 'Docs', dependsOn: ['Ship it', 'Ghost'] })
   const links = linkedCards(docs, [...items, docs])
   assert.deepEqual([links.blockedBy.map((link) => [link.item.key, link.waited]), links.missing], [[['task:t2', true]], ['Ghost']], '"not on the board" only for the line no card matches')
+})
+
+test('cached dependency lookups match direct lookups for spec-less rounds and renamed specs', () => {
+  const first = item({ key: 'task:first', title: 'Agent A: Ship it', persona: 'agent-a', createdAt: '2026-11-09T08:00:00Z' })
+  const latest = item({ key: 'task:latest', title: first.title, persona: first.persona, createdAt: '2026-11-09T09:00:00Z' })
+  const moved = item({ key: 'spec:agent-b-docs', specFile: 'tasks/agent-b-docs.md', title: 'Docs' })
+  const items = [first, latest, moved]
+  const renamed = { 'agent-a': 'agent-b' }
+  const resolve = dependencyResolver(items, renamed)
+  for (const ref of ['Ship it', first.title, 'tasks/agent-a-docs.md', 'Missing']) {
+    for (const source of items) {
+      assert.equal(resolve(ref, source), dependencyCard(ref, source, items, renamed), `${source.key}: ${ref}`)
+    }
+  }
 })
 
 test("a triage's History entry lists each task once, in any case, in the order of its first line", () => {

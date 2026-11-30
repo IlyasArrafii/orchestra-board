@@ -1,7 +1,7 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
 import type { Agent, BoardItem, FollowUpWhy, QuestionRecord, TriageCounts, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, DetectedAgent, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, TriageListed, Verdict, WorkerSlot, WatchStatus } from '../protocol'
-import type { MergeCheckConfig } from '../protocol'
+import type { MergeCheckConfig, OmittedDoneCard, OmittedDoneLinks } from '../protocol'
 import { withSentenceStop } from './sentence'
 
 export function sameMergeChecks(left: MergeCheckConfig[], right: MergeCheckConfig[]): boolean {
@@ -1350,8 +1350,9 @@ export function cardReviewStatus(
 }
 
 /** The cards a card's triages wrote: their `**Follow-up of:**` line names this card (cardNamed, the links' one rule). */
-export function followUpCards(item: Pick<BoardItem, 'key'>, items: BoardItem[], renamed: RenameMap = {}): BoardItem[] {
-  return items.filter((entry) => entry.key !== item.key && isTaskCard(entry) && Boolean(entry.followUpOf) && cardNamed(entry.followUpOf as string, items, { except: entry.key, renamed })?.key === item.key)
+export function followUpCards(item: Pick<BoardItem, 'key'>, items: BoardItem[], renamed: RenameMap = {}, omitted?: OmittedDoneLinks): BoardItem[] {
+  return items.filter((entry) => entry.key !== item.key && isTaskCard(entry) && entry.followUpOf &&
+    namedDependencyKey(entry.followUpOf, entry, items, renamed, omitted) === item.key)
 }
 
 /** A card that only the person's Start starts (`**Start:** manual`, a triage's follow-up), not started yet. */
@@ -1644,7 +1645,7 @@ export function isWorkCard(item: Pick<BoardItem, 'specFile' | 'reviews' | 'consu
 export function cardNamed(ref: string, items: BoardItem[], options: { except?: string; renamed?: RenameMap } = {}): BoardItem | null {
   const wanted = ref.trim().toLowerCase()
   if (!wanted) return null
-  const file = `tasks/${wanted.replace(/^tasks\//, '').replace(/\.md$/, '')}.md`
+  const file = referenceSpecFile(wanted)
   const others = options.except === undefined ? items : items.filter((other) => other.key !== options.except)
   const named = others.filter((other) => other.title.toLowerCase() === wanted || other.specFile?.toLowerCase() === file)
   // Every round of a card with no spec file has the same full title `<Agent>: <title>`: of those, the latest round.
@@ -1654,6 +1655,8 @@ export function cardNamed(ref: string, items: BoardItem[], options: { except?: s
   if (renamedCard) return renamedCard
   return latestRound(others.filter((other) => specLessRound(other) && specLessTitle(other)?.toLowerCase() === wanted))
 }
+
+const referenceSpecFile = (wanted: string) => `tasks/${wanted.replace(/^tasks\//, '').replace(/\.md$/, '')}.md`
 
 /** A round of a work card with no spec file, which a link may name by its title after `<Agent>: `. */
 const specLessRound = (item: BoardItem) => specLessTitle(item) !== null && isWorkCard(item)
@@ -1673,6 +1676,31 @@ export function dependencyCard(ref: string, item: BoardItem, items: BoardItem[],
   return cardNamed(ref, items, { except: item.key, renamed })
 }
 
+function omittedLinkKey(omitted: OmittedDoneLinks | undefined, source: string, kind: 'refs' | 'deps', ref: string): string | undefined {
+  const entries = omitted?.sources[source]?.[kind]
+  return entries && Object.hasOwn(entries, ref) ? entries[ref] : undefined
+}
+
+function namedDependencyKey(ref: string, source: BoardItem, items: BoardItem[], renamed: RenameMap, omitted?: OmittedDoneLinks): string | undefined {
+  return omittedLinkKey(omitted, source.key, 'refs', ref) ?? dependencyCard(ref, source, items, renamed)?.key
+}
+
+/** Reuse lookups for a fixed board, including references repeated across its history. */
+export function dependencyResolver(items: BoardItem[], renamed: RenameMap = {}) {
+  const matches = new Map<string, BoardItem | null>()
+  return (ref: string, item: BoardItem): BoardItem | null => {
+    const wanted = ref.trim().toLowerCase()
+    if (!wanted) return null
+    if (!matches.has(wanted)) matches.set(wanted, cardNamed(wanted, items, { renamed }))
+    const match = matches.get(wanted) ?? null
+    // Excluding a direct title or spec match can change how cardNamed breaks ties between rounds.
+    if (match && (match.key === item.key || item.title.toLowerCase() === wanted || item.specFile?.toLowerCase() === referenceSpecFile(wanted))) {
+      return dependencyCard(wanted, item, items, renamed)
+    }
+    return match
+  }
+}
+
 /**
  * One card in a "Linked work tasks" group. `waited` in `blockedBy`: the card keeps this one from starting (this one
  * waits, or Orca queues its start behind this Orca dependency, and the card is not Done); in `blocks`: the card is not
@@ -1680,14 +1708,15 @@ export function dependencyCard(ref: string, item: BoardItem, items: BoardItem[],
  */
 export type LinkedCard = { item: BoardItem; waited: boolean }
 /**
- * `blockedBy`: the cards this card depends on, those still waited for first (while it waits, or the Orca dependencies
- * its queued start waits for); `blocks`: the cards that depend on it, its follow-ups left out; `missing`: its
+ * `blockedBy`: loaded dependencies, those still waited for first; `omittedBlockedBy`: dependencies left out of the
+ * load; `blocks`: the cards that depend on it, its follow-ups left out; `missing`: its
  * `**Depends on:**` entries that name no card on the board; `waiting`: the card waits to start, so its waited-for cards
  * and missing entries keep it waiting. `followUpOf`: the card this one follows up; `followUps`: the cards that follow
  * this one up (followUpCards), with `followUpsFrom`, the leads whose triages wrote them (null when there is none).
  */
 export type LinkedCards = {
   blockedBy: LinkedCard[]
+  omittedBlockedBy: OmittedDoneCard[]
   blocks: LinkedCard[]
   missing: string[]
   waiting: boolean
@@ -1698,9 +1727,9 @@ export type LinkedCards = {
 
 /**
  * The card a lead's triage wrote this follow-up from (`followUpOf`, matched by cardNamed), and the lead who wrote it
- * (`followUpFrom`, else "the lead"). `item` is null when no card on the board matches.
+ * (`followUpFrom`, else "the lead"). `item` is null when the target was omitted or no card on the board matches.
  */
-export type FollowUpLink = { title: string; from: string; item: BoardItem | null }
+export type FollowUpLink = { title: string; from: string; item: BoardItem | null; omitted?: OmittedDoneCard }
 
 /** A card waits to start as the reader (board-read.ts) decides: not started and something it depends on is not Done or not on the board. */
 function waitsToStart(item: BoardItem): boolean {
@@ -1717,10 +1746,22 @@ function queuedBehindDeps(item: BoardItem): boolean {
  * dependencies (`deps`) and `**Follow-up of:**` lines, each card once: a follow-up that also depends on this card is
  * one of its follow-ups only.
  */
-export function linkedCards(item: BoardItem, items: BoardItem[], renamed: RenameMap = {}): LinkedCards {
+export function linkedCards(item: BoardItem, items: BoardItem[], renamed: RenameMap = {}, omitted?: OmittedDoneLinks): LinkedCards {
+  const omittedCard = (key: string): OmittedDoneCard | null => {
+    const title = omitted?.titles[key]
+    return typeof title === 'string' ? { key, title } : null
+  }
   const missing: string[] = []
   const before: BoardItem[] = []
+  const omittedBefore = new Map<string, OmittedDoneCard>()
+  const recordOmitted = (kind: 'refs' | 'deps', ref: string): boolean => {
+    const key = omittedLinkKey(omitted, item.key, kind, ref)
+    const card = key ? omittedCard(key) : null
+    if (card) omittedBefore.set(card.key, card)
+    return card !== null
+  }
   for (const ref of item.dependsOn) {
+    if (recordOmitted('refs', ref)) continue
     const card = dependencyCard(ref, item, items, renamed)
     if (card) before.push(card)
     // Matching ignores case, so the same title in another case is the same missing card.
@@ -1730,13 +1771,16 @@ export function linkedCards(item: BoardItem, items: BoardItem[], renamed: Rename
   // The Orca dependencies that still hold a queued start: Orca releases one once its task is completed, whatever its column.
   const unfinishedDeps = new Set<string>()
   for (const id of item.deps) {
+    if (recordOmitted('deps', id)) continue
     const card = byTask.get(id)
     if (card) {
       before.push(card)
       if (card.status !== 'completed') unfinishedDeps.add(card.key)
     }
   }
-  const after = items.filter((other) => other.key !== item.key && other.dependsOn.some((ref) => dependencyCard(ref, other, items, renamed)?.key === item.key))
+  const dependsOnItem = (other: BoardItem) => other.dependsOn.some((ref) =>
+    namedDependencyKey(ref, other, items, renamed, omitted) === item.key)
+  const after = items.filter((other) => other.key !== item.key && dependsOnItem(other))
   const waiting = waitsToStart(item)
   const queued = queuedBehindDeps(item)
   const linked = (cards: BoardItem[], marks: (card: BoardItem) => boolean): LinkedCard[] =>
@@ -1744,16 +1788,26 @@ export function linkedCards(item: BoardItem, items: BoardItem[], renamed: Rename
   // A stable sort: the cards still waited for first, each part in the order the spec and Orca name them. A card that
   // no longer waits marks none, so they keep that order. A start Orca queues marks only the Orca dependencies holding it.
   const blockedBy = linked(before, (card) => waiting || (queued && unfinishedDeps.has(card.key))).sort((a, b) => Number(b.waited) - Number(a.waited))
-  const followUpOf = item.followUpOf ? { title: item.followUpOf, from: leadOf(item), item: dependencyCard(item.followUpOf, item, items, renamed) } : null
-  const ownFollowUps = followUpCards(item, items, renamed)
+  const omittedParentKey = item.followUpOf ? omittedLinkKey(omitted, item.key, 'refs', item.followUpOf) : undefined
+  const omittedParent = omittedParentKey ? omittedCard(omittedParentKey) : null
+  const followUpOf = item.followUpOf ? {
+    title: item.followUpOf,
+    from: leadOf(item),
+    item: omittedParent ? null : dependencyCard(item.followUpOf, item, items, renamed),
+    ...(omittedParent ? { omitted: omittedParent } : {})
+  } : null
+  const ownFollowUps = followUpCards(item, items, renamed, omitted)
   const followUpKeys = new Set(ownFollowUps.map((card) => card.key))
   const followUps = ownFollowUps.map((card) => ({
     item: card,
-    waited: item.column !== 'Done' && waitsToStart(card) && card.dependsOn.some((ref) => dependencyCard(ref, card, items, renamed)?.key === item.key)
+    waited: item.column !== 'Done' && waitsToStart(card) && dependsOnItem(card)
   }))
   const leads = [...new Set(ownFollowUps.map(leadOf))]
-  const blocks = linked([...after, ...dependentsOf(item, items)], () => true).filter((link) => !followUpKeys.has(link.item.key))
-  return { blockedBy, blocks, missing, waiting, followUpOf, followUps, followUpsFrom: leads.length ? leads.join(', ') : null }
+  const taskId = item.taskId
+  const orcaDependents = taskId ? dependentsOf(item, items).filter((other) =>
+    (omittedLinkKey(omitted, other.key, 'deps', taskId) ?? item.key) === item.key) : []
+  const blocks = linked([...after, ...orcaDependents], () => true).filter((link) => !followUpKeys.has(link.item.key))
+  return { blockedBy, omittedBlockedBy: [...omittedBefore.values()], blocks, missing, waiting, followUpOf, followUps, followUpsFrom: leads.length ? leads.join(', ') : null }
 }
 
 /** The lead whose triage wrote a follow-up, from its `**From:**` line; "the lead" when it names none. */
@@ -1778,14 +1832,14 @@ export function linkGroups(links: LinkedCards): LinkGroup[] {
     const allDone = links.followUps.every((link) => link.item.column === 'Done')
     groups.push({ kind: 'follow-ups', label: `Has follow-ups · from ${links.followUpsFrom ?? 'the lead'}'s triage`, links: links.followUps, folded: allDone ? `${n} ${n === 1 ? 'follow-up' : 'follow-ups'}, all Done` : null })
   }
-  if (links.blockedBy.length || links.missing.length) groups.push({ kind: 'blocked-by', label: 'Is blocked by' })
+  if (links.blockedBy.length || links.omittedBlockedBy.length || links.missing.length) groups.push({ kind: 'blocked-by', label: 'Is blocked by' })
   if (links.blocks.length) groups.push({ kind: 'blocks', label: 'Blocks', links: links.blocks })
   return groups
 }
 
 /** How many rows "Linked work tasks" counts: every linked card and every title that names none. */
 export function linkCount(links: LinkedCards): number {
-  return links.blockedBy.length + links.blocks.length + links.missing.length + links.followUps.length + (links.followUpOf ? 1 : 0)
+  return links.blockedBy.length + links.omittedBlockedBy.length + links.blocks.length + links.missing.length + links.followUps.length + (links.followUpOf ? 1 : 0)
 }
 
 /**

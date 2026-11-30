@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronRight, Trash2 } from 'lucide-react'
-import type { Agent, BoardItem } from '@protocol'
+import type { Agent, BoardItem, OmittedDoneCard } from '@protocol'
 import { alsoLine, linkCount, linkGroups, linkStatus, removableFollowUp, whyText, type LinkedCard, type LinkedCards } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -51,6 +51,15 @@ function MissingRow({ title, waiting = false }: { title: string; waiting?: boole
       <span className="min-w-0 flex-1 truncate">{title}</span>
       <span className="shrink-0 whitespace-nowrap">not on the board</span>
     </div>
+  )
+}
+
+function OmittedRow({ card, onOpen }: { card: OmittedDoneCard; onOpen: (key: string) => void }) {
+  return (
+    <button type="button" className="block w-full min-w-0 rounded-md border px-2 py-1.5 text-left text-xs hover:bg-accent" title={card.title} onClick={() => onOpen(card.key)}>
+      <span className="block truncate">{card.title}</span>
+      <span className="block text-muted-foreground">Older Done card left out of the board load</span>
+    </button>
   )
 }
 
@@ -200,7 +209,13 @@ export function LinkedWorkTasks({
                 return (
                   <div key={group.kind} className="space-y-1">
                     <GroupLabel label={group.label} />
-                    {group.link.item ? <LinkRow link={{ item: group.link.item, waited: false }} agents={agents} onOpen={onOpen} /> : <MissingRow title={group.link.title} />}
+                    {group.link.item ? (
+                      <LinkRow link={{ item: group.link.item, waited: false }} agents={agents} onOpen={onOpen} />
+                    ) : group.link.omitted ? (
+                      <OmittedRow card={group.link.omitted} onOpen={onOpen} />
+                    ) : (
+                      <MissingRow title={group.link.title} />
+                    )}
                     {(detail?.followUpWhy ?? []).map((why, index) => (
                       <WhyLine key={index} text={whyText(why)} />
                     ))}
@@ -230,6 +245,7 @@ export function LinkedWorkTasks({
                     {done.map((link) => (
                       <LinkRow key={link.item.key} link={link} agents={agents} onOpen={onOpen} marked />
                     ))}
+                    {links.omittedBlockedBy.map((card) => <OmittedRow key={card.key} card={card} onOpen={onOpen} />)}
                     {!links.waiting && missingRows}
                   </div>
                 )

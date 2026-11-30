@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import type { BoardItem, Column, JevStatus, Verdict } from '@protocol'
 import { boardCards, isEmptyTeam, ownerOf, personaName, personasOf, planMove, relativeTime, taskItems, type Point } from '@shared/model'
 import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -95,13 +96,17 @@ export function App() {
     () => (snapshot ? boardCards(snapshot.items, { persona, priority: prefs.priority, query }, snapshot.renamed) : { cards: [], foundBy: {} }),
     [snapshot, persona, prefs.priority, query]
   )
-  const selected = snapshot?.items.find((item) => item.key === selectedKey) ?? null
-  // The details load again when the card moves on (a new round, a report, a review, a verdict), not on every refresh.
-  const { item: detail, error: detailError } = useCardDetail(selectedKey, `${detailVersion}|${cardSignature(selected)}`)
+  const snapshotItem = snapshot?.items.find((item) => item.key === selectedKey) ?? null
+  // For a card outside the load, only board.item can tell whether a refreshed board still has it.
+  const detailRevision = snapshotItem ? cardSignature(snapshotItem) : board.loadedAt
+  const { item: loadedDetail, missingKey, error } = useCardDetail(selectedKey, `${detailVersion}|${detailRevision}`)
+  const detail = loadedDetail?.key === selectedKey ? loadedDetail : null
+  const detailError = error?.key === selectedKey ? error.message : null
+  const selected = snapshotItem ?? detail
 
   useEffect(() => {
-    if (selectedKey && snapshot && !selected) showCard(null)
-  }, [selectedKey, snapshot, selected])
+    if (selectedKey && missingKey === selectedKey) showCard(null)
+  }, [selectedKey, missingKey])
 
   /** Opens a card; a review whose task is on the board opens inside that task's details. */
   const openCard = (key: string) => {
@@ -264,8 +269,8 @@ export function App() {
           key={`${selected.key}|${reviewKey ?? ''}`}
           item={selected}
           reviewKey={reviewKey}
-          detail={detail?.key === selected.key ? detail : null}
-          detailError={detailError?.key === selected.key ? detailError.message : null}
+          detail={detail}
+          detailError={detailError}
           snapshot={snapshot}
           jevConfigured={Boolean(jev?.configured)}
           now={now}
@@ -278,6 +283,14 @@ export function App() {
             setDetailVersion((value) => value + 1)
           }}
         />
+      )}
+      {selectedKey && !selected && missingKey !== selectedKey && (
+        <Dialog open onOpenChange={(open) => !open && closeCard()}>
+          <DialogContent>
+            <DialogTitle>{snapshot?.omittedDoneLinks?.titles[selectedKey] ?? 'Card details'}</DialogTitle>
+            <DialogDescription role={detailError ? 'alert' : 'status'}>{detailError ?? 'Loading card details…'}</DialogDescription>
+          </DialogContent>
+        </Dialog>
       )}
       <MoveDialog pending={pending} agents={snapshot?.agents ?? []} renamed={snapshot?.renamed ?? {}} decision={pending ? snapshot?.decisions[pending.item.key] : undefined} board={snapshot?.board} onCancel={() => setPending(null)} onConfirm={confirmMove} />
       <StartNextDialog
