@@ -731,7 +731,9 @@ nodeTest('board.load fits 3000 Done cards by leaving out the oldest groups and b
     const name = `done-${index}`
     const date = new Date(Date.UTC(2026, 9, 2, 0, index)).toISOString().slice(0, 16).replace('T', ' ')
     add(name, doneTitle(index), 'completed', [
-      `**Follow-up of:** ${index === 0 ? doneTitle(3) : 'Improve storage reconciliation'}`,
+      `**Follow-up of:** ${index === 0 ? doneTitle(6) : index === 3 ? 'Work running' : 'Improve storage reconciliation'}`,
+      ...(index === 4 ? ['**Depends on:** Work running'] : []),
+      ...(index === total - 1 ? [`**Depends on:** tasks/${specName('done-7')}; Missing storage task`] : []),
       '**From:** Lead (lead), through inbox/',
       '',
       'Keep the recent records and verify that rollover leaves the active record available.',
@@ -741,8 +743,12 @@ nodeTest('board.load fits 3000 Done cards by leaving out the oldest groups and b
       `Closed — ${date} UTC (Reviewer). Verified the recovery path and the boundary case.`
     ].join('\n'))
     tasks[tasks.length - 1].completed_at = `${date}:00`
-    if (index === total - 1) tasks[tasks.length - 1].run_id = 'run_recent_storage'
-    if (index % 300 === 0 || index === total - 1) addLinks(name)
+    if (index === 5) tasks[tasks.length - 1].deps = JSON.stringify(['task_running'])
+    if (index === total - 1) {
+      tasks[tasks.length - 1].run_id = 'run_recent_storage'
+      tasks[tasks.length - 1].deps = JSON.stringify(['task_done-300', 'task_done-7'])
+    }
+    if (index % 300 === 0 || index === 3 || index === total - 1) addLinks(name)
   }
   addDone(total - 1)
 
@@ -751,6 +757,7 @@ nodeTest('board.load fits 3000 Done cards by leaving out the oldest groups and b
     const small = (await worker.request('board.load', { force: true })) as BoardResult
     assert.ok(small.ok)
     assert.equal(small.snapshot.omittedDone, 0)
+    assert.equal(small.snapshot.omittedDoneLinks, undefined)
     assert.equal(small.snapshot.items.length, 16)
 
     for (let index = total - 2; index >= 0; index--) addDone(index)
@@ -777,17 +784,30 @@ nodeTest('board.load fits 3000 Done cards by leaving out the oldest groups and b
     const activeCardLinks = (name: string) => {
       const card = byKey.get(key(name))
       assert.ok(card)
-      return linkedCards(card, items, result.snapshot.renamed)
+      return linkedCards(card, items, result.snapshot.renamed, result.snapshot.omittedDoneLinks)
     }
     assert.deepEqual(activeCardLinks('queued').blockedBy.map(({ item }) => item.key), [key('done-0')])
     assert.deepEqual(activeCardLinks('running').blockedBy.map(({ item }) => item.key), [key('done-1')])
     assert.equal(activeCardLinks('reported').followUpOf?.item?.key, key('done-2'))
-    const pinned = 3
+    assert.deepEqual(activeCardLinks('running').followUps.map(({ item }) => item.key), [key('done-3')])
+    assert.deepEqual(activeCardLinks('running').blocks.map(({ item }) => item.key).sort(), [key('done-4'), key('done-5')])
+    assert.deepEqual(activeCardLinks('done-0').followUpOf?.omitted, { key: key('done-6'), title: doneTitle(6) })
+    assert.equal(activeCardLinks('done-0').followUpOf?.item, null)
+    assert.deepEqual(activeCardLinks('done-0').missing, [])
+    const newestLinks = activeCardLinks(`done-${total - 1}`)
+    assert.deepEqual(newestLinks.omittedBlockedBy, [
+      { key: key('done-7'), title: doneTitle(7) },
+      { key: key('done-300'), title: doneTitle(300) }
+    ])
+    assert.deepEqual(newestLinks.missing, ['Missing storage task'])
+    assert.equal(newestLinks.followUpOf?.omitted, undefined)
+    assert.deepEqual(Object.keys(result.snapshot.omittedDoneLinks?.titles ?? {}).sort(), ['done-300', 'done-6', 'done-7'].map(key))
+    const pinned = 6
     for (let index = 0; index < total; index++) {
       const name = `done-${index}`
       const kept = index < pinned || index >= omittedDone + pinned
       assert.equal(byKey.has(key(name)), kept, name)
-      if (index % 300 === 0 || index === total - 1) {
+      if (index % 300 === 0 || index === 3 || index === total - 1) {
         for (const link of linked) assert.equal(byKey.has(key(`${name}-${link}`)), kept, `${name} ${link}`)
       }
     }
@@ -810,13 +830,14 @@ nodeTest('board.load fits 3000 Done cards by leaving out the oldest groups and b
     }
 
     assert.equal(byKey.has(key('done-300')), false)
-    for (const name of [newest, 'done-300']) {
-      const { item } = (await worker.request('board.item', { key: key(name) })) as { item: BoardItem }
+    for (const itemKey of [key(newest), newestLinks.omittedBlockedBy[1].key]) {
+      const { item } = (await worker.request('board.item', { key: itemKey })) as { item: BoardItem }
+      assert.equal(item.key, itemKey)
       assert.match(item.brief ?? '', /verify that rollover leaves the active record available/)
       assert.equal(item.rounds?.at(-1)?.report?.body, body)
       assert.deepEqual(item.rounds?.at(-1)?.report?.filesModified, filesModified)
       assert.equal(item.review?.lines.length, 2)
-      assert.equal(item.reviewTasks?.[0]?.key, key(`${name}-Reviews`))
+      assert.equal(item.reviewTasks?.[0]?.key, `${itemKey}-Reviews`)
     }
   }, { agents: [{ id: 'worker', name: 'Worker', role: 'Developer', agent: 'claude', active: true }], board: { reviews: 'ask' } })
 })

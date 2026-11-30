@@ -9,6 +9,7 @@ import {
   boardReviewerPick,
   briefBody,
   briefSection,
+  cardReportAvailable,
   cardReviewStatus,
   cardWithDetail,
   cleanupText,
@@ -363,7 +364,7 @@ export function DetailDialog({
   const agent = agents.find((entry) => entry.id === item.persona)
   const team = agent?.team ? snapshot.teams.find((entry) => entry.id === agent.team) : undefined
   const editable = editableBeforeStart(item)
-  const links = linkedCards(item, snapshot.items, snapshot.renamed)
+  const links = linkedCards(item, snapshot.items, snapshot.renamed, snapshot.omittedDoneLinks)
   const brief = briefBody(detail?.brief ?? '')
   const card = cardWithDetail(item, detail)
   // A review from the Reviewer tab, or a consult from History: both open in the left column until Back.
@@ -378,8 +379,10 @@ export function DetailDialog({
   // A review started before its task's agent was renamed names the spec by the old ID; `renamed` still reaches it.
   const reviewedSpec = item.reviews ? linkedSpecFile(item.reviews, (file) => snapshot.items.some((entry) => entry.specFile === file), snapshot.renamed) : null
   const reviewed = reviewedSpec ? snapshot.items.find((entry) => entry.specFile === reviewedSpec) : undefined
-  const reviewCard = item.reviewer ? snapshot.items.find((entry) => entry.key === item.reviewer?.key) : undefined
-  const reportAvailable = item.cardReportAvailable
+  const reviewerKey = item.reviewer?.key
+  const fullReview = reviewerKey ? detail?.reviewTasks?.find((entry) => entry.key === reviewerKey) : undefined
+  const reviewCard = reviewerKey ? snapshot.items.find((entry) => entry.key === reviewerKey) ?? fullReview : undefined
+  const reportAvailable = item.cardReportAvailable ?? cardReportAvailable(card, reviewCard)
   const reviewers = workers.filter((entry) => entry.id !== item.persona)
   const jevReviewer = decision?.reviewer && decision.reviewer.agent !== item.persona && !jevNobodyFits(decision.reviewer) ? decision.reviewer.agent : null
   // The reviewer the board starts by itself when the work is reported, when the team's rules name a clear one.
@@ -409,7 +412,6 @@ export function DetailDialog({
   // A finished review goes back to the implementer (Next step's Send back) as the note of a Changes requested round.
   // The same note the board writes when it sends a review back by itself, from the review in full (the details' copy):
   // until the details load, the button waits.
-  const fullReview = item.reviewer ? detail?.reviewTasks?.find((entry) => entry.key === item.reviewer?.key) : undefined
   // board.item sends a started review's report body once, in its latest round: the review's own copy has no body.
   const fullReport = fullReview ? roundsOf(fullReview).at(-1)?.report ?? fullReview.report : undefined
   const reviewNote = fullReview && item.reviewer

@@ -703,6 +703,24 @@ export type CardIssue = { line: 'Assignee' | 'Reviewer' | 'Depends on' | 'Prompt
 /** A card not Done that the team check flagged. `fixable`: not in Orca yet, so its lines can still change. */
 export type CardProblem = { key: string; title: string; fixable: boolean; issues: CardIssue[] }
 
+export type OmittedDoneCard = { key: string; title: string }
+
+/**
+ * Links resolved against the full board. Only loaded sources and omitted Done targets appear.
+ * An entry takes precedence over matching against the loaded cards, including when finding incoming links.
+ */
+export type OmittedDoneLinks = {
+  /** Omitted card key (accepted by board.item) → title. */
+  titles: Record<string, string>
+  /** Loaded source card key → its outgoing links to omitted cards. */
+  sources: Record<string, {
+    /** Exact Depends on entry or Follow-up of text → omitted key. */
+    refs?: Record<string, string>
+    /** Orca dependency task ID → omitted key. */
+    deps?: Record<string, string>
+  }>
+}
+
 export type BoardSnapshot = {
   generatedAt: string
   /** Null until a team folder is chosen; the board then shows Setup. */
@@ -711,6 +729,8 @@ export type BoardSnapshot = {
   items: BoardItem[]
   /** Older Done cards omitted to fit the panel response, excluding their linked records. */
   omittedDone: number
+  /** Outgoing links from loaded cards to cards left out of this load. */
+  omittedDoneLinks?: OmittedDoneLinks
   agents: Agent[]
   teams: Team[]
   board: BoardPolicy

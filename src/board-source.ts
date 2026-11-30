@@ -2,8 +2,8 @@
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
-import type { BoardCounts, BoardItem, BoardResult, BoardSnapshot, Column, TaskRound } from './protocol'
-import { cardsNeedingYou, dependencyCard, indexByTask, isEmptyTeam, ownerOf, taskItems, tasksBySpec, type RenameMap } from './shared/model'
+import type { BoardCounts, BoardItem, BoardResult, BoardSnapshot, Column, OmittedDoneLinks, TaskRound } from './protocol'
+import { cardsNeedingYou, dependencyResolver, indexByTask, isEmptyTeam, ownerOf, taskItems, tasksBySpec, type RenameMap } from './shared/model'
 
 /** What the Node reader (board-read.ts, readBoard) builds; the worker adds agents, teams and decisions to make a BoardSnapshot. */
 export type ScriptSnapshot = Pick<BoardSnapshot, 'generatedAt' | 'teamFolder' | 'columns' | 'items'>
@@ -153,18 +153,29 @@ export function limitBoardLoad(result: BoardResult): BoardResult {
   }
   const pending = new Set([...snapshot.reviewFailed, ...snapshot.pendingSendBacks])
   const byTask = indexByTask(items)
+  const resolveDependency = dependencyResolver(items, renamed)
   const linked = new Set<string>()
-  // Resolve one hop against the full board so an active card's completed dependencies and parent stay visible.
+  const targets = new Map<string, { refs: Map<string, BoardItem>; deps: Map<string, BoardItem> }>()
+  // Resolve both directions before the cut, including links written by Done cards.
   for (const item of items) {
-    if (item.column === 'Done') continue
+    if (!item.dependsOn.length && !item.followUpOf && !item.deps.length) continue
+    const refs = new Map<string, BoardItem>()
+    const deps = new Map<string, BoardItem>()
+    const record = (ref: string, target: BoardItem, links: Map<string, BoardItem>) => {
+      if (target.key === item.key) return
+      links.set(ref, target)
+      if (item.column !== 'Done') linked.add(target.key)
+      if (target.column !== 'Done') linked.add(item.key)
+    }
     for (const ref of [...item.dependsOn, ...(item.followUpOf ? [item.followUpOf] : [])]) {
-      const target = dependencyCard(ref, item, items, renamed)
-      if (target) linked.add(target.key)
+      const target = resolveDependency(ref, item)
+      if (target) record(ref, target, refs)
     }
     for (const id of item.deps) {
       const target = byTask.get(id)
-      if (target) linked.add(target.key)
+      if (target) record(id, target, deps)
     }
+    if (refs.size || deps.size) targets.set(item.key, { refs, deps })
   }
   const done = [...groups]
     .filter(([, members]) => members.every((item) => item.column === 'Done' &&
@@ -174,6 +185,26 @@ export function limitBoardLoad(result: BoardResult): BoardResult {
   function omitOldest(count: number): BoardResult {
     const omitted = new Set(done.slice(0, count).flatMap(([, members]) => members.map((item) => item.key)))
     const retained = (key: string) => !omitted.has(key)
+    const titles = new Map<string, string>()
+    const sources = new Map<string, OmittedDoneLinks['sources'][string]>()
+    const omittedRefs = (links: Map<string, BoardItem>) => {
+      const entries: [string, string][] = []
+      for (const [ref, target] of links) {
+        if (retained(target.key)) continue
+        entries.push([ref, target.key])
+        titles.set(target.key, target.title)
+      }
+      return entries
+    }
+    for (const [key, links] of targets) {
+      if (!retained(key)) continue
+      const refs = omittedRefs(links.refs)
+      const deps = omittedRefs(links.deps)
+      if (refs.length || deps.length) sources.set(key, {
+        ...(refs.length ? { refs: Object.fromEntries(refs) } : {}),
+        ...(deps.length ? { deps: Object.fromEntries(deps) } : {})
+      })
+    }
     return {
       ok: true,
       loadedAt: result.loadedAt,
@@ -181,6 +212,7 @@ export function limitBoardLoad(result: BoardResult): BoardResult {
         ...snapshot,
         items: items.filter((item) => retained(item.key)),
         omittedDone: count,
+        ...(titles.size ? { omittedDoneLinks: { titles: Object.fromEntries(titles), sources: Object.fromEntries(sources) } } : {}),
         decisions: Object.fromEntries(Object.entries(snapshot.decisions).filter(([key]) => retained(key))),
         problems: snapshot.problems.filter((problem) => retained(problem.key)),
         reviewFailed: snapshot.reviewFailed.filter(retained),
@@ -189,7 +221,7 @@ export function limitBoardLoad(result: BoardResult): BoardResult {
     }
   }
 
-  // Find the smallest oldest-first cut with room for every non-Done card and its linked records.
+  // Find an oldest-first cut that fits, including its links to omitted cards.
   let low = 1
   let high = done.length
   let answer = omitOldest(high)
