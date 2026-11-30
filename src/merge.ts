@@ -535,11 +535,16 @@ export async function trialMerge(git: GitCall, path: string, tip: string): Promi
   }
 }
 
-/** The report and review a merge commit's body quotes. */
+/**
+ * The report and review a merge commit's body quotes, and, for a held rework (roundsUsedHold), the hold's own line.
+ * `review.round` names the round the review stands for when it is not the merged card's round: a held card's body
+ * quotes the review of the round it reworked, so a reader sees that review was not of the merged round.
+ */
 export type MergeReason = {
   title: string
   report: { subject: string | null; body: string } | null
-  review: { verdict: string; reviewer: string; subject: string | null } | null
+  review: { verdict: string; reviewer: string; subject: string | null; round?: number } | null
+  hold?: string | null
 }
 
 /** How many lines of the worker's report the merge commit keeps. */
@@ -547,15 +552,20 @@ const REPORT_LINES = 8
 
 /**
  * The merge commit's message: `Merge branch '<branch>'`, then the task's title, the first lines of the latest worker
- * report (what changed and why) and the review's verdict, so git keeps the reason where the team folder is not.
+ * report (what changed and why) and the review's verdict, so git keeps the reason where the team folder is not. A
+ * held card's body names the review with its round and says the hold (`Review of round 1: …` and the hold's line) in
+ * place of the usual one, since the board did not review the merged round again.
  */
 export function mergeMessage(branch: string, reason: MergeReason): string {
   const report = [reason.report?.subject ?? '', ...(reason.report?.body ?? '').replace(/\r\n/g, '\n').split('\n')]
     .map((line) => line.replace(/^#+\s*/, '').trimEnd())
     .filter((line) => line.trim())
     .slice(0, REPORT_LINES)
-  const review = reason.review ? `Review: ${reason.review.verdict} by ${reason.review.reviewer}${reason.review.subject ? `: ${reason.review.subject}` : ''}` : ''
-  return [`Merge branch '${branch}'`, '', `Task: ${reason.title}`, ...(report.length ? ['', ...report] : []), ...(review ? ['', review] : [])].join('\n') + '\n'
+  const review = reason.review
+    ? `Review${reason.review.round ? ` of round ${reason.review.round}` : ''}: ${reason.review.verdict} by ${reason.review.reviewer}${reason.review.subject ? `: ${reason.review.subject}` : ''}`
+    : ''
+  const hold = reason.hold?.trim() ?? ''
+  return [`Merge branch '${branch}'`, '', `Task: ${reason.title}`, ...(report.length ? ['', ...report] : []), ...(review ? ['', review] : []), ...(hold ? ['', hold] : [])].join('\n') + '\n'
 }
 
 /**

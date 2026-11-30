@@ -802,15 +802,19 @@ export function reviewStartOrder(a: Pick<BoardItem, 'taskId' | 'createdAt'>, b: 
 }
 
 /**
- * The agent who reviewed a round of a card: its review card of that round, a started one before one not started,
- * then the review started last (its Orca task created last), the later spec name breaking a tie (as the reader links
- * a card's review).
+ * A card's review of a round, as the board links it (board-read.ts): a started review before one not started, then the
+ * review started last (its Orca task created last), the later spec name breaking a tie. Null when the card has none.
  */
-export function roundReviewerId(item: BoardItem, items: Iterable<BoardItem>, round: number): string | null {
+export function reviewOfRound(item: Pick<BoardItem, 'specFile'>, items: Iterable<BoardItem>, round: number): BoardItem | null {
   if (!item.specFile) return null
   const reviews = [...items].filter((entry) => entry.reviews === item.specFile && entry.reviewRound === round && entry.persona !== '-')
   reviews.sort((a, b) => reviewStartOrder(a, b) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-  return reviews.pop()?.persona ?? null
+  return reviews.pop() ?? null
+}
+
+/** The agent who reviewed a round of a card (reviewOfRound), or null when its review is not read. */
+export function roundReviewerId(item: BoardItem, items: Iterable<BoardItem>, round: number): string | null {
+  return reviewOfRound(item, items, round)?.persona ?? null
 }
 
 /**

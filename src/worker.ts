@@ -91,7 +91,7 @@ import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, ty
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
 import { cardNamed, isAction, latestReportOf, linkedSpecFile, parseTriage, parseUtc, personSendBackPending, questionOpen, reportedFailed } from './shared/model'
 import { withSentenceStop } from './shared/sentence'
-import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
+import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, roundsHoldMergeText, reviewOfRound, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -2606,16 +2606,28 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     void load(true)
   }
 
-  /** What the merge commit's body says: the task, the first lines of its latest report, the review's verdict. */
+  /**
+   * What the merge commit's body says: the task, the first lines of its latest report, the review's verdict and, for a
+   * held rework (roundsUsedHold), the review it reworked with that review's round and the hold's own line. That review
+   * is the one the hold names, since the board did not review the merged round again: it has none of its own.
+   */
   function mergeReason(item: BoardItem): MergeReason {
-    // A rework the board did not review again (roundsUsedHold) lands with no review: the last one was of the round before.
-    const review = item.reviewer?.round === roundNumber(item) ? roundReview(item) : null
-    const verdict = reviewVerdict(review?.report?.subject)
     const agents = teamState?.config.agents ?? []
+    const hold = roundsUsedHold(item, reviewRounds(), agents, teamState?.config.renamed)
+    const review = hold ? reviewOfRound(item, fullItems.values(), hold.reviewed) : item.reviewer?.round === roundNumber(item) ? roundReview(item) : null
+    const verdict = reviewVerdict(review?.report?.subject)
     return {
       title: item.title,
       report: item.report ? { subject: item.report.subject, body: item.report.body } : null,
-      review: review && verdict ? { verdict: VERDICT_LABEL[verdict], reviewer: findAgent(review.persona, agents, teamState?.config.renamed)?.name ?? review.persona, subject: review.report?.subject ?? null } : null
+      review: review && verdict
+        ? {
+            verdict: VERDICT_LABEL[verdict],
+            reviewer: findAgent(review.persona, agents, teamState?.config.renamed)?.name ?? review.persona,
+            subject: review.report?.subject ?? null,
+            ...(hold ? { round: hold.reviewed } : {})
+          }
+        : null,
+      hold: hold ? roundsHoldMergeText(hold) : null
     }
   }
 

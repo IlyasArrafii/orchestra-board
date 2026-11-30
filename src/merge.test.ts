@@ -433,6 +433,39 @@ test('three commits land as one with the latest message and author, and --no-ff 
   }, () => cleanup())
 })
 
+test("a held card's merge commit names the review it reworked, with its round, and says it was not reviewed again", () => {
+  // The rework of the last review round (roundsUsedHold): the review that asked for it is round 1's, by Agent B.
+  const asked = (round: number) => [
+    `Changes requested — 2026-11-09 10:0${round} UTC (Agent B via Orchestra Board). Agent B's review of round ${round}:`,
+    '  Request changes: the header wraps',
+    `Rework — 2026-11-09 10:0${round} UTC (Agent B via Orchestra Board). Agent A continues with the changes above: amend the task's commit, add no commit.`
+  ]
+  const held = {
+    column: 'Under Review',
+    state: 'not-reviewed',
+    specFile: 'tasks/agent-a-ship-it.md',
+    branch: BRANCH,
+    status: 'completed',
+    taskId: 'task_2',
+    olderTaskIds: ['task_1'],
+    review: { verdict: null, lines: asked(1) }
+  } as unknown as BoardItem
+  const hold = roundsUsedHold(held, 1)
+  assert.ok(hold)
+  const message = mergeMessage(BRANCH, {
+    title: 'Ship it',
+    report: { subject: 'Reworked it', body: '## Summary\nWraps the header.' },
+    review: { verdict: 'Request changes', reviewer: 'Agent B', subject: 'Request changes: the header wraps', round: hold.reviewed },
+    hold: roundsHoldMergeText(hold)
+  })
+  assert.equal(
+    message,
+    `Merge branch '${BRANCH}'\n\nTask: Ship it\n\nReworked it\nSummary\nWraps the header.\n\n` +
+      `Review of round 1: Request changes by Agent B: Request changes: the header wraps\n\n` +
+      "Round 2 reworked Agent B's review of round 1 and was not reviewed again (Review rounds: 1)\n"
+  )
+})
+
 test('the landing refuses when the checkout is elsewhere, the base or the branch moved since the checks', async () => {
   const { repo, wt, cleanup } = repoWithTask(1)
   return runWithCleanup(async () => {
