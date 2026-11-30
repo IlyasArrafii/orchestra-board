@@ -15,6 +15,7 @@ import {
   countsAsFailed,
   editableBeforeStart,
   fitsByLevel,
+  heldReviewFailureText,
   linkedCards,
   linkedSpecFile,
   markNeedsYou,
@@ -434,6 +435,7 @@ export function DetailDialog({
   const merge = {
     shown: !isReview && (item.state === 'merged' || mergeBlocker(item, reviewCard, snapshot.board.reviewRounds) === null),
     roundsUsed: mergeHold,
+    heldReviewFailure: heldReviewFailureText(hold, item, reviewCard, agents),
     // A round its worker reported as failed merges once its review approves: the section says what the worker reported.
     reportedFailed: !isReview && reportedFailed(item) ? reportedFailedText(personaName(item.persona, agents), item.taskId ? item.olderTaskIds.length + 1 : 1, item.report?.subject) : null,
     resolverName: personaName(snapshot.board.resolver ?? item.persona, agents),
