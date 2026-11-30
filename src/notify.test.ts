@@ -98,6 +98,45 @@ test('a reset time is the next time the clock in its time zone shows it; one pas
   assert.equal(readReset('resets 25:10', Date.now()), null)
 })
 
+const RETRY_DETAIL = 'You’ve hit your usage limit. Upgrade to Pro (<link>), visit <link> to purchase more credits or try again at 10:40 AM.'
+
+test('try again at reads a clock time and preserves its spelling', () => {
+  const now = new Date(2026, 10, 11, 12).getTime()
+  const tomorrow = new Date(2026, 10, 12, 10, 40).getTime()
+  assert.deepEqual(readReset(RETRY_DETAIL, now), { at: tomorrow, text: '10:40 AM' })
+  assert.deepEqual(readReset('try again at 10:40am', now), { at: tomorrow, text: '10:40am' })
+  assert.deepEqual(readReset('try again at 22:40', now), { at: new Date(2026, 10, 11, 22, 40).getTime(), text: '22:40' })
+  assert.deepEqual(readReset('try again at 10:40 AM (Asia/Jakarta).', Date.parse('2026-11-11T02:00:00Z')), {
+    at: Date.parse('2026-11-11T03:40:00Z'), text: '10:40 AM (Asia/Jakarta)'
+  })
+  assert.equal(readReset('try again at 10:40 AM', new Date(2026, 10, 12, 11).getTime())?.at, tomorrow)
+  assert.equal(readReset('try again in 3 hours', now), null)
+})
+
+test('try again at with a date uses that calendar date in the reset time zone', () => {
+  const now = new Date(2026, 10, 11, 12).getTime()
+  const at = new Date(2026, 10, 28, 10, 40).getTime()
+  for (const text of ['Nov 28, 2026 10:40 AM', 'Nov 28th, 2026 10:40 AM']) {
+    assert.deepEqual(readReset(`try again at ${text}.`, now), { at, text })
+  }
+  const text = 'Nov 28th, 2026 10:40 AM (Asia/Jakarta)'
+  assert.deepEqual(readReset(`try again at ${text}`, Date.parse('2026-11-29T12:00:00Z')), {
+    at: Date.parse('2026-11-28T03:40:00Z'), text
+  })
+  assert.equal(readReset('try again at Feb 29, 2026 10:40 AM', now), null)
+})
+
+test('an Orca escalation with try again at gives the usage limit a reset time', () => {
+  const now = new Date(2026, 10, 11, 10).getTime()
+  assert.deepEqual(classifyEscalation({
+    id: 'm1', type: 'escalation', subject: 'Worker hit an error',
+    payload: { taskId: 'task_1', turnOutcome: 'error', detail: RETRY_DETAIL }
+  }, now), {
+    kind: 'limit', detail: RETRY_DETAIL,
+    reset: { at: new Date(2026, 10, 11, 10, 40).getTime(), text: '10:40 AM' }
+  })
+})
+
 const card = (patch: Partial<BoardItem>): BoardItem =>
   ({
     key: 'spec:a-build-it',
