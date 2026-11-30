@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import type { Agent, BoardPolicy, BranchMode, ConsultMode, MergeCheckConfig, Picker, ReviewMode, Team, TeamConfig, TeamExport, TeamState } from './protocol'
 import { DEFAULT_MAX_WORKERS, idFromName, maxWorkersOf, namesAgent, nextAgentId, renamedFrom, reviewRoundsOf, specOwner } from './shared/model'
 import { renameCardHistories } from './card-detail'
-import { readRuns, renameRunRecords } from './task-actions'
+import { readRuns, renameRunRecords, writeSpecWhole } from './task-actions'
 
 export { idFromName }
 
@@ -422,7 +422,7 @@ async function renameInSpecs(
       const before = await readFile(path, 'utf8')
       let after = renameAgentLines(before, from, to, names)
       if (heading && from.ids.includes(specOwner(name, ids) ?? '')) after = renameHeadHeading(after, heading)
-      if (after !== before) await writeFile(path, after, 'utf8')
+      if (after !== before) await writeSpecWhole(path, after)
     } catch (error) {
       log(`Rename ${from.name} → ${to.name}: tasks/${file} keeps its old Assignee and Reviewer lines (${errorText(error)}).`)
     }
@@ -495,7 +495,7 @@ async function moveAgentSpecs(
         const next = moves.get(target)
         return next === undefined ? whole : `${lead}${next}.md`
       })
-      if (after !== before) await writeFile(path, after, 'utf8')
+      if (after !== before) await writeSpecWhole(path, after)
     } catch (error) {
       log(`Rename ${oldId} → ${newId}: tasks/${file} keeps its old Reviews link (${errorText(error)}).`)
     }

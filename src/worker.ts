@@ -186,6 +186,7 @@ import {
   worktreeSelector,
   withWorkRules,
   writeWorkRules,
+  writeSpecWhole,
   type BoardHome,
   type CleanupDeps,
   type CleanupInput,
@@ -2020,7 +2021,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           message: `Orca did not answer in time, so the board cannot tell whether ${workerName} got the update on "${item.title}". It stays recorded in the spec as a Steer line${kept ? `, kept whole in ${kept}` : ''}: check ${workerName}'s session before you send it again.`
         }
       }
-      const undone = await writeFile(file, before, 'utf8').then(
+      const undone = await writeSpecWhole(file, before).then(
         () => true,
         (undo: unknown) => {
           orca.log(`The Steer line of "${item.title}" was not taken back: ${errorMessage(undo)}`)
@@ -2671,7 +2672,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           note: given.note
         })
         await mkdir(dirname(specPath), { recursive: true })
-        await writeFile(specPath, joinSpec(await promptHead(folder, agent), brief), 'utf8')
+        await writeSpecWhole(specPath, joinSpec(await promptHead(folder, agent), brief))
         const home = await boardHome(folder)
         refuseIfStopped(item.title)
         const worktree = worktreeSelector(branch, repoRoot)
@@ -3268,7 +3269,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     if (after === null) return before.includes(FOREGROUND_RULE) ? undefined : { subject: 'Checks and reporting', body: FOREGROUND_RULE }
     const linked = (text: string) => tasksOfSpec(tasks, text).map((task) => task.id).sort().join(' ')
     if (linked(before) === linked(after)) {
-      await writeFile(file, after, 'utf8')
+      await writeSpecWhole(file, after)
       return undefined
     }
     return { subject: 'Consults and commits', body: `Your spec has no "Consults and commits" section, and adding it now would unlink earlier rounds from the card, so here it is. Follow it for this round and every later one.

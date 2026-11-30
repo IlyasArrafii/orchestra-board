@@ -13,6 +13,7 @@ import {
   withDependsOn,
   withReviewPair,
   appendReview,
+  appendReviewPair,
   applyErrorPaths,
   assignSpec,
   branchLanding,
@@ -76,6 +77,8 @@ import {
   worktreeLine,
   worktreePlan,
   worktreeSelector,
+  writeSpecWhole,
+  writeWorkRules,
   writeWhole
 } from './task-actions'
 import { launchFlags, launchSettings } from './launch'
@@ -493,6 +496,71 @@ test('a rename refused once is tried again, and the change is written', () =>
       assert.equal(readFileSync(file, 'utf8'), 'written', code)
     }
     assert.deepEqual(stateFiles(dir), ['EACCES.json', 'EBUSY.json', 'EPERM.json'], 'no temporary file is left')
+  }))
+
+test('a spec write puts a new file in place, so a read never sees the earlier file rewritten in place', () =>
+  withFolder(async (dir) => {
+    const { key } = await createSpec(dir, config, { title: 'Whole', priority: 'P3', agentId: 'agent-a', brief: '## Goal\nGo' })
+    const file = join(dir, 'tasks', 'agent-a-whole.md')
+    const ino = (path: string) => statSync(path, { bigint: true }).ino
+    const whole = async (what: string, write: () => Promise<unknown>) => {
+      const before = ino(file)
+      await write()
+      assert.notEqual(ino(file), before, `${what} left a new file at the spec's path`)
+    }
+    await whole('a priority change', () => setPriority(dir, key, 'P1'))
+    await whole('an approve', () => appendReview(dir, key, 'Approved', 'Looks good', new Date('2026-11-10T09:00:00Z')))
+    await whole('a hand-back', () => appendReviewPair(dir, key, 'Fix the header', reworkLine('Agent A'), new Date('2026-11-10T10:00:00Z')))
+    const text = readFileSync(file, 'utf8')
+    assert.ok(text.includes('**Priority:** P1'), 'the priority change is in the spec')
+    assert.ok(text.includes('Approved — 2026-11-10 09:00 UTC (user via Orchestra Board). Looks good'), 'the approve is in the spec')
+    assert.ok(text.includes('Changes requested — 2026-11-10 10:00 UTC (user via Orchestra Board). Fix the header'), 'the hand-back is in the spec')
+    assert.ok(text.includes('Rework — 2026-11-10 10:00 UTC (user via Orchestra Board). Agent A continues with the changes above'), 'the rework line is in the spec')
+
+    const open = await createSpec(dir, config, { title: 'Open', priority: 'P2', agentId: null, brief: '## Goal\nGo' })
+    const openFile = join(dir, 'tasks', 'unassigned-open.md')
+    const openInode = ino(openFile)
+    const assigned = await assignSpec(dir, config, open.key, 'agent-archive')
+    assert.equal(assigned.key, 'spec:agent-archive-open')
+    const assignedFile = join(dir, 'tasks', 'agent-archive-open.md')
+    assert.notEqual(ino(assignedFile), openInode, 'assigning wrote a new file, then renamed it')
+    const assignedText = readFileSync(assignedFile, 'utf8')
+    assert.ok(assignedText.startsWith('# Agent Archive\nYou review.\n\n---\n\n# Task: Open'), 'the assign wrote the new head above the brief')
+    assert.ok(assignedText.includes('## Goal\nGo'), 'the assign kept the brief')
+
+    const archiveInode = ino(assignedFile)
+    const back = await assignSpec(dir, config, assigned.key, null)
+    assert.equal(back.key, 'spec:unassigned-open')
+    const backFile = join(dir, 'tasks', 'unassigned-open.md')
+    assert.notEqual(ino(backFile), archiveInode, 'unassigning wrote a new file, then renamed it')
+    const backText = readFileSync(backFile, 'utf8')
+    assert.ok(backText.startsWith('---\n\n# Task: Open'), 'the unassign wrote the spec with no agent prompt')
+    assert.ok(!backText.includes('You review.'), 'the old agent prompt is gone')
+    assert.ok(backText.includes('## Goal\nGo'), 'the unassign kept the brief')
+  }))
+
+test('the rework rules section is written whole too', () =>
+  withFolder(async (dir) => {
+    const { key } = await createSpec(dir, config, { title: 'Rules', priority: 'P2', agentId: 'agent-a', brief: '## Goal\nGo' })
+    const file = join(dir, 'tasks', 'agent-a-rules.md')
+    const before = statSync(file, { bigint: true }).ino
+    await writeWorkRules(dir, key, '## Consults and commits\n\nCommit once.')
+    assert.notEqual(statSync(file, { bigint: true }).ino, before, 'the rules section left a new file at the spec\'s path')
+    assert.ok(readFileSync(file, 'utf8').includes('## Consults and commits\n\nCommit once.'))
+  }))
+
+test('a spec write whose rename is refused every try still writes the text, and leaves no temporary file', () =>
+  withFolder(async (dir) => {
+    const { key } = await createSpec(dir, config, { title: 'Held', priority: 'P2', agentId: 'agent-a', brief: '## Goal\nGo' })
+    const file = join(dir, 'tasks', 'agent-a-held.md')
+    const before = statSync(file, { bigint: true }).ino
+    const refused = async () => {
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    }
+    await writeSpecWhole(file, `${readFileSync(file, 'utf8')}\nlater\n`, refused)
+    assert.ok(readFileSync(file, 'utf8').endsWith('\nlater\n'), 'the spec holds the new text')
+    assert.equal(statSync(file, { bigint: true }).ino, before, 'the fallback wrote the earlier file in place')
+    assert.deepEqual(readdirSync(join(dir, 'tasks')), ['agent-a-held.md'], 'no temporary file is left in tasks/')
   }))
 
 test('a start goes to the board Run as the board terminal, never to whichever session is current', () => {

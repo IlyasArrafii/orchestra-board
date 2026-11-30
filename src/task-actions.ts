@@ -87,7 +87,7 @@ export async function createSpec(
   const body = `# Task: ${title}\n\n**Priority:** ${input.priority}\n\n${input.brief.replace(/\r\n/g, '\n').trim()}\n`
   // A team set up on the board has no tasks/ until its first task.
   await mkdir(join(teamFolder, 'tasks'), { recursive: true })
-  await writeFile(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, body), 'utf8')
+  await writeSpecWhole(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, body))
   return { key: `spec:${name}`, specFile: `tasks/${name}.md` }
 }
 
@@ -105,7 +105,7 @@ export async function assignSpec(teamFolder: string, config: TeamConfig, key: st
   const head = agent ? await promptHead(teamFolder, agent) : ''
   const nextName = agent?.id === owner || (!agent && owner === UNASSIGNED) ? name : uniqueName(teamFolder, agent ? agent.id : UNASSIGNED, rest)
   const nextFile = join(teamFolder, 'tasks', `${nextName}.md`)
-  await writeFile(file, joinSpec(head, body), 'utf8')
+  await writeSpecWhole(file, joinSpec(head, body))
   if (nextFile !== file) await rename(file, nextFile)
   return { key: `spec:${nextName}` }
 }
@@ -117,7 +117,7 @@ export async function setPriority(teamFolder: string, key: string, priority: Exc
   const next = /^\*\*Priority:\*\*.*$/m.test(body)
     ? body.replace(/^\*\*Priority:\*\*.*$/m, `**Priority:** ${priority}`)
     : body.replace(/^(# Task:.*)$/m, `$1\n\n**Priority:** ${priority}`)
-  await writeFile(file, joinSpec(head, next), 'utf8')
+  await writeSpecWhole(file, joinSpec(head, next))
 }
 
 
@@ -130,7 +130,7 @@ export async function setPriority(teamFolder: string, key: string, priority: Exc
 export async function appendReview(teamFolder: string, key: string, verdict: string, note: string, now = new Date(), by = PERSON_AUTHOR): Promise<string> {
   const { file } = specPathOf(teamFolder, key)
   const { text, line } = withReviewLine(await readFile(file, 'utf8'), verdict, note, now, by)
-  await writeFile(file, text, 'utf8')
+  await writeSpecWhole(file, text)
   return line
 }
 
@@ -149,7 +149,7 @@ export function withReviewPair(spec: string, note: string, rework: string, now =
 export async function appendReviewPair(teamFolder: string, key: string, note: string, rework: string, now = new Date(), by = PERSON_AUTHOR): Promise<string[]> {
   const { file } = specPathOf(teamFolder, key)
   const { text, lines } = withReviewPair(await readFile(file, 'utf8'), note, rework, now, by)
-  await writeFile(file, text, 'utf8')
+  await writeSpecWhole(file, text)
   return lines
 }
 
@@ -215,11 +215,11 @@ export async function rewriteSpecs(teamFolder: string, edits: SpecEdit[]): Promi
   const written: typeof planned = []
   for (const entry of planned) {
     try {
-      await writeFile(entry.file, entry.after, 'utf8')
+      await writeSpecWhole(entry.file, entry.after)
       written.push(entry)
     } catch (error) {
       const stuck: string[] = []
-      for (const back of written) await writeFile(back.file, back.before, 'utf8').catch(() => stuck.push(back.edit.title))
+      for (const back of written) await writeSpecWhole(back.file, back.before).catch(() => stuck.push(back.edit.title))
       const left = stuck.length ? ` The spec of ${stuck.map((title) => `"${title}"`).join(', ')} keeps the change: it could not be written back.` : ''
       throw new Error(`the spec of "${entry.edit.title}" could not be written (${errorText(error)}), so no link moved.${left}`)
     }
@@ -465,7 +465,7 @@ export async function setSpecLine(teamFolder: string, key: string, name: SpecLin
     : anchor
       ? body.replace(anchor, (found) => `${found}\n${line}`)
       : body.replace(/^(# Task:.*)$/m, (found) => `${found}\n\n${line}`)
-  await writeFile(file, joinSpec(head, next), 'utf8')
+  await writeSpecWhole(file, joinSpec(head, next))
 }
 
 /** Removes the `**Name:**` lines from a spec's brief (the reader adds up several Depends on lines), when it has any. */
@@ -474,7 +474,7 @@ export async function removeSpecLine(teamFolder: string, key: string, name: Spec
   const { head, body } = splitSpec(await readFile(file, 'utf8'))
   const existing = new RegExp(`^\\*\\*${name}:\\*\\*.*\\n?`, 'gim')
   const next = body.replace(existing, '')
-  if (next !== body) await writeFile(file, joinSpec(head, next), 'utf8')
+  if (next !== body) await writeSpecWhole(file, joinSpec(head, next))
 }
 
 /**
@@ -989,12 +989,17 @@ const RENAME_WAITS = [25, 50, 100, 200, 400]
 
 type RenameFile = (from: string, to: string) => Promise<void>
 
+/** Whether a filesystem error is Windows answering a refusal for a moment: one of the codes above. */
+function refused(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string' && RENAME_REFUSED.has(error.code)
+}
+
 async function renameRetrying(from: string, to: string, renameFile: RenameFile): Promise<void> {
   for (const wait of RENAME_WAITS) {
     try {
       return await renameFile(from, to)
     } catch (error) {
-      if (!RENAME_REFUSED.has((error as { code?: string }).code ?? '')) throw error
+      if (!refused(error)) throw error
     }
     await new Promise((resolve) => setTimeout(resolve, wait))
   }
@@ -1015,6 +1020,22 @@ export async function writeWhole(file: string, text: string, renameFile: RenameF
   } catch (error) {
     await rm(temp, { force: true }).catch(() => undefined)
     throw error
+  }
+}
+
+/**
+ * Every write of a spec in tasks/, new or existing: writeWhole, so a read sees the spec before the write or after it,
+ * never empty or cut off. A spec is a document people keep open in another program, so a write or rename that fails
+ * with one of Windows' refusal codes (EPERM, EACCES, EBUSY) falls back to the in-place write the board used before:
+ * the write must not fail where it succeeded then. Any other error throws, as writeWhole's do. `renameFile` is for
+ * tests; callers pass none.
+ */
+export async function writeSpecWhole(file: string, text: string, renameFile?: RenameFile): Promise<void> {
+  try {
+    await writeWhole(file, text, renameFile)
+  } catch (error) {
+    if (!refused(error)) throw error
+    await writeFile(file, text, 'utf8')
   }
 }
 
@@ -1297,7 +1318,7 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
     '- Finish with worker_done, outcome succeeded once the review is done, whatever the verdict; put the verdict in the subject.',
     ''
   ]
-  await writeFile(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')), 'utf8')
+  await writeSpecWhole(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')))
   return { key: `spec:${name}`, specPath: join(teamFolder, 'tasks', `${name}.md`), title }
 }
 
@@ -1461,7 +1482,7 @@ export function withWorkRules(text: string, section: string, only: 'replace' | '
 export async function writeWorkRules(teamFolder: string, key: string, section: string, only: 'replace' | 'missing' = 'replace'): Promise<void> {
   const { file } = specPathOf(teamFolder, key)
   const next = withWorkRules(await readFile(file, 'utf8'), section, only)
-  if (next !== null) await writeFile(file, next, 'utf8')
+  if (next !== null) await writeSpecWhole(file, next)
 }
 
 /** A consult spec's `**Consults:**` line: the asking card's spec file, and the round it asked in. */
@@ -1665,7 +1686,7 @@ export async function createConsultSpec(
     `- Do not edit files. Finish with worker_done, outcome succeeded: the verdict in the subject (for example "Approve: keep the port in config"), the whole answer in \`--body\`. The board passes it to ${askerName}, and the task's reviewer sees it.`,
     ''
   ]
-  await writeFile(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')), 'utf8')
+  await writeSpecWhole(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')))
   return { key: `spec:${name}`, specPath: join(teamFolder, 'tasks', `${name}.md`), title }
 }
 
@@ -1925,7 +1946,7 @@ export async function createTriageSpec(teamFolder: string, config: TeamConfig, t
     '  Every line names its items: `(items 1, 3)`, or `(item 2)` for a group of one. Every item is on exactly one line. `<outcome>` is one of blocks, ready-for-agent, ready-for-human, needs-info, wontfix. A ready-for-agent line ends with `— task: <the exact title of the task you wrote>`. A ready-for-human or needs-info line gives the question as its detail, and may end with `— recommends: <the answer you recommend>`, which the person sees beside the question. A wontfix the record already held ends with `— rejected before: out-of-scope/<concept>.md`; one a later round already did, with `— already done: <where>`. Add the category and where you looked to the detail. The board shows who raised each group\'s items: do not write it.',
     ''
   ]
-  await writeFile(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')), 'utf8')
+  await writeSpecWhole(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')))
   return { key: `spec:${name}`, specPath: join(teamFolder, 'tasks', `${name}.md`), title }
 }
 
@@ -2031,7 +2052,7 @@ export async function createAnswerSpec(teamFolder: string, config: TeamConfig, t
     '  `<outcome>` is one of ready-for-agent, wontfix, for-you, none. A ready-for-agent line ends with `— task: <the exact title of the task you wrote>`. A wontfix line ends with `— record: out-of-scope/<concept>.md`. A for-you line gives the action as its detail, and may end with `— after: <the exact title of the task it waits for>`. A none line gives the reason.',
     ''
   ]
-  await writeFile(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')), 'utf8')
+  await writeSpecWhole(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, lines.join('\n')))
   return { key: `spec:${name}`, specPath: join(teamFolder, 'tasks', `${name}.md`), title }
 }
 
