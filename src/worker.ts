@@ -79,7 +79,7 @@ import { safeBranch } from './git-history'
 import { runtimeFolder, writeBoardState, writeReadyState } from './board-cli'
 import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt, startsManually } from './inbox'
 import { claimRequest, finishRequest, findRequestCard, readyRequests, recoverRequests, REQUESTS_DIR, type AnswerRequest, type BoardRequest, type RequestOutcome } from './requests'
-import { actedDraft, actedOf, actionDraft, addQuestions, followCards, answerDue, answeredDraft, answerRefusal, answerRunning, askedDraft, closeForRemoved, noLead, notActed, openCounts, parseAnswerReport, QuestionStore, questionsOf, recordAnswer, type AnswerInput, type FinishedTriage } from './questions'
+import { actedDraft, actedOf, actionDraft, addQuestions, followCards, answerDue, answeredDraft, answerRefusal, answerRunning, askedDraft, closeForRemoved, moveCardQuestions, noLead, notActed, openCounts, parseAnswerReport, QuestionStore, questionsOf, recordAnswer, type AnswerInput, type FinishedTriage } from './questions'
 import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
 import { AttentionStore, settleFailedStop, dispatchHealth, workerEnded, hiddenMark, readKilledCheck, RunWatcher, terminalClosed, watchTiming, withAttention, type AttentionEntry, type DispatchHealth } from './run-watch'
@@ -1027,6 +1027,15 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         spec: async (from, to) => {
           const oldKey = `spec:${from}`
           const newKey = `spec:${to}`
+          // The card's questions move before the board's next read, so History keeps them and an answer the lead has
+          // not acted on yet still runs. A question that cannot be moved is logged and the rename goes on; when the new
+          // key already holds questions the old ones stay, and the log names the card.
+          try {
+            const { kept } = await questionsStore.change(folder, (state) => moveCardQuestions(state, oldKey, newKey, `tasks/${to}.md`))
+            if (kept) orca.log(`Rename ${from} → ${to}: "${kept}" already has questions under tasks/${to}.md, so those of tasks/${from}.md stay.`)
+          } catch (error) {
+            orca.log(`Rename ${from} → ${to}: the questions of tasks/${from}.md could not be moved (${errorMessage(error)}).`)
+          }
           const moved = await Promise.allSettled([
             startQueue.rename(folder, oldKey, newKey),
             readySince.rename(folder, oldKey, newKey),
