@@ -267,7 +267,8 @@ export function runOrca(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 30_0
     const tryNext = (candidates: string[]) => {
       const [bin, ...rest] = candidates
       if (!bin) return reject(new Error('The orca CLI was not found.'))
-      execFile(bin, [...args, '--json'], { env: childEnv, cwd: tmpdir(), timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      // The same limit as the board's own read (board-read.ts): a Run's full task list grows with every task.
+      execFile(bin, [...args, '--json'], { env: childEnv, cwd: tmpdir(), timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
         if (error && (error as NodeJS.ErrnoException).code === 'ENOENT') return tryNext(rest)
         let parsed: { ok?: boolean; result?: unknown; error?: { code?: unknown; message?: string; data?: unknown } } | null = null
         try {
