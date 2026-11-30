@@ -1655,8 +1655,9 @@ test('a send-back whose worker start failed is retried, not counted as a review 
       fake.failStart = 'Orca could not open a terminal.'
       finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.')
       boardSees(bin, fake.tasks)
-      // The hand-back is two entries, one write each (reworkCard in src/worker.ts): a load that reads the spec between
-      // the writes sees the Changes requested line without its Rework and finds no pending pair, so wait for both.
+      // The hand-back's two entries go in one write (appendReviewPair), then the spec gets its "Consults and commits"
+      // section when it lacks one (reworkRules in src/worker.ts). Each write is whole, so a read sees the spec before
+      // or after each write, never an empty one: wait for both entries, then read once.
       const handBackWritten = () => {
         const text = spec()
         const asked = text.lastIndexOf('Changes requested — ')
