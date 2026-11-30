@@ -356,8 +356,7 @@ export function closedWithoutMerge(state: BoardItem['state']): boolean {
 /**
  * Why a card has no Full report yet, or null when it has one: its latest round reported and the review of that round
  * approves (Approve, or Approve with changes), it is Done · Merged, or it was closed with a reported round.
- * A held rework (roundsUsedHold) can have a failed or stopped review. Its Full report waits for an approving review,
- * merge or closure.
+ * After a failed or stopped review, the Full report waits for a new approving review, merge or closure.
  * `review` is the card of the latest round's review (`item.reviewer.key`), which carries its report subject.
  */
 export function cardReportBlocker(item: BoardItem, review: Pick<BoardItem, 'report'> | null | undefined): string | null {
@@ -375,7 +374,10 @@ export function cardReportBlocker(item: BoardItem, review: Pick<BoardItem, 'repo
   switch (latestReviewBlocker(item, round, review)) {
     case 'round-not-reported': return `Round ${round} has not reported, so there is nothing to report yet.`
     case 'review-not-started': return `Round ${round} has no review yet: its Full report appears once its review approves.`
-    case 'review-not-finished': return `The review of round ${round} has not finished: its Full report appears once it delivers a verdict.`
+    case 'review-not-finished':
+      return countsAsFailed(item.reviewer)
+        ? `The review of round ${round} stopped without a verdict: its Full report appears once a new review of the round approves, or once the card is Merged or Closed.`
+        : `The review of round ${round} has not finished: its Full report appears once it delivers a verdict.`
     case 'changes-requested': return `The review of round ${round} asks for changes: its Full report appears once the next round is done and reviewed.`
     case 'no-verdict': return `The review of round ${round} gave no verdict, so its Full report is not ready.`
     case null: return null
@@ -729,6 +731,17 @@ export const roundsHoldText = (hold: RoundsHold) =>
 /** How the Merge section says it: "Round 2 reworked B's review of round 1 and was not reviewed again (Review rounds: 1)". */
 export const roundsHoldMergeText = (hold: RoundsHold) =>
   `Round ${hold.round} reworked ${hold.reviewer}'s review of round ${hold.reviewed} and was not reviewed again (Review rounds: ${hold.rounds})`
+
+/** The failed extra review of a held round, shown alongside the hold in Next step and Merge. */
+export function heldReviewFailureText(
+  hold: RoundsHold | null, item: BoardItem, review: BoardItem | null | undefined, agents: Agent[]
+): string | null {
+  const current = item.reviewer
+  if (!hold || !current || current.round !== hold.round || !countsAsFailed(current)) return null
+  const reviewer = personaName(current.persona, agents)
+  const failure = reviewFailureReportText(current.key, reviewer, review)
+  return failure ? withSentenceStop(failure) : `${reviewer}'s review of round ${hold.round} stopped.`
+}
 
 /** A note as `## Review` keeps it: lines trimmed, runs of spaces as one, blank lines gone. */
 const noteText = (note: string) =>
@@ -2558,18 +2571,15 @@ export function nextStep(input: NextStepInput): NextStep | null {
   if (item.column === 'In Progress') return { case: 'working', waiter: 'agent', agent: item.persona, text: `${worker} is working on round ${round}`, actions: [], round, since: parseUtc(item.createdAt) }
 
   const current = item.reviewer && item.reviewer.round === round && item.reviewer.status ? item.reviewer : null
-  const reviewReport = current && countsAsFailed(current) && review?.key === current.key ? latestReportOf(review) : null
-  const reviewFailure = reviewReport && current
-    ? reportedReviewFailureText(name(current.persona), reviewReport.subject)
-    : null
 
   // The rework of the last review round waits for the person, including after an extra review stops.
   const hold = roundsUsedHold(item, board.reviewRounds, agents, renamed)
   if (hold) {
+    const reviewFailure = heldReviewFailureText(hold, item, review, agents)
     return {
       case: 'rounds-used',
       waiter: 'you',
-      text: `${reviewFailure ? `${withSentenceStop(reviewFailure)} ` : ''}${roundsHoldText(hold)}. Review it once more, merge it, or send it back to ${worker}.`,
+      text: `${reviewFailure ? `${reviewFailure} ` : ''}${roundsHoldText(hold)}. Review it once more, merge it, or send it back to ${worker}.`,
       actions: [{ kind: 'review' }, { kind: 'merge' }, { kind: 'send-back' }],
       round
     }
@@ -2604,7 +2614,7 @@ export function nextStep(input: NextStepInput): NextStep | null {
   if (!current) return { case: 'reviewing', waiter: 'agent', agent: item.persona, text: `${worker} has not reported round ${round} yet.`, actions: [], round }
   const reviewer = name(current.persona)
   if (countsAsFailed(current)) {
-    const text = reviewFailure ?? `${reviewer}'s review stopped.`
+    const text = reviewFailureReportText(current.key, reviewer, review) ?? `${reviewer}'s review stopped.`
     return { case: 'review-stopped', waiter: 'you', text, actions: [{ kind: 'review' }], round }
   }
   if (current.status !== 'completed') return { case: 'reviewing', waiter: 'agent', agent: current.persona, text: `${reviewer} is reviewing round ${round}.`, actions: [], round }
@@ -2902,6 +2912,11 @@ export function reportedFailedText(worker: string, round: number, subject: strin
 export function reportedReviewFailureText(reviewer: string, subject: string | null | undefined): string {
   const text = reportedFailureText(`${reviewer} reported the review as failed`, subject)
   return subject?.trim() ? text : withSentenceStop(text)
+}
+
+function reviewFailureReportText(key: string, reviewer: string, review: BoardItem | null | undefined): string | null {
+  const report = review?.key === key ? latestReportOf(review) : null
+  return report ? reportedReviewFailureText(reviewer, report.subject) : null
 }
 
 export function reportedTriageFailureText(lead: string, subject: string | null | undefined): string {

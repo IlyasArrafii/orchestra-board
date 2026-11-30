@@ -29,6 +29,8 @@ export type MergeProps = {
    * section shows above the steps ("Round 2 reworked …'s review of round 1 and was not reviewed again …"), else null.
    */
   roundsUsed: string | null
+  /** The failed extra review of the held round, shown next to the hold. */
+  heldReviewFailure: string | null
   /**
    * The latest round's worker reported it as failed (reportedFailed), and its review approves: the line the section
    * shows above the steps ("Agent A reported round 1 as failed: …"), else null. The merge checks still decide the merge.
@@ -431,6 +433,7 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
           )}
         </div>
       )}
+      {merge.heldReviewFailure && !merged && <p className="text-xs text-destructive [overflow-wrap:anywhere]">{merge.heldReviewFailure}</p>}
       {merge.roundsUsed && !merged && <p className="text-xs text-status-review [overflow-wrap:anywhere]">{merge.roundsUsed}</p>}
       {merge.reportedFailed && !merged && <p className="text-xs text-destructive [overflow-wrap:anywhere]">{merge.reportedFailed}</p>}
       {merge.triage && !merged && (

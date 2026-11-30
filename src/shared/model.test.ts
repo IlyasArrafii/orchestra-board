@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
 import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine } from './model'
 import { parseMarkdown } from './markdown'
-import { cardReviewStatus, cardWithDetail, mergeCheckRowsAfterSave } from './model'
+import { cardReportBlocker, cardReviewStatus, cardWithDetail, mergeCheckRowsAfterSave } from './model'
 import { lightDoneItem } from '../board-source'
 
 test('merge check edits survive a save that returns the same saved checks in a new array', () => {
@@ -2372,6 +2372,7 @@ test('a failed or stopped extra review restores the hold, its actions, and its p
     assert.deepEqual(cardsNeedingYou(snapshot).map(({ item, why }) => [item.key, why]), [[card.key, 'review rounds used: review once more, merge or send back']])
     const step = nextStep({ item: card, board: snapshot.board, agents: snapshot.agents, decision: undefined })
     assert.equal(step?.case, 'rounds-used')
+    assert.equal(step?.text, "Agent B's review of round 2 stopped. Reworked after Agent B's review of round 1; not reviewed again (Review rounds: 1). Review it once more, merge it, or send it back to Agent A.")
     assert.deepEqual(step?.actions.map(({ kind }) => kind), ['review', 'merge', 'send-back'])
     assert.equal(roundsUsedHold(card, 2), null, 'a review round remains')
     assert.equal(mergeBlocker(card, null, 2), 'The review of round 2 has not finished.')
@@ -2379,17 +2380,41 @@ test('a failed or stopped extra review restores the hold, its actions, and its p
 })
 
 test('a failed extra review names its report in a separate sentence before the hold', () => {
-  const review = { ...reviewOf(2, 'Could not run the checks'), status: 'failed' }
-  const card = reported(2, boardRound(1), { state: 'reviewing', reviewer: { key: review.key, persona: 'b', round: 2, status: 'failed' } })
+  const review = { ...reviewOf(2, 'Request changes: could not run the checks'), status: 'failed' }
+  const card = reported(2, boardRound(1), { branch: 'orchestra/a-x', state: 'reviewing', reviewer: { key: review.key, persona: 'b', round: 2, status: 'failed' } })
   const snapshot = askSnapshot([card, review], 1)
-  for (const subject of ['Could not run the checks', 'Could not run the checks.']) {
+  for (const subject of ['Request changes: could not run the checks', 'Request changes: could not run the checks.']) {
+    const failed: BoardItem = { ...review, report: { outcome: 'failed', subject, body: '', filesModified: [] } }
     const step = nextStep({
-      item: card, board: snapshot.board, agents: snapshot.agents, decision: undefined,
-      review: { ...review, report: { outcome: 'failed', subject, body: '', filesModified: [] } }
+      item: card, board: snapshot.board, agents: snapshot.agents, decision: undefined, review: failed
     })
     assert.equal(step?.case, 'rounds-used')
-    assert.match(step?.text ?? '', /^Agent B reported the review as failed: Could not run the checks\. Reworked after /)
+    assert.match(step?.text ?? '', /^Agent B reported the review as failed: Request changes: could not run the checks\. Reworked after /)
     assert.deepEqual(step?.actions.map(({ kind }) => kind), ['review', 'merge', 'send-back'])
+    assert.equal(mergeBlocker(card, failed, 1), null)
+  }
+})
+
+test('a held card with no review of its round only names the hold', () => {
+  const card = reported(2, boardRound(1))
+  const { board, agents } = askSnapshot([card], 1)
+  const step = nextStep({ item: card, board, agents, decision: undefined })
+  assert.equal(step?.case, 'rounds-used')
+  assert.equal(step?.text, "Reworked after Agent B's review of round 1; not reviewed again (Review rounds: 1). Review it once more, merge it, or send it back to Agent A.")
+})
+
+test('the Full report waits for a new review after the latest review stops', () => {
+  const reviewer = { key: 'spec:b-review-x-r2', persona: 'b', round: 2 }
+  const stopped = 'The review of round 2 stopped without a verdict: its Full report appears once a new review of the round approves, or once the card is Merged or Closed.'
+  for (const held of [true, false]) {
+    const card = reported(2, held ? boardRound(1) : personRound(1), { state: 'reviewing', reviewer: { ...reviewer, status: 'failed' } })
+    assert.equal(Boolean(roundsUsedHold(card, 1)), held)
+    assert.equal(cardReportBlocker(card, null), stopped)
+    assert.equal(cardReportBlocker({ ...card, reviewer: { ...reviewer, status: 'blocked', workerEnded: true } }, null), stopped)
+    assert.equal(
+      cardReportBlocker({ ...card, reviewer: { ...reviewer, status: 'blocked' } }, null),
+      'The review of round 2 has not finished: its Full report appears once it delivers a verdict.'
+    )
   }
 })
 
