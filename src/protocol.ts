@@ -659,6 +659,9 @@ export type MergeResolver = {
   pausedAt?: string | null
   activeAt?: string | null
   waiting?: boolean
+  /** A usage limit: when it resets as the text says it ("6:40pm (Asia/Jakarta)"), and that moment (ISO); null when the text names no time. */
+  resets?: string | null
+  resetAt?: string | null
   restored?: string | null
   /** The full branch tip named in the warning after this resolver ended without reporting a successful resolution. */
   unreportedTip?: string

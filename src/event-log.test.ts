@@ -531,6 +531,25 @@ test("cards.json lists each card with its links as card keys, and each review, t
   )
 })
 
+test('the Merge section: a resolver at a usage limit with a reset is one paused line, however many copies arrive, and no needs-you line', () => {
+  const resolver = { agent: 'agent-a', name: 'Agent A', taskId: 'task_9', startedAt: '', report: null }
+  const resolving = view({ phase: 'resolving', resolver })
+  const limit = view({ phase: 'resolving', resolver: { ...resolver, pausedAt: '2026-11-16T13:00:00Z', waiting: false, resets: '6:40pm (Asia/Jakarta)', resetAt: '2026-11-16T11:40:00.000Z' } })
+  assert.deepEqual(
+    mergeDrafts(resolving, limit, SHIP_CARD, 's').map((draft) => [draft.type, draft.reason, draft.waitsForYou, draft.text]),
+    [['paused', 'limit', undefined, 'Agent A paused at a usage limit while resolving the conflicts (resets 6:40pm (Asia/Jakarta))']]
+  )
+  // A second copy of the same reset, with a newer pause time, says nothing either.
+  const limitResolver = limit.resolver as NonNullable<MergeView['resolver']>
+  const copy = { ...limit, resolver: { ...limitResolver, pausedAt: '2026-11-16T13:05:00Z' } }
+  assert.deepEqual(mergeDrafts(limit, copy, SHIP_CARD, 's2'), [], 'the same reset is told once')
+  // A new limit brings a new reset, and so a new line.
+  const again = { ...limit, resolver: { ...limitResolver, pausedAt: '2026-11-16T14:00:00Z', resetAt: '2026-11-16T15:40:00.000Z' } }
+  assert.deepEqual(mergeDrafts(limit, again, SHIP_CARD, 's3').map((draft) => [draft.type, draft.reason]), [['paused', 'limit']])
+  // A limit with no reset time is the question resolverAsks writes, as today.
+  assert.deepEqual(mergeDrafts(resolving, view({ phase: 'resolving', resolver: { ...resolver, pausedAt: '2026-11-16T13:00:00Z', waiting: true } }), SHIP_CARD, 's4'), [])
+})
+
 test('the Merge section: a failed step, a refusal with no step and a resolver gone are each told once', () => {
   const checking = view({ phase: 'checking', steps: [step('The tests', 'running')] })
   const failed = view({ phase: 'failed', steps: [step('The tests', 'failed', 'exit 1')] })

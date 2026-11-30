@@ -4032,6 +4032,190 @@ test("a task's worktree left mid-rebase by an earlier resolver is never touched 
   ), () => removeTempFolder(wt))
 })
 
+test("a resolver's usage limit with a reset pauses it without waiting, notifies once and writes one paused line, and the board continues it a minute after the reset; fifteen quiet minutes do not make the card wait", () =>
+  withPauseClock('2026-11-11T10:00:00Z', (clock) => {
+    let wt = ''
+    return runWithCleanup(() => withBoard(
+      { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
+      async ({ dir, bin, fake, worker, host }) => {
+        const repo = dirname(dir)
+        wt = await shipConflict(repo, bin, fake, worker)
+        await seeded(host, dir)
+        await worker.request('task.resolve', { key: SHIP_KEY })
+        fake.shows.ctx_task_3 = { runId: 'run_board', taskId: 'task_3', liveness: 'live', state: 'ready', activity: 'idle' }
+        const limit = {
+          type: 'escalation',
+          subject: 'Agent hit an error: The agent hit its session limit.',
+          body: LIMIT_BODY,
+          payload: { taskId: 'task_3', dispatchId: 'ctx_task_3', failureKind: 'usageLimitReached', error: 'The agent hit its session limit.' }
+        }
+
+        // Orca sends the same limit more than once.
+        sendMail(bin, limit)
+        sendMail(bin, limit)
+        const paused = await waitFor(() => mergePosts(worker).find((view) => view.phase === 'resolving' && view.resolver?.resetAt))
+        assert.equal(paused.resolver?.resets, '6:40pm (Asia/Jakarta)')
+        assert.equal(paused.resolver?.resetAt, '2026-11-11T11:40:00.000Z')
+        assert.equal(paused.resolver?.pausedAt, '2026-11-11T10:00:00.000Z')
+        assert.equal(paused.resolver?.waiting, false)
+        assert.equal((await shipItCard(worker))?.attention ?? null, null, 'the card does not wait for the person')
+        await waitFor(() => (shown(host).length ? true : undefined))
+        await sleep(800)
+        assert.deepEqual(shown(host).map((entry) => entry.title), ['Paused: usage limit'])
+
+        // The log has one paused line with the reset and no needs-you line for the resolver.
+        const resolverLines = (type: string) => eventLines(dir).filter((line) => line.type === type && line.agents?.resolver === 'agent-b')
+        const pausedLines = () => resolverLines('paused')
+        assert.deepEqual(pausedLines().map((line) => [line.reason, line.text]), [['limit', 'Agent B paused at a usage limit while resolving the conflicts (resets 6:40pm (Asia/Jakarta))']])
+        assert.deepEqual(resolverLines('needs-you'), [])
+
+        // Fifteen quiet minutes before the reset do not make the card wait for the person.
+        clock.set('2026-11-11T10:20:00Z')
+        await sleep(800)
+        assert.equal((await shipItCard(worker))?.attention ?? null, null)
+        assert.equal((await resolveStatus(worker)).resolver?.waiting, false)
+        assert.equal(pausedLines().length, 1)
+
+        // Not before a minute after the reset.
+        clock.set('2026-11-11T11:40:30Z')
+        await sleep(800)
+        assert.deepEqual(fake.sent, [])
+
+        clock.set('2026-11-11T11:41:01Z')
+        const sent = await waitFor(() => fake.sent.find((args) => argOf(args, '--to') === 'dispatch:ctx_task_3'))
+        const home = await readBoardHome(dir)
+        assert.deepEqual([argOf(sent, '--from'), argOf(sent, '--run'), argOf(sent, '--subject')], [home.terminal, home.runId, 'Continue'])
+        assert.match(argOf(sent, '--body'), /Finish the rebase in the task's worktree .*finish with worker_done/)
+        const cleared = await waitFor(() => mergePosts(worker).find((view) => view.resolver?.taskId === 'task_3' && view.resolver.resetAt === null))
+        assert.equal(cleared.resolver?.pausedAt, null)
+        assert.equal(cleared.resolver?.waiting, false)
+        assert.equal(pausedLines().length, 1)
+
+        // A copy of the same limit read late sends nothing more and writes nothing.
+        sendMail(bin, limit)
+        await sleep(1000)
+        assert.equal(fake.sent.filter((args) => argOf(args, '--to') === 'dispatch:ctx_task_3').length, 1)
+        assert.equal(pausedLines().length, 1)
+        assert.equal((await resolveStatus(worker)).resolver?.resetAt ?? null, null)
+      },
+      { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: 'agent-b' } }
+    ), () => removeTempFolder(wt))
+  }))
+
+test('Continue before a resolver usage limit resets lets the same limit pause it again, with one notification and one paused line, and the board continues it after the reset', () =>
+  withPauseClock('2026-11-11T10:00:00Z', (clock) => {
+    let wt = ''
+    return runWithCleanup(() => withBoard(
+      { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
+      async ({ dir, bin, fake, worker, host }) => {
+        const repo = dirname(dir)
+        wt = await shipConflict(repo, bin, fake, worker)
+        await seeded(host, dir)
+        await worker.request('task.resolve', { key: SHIP_KEY })
+        fake.shows.ctx_task_3 = { runId: 'run_board', taskId: 'task_3', liveness: 'live', state: 'ready', activity: 'idle' }
+        const limit = {
+          type: 'escalation',
+          subject: 'Agent hit an error: The agent hit its session limit.',
+          body: LIMIT_BODY,
+          payload: { taskId: 'task_3', dispatchId: 'ctx_task_3', failureKind: 'usageLimitReached', error: 'The agent hit its session limit.' }
+        }
+        sendMail(bin, limit)
+        const paused = await waitFor(() => mergePosts(worker).find((view) => view.resolver?.resetAt))
+        await waitFor(() => (shown(host).length ? true : undefined))
+        await sleep(800)
+        assert.equal(shown(host).length, 1)
+
+        // The person continues before the reset; the agent is still limited and sends the same limit again.
+        clock.set('2026-11-11T10:05:00Z')
+        const continued = (await worker.request('task.continueResolve', { key: SHIP_KEY })) as { view: MergeView }
+        assert.equal(continued.view.resolver?.pausedAt, null)
+        sendMail(bin, limit)
+        const again = await waitFor(() => mergePosts(worker).find((view) => view.resolver?.pausedAt === '2026-11-11T10:05:00.000Z'))
+        assert.equal(again.resolver?.resetAt, paused.resolver?.resetAt)
+        await sleep(800)
+        assert.equal(shown(host).length, 1, 'the same reset is told once')
+        assert.equal(eventLines(dir).filter((line) => line.type === 'paused' && line.agents?.resolver === 'agent-b').length, 1)
+
+        // One minute after the reset the board continues it once.
+        clock.set('2026-11-11T11:41:01Z')
+        await waitFor(() => fake.sent.find((args) => argOf(args, '--to') === 'dispatch:ctx_task_3'))
+        await waitFor(() => mergePosts(worker).find((view) => view.resolver?.taskId === 'task_3' && view.resolver.resetAt === null))
+        assert.equal(fake.sent.filter((args) => argOf(args, '--to') === 'dispatch:ctx_task_3').length, 1)
+      },
+      { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: 'agent-b' } }
+    ), () => removeTempFolder(wt))
+  }))
+
+test('a resolver continue that fails is sent on the next check after its usage limit resets', () =>
+  withPauseClock('2026-11-11T10:00:00Z', (clock) => {
+    let wt = ''
+    return runWithCleanup(() => withBoard(
+      { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
+      async ({ dir, bin, fake, worker, host }) => {
+        const repo = dirname(dir)
+        wt = await shipConflict(repo, bin, fake, worker)
+        await seeded(host, dir)
+        await worker.request('task.resolve', { key: SHIP_KEY })
+        fake.shows.ctx_task_3 = { runId: 'run_board', taskId: 'task_3', liveness: 'live', state: 'ready', activity: 'idle' }
+        sendMail(bin, {
+          type: 'escalation',
+          subject: 'Agent hit an error: The agent hit its session limit.',
+          body: LIMIT_BODY,
+          payload: { taskId: 'task_3', dispatchId: 'ctx_task_3', failureKind: 'usageLimitReached', error: 'The agent hit its session limit.' }
+        })
+        await waitFor(() => mergePosts(worker).find((view) => view.resolver?.resetAt))
+
+        fake.failSend = 'Orca is not reachable.'
+        clock.set('2026-11-11T11:41:01Z')
+        await sleep(800)
+        assert.deepEqual(fake.sent, [], 'the failed send is not counted as sent')
+        assert.ok((await resolveStatus(worker)).resolver?.resetAt, 'the pause stays until the message goes')
+
+        fake.failSend = undefined
+        clock.set('2026-11-11T11:42:01Z')
+        const sent = await waitFor(() => fake.sent.find((args) => argOf(args, '--to') === 'dispatch:ctx_task_3'))
+        assert.equal(argOf(sent, '--subject'), 'Continue')
+        await waitFor(() => mergePosts(worker).find((view) => view.resolver?.taskId === 'task_3' && view.resolver.resetAt === null))
+      },
+      { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: 'agent-b' } }
+    ), () => removeTempFolder(wt))
+  }))
+
+test("a resolver's usage limit with no reset time makes the card wait for the person at once, with Continue, and writes its needs-you line", () =>
+  withPauseClock('2026-11-11T10:00:00Z', (clock) => {
+    let wt = ''
+    return runWithCleanup(() => withBoard(
+      { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
+      async ({ dir, bin, fake, worker, host }) => {
+        const repo = dirname(dir)
+        wt = await shipConflict(repo, bin, fake, worker)
+        await seeded(host, dir)
+        await worker.request('task.resolve', { key: SHIP_KEY })
+        fake.shows.ctx_task_3 = { runId: 'run_board', taskId: 'task_3', liveness: 'live', state: 'ready', activity: 'idle' }
+        sendMail(bin, {
+          type: 'escalation',
+          subject: 'Usage limit reached',
+          body: 'Error: The agent hit its session limit. Try again later.',
+          payload: { taskId: 'task_3', dispatchId: 'ctx_task_3', failureKind: 'usageLimitReached', error: 'The agent hit its session limit.' }
+        })
+        const waiting = await waitFor(() => mergePosts(worker).find((view) => view.resolver?.pausedAt && view.resolver.waiting))
+        assert.equal(waiting.resolver?.resetAt ?? null, null)
+        const card = await waitForCard(worker, (item) => item.attention?.kind === 'escalation')
+        assert.equal((await resolveStatus(worker)).resolver?.waiting, true)
+        assert.deepEqual(
+          eventLines(dir).filter((line) => line.type === 'needs-you' && line.agents?.resolver === 'agent-b').map((line) => line.text),
+          ['Agent B needs you while resolving the conflicts: Usage limit reached']
+        )
+
+        // Continue is offered and ends the pause.
+        const continued = (await worker.request('task.continueResolve', { key: SHIP_KEY })) as { view: MergeView }
+        assert.equal(continued.view.resolver?.pausedAt, null)
+        await waitForCard(worker, (item) => !item.attention)
+      },
+      { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: 'agent-b' } }
+    ), () => removeTempFolder(wt))
+  }))
+
 test("Resolve conflicts refuses, and leaves alone, a rebase in the task's worktree that no resolver of the card left", () => {
   let wt = ''
   return runWithCleanup(() => withBoard(

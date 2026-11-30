@@ -485,14 +485,20 @@ export function mergeDrafts(before: MergeView | null, next: MergeView, card: Mer
     drafts.push(base('resolver-started', `resolver:${resolver.taskId}`, `${resolver.name} resolves the conflicts`, { agents: { ...(card.worker ? { worker: card.worker } : {}), resolver: resolver.agent } }))
   }
   if (resolver && next.phase === 'resolving' && wasResolver?.taskId === resolver.taskId) {
-    // A resolver that ended a turn without reporting, and one quiet long enough to wait for the person. A pause that
-    // waits for the person at once is a question it asked, which the board logs with its question (resolverAsks).
+    // A resolver that ended a turn without reporting, one quiet long enough to wait for the person, or one at a usage
+    // limit with a reset (which the board continues; no line for that). A pause that waits for the person at once is a
+    // question it asked, which the board logs with its question (resolverAsks); a limit with no reset writes that too.
     const agents = { ...(card.worker ? { worker: card.worker } : {}), resolver: resolver.agent }
+    const limit = Boolean(resolver.resetAt)
     const asked = Boolean(resolver.waiting && resolver.pausedAt && resolver.pausedAt !== wasResolver.pausedAt)
-    if (!asked && resolver.pausedAt && resolver.pausedAt !== wasResolver.pausedAt) {
+    if (limit && resolver.resetAt !== wasResolver.resetAt) {
+      const draft = base('paused', `resolver:${resolver.taskId}:limit:${resolver.resetAt}`, `${resolver.name} paused at a usage limit while resolving the conflicts (resets ${resolver.resets})`, { agents, reason: 'limit' })
+      // One line per reset, also when the same limit pauses the resolver again after a Continue: the id leaves out the stamp.
+      drafts.push({ ...draft, id: `merge:${card.key}:resolver:${resolver.taskId}:limit:${resolver.resetAt}` })
+    } else if (!limit && !asked && resolver.pausedAt && resolver.pausedAt !== wasResolver.pausedAt) {
       drafts.push(base('paused', `resolver:${resolver.taskId}:paused:${resolver.pausedAt}`, `${resolver.name} paused while resolving the conflicts: the turn ended without a report`, { agents, reason: 'idle' }))
     }
-    if (!asked && resolver.waiting && !wasResolver.waiting) {
+    if (!limit && !asked && resolver.waiting && !wasResolver.waiting) {
       drafts.push(base('needs-you', `resolver:${resolver.taskId}:waits:${resolver.pausedAt ?? ''}`, `${resolver.name} needs you: no activity while resolving the conflicts; Continue or Stop it in the Merge section`, { agents, reason: 'idle' }))
     }
   }

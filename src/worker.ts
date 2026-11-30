@@ -1619,6 +1619,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   const continueKey = (taskId: string, resetAt: string) => `continue:${taskId}:${resetAt}`
+  const resolveContinueKey = (taskId: string, resetAt: string) => `resolve-continue:${taskId}:${resetAt}`
 
   /**
    * Every minute, the paused workers of the current folder. A usage limit: one minute after its reset, the board sends
@@ -1665,6 +1666,13 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     const home = await readBoardHome(folder)
     if (!home.runId || !home.terminal) throw codedError('action_failed', 'The board has no Run to send the message from.')
     await sendDispatchNote(childEnv(process.env), { runId: home.runId, terminal: home.terminal }, dispatchId, CONTINUE_NOTE)
+  }
+
+  /** Sends a paused resolver the message to finish the rebase, keep one commit and report, as the board's Run. */
+  async function sendResolveContinue(folder: string, dispatchId: string): Promise<void> {
+    const home = await readBoardHome(folder)
+    if (!home.runId || !home.terminal) throw codedError('action_failed', 'The board has no Run to send the message from.')
+    await sendDispatchNote(childEnv(process.env), { runId: home.runId, terminal: home.terminal }, dispatchId, RESOLVE_CONTINUE_NOTE)
   }
 
   async function continueAfterLimit(folder: string, entry: AttentionEntry): Promise<boolean> {
@@ -2447,7 +2455,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const view: MergeView = {
         ...stored,
         phase: 'conflict',
-        resolver: { ...stored.resolver, ...resolverChange, pausedAt: null, waiting: false },
+        resolver: { ...stored.resolver, ...resolverChange, pausedAt: null, waiting: false, resets: null, resetAt: null },
         message: `${name} was stopped before it reported.${withSentenceStop(message)} Resolve the conflicts again, or click Approve & merge to check ${stored.base ?? 'the base'} again.`
       }
       publishMerge(folder, view)
@@ -2798,7 +2806,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const next: MergeView = {
         ...current,
         phase: 'conflict',
-        resolver: { ...current.resolver, ...resolverChange, pausedAt: null, waiting: false },
+        resolver: { ...current.resolver, ...resolverChange, pausedAt: null, waiting: false, resets: null, resetAt: null },
         message: `${name} stopped without reporting.${withSentenceStop(message)} Resolve the conflicts again, or click Approve & merge to check ${current.base ?? 'the base'} again.`
       }
       publishMerge(folder, next)
@@ -2820,7 +2828,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     const told = await onResolverCard(found.key, 'resolver report', async () => {
       const view = await resolvingView(folder, found.key, taskId)
       if (!view?.resolver) return null
-      const resolver = { ...view.resolver, report, pausedAt: null, waiting: false }
+      const resolver = { ...view.resolver, report, pausedAt: null, waiting: false, resets: null, resetAt: null }
       const title = fullItems.get(view.key)?.title ?? view.key
       if (ok) {
         publishMerge(folder, { ...view, phase: 'resolved', resolver, steps: [], conflicts: [], message: null })
@@ -2836,36 +2844,84 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   /**
-   * A resolver's escalation: it ended a turn without reporting (or needs the person). Its card does not move; the Merge
-   * section shows it paused, with Continue and Stop. An escalation that asks for the person makes the card wait for
-   * them at once; an idle turn only after 15 quiet minutes. True when the escalation was a resolver's.
+   * A resolver's escalation: it ended a turn without reporting (or needs the person), or hit a usage limit. Its card
+   * does not move; the Merge section shows it paused, with Continue and Stop. An escalation that asks for the person
+   * makes the card wait for them at once, and so does a usage limit with no reset time; an idle turn only after 15
+   * quiet minutes. A usage limit with a reset time pauses it without waiting: the board continues it after the reset
+   * (resolverCheck), as it does a worker's. True when the escalation was a resolver's.
    */
   async function onResolverEscalation(folder: string, message: InboxMessage): Promise<boolean> {
     while (renaming) await renaming
     const { taskId } = messagePayload(message)
     const view = taskId ? (await mergeViews.all(folder)).find((entry) => entry.phase === 'resolving' && entry.resolver?.taskId === taskId) : undefined
     if (!view?.resolver) return false
-    const read = classifyEscalation(message, clock.now())
+    const now = clock.now()
+    const read = classifyEscalation(message, now)
     const name = view.resolver.name
     const title = fullItems.get(view.key)?.title ?? view.key
+    const pausedAt = new Date(now).toISOString()
+    if (read.kind === 'limit' && read.reset) {
+      const resetAt = new Date(read.reset.at).toISOString()
+      // A copy of the same limit the board already took, or continued the resolver for, changes nothing.
+      if (view.resolver.resetAt === resetAt || (await sent.has(folder, resolveContinueKey(view.resolver.taskId, resetAt)))) return true
+      orca.log(`${name} hit a usage limit of ${read.reset.text} while resolving the conflicts of "${title}"; the board continues it after the reset.`)
+      // Orca can send the same limit more than once: it is told once per reset.
+      await notify(folder, {
+        key: `limit:${view.resolver.taskId}:${resetAt}`,
+        kind: 'problems',
+        title: 'Paused: usage limit',
+        body: `${title}: ${name} hit a usage limit while resolving the conflicts; the board continues it after the reset ${read.reset.text}.`,
+        tone: 'warning'
+      })
+      publishMerge(folder, { ...view, resolver: { ...view.resolver, pausedAt, activeAt: null, waiting: false, resets: read.reset.text, resetAt } })
+      slotFreed()
+      return true
+    }
     orca.log(`${name} ended a turn without reporting while resolving the conflicts of "${title}"; the Merge section shows it paused.`)
-    const pausedAt = new Date(clock.now()).toISOString()
     if (read.kind !== 'idle') {
       const question = (message.subject || '').trim()
       notice(`${name} needs you while resolving the conflicts of "${title}": ${clip(question || 'needs you', 200)}`, 'warning')
       // The log has its question; the Merge section's own lines would read as an idle pause.
       await events.write(folder, [resolverAsks(mergeCard(view.key, fullItems.get(view.key)), view.resolver, pausedAt, question)])
     }
-    publishMerge(folder, { ...view, resolver: { ...view.resolver, pausedAt, activeAt: null, waiting: read.kind !== 'idle' } })
+    publishMerge(folder, { ...view, resolver: { ...view.resolver, pausedAt, activeAt: null, waiting: read.kind !== 'idle', resets: null, resetAt: null } })
     slotFreed()
+    return true
+  }
+
+  /**
+   * A resolver paused at a usage limit: nothing before one minute after its reset (the 15-minute rule does not apply
+   * yet), then one RESOLVE_CONTINUE_NOTE on its dispatch from the board's terminal, once per reset, and the pause goes.
+   * A send that fails is tried again on the next check.
+   */
+  async function continueResolverAfterLimit(folder: string, view: MergeView, resolver: NonNullable<MergeView['resolver']>): Promise<boolean> {
+    const resetAt = resolver.resetAt as string
+    if (clock.now() < Date.parse(resetAt) + pauseTiming.continueAfterMs) return false
+    const key = resolveContinueKey(resolver.taskId, resetAt)
+    if (!(await sent.has(folder, key))) {
+      if (!resolver.dispatchId) return false
+      try {
+        await sendResolveContinue(folder, resolver.dispatchId)
+      } catch (error) {
+        // Tried again on the next check.
+        orca.log(`${resolver.name}'s conflict resolver was not continued after its usage limit: ${errorMessage(error)}`)
+        return false
+      }
+      await sent.add(folder, [key])
+      const title = fullItems.get(view.key)?.title ?? view.key
+      notice(`${resolver.name}'s usage limit has reset: the board told it to continue resolving the conflicts of "${title}".`, 'success')
+    }
+    const current = await resolvingView(folder, view.key, resolver.taskId)
+    if (!current?.resolver || current.resolver.resetAt !== resetAt) return false
+    publishMerge(folder, { ...current, resolver: { ...current.resolver, pausedAt: null, activeAt: null, waiting: false, resets: null, resetAt: null } })
     return true
   }
 
   /**
    * Each minute, a resolver at work: one that is gone without a report ends (endGoneResolver). A paused one is
    * watched as a paused worker is (pausedActivity): Orca showing it working again, or a consult it asked still
-   * running, clears the pause, and 15 minutes with no activity make the card wait for the person, told once. True
-   * when what the board shows changed.
+   * running, clears the pause, and 15 minutes with no activity make the card wait for the person, told once. One
+   * paused at a usage limit waits for its reset (continueResolverAfterLimit). True when what the board shows changed.
    */
   async function resolverCheck(folder: string, view: MergeView): Promise<boolean> {
     const resolver = view.resolver
@@ -2875,7 +2931,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       await endGoneResolver(folder, view)
       return true
     }
-    if (state !== 'runs' || !resolver.pausedAt || !resolver.dispatchId) return false
+    if (state !== 'runs' || !resolver.pausedAt) return false
+    if (resolver.resetAt) return continueResolverAfterLimit(folder, view, resolver)
+    if (!resolver.dispatchId) return false
     const now = clock.now()
     const activity = await pausedActivity(folder, { agent: resolver.name, taskId: resolver.taskId, dispatchId: resolver.dispatchId })
     if (!activity) return false
@@ -2913,10 +2971,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const resolver = stored?.phase === 'resolving' ? stored.resolver : null
       if (!stored || !resolver?.pausedAt || (resolver.activeAt && !resolver.waiting)) throw codedError('invalid_params', `No resolver of "${item.title}" is paused.`)
       if (!resolver.dispatchId) throw codedError('invalid_params', `Orca named no dispatch for ${resolver.name}, so the board cannot write to it. Stop it and resolve again.`)
-      const home = await readBoardHome(folder)
-      if (!home.runId || !home.terminal) throw codedError('action_failed', 'The board has no Run to send the message from.')
-      await sendDispatchNote(childEnv(process.env), { runId: home.runId, terminal: home.terminal }, resolver.dispatchId, RESOLVE_CONTINUE_NOTE)
-      const view: MergeView = { ...stored, resolver: { ...resolver, pausedAt: null, activeAt: null, waiting: false } }
+      await sendResolveContinue(folder, resolver.dispatchId)
+      const view: MergeView = { ...stored, resolver: { ...resolver, pausedAt: null, activeAt: null, waiting: false, resets: null, resetAt: null } }
       publishMerge(folder, view)
       return { message: `${resolver.name} was told to finish resolving the conflicts of "${item.title}" and report.`, view }
     })
