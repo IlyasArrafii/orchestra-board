@@ -98,6 +98,25 @@ test('a reset time is the next time the clock in its time zone shows it; one pas
   assert.equal(readReset('resets 25:10', Date.now()), null)
 })
 
+test('the full stop that ends the sentence is no part of the time, after either wording', () => {
+  const now = new Date(2026, 10, 11, 12).getTime()
+  assert.deepEqual(readReset('Your limit will reset at 6pm.', now), { at: new Date(2026, 10, 11, 18).getTime(), text: '6pm' })
+  assert.deepEqual(readReset('Try again at 10:40 AM.', now), { at: new Date(2026, 10, 12, 10, 40).getTime(), text: '10:40 AM' })
+  assert.deepEqual(readReset('resets 6:40pm (Asia/Jakarta).', Date.parse('2026-11-11T02:00:00Z')), {
+    at: Date.parse('2026-11-11T11:40:00Z'), text: '6:40pm (Asia/Jakarta)'
+  })
+  assert.deepEqual(readReset('Try again at 18:40.', now), { at: new Date(2026, 10, 11, 18, 40).getTime(), text: '18:40' })
+})
+
+test('the dots of a.m. and p.m. are part of the time as the message wrote it', () => {
+  const now = new Date(2026, 10, 11, 12).getTime()
+  assert.deepEqual(readReset('resets at 6:40 p.m.', now), { at: new Date(2026, 10, 11, 18, 40).getTime(), text: '6:40 p.m.' })
+  assert.deepEqual(readReset('try again at 10:40 a.m.', now), { at: new Date(2026, 10, 12, 10, 40).getTime(), text: '10:40 a.m.' })
+  assert.deepEqual(readReset('resets 6:40 p.m. (Asia/Jakarta)', Date.parse('2026-11-11T02:00:00Z')), {
+    at: Date.parse('2026-11-11T11:40:00Z'), text: '6:40 p.m. (Asia/Jakarta)'
+  })
+})
+
 const RETRY_DETAIL = 'You’ve hit your usage limit. Upgrade to Pro (<link>), visit <link> to purchase more credits or try again at 10:40 AM.'
 
 test('try again at reads a clock time and preserves its spelling', () => {
@@ -124,6 +143,19 @@ test('try again at with a date uses that calendar date in the reset time zone', 
     at: Date.parse('2026-11-28T03:40:00Z'), text
   })
   assert.equal(readReset('try again at Feb 29, 2026 10:40 AM', now), null)
+})
+
+test('a date after "resets" fixes the day, as one after "try again at" does', () => {
+  const now = new Date(2026, 10, 11, 12).getTime()
+  const at = new Date(2026, 10, 28, 10, 40).getTime()
+  for (const text of ['Nov 28, 2026 10:40 AM', 'Nov 28th, 2026 10:40 AM']) {
+    assert.deepEqual(readReset(`resets ${text}`, now), { at, text })
+    assert.deepEqual(readReset(`resets ${text}.`, now), { at, text })
+  }
+  // The date holds weeks after the message: not the next 9am the clock shows.
+  assert.deepEqual(readReset('Your limit will reset at Dec 3, 2026 9am.', now), {
+    at: new Date(2026, 11, 3, 9).getTime(), text: 'Dec 3, 2026 9am'
+  })
 })
 
 test('an Orca escalation with try again at gives the usage limit a reset time', () => {
