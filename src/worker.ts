@@ -1593,7 +1593,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const resetAt = reset ? new Date(reset.at).toISOString() : null
       const where = card ? `${card.title}: ` : ''
       const body = reset
-        ? `${where}${name} hit a usage limit; the board continues the session after it resets ${reset.text}.`
+        ? withSentenceStop(`${where}${name} hit a usage limit; the board continues the session after it resets ${reset.text}`)
         : `${where}${name} hit a usage limit, and the message names no reset time. Continue in the card's details starts the session again.`
       // Orca can send the same limit more than once: it is told once per reset.
       await notify(folder, { key: `limit:${taskId ?? message.id}:${resetAt ?? 'none'}`, kind: 'problems', title: 'Paused: usage limit', body, tone: 'warning' })
