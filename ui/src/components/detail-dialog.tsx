@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react'
 import { CheckCircle2, ChevronDown, ChevronRight, Ellipsis, ExternalLink, Eye, FileText, GitMerge, ListX, Loader2, MessageSquarePlus, Play, RotateCcw, Send, Sparkles, StepForward, Trash2, Undo2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { CopyButton } from './copy-button'
@@ -346,6 +346,10 @@ export function DetailDialog({
   const leftRef = useRef<HTMLDivElement>(null)
   /** Go to merge was asked: scroll once the Report tab shows the Merge section (the details may still be loading). */
   const [mergeScroll, setMergeScroll] = useState(false)
+  /** Go to Cleanup was pressed this many times: the Cleanup group opens on the last one, so its lines show when scrolled to. */
+  const [cleanupAsked, setCleanupAsked] = useState(0)
+  // The press is used up once the Cleanup group opened for it: a later visit to the Report tab leaves the group as it is.
+  const useUpCleanupAsk = useCallback(() => setCleanupAsked(0), [])
   const loaded = Boolean(detail)
   useEffect(() => {
     if (!mergeScroll) return
@@ -452,12 +456,16 @@ export function DetailDialog({
     triage: triageNow,
     left: Boolean(cleanup),
     waiting: cleanupWaiting,
+    cleanupAsked,
+    onCleanupAskedUsed: useUpCleanupAsk,
     onCleaned: () => onChanged()
   }
   // Go to Cleanup, on a card with a Merge section: the Report tab opens and scrolls to its Cleanup step, which holds Clean up.
   const showCleanup = () => {
     setOpenReviewKey(null)
     setTab('report')
+    // The group opens to show what the cleanup did, even one the person folded.
+    setCleanupAsked((count) => count + 1)
     // The tab and the section render, and the section reads its view, before the step is there to scroll to.
     let tries = 0
     const scroll = () => {

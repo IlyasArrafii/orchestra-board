@@ -6,9 +6,9 @@ import { useEffect, useRef, useState } from 'react'
 import { Check, ChevronRight, CircleAlert, CircleDashed, FileDiff, GitCompareArrows, GitMerge, Loader2, Minus, Pause, Play, Wand2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BoardItem, CleanupPart, CleanupWaiting, MergeStep, MergeView } from '@protocol'
-import { cleanupLines, mergeGroups, shortCommand, type MergeGroup } from '@shared/merge-steps'
+import { cleanupGroup, cleanupLines, mergeGroups, shortCommand, type CleanupGroup } from '@shared/merge-steps'
 import { CleanupStop } from './cleanup-stop'
-import { failureExcerpt, formatDuration, formatRunDuration, triageWaitText, type TriageVerdict } from '@shared/model'
+import { failureExcerpt, formatDuration, formatRunDuration, relativeTime, triageWaitText, type TriageVerdict } from '@shared/model'
 import { ConflictDialog } from '@/components/conflicts-view'
 import { CopyButton } from '@/components/copy-button'
 import { Button } from '@/components/ui/button'
@@ -54,6 +54,13 @@ export type MergeProps = {
   /** The card still holds something to clean up (its details' "Left over"): the Cleanup step offers Clean up. */
   left: boolean
   waiting?: CleanupWaiting
+  /**
+   * How many times the side panel's Go to Cleanup was pressed: it scrolled to the Cleanup group to read what the cleanup
+   * did, so the group opens there, even one the person folded.
+   */
+  cleanupAsked: number
+  /** The last press is used up: the group opened for it. */
+  onCleanupAskedUsed: () => void
   /** After Clean up: the card's details are read again, so the side panel's "Left over" follows. */
   onCleaned: () => void
 }
@@ -117,8 +124,17 @@ function CheckoutBlock({ checkout }: { checkout: NonNullable<MergeStep['checkout
   )
 }
 
+/**
+ * One step of a group. A passed one is a single line, its detail and its whole command in the row's tooltip: the tick
+ * already says it passed. Any other state shows its detail under the row, and a failed one its failing tests and the end
+ * of its output, or the team's checkout that is in its way.
+ */
 function StepRow({ entry, marked, conflicts, onOpenConflict }: { entry: MergeStep; marked: boolean; conflicts: string[]; onOpenConflict?: (path: string) => void }) {
   const Icon = STEP_ICON[entry.state]
+  const passed = entry.state === 'passed'
+  // The row's tooltip holds what the line no longer shows; a passed step's command is part of it, so the command
+  // carries no tooltip of its own then.
+  const tip = passed ? [entry.detail, entry.command].filter(Boolean).join('\n') : null
   const ref = useRef<HTMLLIElement>(null)
   // A failed step is scrolled into view once, when it fails.
   useEffect(() => {
@@ -126,17 +142,17 @@ function StepRow({ entry, marked, conflicts, onOpenConflict }: { entry: MergeSte
   }, [marked])
   return (
     <li ref={ref} className={cn('text-xs', marked && '-mx-1.5 rounded-sm bg-destructive/5 px-1.5 py-1 ring-1 ring-destructive/40')} aria-current={marked ? 'step' : undefined}>
-      <div className="flex min-w-0 items-baseline gap-2">
+      <div className="flex min-w-0 items-baseline gap-2" title={tip || undefined}>
         <Icon className={cn('size-3.5 shrink-0 translate-y-0.5', STEP_CLASS[entry.state])} aria-label={entry.state} />
         <span className={cn('shrink-0', entry.state === 'skipped' && 'text-muted-foreground')}>{entry.name}</span>
         {entry.command && (
-          <code className="min-w-0 truncate font-mono text-[11px] text-muted-foreground" title={entry.command}>
+          <code className="min-w-0 truncate font-mono text-[11px] text-muted-foreground" title={passed ? undefined : entry.command}>
             {shortCommand(entry.command)}
           </code>
         )}
         {entry.ms !== null && entry.state !== 'running' && <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">{formatRunDuration(entry.ms)}</span>}
       </div>
-      {entry.detail && !entry.checkout && <p className={cn('pl-5.5 text-[11px] [overflow-wrap:anywhere]', entry.state === 'failed' ? 'text-destructive' : 'text-muted-foreground')}>{entry.detail}</p>}
+      {entry.detail && !entry.checkout && !passed && <p className={cn('pl-5.5 text-[11px] [overflow-wrap:anywhere]', entry.state === 'failed' ? 'text-destructive' : 'text-muted-foreground')}>{entry.detail}</p>}
       {entry.checkout && <CheckoutBlock checkout={entry.checkout} />}
       {entry.state === 'failed' && conflicts.length > 0 && (
         <ul className="mt-0.5 space-y-0.5 pl-5.5" aria-label="Conflicting files">
@@ -170,28 +186,54 @@ function StepRow({ entry, marked, conflicts, onOpenConflict }: { entry: MergeSte
   )
 }
 
-/** A group's row: its outcome, its name, how many of its steps passed and their time; a click folds or opens it. */
-function GroupRow({ group, open, onToggle }: { group: MergeGroup; open: boolean; onToggle: () => void }) {
-  const Icon = STEP_ICON[group.state]
+/** A group's row: its chevron, its outcome, its name, how many of its parts passed of how many and their time; a click folds or opens it. */
+function GroupRow({
+  name,
+  label,
+  icon: Icon,
+  iconClass,
+  passed,
+  total,
+  time,
+  open,
+  onToggle,
+  className
+}: {
+  name: string
+  /** The outcome, as the icon's label for a screen reader. */
+  label: string
+  icon: typeof Check
+  iconClass: string
+  /** The parts that passed, of how many: null to show no count. */
+  passed: number | null
+  total: number | null
+  time: number | null
+  open: boolean
+  onToggle: () => void
+  className?: string
+}) {
   return (
-    <button type="button" className="flex w-full min-w-0 items-baseline gap-1.5 rounded-sm text-left text-xs hover:bg-muted/50" aria-expanded={open} onClick={onToggle}>
+    <button type="button" className={cn('flex w-full min-w-0 items-baseline gap-1.5 rounded-sm text-left text-xs hover:bg-muted/50', className)} aria-expanded={open} onClick={onToggle}>
       <ChevronRight className={cn('size-3 shrink-0 translate-y-0.5 text-muted-foreground transition-transform', open && 'rotate-90')} />
-      <Icon className={cn('size-3.5 shrink-0 translate-y-0.5', STEP_CLASS[group.state])} aria-label={group.state} />
-      <span className="shrink-0 font-medium">{group.name}</span>
-      <span className="ml-auto shrink-0 text-[11px] text-muted-foreground tabular-nums">
-        {group.passed} of {group.steps.length}
-        {group.ms !== null && group.state !== 'running' && ` · ${formatRunDuration(group.ms)}`}
-      </span>
+      <Icon className={cn('size-3.5 shrink-0 translate-y-0.5', iconClass)} aria-label={label} />
+      <span className="shrink-0 font-medium">{name}</span>
+      {passed !== null && total !== null && (
+        <span className="ml-auto shrink-0 pl-2 text-[11px] text-muted-foreground tabular-nums">
+          {passed} of {total}
+          {time !== null && ` · ${formatRunDuration(time)}`}
+        </span>
+      )}
     </button>
   )
 }
 
 /**
  * Approve & merge's steps in their groups. A group whose steps all passed is folded and opens with a click; the
- * running group and a failed one are open, a failed step marked. The Merge group is one row, never folded. Before
+ * running group and a failed one are open, a failed step marked. The Merge group is one row, never folded, and after
+ * the merge it is left out: the header says which commit landed, and its detail is the merge hash's tooltip. Before
  * the first click there are no steps, so no groups.
  */
-function Steps({ steps, conflicts, onOpenConflict }: { steps: MergeStep[]; conflicts: string[]; onOpenConflict?: (path: string) => void }) {
+function Steps({ steps, conflicts, merged, onOpenConflict }: { steps: MergeStep[]; conflicts: string[]; merged: boolean; onOpenConflict?: (path: string) => void }) {
   /** The person's clicks, by group and outcome: a group whose outcome changes opens or folds as the new one says. */
   const [toggled, setToggled] = useState<Record<string, boolean>>({})
   // A new click starts with no steps: the groups open or fold as the new run says, not as the last one was left.
@@ -203,6 +245,7 @@ function Steps({ steps, conflicts, onOpenConflict }: { steps: MergeStep[]; confl
     <div className="space-y-1.5" aria-label="Checks">
       {mergeGroups(steps).map((group) => {
         if (group.id === 'merge') {
+          if (merged) return null
           return (
             <ol key={group.id} className="pl-[18px]" aria-label={group.name}>
               {group.steps.map((entry, index) => (
@@ -215,7 +258,18 @@ function Steps({ steps, conflicts, onOpenConflict }: { steps: MergeStep[]; confl
         const open = toggled[id] ?? group.open
         return (
           <div key={group.id}>
-            <GroupRow group={group} open={open} onToggle={() => setToggled((current) => ({ ...current, [id]: !open }))} />
+            <GroupRow
+              name={group.name}
+              label={group.state}
+              icon={STEP_ICON[group.state]}
+              iconClass={STEP_CLASS[group.state]}
+              passed={group.passed}
+              total={group.steps.length}
+              // A running group's total time is not known yet.
+              time={group.state === 'running' ? null : group.ms}
+              open={open}
+              onToggle={() => setToggled((current) => ({ ...current, [id]: !open }))}
+            />
             {open && (
               <ol className="mt-1 space-y-1 pl-[18px]" aria-label={group.name}>
                 {group.steps.map((entry, index) => (
@@ -232,6 +286,9 @@ function Steps({ steps, conflicts, onOpenConflict }: { steps: MergeStep[]; confl
 
 const PART_ICON: Record<CleanupPart['state'], typeof Check> = { done: Check, none: Minus, kept: CircleAlert }
 const PART_CLASS: Record<CleanupPart['state'], string> = { done: 'text-status-done', none: 'text-muted-foreground', kept: 'text-status-review' }
+/** The Cleanup group's outcome: passed once nothing was kept and nothing is left, kept while something stayed, waiting for the lead's runs. */
+const CLEANUP_ICON: Record<CleanupGroup['state'], typeof Check> = { passed: Check, kept: CircleAlert, waiting: CircleAlert }
+const CLEANUP_CLASS: Record<CleanupGroup['state'], string> = { passed: 'text-status-done', kept: 'text-status-review', waiting: 'text-status-review' }
 
 function CleanupLine({ state, label, text, title }: { state: CleanupPart['state']; label: string; text: string; title: string }) {
   const Icon = PART_ICON[state]
@@ -245,41 +302,95 @@ function CleanupLine({ state, label, text, title }: { state: CleanupPart['state'
 }
 
 /**
- * The Cleanup step after the merge: one line each for the sessions, the worktree and the branch, with a tick or the
- * reason it kept them (the dispatch IDs only in each line's tooltip), and the card's one Clean up on the step's own
- * row. A card merged before the cleanup was kept part by part shows its sentence.
+ * The Cleanup step after the merge, a group like the ones above it: a chevron, its outcome, "Cleanup" and how many of
+ * its parts passed, folded once every part is done and nothing is left. Open, it shows one line each for the sessions,
+ * the worktree and the branch (the dispatch IDs only in each line's tooltip), or that it waits for the lead's runs. A
+ * card merged before the cleanup was kept part by part shows its sentence, with no count. Clean up and Stop sit on its
+ * row, and what they did stays in view: neither folds the group.
  */
-function CleanupStep({ id, view, left, waiting, busy, onCleanUp }: { id: string; view: MergeView; left: boolean; waiting?: CleanupWaiting; busy: string | null; onCleanUp: (stop?: true) => void }) {
+function CleanupStep({
+  id,
+  view,
+  left,
+  waiting,
+  busy,
+  asked,
+  onAskedUsed,
+  onCleanUp
+}: {
+  id: string
+  view: MergeView
+  left: boolean
+  waiting?: CleanupWaiting
+  busy: string | null
+  /** How many times Go to Cleanup was pressed: a press opens the group, to read what the cleanup did. */
+  asked: number
+  /** The press is used up: the group opened for it, so a later mount does not open it again. */
+  onAskedUsed: () => void
+  /** Runs the cleanup, or asks to stop the runs it waits for (`stop`). */
+  onCleanUp: (stop?: true) => void
+}) {
   const lines = view.cleanupResult ? cleanupLines(view.cleanupResult) : null
-  const warn = left || Boolean(waiting || lines?.some((line) => line.state === 'kept'))
-  const Icon = warn ? CircleAlert : Check
+  const group = cleanupGroup(view.cleanupResult, { left, waiting: Boolean(waiting) })
+  /** The person's click, by the group's outcome: a cleanup that ends another way opens or folds as that outcome says. */
+  const [clicked, setClicked] = useState<{ state: CleanupGroup['state']; open: boolean } | null>(null)
+  /** Open through the outcome that follows a press: what Clean up, Stop or Go to Cleanup did stays in view, not folded. */
+  const [pinned, setPinned] = useState(false)
+  const open = clicked?.state === group.state ? clicked.open : pinned || group.open
+  // Go to Cleanup in the side panel scrolls here to read what the cleanup did: it opens the group, even one folded by
+  // hand. The press is used up once it opened it, so coming back to the section later does not open it again.
+  useEffect(() => {
+    if (!asked) return
+    setClicked(null)
+    setPinned(true)
+    onAskedUsed()
+  }, [asked, onAskedUsed])
+  // A press leaves the group open through what it does: the result is what the press was for, and the toast says it shows it.
+  const press = (stop?: true) => {
+    setPinned(true)
+    onCleanUp(stop)
+  }
   return (
     <div id={id} className="scroll-mt-4 space-y-1" aria-label="Cleanup">
-      <div className="flex min-h-6 min-w-0 items-center gap-1.5 text-xs">
-        <Icon className={cn('ml-[18px] size-3.5 shrink-0', warn ? 'text-status-review' : 'text-status-done')} aria-label={warn ? 'kept' : 'passed'} />
-        <span className="font-medium">Cleanup</span>
+      <div className="flex min-h-6 min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+        <GroupRow
+          name="Cleanup"
+          label={group.state}
+          icon={CLEANUP_ICON[group.state]}
+          iconClass={CLEANUP_CLASS[group.state]}
+          passed={group.passed}
+          total={group.total}
+          time={null}
+          open={open}
+          className="flex-1"
+          onToggle={() => {
+            setClicked({ state: group.state, open: !open })
+            setPinned(false)
+          }}
+        />
         {(left || waiting) && (
           <div className="ml-auto flex flex-wrap justify-end gap-1.5">
             {left && (
-              <Button variant="outline" size="xs" disabled={busy !== null} title="Closes the open sessions; removes the worktree and its branch once the branch has landed" onClick={() => onCleanUp()}>
+              <Button variant="outline" size="xs" disabled={busy !== null} title="Closes the open sessions; removes the worktree and its branch once the branch has landed" onClick={() => press()}>
                 {busy === 'cleanup' && <Loader2 className="animate-spin" />} Clean up
               </Button>
             )}
-            {waiting && <CleanupStop runs={waiting.runs} size="xs" disabled={busy !== null} stopping={busy === 'stop-cleanup'} onStop={() => onCleanUp(true)} />}
+            {waiting && <CleanupStop runs={waiting.runs} size="xs" disabled={busy !== null} stopping={busy === 'stop-cleanup'} onStop={() => press(true)} />}
           </div>
         )}
       </div>
-      {waiting ? (
-        <p className="pl-[38px] text-[11px] text-status-review [overflow-wrap:anywhere]">{waiting.message}</p>
-      ) : lines ? (
-        <ul className="space-y-0.5 pl-[18px]">
-          {lines.map((line) => (
-            <CleanupLine key={line.label} {...line} />
-          ))}
-        </ul>
-      ) : (
-        view.cleanup && <p className={cn('pl-[38px] text-[11px] [overflow-wrap:anywhere]', view.cleanupLeft ? 'text-status-review' : 'text-muted-foreground')}>{view.cleanup}</p>
-      )}
+      {open &&
+        (waiting ? (
+          <p className="pl-[18px] text-[11px] text-status-review [overflow-wrap:anywhere]">{waiting.message}</p>
+        ) : lines ? (
+          <ul className="space-y-0.5 pl-[18px]">
+            {lines.map((line) => (
+              <CleanupLine key={line.label} {...line} />
+            ))}
+          </ul>
+        ) : (
+          view.cleanup && <p className={cn('pl-[18px] text-[11px] [overflow-wrap:anywhere]', view.cleanupLeft ? 'text-status-review' : 'text-muted-foreground')}>{view.cleanup}</p>
+        ))}
     </div>
   )
 }
@@ -303,7 +414,24 @@ function failureNote(view: MergeView): string {
   ].join('\n')
 }
 
-export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardItem; now: number; merge: MergeProps; onViewChanges?: () => void }) {
+export function MergeSection({
+  card,
+  now,
+  merge,
+  commitsListed,
+  onViewChanges
+}: {
+  card: BoardItem
+  now: number
+  merge: MergeProps
+  /**
+   * The latest round's block above the section lists its commits, with their hash and subject: the merged section then
+   * leaves out its own commit line and its totals, which say the same again. Before the merge they stay: they say
+   * what lands.
+   */
+  commitsListed: boolean
+  onViewChanges?: () => void
+}) {
   const [view, setView] = useState<MergeView | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
@@ -374,18 +502,27 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
   const resolver = phase === 'resolving' ? (view?.resolver ?? null) : null
   // Paused: it ended a turn without reporting and Orca has not shown it working since, or it has been quiet 15 minutes.
   const pausedSince = resolver?.pausedAt && (!resolver.activeAt || resolver.waiting) ? (resolver.waiting && resolver.activeAt ? resolver.activeAt : resolver.pausedAt) : null
+  const mergedAt = view?.merge ? Date.parse(view.merge.at) : null
+  // After the merge the Merge row is gone, so its detail moves into the merge hash's tooltip.
+  const mergeDetail = merged && view ? (mergeGroups(view.steps).find((group) => group.id === 'merge')?.steps[0]?.detail ?? null) : null
+  // The round block above shows the same commit and the same files: a merged section does not say it again.
+  const repeatsRound = Boolean(merged && commitsListed)
 
   return (
     <section className="mt-1 space-y-2.5 border-t pt-3" aria-label="Merge">
-      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
+      <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 text-xs">
         <span className="flex items-center gap-1.5 text-[13px] font-semibold">
           <GitMerge className="size-3.5" /> Merge
         </span>
         {merged && view ? (
-          <span className="text-status-done">
-            ✓ Merged into <span className="font-mono">{base}</span> · <code className="font-mono text-[11px]" title={view.merge?.hash}>{view.merge?.hash.slice(0, 7)}</code> ·{' '}
-            <time dateTime={view.merge?.at} title={view.merge ? fullTime.format(Date.parse(view.merge.at)) : undefined}>
-              {view.merge ? fullTime.format(Date.parse(view.merge.at)) : ''}
+          <span className="min-w-0 text-status-done [overflow-wrap:anywhere]">
+            ✓ Merged into <span className="font-mono">{base}</span> ·{' '}
+            <code className="font-mono text-[11px]" title={[view.merge?.hash, mergeDetail].filter(Boolean).join('\n')}>
+              {view.merge?.hash.slice(0, 7)}
+            </code>{' '}
+            ·{' '}
+            <time dateTime={view.merge?.at} title={mergedAt !== null ? fullTime.format(mergedAt) : undefined}>
+              {mergedAt !== null ? relativeTime(mergedAt, now) : ''}
             </time>
           </span>
         ) : (
@@ -395,15 +532,20 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
             </span>
           )
         )}
-        {view && (
-          <span className="ml-auto">
-            <Totals view={view} />
-          </span>
+        {(view || onViewChanges) && (
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            {view && !repeatsRound && <Totals view={view} />}
+            {onViewChanges && (
+              <Button variant="outline" size="xs" onClick={onViewChanges}>
+                <FileDiff /> View changes
+              </Button>
+            )}
+          </div>
         )}
       </div>
       {error && <p className="text-xs text-destructive">{error}</p>}
       {!view && !error && <p className="text-xs text-muted-foreground">Loading…</p>}
-      {view?.commit && (
+      {view?.commit && !repeatsRound && (
         <div className="text-xs">
           <p className="flex min-w-0 items-baseline gap-2">
             <code className="shrink-0 font-mono text-[11px] text-muted-foreground" title={view.commit.hash}>
@@ -471,7 +613,7 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
           {merge.triage.lead}'s triage changed the task's worktree ({merge.triage.changed}). The review did not see this change: check it before you merge.
         </p>
       )}
-      {view && <Steps steps={view.steps} conflicts={view.conflicts} onOpenConflict={hasConflicts ? (path) => setConflictsAt({ path }) : undefined} />}
+      {view && <Steps steps={view.steps} conflicts={view.conflicts} merged={Boolean(merged)} onOpenConflict={hasConflicts ? (path) => setConflictsAt({ path }) : undefined} />}
       {view?.message && <p className={cn('text-xs [overflow-wrap:anywhere]', phase === 'failed' || phase === 'conflict' ? 'text-destructive' : 'text-muted-foreground')}>{view.message}</p>}
       {resolver?.restored && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{resolver.restored}</p>}
       {resolver && pausedSince && (
@@ -502,6 +644,8 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
           left={view.cleanupLeft || merge.left}
           waiting={merge.waiting}
           busy={busy}
+          asked={merge.cleanupAsked}
+          onAskedUsed={merge.onCleanupAskedUsed}
           onCleanUp={(stop) =>
             act(stop ? 'stop-cleanup' : 'cleanup', async () => {
               const cleaned = await request('task.cleanup', { key: card.key, stop })
@@ -514,60 +658,55 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
           }
         />
       )}
-      <div className="flex flex-wrap items-center justify-end gap-2">
-        {failedStep && phase === 'failed' && view && (
-          <Button variant="outline" size="xs" disabled={busy !== null} onClick={() => merge.onSendBack(failureNote(view))}>
-            Send back to {merge.workerName} with this failure
-          </Button>
-        )}
-        {merge.triage?.note && !merged && (
-          <Button variant="outline" size="xs" disabled={busy !== null || running} onClick={() => merge.triage?.note && merge.onSendBack(merge.triage.note)}>
-            Send back to {merge.workerName} with the lead's reasons
-          </Button>
-        )}
-        {merge.review && !merged && (
-          <Button
-            variant="outline"
-            size="xs"
-            title={merge.review.noteMissing ?? undefined}
-            disabled={busy !== null || running || !merge.review.note}
-            onClick={() => merge.review?.note && merge.onSendBack(merge.review.note)}
-          >
-            Send back to {merge.workerName} with the review
-          </Button>
-        )}
-        {resolver && pausedSince && (
-          <Button variant="outline" size="xs" disabled={busy !== null} title={`Tells ${resolver.name}, on its dispatch, to finish resolving and report`} onClick={() => act('continue', () => request('task.continueResolve', { key: card.key }))}>
-            {busy === 'continue' ? <Loader2 className="animate-spin" /> : <Play />} Continue
-          </Button>
-        )}
-        {resolver && (
-          <Button
-            variant="outline"
-            size="xs"
-            disabled={busy !== null}
-            title="Stops the resolver that has not reported, and aborts the rebase it left in the task's worktree, so the conflict can be resolved again"
-            onClick={() => act('stop', () => request('task.stopResolve', { key: card.key }))}
-          >
-            {busy === 'stop' && <Loader2 className="animate-spin" />} Stop {resolver.name}
-          </Button>
-        )}
-        {hasConflicts && (
-          <Button variant="outline" size="xs" onClick={() => setConflictsAt({ path: null })}>
-            <GitCompareArrows /> View conflicts
-          </Button>
-        )}
-        {phase === 'conflict' && (
-          <Button variant="outline" size="xs" disabled={busy !== null} onClick={() => act('resolve', () => request('task.resolve', { key: card.key }))}>
-            {busy === 'resolve' ? <Loader2 className="animate-spin" /> : <Wand2 />} Resolve conflicts with {merge.resolverName}
-          </Button>
-        )}
-        {onViewChanges && (
-          <Button variant="outline" size="xs" onClick={onViewChanges}>
-            <FileDiff /> View changes
-          </Button>
-        )}
-        {!merged && (
+      {!merged && (
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {failedStep && phase === 'failed' && view && (
+            <Button variant="outline" size="xs" disabled={busy !== null} onClick={() => merge.onSendBack(failureNote(view))}>
+              Send back to {merge.workerName} with this failure
+            </Button>
+          )}
+          {merge.triage?.note && (
+            <Button variant="outline" size="xs" disabled={busy !== null || running} onClick={() => merge.triage?.note && merge.onSendBack(merge.triage.note)}>
+              Send back to {merge.workerName} with the lead's reasons
+            </Button>
+          )}
+          {merge.review && (
+            <Button
+              variant="outline"
+              size="xs"
+              title={merge.review.noteMissing ?? undefined}
+              disabled={busy !== null || running || !merge.review.note}
+              onClick={() => merge.review?.note && merge.onSendBack(merge.review.note)}
+            >
+              Send back to {merge.workerName} with the review
+            </Button>
+          )}
+          {resolver && pausedSince && (
+            <Button variant="outline" size="xs" disabled={busy !== null} title={`Tells ${resolver.name}, on its dispatch, to finish resolving and report`} onClick={() => act('continue', () => request('task.continueResolve', { key: card.key }))}>
+              {busy === 'continue' ? <Loader2 className="animate-spin" /> : <Play />} Continue
+            </Button>
+          )}
+          {resolver && (
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={busy !== null}
+              title="Stops the resolver that has not reported, and aborts the rebase it left in the task's worktree, so the conflict can be resolved again"
+              onClick={() => act('stop', () => request('task.stopResolve', { key: card.key }))}
+            >
+              {busy === 'stop' && <Loader2 className="animate-spin" />} Stop {resolver.name}
+            </Button>
+          )}
+          {hasConflicts && (
+            <Button variant="outline" size="xs" onClick={() => setConflictsAt({ path: null })}>
+              <GitCompareArrows /> View conflicts
+            </Button>
+          )}
+          {phase === 'conflict' && (
+            <Button variant="outline" size="xs" disabled={busy !== null} onClick={() => act('resolve', () => request('task.resolve', { key: card.key }))}>
+              {busy === 'resolve' ? <Loader2 className="animate-spin" /> : <Wand2 />} Resolve conflicts with {merge.resolverName}
+            </Button>
+          )}
           <Button
             size="xs"
             disabled={busy !== null || running || !view}
@@ -576,8 +715,8 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
           >
             {running ? <Loader2 className="animate-spin" /> : <GitMerge />} {running ? 'Checking…' : 'Approve & merge'}
           </Button>
-        )}
-      </div>
+        </div>
+      )}
       {conflictsAt && hasConflicts && view && (
         <ConflictDialog
           card={card}
