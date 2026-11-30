@@ -1786,10 +1786,13 @@ export function removableFollowUp(item: Pick<BoardItem, 'taskId' | 'olderTaskIds
 /** The counts of a parent's triage items. */
 export function triageCounts(items: TriageItem[]): TriageCounts {
   return {
-    questions: items.filter((entry) => entry.outcome === 'ready-for-human' || entry.outcome === 'needs-info').length,
+    questions: new Set(items.filter((entry) => isQuestionOutcome(entry.outcome)).map((entry) => folded(entry.detail || entry.text))).size,
     wontfix: items.filter((entry) => entry.outcome === 'wontfix').length
   }
 }
+
+/** Compare text with whitespace collapsed and case ignored. */
+export const folded = (text: string) => text.replace(/\s+/g, ' ').trim().toLowerCase()
 
 /** "Also: 2 questions for you · 1 wontfix → History" under a parent's follow-ups; null when both counts are zero. */
 export function alsoLine(counts: TriageCounts | null | undefined): string | null {

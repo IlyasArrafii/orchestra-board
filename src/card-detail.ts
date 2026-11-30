@@ -4,7 +4,7 @@
 import { access, open, readFile, rename, rm } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { Agent, BoardItem, FollowUpWhy, MergeView, QuestionRecord, RoundCommit, RoundPick, SavedReportInfo, TaskRound, TriageListed } from './protocol'
-import { briefField, briefSection, cardNamed, followUpCards, followUps, followUpWhy, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, parseTriage, personaName, triageCounts, triageRunning, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
+import { briefField, briefSection, cardNamed, followUpCards, followUps, followUpWhy, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, parseTriage, personaName, triageCounts, triageListOf, triageRunning, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
 import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
 import { consultAnswerFile, writeWhole, type CardConsult, type CardReport, type RecordedRun, type RemovedCard } from './task-actions'
 
@@ -584,25 +584,61 @@ export function keptTriageItems(history: CardHistory | null, taskId: string | nu
 }
 
 /** A triage's items from Orca's latest report, falling back to its saved report when the body has no items. */
-export function triageReportItems(body: string | null | undefined, saved: string | null | undefined): TriageItem[] {
+function triageReportItems(body: string | null | undefined, saved: string | null | undefined): TriageItem[] {
   const { items } = parseTriage(body)
   return items.length || !saved ? items : parseTriage(saved).items
 }
 
-/**
- * The items of a card's triages, as the Full report reads them: each triage's latest report from Orca, else the full
- * report the card's history keeps for it, and a triage only the history keeps. Oldest triage first.
- */
-export function cardTriageItems(card: BoardItem, all: BoardItem[], history: CardHistory | null, renamed: RenameMap = {}): TriageItem[] {
-  const tasks = triageTasksOf(card, all, renamed)
-  const items = tasks.flatMap((task) => triageReportItems(latestReportOf(task)?.body, savedReport(history, task.taskId ?? '')?.text))
-  const known = new Set(tasks.flatMap((task) => [task.key, task.taskId ?? '']))
-  for (const entry of history?.linked ?? []) {
-    if (entry.kind === 'triage' && !known.has(entry.key) && !known.has(entry.taskId) && entry.report?.text) {
-      items.push(...triageReportItems(undefined, entry.report.text))
-    }
+type CardTriage = {
+  round: number
+  taskId: string | null
+  persona: string
+  report: BoardItem['report']
+  saved: SavedReport | null
+  status: BoardItem['status']
+  workerEnded?: boolean
+  worktreeChanged: string | null
+  items: TriageListed[] | null
+  reportItems: TriageItem[]
+}
+
+/** The card's triages, including those kept only in its history, with their reports and parsed items. */
+export function cardTriagesOf(card: BoardItem, all: BoardItem[], history: CardHistory | null, renamed: RenameMap = {}): CardTriage[] {
+  const tasks = new Map<string, Omit<CardTriage, 'reportItems'>>()
+  const taskIds = new Set<string>()
+  for (const task of triageTasksOf(card, all, renamed)) {
+    if (task.taskId) taskIds.add(task.taskId)
+    tasks.set(task.key, {
+      round: task.triageRound ?? 1,
+      taskId: task.taskId,
+      persona: task.persona,
+      report: latestReportOf(task) ?? null,
+      saved: savedReport(history, task.taskId ?? ''),
+      status: task.status,
+      workerEnded: task.workerEnded,
+      worktreeChanged: task.rounds?.at(-1)?.worktreeChanged ?? null,
+      items: triageListOf({ brief: task.brief, triageItems: keptTriageItems(history, task.taskId) })
+    })
   }
-  return items
+  for (const entry of history?.linked ?? []) {
+    if (entry.kind !== 'triage' || tasks.has(entry.key) || taskIds.has(entry.taskId)) continue
+    taskIds.add(entry.taskId)
+    tasks.set(entry.key, {
+      round: entry.round,
+      taskId: entry.taskId,
+      persona: entry.picked?.agent ?? '',
+      report: null,
+      saved: entry.report ?? null,
+      status: null,
+      worktreeChanged: null,
+      items: triageListOf({ triageItems: entry.items })
+    })
+  }
+  // Keep the order the board linked triages of the same round, including the saved history order.
+  return [...tasks.values()].sort((a, b) => a.round - b.round).map((task) => ({
+    ...task,
+    reportItems: triageReportItems(task.report?.body, task.saved?.text)
+  }))
 }
 
 /**
@@ -614,7 +650,8 @@ export async function followUpReasons(item: BoardItem, all: BoardItem[], teamFol
   const parent = item.followUpOf ? cardNamed(item.followUpOf, all, { except: item.key, renamed }) : null
   if (!parent) return { parent: null, why: [] }
   const history = teamFolder ? await readCardHistory(teamFolder, parent.key) : null
-  return { parent, why: followUpWhy(item.title, cardTriageItems(parent, all, history, renamed)) }
+  const items = cardTriagesOf(parent, all, history, renamed).flatMap((triage) => triage.reportItems)
+  return { parent, why: followUpWhy(item.title, items) }
 }
 
 /**
@@ -659,11 +696,12 @@ export async function cardDetail(item: BoardItem, all: BoardItem[], context: Det
     const items = keptTriageItems(history, task.taskId)
     return { ...linked(task), ...(items?.length ? { triageItems: items } : {}) }
   })
-  const triaged = taskCard ? cardTriageItems(item, all, history, context.renamed) : []
+  const triages = taskCard ? cardTriagesOf(item, all, history, context.renamed) : []
+  const triaged = triages.flatMap((triage) => triage.reportItems)
   const written = taskCard ? triageWritten(item, all, triaged, context) : { cards: [], removed: [] }
   // The cards a triage wrote, as the board shows them (no brief or report body), for the triage's Start buttons.
   const followUps = written.cards.map(({ brief: _brief, rounds: _rounds, ...card }) => ({ ...card, report: card.report ? { ...card.report, body: '' } : null }))
-  const counts = triageTasks.length ? triageCounts(triaged) : null
+  const counts = triages.length ? triageCounts(triaged) : null
   const why = item.followUpOf ? (await followUpReasons(item, all, context.teamFolder, context.renamed)).why : []
   return withoutDuplicateReport({ ...item, rounds, reviewTasks, consultTasks, triageTasks, followUps, followUpWhy: why, triageCounts: counts, removedFollowUps: written.removed })
 }

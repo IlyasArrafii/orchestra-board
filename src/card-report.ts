@@ -3,16 +3,13 @@
 // nothing is read from an agent, so the same text builds today and after the task's worktree and branch are gone.
 import type { Agent, BoardItem, BoardReport, RoundCommit, TaskRound, TriageListed } from './protocol'
 import {
+  cardTriagesOf,
   consultTasksOf,
   historyEntry,
-  keptTriageItems,
   reviewTasksOf,
   roundPersona,
   savedReport,
-  triageReportItems,
-  triageTasksOf,
   type CardHistory,
-  type HistoryLinked,
   type SavedReport
 } from './card-detail'
 import { cleanupLines } from './shared/merge-steps'
@@ -33,7 +30,6 @@ import {
   roundStatus,
   roundsOf,
   sendBackWho,
-  triageListOf,
   triageRaisedBy,
   triageSummary,
   triageUnplaced,
@@ -57,9 +53,8 @@ export type CardReportInput = {
   renamed?: RenameMap
 }
 
-/** A review, consult or triage of the card: its board card when it still has one, else what the history kept of it. */
+/** A review or consult of the card: its board card when it still has one, else what the history kept of it. */
 type LinkedTask = {
-  kind: 'review' | 'consult' | 'triage'
   key: string
   round: number
   taskId: string
@@ -71,10 +66,6 @@ type LinkedTask = {
   workerEnded?: boolean
   /** A consult's question, from the asker's brief. */
   question: string | null
-  /** A triage: what it changed in the task's worktree, as the board saw on its completion. */
-  worktreeChanged: string | null
-  /** A triage: its item list, from its spec, else as the card's history kept it; null when neither holds it. */
-  items: TriageListed[] | null
 }
 
 type Context = {
@@ -83,7 +74,7 @@ type Context = {
   rounds: TaskRound[]
   reviews: LinkedTask[]
   consults: LinkedTask[]
-  triages: Array<LinkedTask & { reportItems: TriageItem[] }>
+  triages: ReturnType<typeof cardTriagesOf>
   lines: string[]
   runs: RecordedRun[]
   agents: Agent[]
@@ -144,32 +135,26 @@ function reportRounds(item: BoardItem, history: CardHistory | null): TaskRound[]
   return [...rounds.values()].sort((a, b) => a.round - b.round || a.taskId.localeCompare(b.taskId))
 }
 
-/** The card's review, consult and triage tasks, with a history entry whose card is gone added as itself. */
-function linkedTasks(kind: 'review' | 'consult' | 'triage', cards: BoardItem[], history: CardHistory | null): LinkedTask[] {
+/** The card's review and consult tasks, with a history entry whose card is gone added as itself. */
+function linkedTasks(kind: 'review' | 'consult', cards: BoardItem[], history: CardHistory | null): LinkedTask[] {
   const tasks = new Map<string, LinkedTask>()
   for (const card of cards) {
-    const round = (kind === 'review' ? card.reviewRound : kind === 'consult' ? card.consultRound : card.triageRound) ?? 1
+    const round = (kind === 'review' ? card.reviewRound : card.consultRound) ?? 1
     tasks.set(card.key, {
-      kind,
       key: card.key,
       round,
       taskId: card.taskId ?? '',
       persona: card.persona,
-      // A review's latest report wins over the card's copy; a triage's too.
       report: latestReportOf(card) ?? null,
       saved: savedReport(history, card.taskId ?? ''),
       status: card.status,
       workerEnded: card.workerEnded,
-      question: kind === 'consult' ? briefSection(card.brief, 'Question') || null : null,
-      worktreeChanged: kind === 'triage' ? (card.rounds?.at(-1)?.worktreeChanged ?? null) : null,
-      items: kind === 'triage' ? triageListOf({ brief: card.brief, triageItems: keptTriageItems(history, card.taskId) }) : null
+      question: kind === 'consult' ? briefSection(card.brief, 'Question') || null : null
     })
   }
-  const linked: HistoryLinked[] = (history?.linked ?? []).filter((entry) => entry.kind === kind)
-  for (const entry of linked) {
-    if (tasks.has(entry.key) || [...tasks.values()].some((task) => task.taskId === entry.taskId)) continue
+  for (const entry of history?.linked ?? []) {
+    if (entry.kind !== kind || tasks.has(entry.key) || [...tasks.values()].some((task) => task.taskId === entry.taskId)) continue
     tasks.set(entry.key, {
-      kind,
       key: entry.key,
       round: entry.round,
       taskId: entry.taskId,
@@ -177,9 +162,7 @@ function linkedTasks(kind: 'review' | 'consult' | 'triage', cards: BoardItem[], 
       report: null,
       saved: entry.report ?? null,
       status: null,
-      question: null,
-      worktreeChanged: null,
-      items: triageListOf({ triageItems: entry.items })
+      question: null
     })
   }
   // A stable sort by round keeps the order the board linked them in (oldest first), which a key sort loses.
@@ -197,10 +180,7 @@ function contextOf(input: CardReportInput): Context {
     rounds: reportRounds(item, history),
     reviews: linkedTasks('review', reviewTasksOf(item, all, renamed), history),
     consults: linkedTasks('consult', consultTasksOf(item, all, renamed), history),
-    triages: linkedTasks('triage', triageTasksOf(item, all, renamed), history).map((triage) => ({
-      ...triage,
-      reportItems: countsAsFailed(triage) ? [] : triageReportItems(triage.report?.body, triage.saved?.text)
-    })),
+    triages: cardTriagesOf(item, all, history, renamed),
     lines,
     runs,
     agents,
