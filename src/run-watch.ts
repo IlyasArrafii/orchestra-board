@@ -161,6 +161,10 @@ export function readKilledCheck(value: unknown): KilledCheck | null {
   return { requestId: check.requestId, home: { runId: home.runId, terminal: home.terminal } }
 }
 
+/**
+ * The silence timer's own kill. A class, so `replay` tells its own timer from an Orca error that carries the same
+ * message text (such a replay logs nothing).
+ */
 class NoKeepaliveError extends Error {
   constructor(readonly seconds: number) {
     super(`orca sent no keepalive for ${seconds} s, so the check was started again`)
@@ -190,6 +194,11 @@ export class RunWatcher {
    * check answers.
    */
   private killed: KilledCheck | null = null
+  /**
+   * The request whose no-keepalive line the replay logged last. One field, never cleared: a request ID never comes
+   * back (each check takes a fresh random one, and a replay asks only the stored one) and the board makes one
+   * watcher per activation, so resetting it in start() or keeping a set would add nothing.
+   */
   private loggedReplayRequest: string | null = null
   /** A check the watch killed because Orca said its terminal was closed (and why): the next check moves. */
   private closed: { terminal: string; reason: string } | null = null

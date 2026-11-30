@@ -3,27 +3,29 @@ import { ChildProcess } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { assert, test } from 'orca/testing'
-import { AttentionStore, RunWatcher, checkWaitArgs, settleFailedStop, dispatchHealth, parseCheckOutput, readKilledCheck, setWaitSpawner, setWatchTiming, terminalClosed, withAttention, type AttentionEntry, type KilledCheck } from './run-watch'
+import { AttentionStore, RunWatcher, checkWaitArgs, settleFailedStop, dispatchHealth, parseCheckOutput, readKilledCheck, setWaitSpawner, setWatchTiming, terminalClosed, withAttention, type AttentionEntry, type KilledCheck, type RunWatcherDeps } from './run-watch'
 import { messagePayload, retryWorkerArgs, type OrcaCall } from './task-actions'
 import type { Agent, BoardItem, WatchStatus } from './protocol'
 
 const HOME = { terminal: 'term_board', runId: 'run_board' }
 
-function storedReplay(keepaliveMs: number, backoffMs = 2_000) {
+type StoredReplayOptions = Partial<Pick<RunWatcherDeps, 'home' | 'terminalClosed'>> & { probeMs?: number }
+
+function storedReplay(keepaliveMs: number, backoffMs = 2_000, options: StoredReplayOptions = {}) {
   const requestId = 'stored-request'
   const logs: string[] = []
   const events = new EventEmitter()
   let lastChild: ChildProcess | undefined
   const watcher = new RunWatcher({
-    home: async () => HOME,
-    terminalClosed: async () => null,
+    home: options.home ?? (async () => HOME),
+    terminalClosed: options.terminalClosed ?? (async () => null),
     env: () => ({}),
     status: () => {},
     log: (line) => logs.push(line),
     onMessages: () => {},
     killed: { load: async () => ({ requestId, home: HOME }), save: () => {} }
   })
-  setWatchTiming({ keepaliveMs, backoffMs })
+  setWatchTiming({ keepaliveMs, backoffMs, ...(options.probeMs === undefined ? {} : { probeMs: options.probeMs }) })
   setWaitSpawner((args) => {
     const child = Object.assign(new ChildProcess(), {
       stdout: new PassThrough(),
@@ -33,12 +35,12 @@ function storedReplay(keepaliveMs: number, backoffMs = 2_000) {
       }
     })
     lastChild = child
-    events.emit('check', { id: args.at(-1), child })
+    events.emit('check', { id: args.at(-1), args, child })
     return child
   })
   return {
     requestId, logs, watcher,
-    async nextCheck(): Promise<{ id: string; child: ChildProcess & { stdout: PassThrough } }> {
+    async nextCheck(): Promise<{ id: string; args: string[]; child: ChildProcess & { stdout: PassThrough } }> {
       const [check] = await once(events, 'check', { signal: AbortSignal.timeout(5_000) })
       assert.ok(check.id)
       return check
@@ -98,6 +100,53 @@ test('a stopped replay logs nothing when its silence timer fires', async () => {
     await new Promise<void>((resolve) => setTimeout(resolve, keepaliveMs * 3))
     assert.equal(replay.watcher.running, false)
     assert.deepEqual(replay.logs, [])
+  } finally {
+    replay.dispose()
+  }
+})
+
+test('a replay ended by a moved home logs nothing and asks the same request again', async () => {
+  const replay = storedReplay(500)
+  try {
+    const started = replay.nextCheck()
+    replay.watcher.start()
+    const first = await started
+    assert.equal(first.id, replay.requestId)
+    // The kill leaves the replay's pipes open, so its silence timer still settles it after the move.
+    replay.watcher.restart()
+    assert.ok(first.child.killed)
+    const retry = await replay.nextCheck()
+    assert.equal(retry.id, replay.requestId)
+    assert.deepEqual(replay.logs, [])
+  } finally {
+    replay.dispose()
+  }
+})
+
+test('a replay ended by a closed terminal logs only the home setup line and asks the same request on the new terminal', async () => {
+  const nextHome = { terminal: 'term_next', runId: HOME.runId }
+  let closed: string | null = null
+  const replay = storedReplay(500, 2_000, {
+    probeMs: 10,
+    terminalClosed: async () => closed,
+    home: async (reopen) => (reopen ? nextHome : HOME)
+  })
+  try {
+    const started = replay.nextCheck()
+    replay.watcher.start()
+    const first = await started
+    assert.equal(first.id, replay.requestId)
+    // The terminal probe kills the replay while its pipes stay open.
+    closed = 'not connected'
+    const retry = await replay.nextCheck()
+    closed = null
+    assert.ok(first.child.killed)
+    assert.equal(retry.id, replay.requestId)
+    assert.equal(retry.args[retry.args.indexOf('--terminal') + 1], nextHome.terminal)
+    assert.equal(retry.args[retry.args.indexOf('--run') + 1], nextHome.runId)
+    assert.deepEqual(replay.logs, [
+      `The board's terminal ${HOME.terminal} is closed or gone, so the board's Run moved to terminal ${nextHome.terminal}.`
+    ])
   } finally {
     replay.dispose()
   }
