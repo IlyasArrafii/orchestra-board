@@ -95,6 +95,7 @@ import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardRev
 import {
   answerQuestion,
   appendReview,
+  appendReviewPair,
   assignSpec,
   briefTemplate,
   checksOutsideMerge,
@@ -3212,9 +3213,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           if (personSendBackPending(lines, note, reviewLinesOf(launched.spec), orcaTime(launched.created_at))) return
         }
       }
-      const now = new Date()
-      await appendReview(folder, lock.key, 'Changes requested', note, now, author)
-      await appendReview(folder, lock.key, 'Rework', reworkLine(name), now, author)
+      // One write for the pair: a read never sees the Changes requested line without the Rework line after it.
+      await appendReviewPair(folder, lock.key, note, reworkLine(name), new Date(), author)
     }
     const started = await startCard(folder, lock, item, item.persona, 'rework', prepare, person ? 'person' : 'board')
     // The lead's triage sends a card back once, using no review round; every other send-back is a round of review.
