@@ -10749,7 +10749,15 @@ const cleanupLog = (dir: string) => logLines(dir).filter((line) => line.type ===
 
 const RENAMED_TASK_A_KEY = 'spec:renamed-engineer-ship-it'
 const saveEngineerName = (worker: Worker, name: string) =>
-  worker.request('team.saveAgent', { agent: { ...AGENT_A, name, team: null, model: null, effort: null, color: '#3b82f6', note: '' }, prompt: '# Agent A\nYou build.\n', create: false }) as Promise<TeamState>
+  // A board pass can hold a card job during the rename, so retry after that refusal.
+  waitFor(async () => {
+    try {
+      return (await worker.request('team.saveAgent', { agent: { ...AGENT_A, name, team: null, model: null, effort: null, color: '#3b82f6', note: '' }, prompt: '# Agent A\nYou build.\n', create: false })) as TeamState
+    } catch (error) {
+      if (/is starting or changing a task/.test(error instanceof Error ? error.message : String(error))) return undefined
+      throw error
+    }
+  }, WAIT_MS, `the engineer rename to "${name}"`)
 const mergeStatus = async (worker: Worker, key: string) =>
   ((await worker.request('task.mergeStatus', { key })) as { view: MergeView | null }).view
 
