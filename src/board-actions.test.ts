@@ -2790,7 +2790,18 @@ const checkWorktreesOf = (repo: string) => String(git(repo, 'worktree', 'list'))
  * Waits until the temporary worktree of the checks is gone. The board removes it after it posts a failed or conflict
  * phase (the finally around the checks), so a test that saw that phase waits for the removal.
  */
-const checksCleanedUp = (repo: string) => waitFor(() => checkWorktreesOf(repo).length === 0 || undefined)
+const checksCleanedUp = (repo: string) => waitFor(() => {
+  try {
+    return checkWorktreesOf(repo).length === 0 || undefined
+  } catch (error) {
+    // Git can see a linked worktree record while its files are being removed.
+    if (error instanceof Error && 'stderr' in error && Buffer.isBuffer(error.stderr) &&
+        /(?:^|[\s'"\/\\])\.git[\/\\]worktrees[\/\\][^\/\\\r\n]+[\/\\][^\/\\\r\n\s]/.test(error.stderr.toString())) {
+      return undefined
+    }
+    throw error
+  }
+}, WAIT_MS, 'removal of the temporary worktree of the checks')
 
 /** A check that passes only when the merged README.md holds `text`; it runs from the temporary worktree's root. */
 const readmeHas = (text: string) => `${testNodeCommand()} -e "process.exit(require('fs').readFileSync('README.md','utf8').includes('${text}')?0:1)"`
@@ -3299,9 +3310,9 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       boardSees(bin, tasks)
       await worker.request('board.load', { force: true })
       const unmerged = async () => {
+        await checksCleanedUp(repo)
         assert.equal(String(git(repo, 'log', '--merges', '--format=%s', 'main')), '', 'nothing was merged')
         assert.ok(hasShipBranch(repo) && existsSync(wt), 'the branch and its worktree stay')
-        await checksCleanedUp(repo)
         assert.deepEqual(checkWorktreesOf(repo), [], 'no temporary worktree of the checks is left')
       }
 
