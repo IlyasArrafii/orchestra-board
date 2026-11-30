@@ -1,7 +1,8 @@
 // Cards the board acts on by itself later, by team folder and card key: a start that waits for the team's checkout
-// to be clean (CheckoutWait), an inbox card that waits for the team's picker to choose its worker (PickWait), and a
-// review whose reviewer has not started yet (ReviewWait); when each waiting card became ready (ReadySince), and the cards
-// the person queued for a worker slot (StartQueue).
+// to be clean (CheckoutWait), an inbox card that waits for the team's picker to choose its worker (PickWait), a review
+// whose reviewer has not started yet (ReviewWait), and a Done card whose cleanup waits for a lead's run to end
+// (CleanupWait); when each waiting card became ready (ReadySince), and the cards the person queued for a worker slot
+// (StartQueue).
 // They live in the plugin's storage, not the team folder (a write there reloads a dev plugin loaded from it), so a
 // reload or an Orca restart in between does not lose them.
 
