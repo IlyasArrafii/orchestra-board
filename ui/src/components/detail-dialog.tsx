@@ -47,6 +47,7 @@ import {
   type NextAction,
   type NextStep
 } from '@shared/model'
+import { withSentenceStop } from '@shared/sentence'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ButtonGroup } from '@/components/ui/button-group'
@@ -816,7 +817,7 @@ export function DetailDialog({
                     <p className="text-xs leading-snug text-muted-foreground">
                       {item.attention.reason === 'limit'
                         ? item.attention.resets
-                          ? `${item.attention.text} The board tells ${item.attention.agent} to continue a minute after it resets ${item.attention.resets}.`
+                          ? withSentenceStop(`${item.attention.text} The board tells ${item.attention.agent} to continue a minute after it resets ${item.attention.resets}`)
                           : `${item.attention.text} The message names no reset time.`
                         : `${item.attention.text} It turns into Needs you after 15 minutes without a report or any activity.`}
                     </p>

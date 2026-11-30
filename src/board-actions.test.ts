@@ -6561,6 +6561,22 @@ test('try again at pauses a worker until one minute after the reset and notifies
     })
   ))
 
+test('a reset time that ends in "p.m." ends the usage-limit notice with its own dot', () =>
+  withPauseClock(new Date(2026, 10, 11, 10).toISOString(), () =>
+    withBoard({ 'agent-a-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker, host }) => {
+      fake.tasks.push({ ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' })
+      boardSees(bin, fake.tasks)
+      await shipItCard(worker)
+      await seeded(host, dir)
+
+      sendMail(bin, limitHit("Details from the agent: You've hit your 5-hour limit · resets 6:40 p.m."))
+      const paused = await waitForCard(worker, (item) => item.attention?.kind === 'paused')
+      assert.equal(paused.label, 'Paused: usage limit, resets 6:40 p.m.')
+      await waitFor(() => (shown(host).length ? true : undefined))
+      assert.equal(shown(host)[0].body, 'Ship it: Agent A hit a usage limit; the board continues the session after it resets 6:40 p.m.')
+    })
+  ))
+
 /** The card's history file (state/history/<spec>.json), or undefined while there is none. */
 const historyOf = (dir: string, name: string): CardHistory | undefined => {
   const file = join(dir, 'state', 'history', `${name}.json`)
