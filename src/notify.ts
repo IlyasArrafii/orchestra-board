@@ -330,31 +330,33 @@ export function lastOutputLine(body: string): string {
   return last.length > 300 ? `${last.slice(0, 299)}…` : last
 }
 
-const RESET_TEXT = /\b(?:resets?\s+(?:at\s+)?|(?<retry>try\s+again\s+at)\s+)(?<stamp>(?:(?<month>[a-z]+)\s+(?<day>\d{1,2})(?:st|nd|rd|th)?,\s+(?<year>\d{4})\s+)?(?:(?<hour12>\d{1,2})(?::(?<minute12>\d{2}))?\s*(?<meridiem>[ap])\.?m\.?|(?<hour24>\d{1,2}):(?<minute24>\d{2}))(?:\s*\((?<zone>[^)]+)\))?)/i
+const RESET_TEXT = /\b(?:resets?\s+(?:at\s+)?|try\s+again\s+at\s+)(?<stamp>(?:(?<month>[a-z]+)\s+(?<day>\d{1,2})(?:st|nd|rd|th)?,\s+(?<year>\d{4})\s+)?(?:(?<hour12>\d{1,2})(?::(?<minute12>\d{2}))?\s*(?<meridiem>[ap])(?:\.m\.?|m)|(?<hour24>\d{1,2}):(?<minute24>\d{2}))(?:\s*\((?<zone>[^)]+)\))?)/i
 const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december']
 
 /**
- * Read the clock time after "resets" or "try again at" in the named zone, or the machine's zone by default.
- * An explicit date fixes the day. Otherwise use the next occurrence, or the one within the past hour if the
- * message waited before the board read it. Null when the text names no valid time.
+ * A usage-limit message's reset time: after "resets" ("resets 6:40pm (Asia/Jakarta)", "resets Nov 28, 2026 10:40 AM")
+ * or "try again at" ("try again at 10:40 a.m."), `text` is the time as the message wrote it, without the full stop
+ * that ends its sentence, and `at` the moment a 12- or 24-hour clock shows it, in its zone in brackets or else the
+ * machine's. A date fixes the day; without one it is the next time the clock shows it, or the one within the past hour
+ * when the message waited before the board read it. Null when the text names no valid time.
  */
 export function readReset(text: string, now: number): Reset | null {
-  const match = RESET_TEXT.exec(text)?.groups
-  if (!match) return null
-  let hour = Number(match.hour12 ?? match.hour24)
-  const minute = Number(match.minute12 ?? match.minute24 ?? 0)
-  if (match.meridiem) {
+  const groups = RESET_TEXT.exec(text)?.groups
+  if (!groups) return null
+  let hour = Number(groups.hour12 ?? groups.hour24)
+  const minute = Number(groups.minute12 ?? groups.minute24 ?? 0)
+  if (groups.meridiem) {
     if (hour < 1 || hour > 12) return null
-    hour = (hour % 12) + (match.meridiem.toLowerCase() === 'p' ? 12 : 0)
+    hour = (hour % 12) + (groups.meridiem.toLowerCase() === 'p' ? 12 : 0)
   }
   if (hour > 23 || minute > 59) return null
-  const tz = validZone(match.zone?.trim()) ?? localZone()
-  const stamp = (match.retry ? match.stamp.replace(/([ap]m)\.(?=\s*\(|$)/i, '$1') : match.stamp).trim().replace(/\s+/g, ' ')
-  if (match.month) {
-    const name = match.month.toLowerCase()
+  const tz = validZone(groups.zone?.trim()) ?? localZone()
+  const stamp = groups.stamp.trim().replace(/\s+/g, ' ')
+  if (groups.month) {
+    const name = groups.month.toLowerCase()
     const month = MONTHS.findIndex((month) => name === month || name === month.slice(0, 3)) + 1
-    const year = Number(match.year)
-    const day = Number(match.day)
+    const year = Number(groups.year)
+    const day = Number(groups.day)
     if (month === 0 || year < 100 || new Date(Date.UTC(year, month - 1, day)).getUTCDate() !== day) return null
     return { at: zonedTime(year, month, day, hour, minute, tz), text: stamp }
   }
