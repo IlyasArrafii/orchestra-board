@@ -23,7 +23,7 @@ import {
   savedReport,
   saveFullReport
 } from './card-detail'
-import { historySteps } from './shared/model'
+import { alsoLine, historySteps } from './shared/model'
 import type { GitRunner } from './git-history'
 import type { Agent, BoardItem, QuestionRecord, TaskRound } from './protocol'
 import type { RecordedRun } from './task-actions'
@@ -323,6 +323,8 @@ const TRIAGE_BODY = [
 ].join('\n')
 const triageOf = (patch: Partial<BoardItem> = {}) =>
   item({ key: 'spec:lead-triage-ship-it', title: 'Triage — Ship it', persona: 'lead', specFile: 'tasks/lead-triage-ship-it.md', triages: 'tasks/agent-a-ship-it.md', triageRound: 1, taskId: 'task_t', status: 'completed', column: 'Done', report: triageReport(TRIAGE_BODY), ...patch })
+const secondTriage = (patch: Partial<BoardItem>) =>
+  triageOf({ key: 'spec:triage-r2', specFile: 'tasks/triage-r2.md', triageRound: 2, taskId: 'task_t2', ...patch })
 const followUpCard = (title: string, patch: Partial<BoardItem> = {}) =>
   item({ key: `spec:agent-a-${title.toLowerCase().replace(/ /g, '-')}`, title, specFile: `tasks/agent-a-${title.toLowerCase().replace(/ /g, '-')}.md`, column: 'Backlog', state: 'not-started', status: null, followUpOf: 'Ship it', followUpFrom: 'Lead (lead), through inbox/', ...patch })
 
@@ -350,13 +352,44 @@ test("a follow-up's Why line also comes from a triage that only its parent's his
       JSON.stringify({ version: 1, savedAt: '', rounds: [], linked: [{ kind: 'triage', key: 'spec:lead-triage-ship-it', round: 1, taskId: 'task_gone', report: saved }] })
     )
     const retry = followUpCard('Retry the upload')
-    const detail = await cardDetail(retry, [PARENT, retry], { repoRoot: null, teamFolder: team, runs: [], agents })
+    const context = { repoRoot: null, teamFolder: team, runs: [], agents }
+    const detail = await cardDetail(retry, [PARENT, retry], context)
     assert.deepEqual(detail.followUpWhy, [{ item: 'Retry on timeout', reason: 'the upload hangs' }])
+    const parent = await cardDetail(PARENT, [PARENT, retry], context)
+    assert.deepEqual(parent.triageCounts, { questions: 0, wontfix: 1 })
+    assert.equal(alsoLine(parent.triageCounts), 'Also: 1 wontfix → History')
+
+    const latest = secondTriage({ report: triageReport('- [ready-for-agent] Retry on disconnect — the upload stops — task: Retry the upload\n- [needs-info] Which base?') })
+    const mixed = [PARENT, latest, retry]
+    assert.deepEqual((await cardDetail(retry, mixed, context)).followUpWhy, [
+      { item: 'Retry on timeout', reason: 'the upload hangs' },
+      { item: 'Retry on disconnect', reason: 'the upload stops' }
+    ])
+    assert.equal(alsoLine((await cardDetail(PARENT, mixed, context)).triageCounts), 'Also: 1 question for you · 1 wontfix → History')
     // The triage card is still on the board with an empty Orca report: the full report the history kept for its task.
     const kept = triageOf({ taskId: 'task_gone', report: triageReport('Triaged.') })
     assert.deepEqual((await cardDetail(retry, [PARENT, kept, retry], { repoRoot: null, teamFolder: team, runs: [], agents })).followUpWhy, [{ item: 'Retry on timeout', reason: 'the upload hangs' }])
     assert.deepEqual((await cardDetail(PARENT, [PARENT, kept, retry], { repoRoot: null, teamFolder: team, runs: [], agents })).triageCounts, { questions: 0, wontfix: 1 })
   }, () => removeTempFolder(team))
+})
+
+test('the Also line counts a repeated question once across triages', async () => {
+  const first = triageOf({ report: triageReport('- [ready-for-human] Pick a base — Which base should we use?') })
+  const latest = secondTriage({ report: triageReport('- [needs-info]    WHICH  BASE should we USE?\n- [needs-info] Is the log kept?') })
+  const detail = await cardDetail(PARENT, [PARENT, first, latest], { repoRoot: null, runs: [], agents })
+  assert.deepEqual(detail.triageCounts, { questions: 2, wontfix: 0 })
+  assert.equal(alsoLine(detail.triageCounts), 'Also: 2 questions for you → History')
+})
+
+test('the Also line keeps earlier outcomes while a later triage runs and adds its wontfix when it reports', async () => {
+  const first = triageOf({ report: triageReport('- [needs-info] Which base?\n- [wontfix] Rewrite the parser') })
+  const running = secondTriage({ status: 'dispatched', report: null })
+  const context = { repoRoot: null, runs: [], agents }
+  const during = await cardDetail(PARENT, [PARENT, first, running], context)
+  assert.deepEqual(during.triageCounts, { questions: 1, wontfix: 1 })
+  const latest = secondTriage({ report: triageReport('- [wontfix] Replace the cache') })
+  const after = await cardDetail(PARENT, [PARENT, first, latest], context)
+  assert.equal(alsoLine(after.triageCounts), 'Also: 1 question for you · 2 wontfix → History')
 })
 
 test("a parent's details count its triage's questions and wontfix items, list the cards it wrote, and the removed ones with their out-of-scope file", async () => {

@@ -11,7 +11,7 @@ import type { BoardReport, QuestionActed, QuestionRecord } from './protocol'
 import { clipLine, type LogDraft } from './event-log'
 import { STATE_DIR } from './board-cli'
 import { writeWhole } from './task-actions'
-import { answerCommand, answeredText, bracketedLine, commandCardName, DETAIL_SEPARATOR, isAction, isQuestionOutcome, questionOpen, questionStatusText, questionTime, reportedFailureText, unquoteTitle, type TriageItem } from './shared/model'
+import { answerCommand, answeredText, bracketedLine, commandCardName, DETAIL_SEPARATOR, folded, isAction, isQuestionOutcome, questionOpen, questionStatusText, questionTime, reportedFailureText, unquoteTitle, type TriageItem } from './shared/model'
 
 export const QUESTIONS_FILE = 'questions.json'
 /** What `orchestra-board questions` prints: the CLI's contract. */
@@ -79,8 +79,6 @@ export class QuestionStore {
     return next
   }
 }
-
-const folded = (text: string) => text.replace(/\s+/g, ' ').trim().toLowerCase()
 
 /** A card's questions and actions, by number. */
 export const questionsOf = (state: Pick<QuestionsState, 'questions'>, card: string): QuestionRecord[] =>
