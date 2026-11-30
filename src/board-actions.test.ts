@@ -3244,6 +3244,32 @@ test("Approve & merge removes the worktree and the branch when round 1's session
   ), () => removeTempFolder(wt))
 })
 
+test('Approve & merge that keeps the worktree still offers its Clean up, as the same card does after Clean up', () => {
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipCommits(repo, fake, 1)
+      // A person's session is open in the worktree, so the cleanup closes the card's sessions and keeps it.
+      fake.terminals.push({ handle: 'term_person', title: 'My session', worktreePath: wt, connected: true, orphaned: false, agentIdentity: 'claude' })
+      const tasks = approvedShip()
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      await worker.request('board.load', { force: true })
+      await worker.request('task.merge', { key: SHIP_KEY })
+      const done = await mergeEnd(worker)
+      assert.equal(done.phase, 'merged', `${done.message} ${JSON.stringify(done.steps)}`)
+      assert.match(done.cleanup ?? '', /Kept the worktree and the branch orchestra\/agent-a-ship-it/)
+      assert.equal(done.cleanupLeft, true, 'the Cleanup step offers Clean up')
+      await worker.request('board.load', { force: true })
+      const detail = (await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }
+      assert.deepEqual(detail.item.cleanup, { sessions: 0, worktree: wt, branch: null, inMergeSection: true }, "the details read the card's Clean up too")
+    },
+    { git: true, agents: [AGENT_B], workers: [retained('task_1'), retained('task_2')] }
+  ), () => removeTempFolder(wt))
+})
+
 test("a task with a commit in each of two rounds lands as one commit, and after the cleanup round 1 still shows its own commit", () => {
   const review = '# Agent B\n\n---\n\n# Task: Review — Ship it\n\n**Priority:** P1\n**Reviews:** tasks/agent-a-ship-it.md (round 2)\n\nReview it.\n'
   const report = (subject: string) => JSON.stringify({ outcome: 'succeeded', subject, body: `${subject}, because it was asked.`, filesModified: ['README.md'] })
@@ -10784,7 +10810,7 @@ test("a card closed while the lead's triage works keeps the triage's session unt
       const steps = await questionHistory(worker)
       assert.ok(steps.some((step) => step.title.startsWith('Agent C triaged') && step.aside === 'blocks the merge'), 'read as a finished triage')
       assert.ok(!steps.some((step) => step.title.startsWith('Triage stopped')))
-      assert.deepEqual(cleanupLog(dir), ['cleanup: Closed 3 sessions of the task.'], 'the cleanup that ran by itself is in the event log, as one that ran at the verdict would be')
+      assert.deepEqual(cleanupLog(dir), ['cleanup: Closed 3 sessions of the task.'], "the cleanup the board runs by itself writes a cleanup line, and a verdict's own cleanup writes none")
     },
     QUESTIONS_TEAM
   ))

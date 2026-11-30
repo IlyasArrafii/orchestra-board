@@ -188,6 +188,7 @@ import {
   writeWorkRules,
   type BoardHome,
   type CleanupDeps,
+  type CleanupInput,
   type ConsultContext,
   type InboxMessage,
   type OrcaTaskRow,
@@ -799,8 +800,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     if (asked.length) answer.item.questions = asked
     // What a Done card still holds, for Clean up: open sessions, and on Merged its worktree. Reading it changes nothing.
     if (folder && item.column === 'Done') {
-      const input = { repoRoot: dirname(folder), taskIds: cardTaskIds(item, [...fullItems.values()], runs, teamState?.config.renamed), branch: item.branch, merged: item.state === 'merged' }
-      answer.item.cleanup = await cleanupLeft(cleanupDeps(), input).catch((error: unknown) => {
+      answer.item.cleanup = await cleanupLeft(cleanupDeps(), cleanupLeftInput(folder, item, runs)).catch((error: unknown) => {
         orca.log(`What "${item.title}" still holds was not read: ${errorMessage(error)}`)
         return null
       })
@@ -2188,9 +2188,23 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     if (finished) void load(true)
   }
 
+  /**
+   * What a reading of what a card's cleanup left takes: its task IDs, its branch and whether it is Merged. A caller that
+   * knows better than the card passes the branch and merged: Approve & merge holds the card it read before the board
+   * marked it Merged.
+   */
+  function cleanupLeftInput(folder: string, item: BoardItem, runs: RecordedRun[], known?: { branch: string | null; merged: boolean }): Omit<CleanupInput, 'saveHistory' | 'teamFolder'> {
+    return {
+      repoRoot: dirname(folder),
+      taskIds: cardTaskIds(item, [...fullItems.values()], runs, teamState?.config.renamed),
+      branch: known?.branch ?? item.branch,
+      merged: known?.merged ?? item.state === 'merged'
+    }
+  }
+
   /** Whether the card still holds something a cleanup keeps: an open session, and on Merged its worktree or branch. */
   async function leftAfterCleanup(folder: string, item: BoardItem): Promise<boolean> {
-    const input = { repoRoot: dirname(folder), taskIds: cardTaskIds(item, [...fullItems.values()], await readRuns(folder), teamState?.config.renamed), branch: item.branch, merged: item.state === 'merged' }
+    const input = cleanupLeftInput(folder, item, await readRuns(folder))
     return Boolean(await cleanupLeft(cleanupDeps(), input).catch(() => null))
   }
 
@@ -2576,7 +2590,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       await keep(merged)
       const after = await cleanUpCardResult(folder, item, lock.key, true)
       const runs = await readRuns(folder)
-      const left = await cleanupLeft(cleanupDeps(), { repoRoot, taskIds: cardTaskIds(item, [...fullItems.values()], runs, teamState?.config.renamed), branch, merged: true }).catch(() => null)
+      const left = await cleanupLeft(cleanupDeps(), cleanupLeftInput(folder, item, runs, { branch, merged: true })).catch(() => null)
       const final: MergeView = { ...merged, cleanup: after.message || null, cleanupLeft: Boolean(left), cleanupResult: after.result }
       await keep(final)
       return { final, title: item.title, short, doneKey: `done:${item.taskId ?? item.key}` }
