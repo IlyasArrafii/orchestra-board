@@ -3646,6 +3646,7 @@ ${section}` }
    * on it: the person decides those.
    */
   async function retryPicks(folder: string): Promise<void> {
+    // A refresh after queue settlement can see renamed specs before their picker waits have moved.
     while (renaming) await renaming
     await pickWait.settle(folder, fullItems)
     const keys = await pickWait.keys(folder)
@@ -4716,7 +4717,7 @@ ${section}` }
    * slot); only startQueued starts these. Apart from those, a card that waits for its dependencies or removed cards, a
    * manual card, a card with no worker yet, and a task Orca queues on its own dependencies are never in it.
    */
-  async function queueCandidates(folder: string, config: TeamConfig): Promise<{ keys: string[]; checkout: string[] }> {
+  async function queueCandidates(folder: string, config: TeamConfig): Promise<{ keys: string[]; checkout: string[]; queued: Record<string, QueuedStart> }> {
     const picking = new Set(await pickWait.keys(folder))
     const waiting = new Set(await checkoutWait.keys(folder))
     const queued = await startQueue.entries(folder)
@@ -4737,7 +4738,7 @@ ${section}` }
         if (unstarted(item) && !item.startManual && !refused) found.push(key)
       } else if (readyToStart(item) && item.persona !== '-' && !readyTried.has(key)) found.push(key)
     }
-    return { keys: found, checkout }
+    return { keys: found, checkout, queued }
   }
 
   /**
@@ -4745,7 +4746,7 @@ ${section}` }
    * run records and the starts under way. `extra`: the card a start site holds under its lock, as it is now (its worker
    * picked, not on the board read yet), ranked as one of the queue.
    */
-  async function slotState(folder: string, config: TeamConfig, extra?: { key: string; item: BoardItem }): Promise<{ plan: SlotPlan; busy: Set<string>; checkout: string[] }> {
+  async function slotState(folder: string, config: TeamConfig, extra?: { key: string; item: BoardItem }): Promise<{ plan: SlotPlan; busy: Set<string>; checkout: string[]; queued: Record<string, QueuedStart> }> {
     const items = [...fullItems.values()]
     const resolving = (await mergeViews.all(folder))
       .filter((view) => view.phase === 'resolving' && view.resolver && !view.resolver.waiting && !(view.resolver.pausedAt && !view.resolver.activeAt))
@@ -4771,7 +4772,7 @@ ${section}` }
     const listed = extra ? [...items.filter((item) => item.key !== extra.key), { ...extra.item, key: extra.key }] : items
     if (extra) candidates.push(extra.key)
     const plan = slotPlan({ items: listed, candidates, readySince: await readySince.entries(folder), busy: busy.size, max: maxWorkersOf(config.board.maxWorkers) })
-    return { plan, busy, checkout: found.checkout.filter((key) => !busy.has(key)) }
+    return { plan, busy, checkout: found.checkout.filter((key) => !busy.has(key)), queued: found.queued }
   }
 
   /**
@@ -4814,8 +4815,7 @@ ${section}` }
    * (slotMarks; a card the person queued that waits for a clean checkout is marked out of line).
    */
   async function slotPicture(folder: string, config: TeamConfig): Promise<{ plan: SlotPlan; busy: Set<string>; queued: Record<string, QueuedStart>; marks: Map<string, WorkerSlot> }> {
-    const { plan, busy, checkout } = await slotState(folder, config)
-    const queued = await startQueue.entries(folder)
+    const { plan, busy, checkout, queued } = await slotState(folder, config)
     const marks = slotMarks(plan, queued)
     for (const key of checkout) marks.set(key, { place: 0, busy: plan.busy, max: plan.max, as: null, waiting: 0, ahead: false, byYou: { agent: queued[key].agent }, checkout: true })
     return { plan, busy, queued, marks }
@@ -4877,6 +4877,7 @@ ${section}` }
     // A read can see a moved spec while its queue entry is still under the old name.
     while (renaming) await renaming
     await startQueue.settle(folder, fullItems)
+    // A rename can move specs during the storage write. Wait for their ready stamps to move before updating them.
     while (renaming) await renaming
     const queued = await startQueue.entries(folder)
     const picking = new Set(await pickWait.keys(folder))
@@ -4938,6 +4939,7 @@ ${section}` }
     const name = (id: string) => config.agents.find((agent) => agent.id === id)?.name ?? id
     // Git runs once a pass, and only for a card that waits; a check that fails counts as not clean.
     const dirty = () => checkoutDirty(folder)
+    // A refresh after queue settlement can see renamed specs before their checkout waits have moved.
     while (renaming) await renaming
     await checkoutWait.settle(folder, fullItems)
     const waiting = new Set(await checkoutWait.keys(folder))
@@ -5687,8 +5689,9 @@ ${section}` }
    * Each pass, after the board's own starts: the cards the person queued (Start next…, `start --next`) start by
    * themselves, in the queue's order, while a worker slot is free, each as the person's Start does with the worker they
    * chose, a `**Start:** manual` card too: ticking it was their Start, given ahead. A start refused for the checkout's
-   * uncommitted work keeps the card queued (queueCandidates leaves it out of line until the checkout is clean); any
-   * other failure takes it out of the queue, says so once, and the card waits for Start again.
+   * uncommitted work keeps the card queued (queueCandidates leaves it out of line until the checkout is clean).
+   * If the card changed, log the refusal and leave its queue entry to the move, removal, or next settlement.
+   * A failed start drops the entry, warns the person once, and waits for Start again.
    */
   async function startQueued(folder: string): Promise<void> {
     const byYou = await startQueue.entries(folder)
@@ -5714,14 +5717,15 @@ ${section}` }
             const chosen = item.persona === '-' ? (entry.agent ?? undefined) : undefined
             return (await personStart(folder, lock, item, chosen, chosen ? entry.how : undefined)).name
           } catch (error) {
-            if (!(error as PickFailure).uncommitted) await startQueue.delete(folder, ...lock.names)
+            const flags = error as PickFailure
+            if (!flags.uncommitted && !flags.changed) await startQueue.delete(folder, ...lock.names)
             throw error
           }
         })
         if (name) freed.push(`"${seen.title}" by ${name}`)
       } catch (error) {
         const flags = error as PickFailure
-        if (flags.uncommitted || flags.started) orca.log(errorMessage(error))
+        if (flags.uncommitted || flags.started || flags.changed) orca.log(errorMessage(error))
         else dropped.push(`"${seen.title}" (${errorMessage(error).replace(/\.$/, '')})`)
       }
     }
