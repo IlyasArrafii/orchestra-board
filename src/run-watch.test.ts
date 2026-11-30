@@ -1,6 +1,6 @@
 // The watch's parts that need no Orca: reading a check's answer, whether a worker is gone, and the marks on cards.
 import { ChildProcess } from 'node:child_process'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { assert, test } from 'orca/testing'
 import { AttentionStore, RunWatcher, checkWaitArgs, settleFailedStop, dispatchHealth, parseCheckOutput, readKilledCheck, setWaitSpawner, setWatchTiming, terminalClosed, withAttention, type AttentionEntry, type KilledCheck } from './run-watch'
@@ -8,6 +8,123 @@ import { messagePayload, retryWorkerArgs, type OrcaCall } from './task-actions'
 import type { Agent, BoardItem, WatchStatus } from './protocol'
 
 const HOME = { terminal: 'term_board', runId: 'run_board' }
+
+function storedReplay(keepaliveMs: number, backoffMs = 2_000) {
+  const requestId = 'stored-request'
+  const logs: string[] = []
+  const events = new EventEmitter()
+  let lastChild: ChildProcess | undefined
+  const watcher = new RunWatcher({
+    home: async () => HOME,
+    terminalClosed: async () => null,
+    env: () => ({}),
+    status: () => {},
+    log: (line) => logs.push(line),
+    onMessages: () => {},
+    killed: { load: async () => ({ requestId, home: HOME }), save: () => {} }
+  })
+  setWatchTiming({ keepaliveMs, backoffMs })
+  setWaitSpawner((args) => {
+    const child = Object.assign(new ChildProcess(), {
+      stdout: new PassThrough(),
+      kill: () => {
+        Object.assign(child, { killed: true })
+        return true
+      }
+    })
+    lastChild = child
+    events.emit('check', { id: args.at(-1), child })
+    return child
+  })
+  return {
+    requestId, logs, watcher,
+    async nextCheck(): Promise<{ id: string; child: ChildProcess & { stdout: PassThrough } }> {
+      const [check] = await once(events, 'check', { signal: AbortSignal.timeout(5_000) })
+      assert.ok(check.id)
+      return check
+    },
+    dispose() {
+      watcher.stop()
+      lastChild?.emit('close', 1)
+      setWaitSpawner(null)
+      setWatchTiming(null)
+    }
+  }
+}
+
+test('a silent replay logs once for its request and asks the same request again', async () => {
+  const replay = storedReplay(500, 10)
+  const log = (id: string) =>
+    `The replay of the board's killed check (request ${id}) sent no keepalive for 1 s, so the request is asked again.`
+  try {
+    const started = replay.nextCheck()
+    replay.watcher.start()
+    const first = await started
+    assert.equal(first.id, replay.requestId)
+    const retry = await replay.nextCheck()
+    assert.ok(first.child.killed)
+    assert.equal(retry.id, replay.requestId)
+    assert.deepEqual(replay.logs, [log(replay.requestId)])
+    const again = await replay.nextCheck()
+    assert.ok(retry.child.killed)
+    assert.equal(again.id, replay.requestId)
+    assert.deepEqual(replay.logs, [log(replay.requestId)])
+
+    const fresh = replay.nextCheck()
+    again.child.stdout.write('{"ok":true,"result":{"messages":[]}}')
+    again.child.emit('close', 0)
+    const next = await fresh
+    assert.notEqual(next.id, replay.requestId)
+    // A new check can be killed too. Its replay gets a line of its own.
+    assert.equal((await replay.nextCheck()).id, next.id)
+    assert.equal((await replay.nextCheck()).id, next.id)
+    assert.deepEqual(replay.logs.filter((line) => line.startsWith('The replay')), [log(replay.requestId), log(next.id)])
+  } finally {
+    replay.dispose()
+  }
+})
+
+test('a stopped replay logs nothing when its silence timer fires', async () => {
+  const keepaliveMs = 10
+  const replay = storedReplay(keepaliveMs)
+  try {
+    const started = replay.nextCheck()
+    replay.watcher.start()
+    const first = await started
+    assert.equal(first.id, replay.requestId)
+    replay.watcher.stop()
+    assert.ok(first.child.killed)
+    // Leave the pipes open so the silence timer settles the replay after stop.
+    await new Promise<void>((resolve) => setTimeout(resolve, keepaliveMs * 3))
+    assert.equal(replay.watcher.running, false)
+    assert.deepEqual(replay.logs, [])
+  } finally {
+    replay.dispose()
+  }
+})
+
+for (const [answer, code, output] of [
+  ['success', 0, '{"ok":true,"result":{"messages":[{"id":"msg_1","type":"question"}]}}'],
+  ['error', 1, '{"ok":false,"error":{"message":"orca sent no keepalive for 1 s, so the check was started again"}}']
+] as const) {
+  test(`a replay that answers with ${answer} logs nothing and the next check uses a new request`, async () => {
+    const replay = storedReplay(500)
+    try {
+      const started = replay.nextCheck()
+      replay.watcher.start()
+      const first = await started
+      assert.equal(first.id, replay.requestId)
+      const fresh = replay.nextCheck()
+      first.child.stdout.write(output)
+      first.child.emit('close', code)
+      const next = await fresh
+      assert.notEqual(next.id, replay.requestId)
+      assert.deepEqual(replay.logs, [])
+    } finally {
+      replay.dispose()
+    }
+  })
+}
 
 test('the silence timer cannot save a killed check after the watcher stops', async () => {
   const child = Object.assign(new ChildProcess(), {
