@@ -511,7 +511,7 @@ test('the launchers run the CLI on Orca\'s executable with ELECTRON_RUN_AS_NODE,
     assert.deepEqual([accented.code, accented.stdout.split('\n')[0]], [0, 'Usage: orchestra-board <command>'], 'a non-ASCII path to Orca')
     assert.ok(!unlinkLink(link), `the link ${link} is removed`)
     assert.ok(existsSync(app), `the folder the link pointed at still holds ${basename(app)}`)
-    assert.deepEqual(readdirSync(temp).filter((name) => name.startsWith('orchestra-board-')), [], 'each launcher removes its arguments folder')
+    assert.deepEqual(readdirSync(temp), [], 'each launcher removes its arguments folder, so the temp folder is empty')
     assert.deepEqual(readdirSync(cwd), [], 'no file appears in the folder the command ran in')
   }, () => {
     // Remove the link to the installation explicitly even if an earlier assertion failed.
