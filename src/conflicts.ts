@@ -24,6 +24,11 @@ function matchesBranch(label: string | undefined, branch: string): boolean {
   return label !== undefined && (label === branch || label.startsWith(`${branch}:`))
 }
 
+/** Whether `line` opens a conflict for `branch`: a `<<<<<<<` marker labelled with it (after a rename, with its path). */
+function opensConflict(line: string, branch: string): boolean {
+  return matchesBranch(START.exec(line)?.[1], branch)
+}
+
 /** The conflict whose `<<<<<<<` line is `lines[at]`, or null when its markers do not close in order. */
 function readHunk(lines: string[], at: number, baseBranch: string, taskBranch: string): Hunk | null {
   const base: string[] = []
@@ -32,7 +37,7 @@ function readHunk(lines: string[], at: number, baseBranch: string, taskBranch: s
   let section: 'base' | 'original' | 'task' = 'base'
   for (let n = at + 1; n < lines.length; n += 1) {
     const line = lines[n]
-    if (matchesBranch(START.exec(line)?.[1], baseBranch)) return null
+    if (opensConflict(line, baseBranch)) return null
     if (section === 'base' && ORIGINAL.test(line)) {
       original = { label: ORIGINAL.exec(line)?.[1] ?? '', lines: [] }
       section = 'original'
@@ -49,7 +54,8 @@ const run = (from: number, count: number) => Array.from({ length: count }, (_, n
  * A file with git's conflict markers (diff3 style: the original between `|||||||` and `=======`) → its parts in
  * order: the unchanged lines and each conflict's base side, task side and original. Each side is numbered as the
  * file reads with that side taken in every conflict (renumber then gives each side its own file's numbers); a line
- * ending's CR is dropped. A conflict's outer marker labels must match the two branches, in order.
+ * ending's CR is dropped. A conflict's outer marker labels must match the two branches, in order; markers that do
+ * not close in order are read as plain lines.
  */
 export function parseConflicts(text: string, baseBranch: string, taskBranch: string): { parts: ConflictPart[]; conflicts: number } {
   const lines = text.split('\n').map((line) => line.replace(/\r$/, ''))
@@ -72,7 +78,7 @@ export function parseConflicts(text: string, baseBranch: string, taskBranch: str
     context = []
   }
   for (let n = 0; n < lines.length; ) {
-    const hunk = matchesBranch(START.exec(lines[n])?.[1], baseBranch) ? readHunk(lines, n, baseBranch, taskBranch) : null
+    const hunk = opensConflict(lines[n], baseBranch) ? readHunk(lines, n, baseBranch, taskBranch) : null
     if (!hunk) {
       context.push(lines[n])
       n += 1

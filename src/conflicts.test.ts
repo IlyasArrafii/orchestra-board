@@ -1,7 +1,7 @@
 // View conflicts: the marker parser, the side numbering, the folded context, merge-tree's -z output, and the
 // conflict read from a temporary repository.
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
@@ -170,8 +170,9 @@ const numbered = (count: number, word = 'line') => Array.from({ length: count },
 
 /**
  * A repository where feature/task conflicts with main: a content conflict, modify/delete, rename/delete, a binary
- * file, a file whose many conflicting lines pass the limit, a long file with one small conflict, and a file where the
- * task adds lines at the top that merge in cleanly above a conflict.
+ * file, a rename into another folder whose same line both sides changed, a file whose many conflicting lines pass the
+ * limit, a long file with one small conflict, and a file where the task adds lines at the top that merge in cleanly
+ * above a conflict.
  */
 function conflictRepo(): string {
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-conflicts-'))
@@ -187,12 +188,17 @@ function conflictRepo(): string {
   writeFileSync(join(repo, 'long.txt'), long.join('\n') + '\n')
   writeFileSync(join(repo, 'shifted.txt'), shifted.join('\n') + '\n')
   writeFileSync(join(repo, 'calm.txt'), 'calm\n')
+  mkdirSync(join(repo, 'old'), { recursive: true })
+  writeFileSync(join(repo, 'old/name.txt'), 'rename 1\nrename 2\nrename 3\n')
   git(repo, 'add', '.')
   git(repo, 'commit', '-q', '-m', 'base')
   git(repo, 'checkout', '-q', '-b', 'feature/task')
   writeFileSync(join(repo, 'app.ts'), 'const a = 1\nconst b = 20\nconst c = 3\n')
   writeFileSync(join(repo, 'kept.md'), 'kept by the task\n')
   git(repo, 'mv', 'moved.txt', 'moved-here.txt')
+  mkdirSync(join(repo, 'new'), { recursive: true })
+  git(repo, 'mv', 'old/name.txt', 'new/name.txt')
+  writeFileSync(join(repo, 'new/name.txt'), 'rename 1\nrename 2 task\nrename 3\n')
   writeFileSync(join(repo, 'logo.bin'), Buffer.from([1, 0, 3]))
   writeFileSync(join(repo, 'big.txt'), big.map((line, n) => (n % 2 ? `${line} task` : line)).join('\n') + '\n')
   writeFileSync(join(repo, 'long.txt'), long.map((line, n) => (n === 4000 ? `${line} task` : line)).join('\n') + '\n')
@@ -206,6 +212,7 @@ function conflictRepo(): string {
   writeFileSync(join(repo, 'big.txt'), big.map((line, n) => (n % 2 ? `${line} base` : line)).join('\n') + '\n')
   writeFileSync(join(repo, 'long.txt'), long.map((line, n) => (n === 4000 ? `${line} base` : line)).join('\n') + '\n')
   writeFileSync(join(repo, 'shifted.txt'), shifted.map((line, n) => (n === 14 ? 'base 15' : line)).join('\n') + '\n')
+  writeFileSync(join(repo, 'old/name.txt'), 'rename 1\nrename 2 main\nrename 3\n')
   git(repo, 'add', '-A')
   git(repo, 'commit', '-q', '-m', 'main moves on')
   return repo
@@ -219,7 +226,7 @@ test("the conflict read from git: content conflicts with lines, other kinds with
     assert.equal(answer.state, 'conflicts', JSON.stringify(answer).slice(0, 500))
     if (answer.state !== 'conflicts') return
     const byPath = new Map(answer.files.map((file) => [file.path, file]))
-    assert.deepEqual([...byPath.keys()].sort(), ['app.ts', 'big.txt', 'kept.md', 'logo.bin', 'long.txt', 'moved-here.txt', 'shifted.txt'])
+    assert.deepEqual([...byPath.keys()].sort(), ['app.ts', 'big.txt', 'kept.md', 'logo.bin', 'long.txt', 'moved-here.txt', 'new/name.txt', 'shifted.txt'])
 
     const app = byPath.get('app.ts')!
     assert.deepEqual([app.conflicts, app.folded, app.binary], [1, false, false])
@@ -228,6 +235,12 @@ test("the conflict read from git: content conflicts with lines, other kinds with
     assert.deepEqual(hunk.original?.lines, ['const b = 2'], 'diff3: the original is there')
     assert.ok(app.messages.some((message) => message.includes('Merge conflict in app.ts')))
     assert.ok(!app.messages.some((message) => message.startsWith('Auto-merging')), 'only the conflict messages')
+
+    const renamed = byPath.get('new/name.txt')!
+    assert.equal(renamed.conflicts, 1)
+    const [change] = conflictsOf(renamed.parts)
+    assert.deepEqual([change.base.lines, change.task.lines], [['rename 2 main'], ['rename 2 task']], "each side's line where git renamed the file")
+    assert.ok(change.original?.label.endsWith(':old/name.txt'), `git labels the renamed side with its old path: ${change.original?.label}`)
 
     const kept = byPath.get('kept.md')!
     assert.deepEqual([kept.parts.length, kept.conflicts], [0, 0], 'modify/delete: no lines')
