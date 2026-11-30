@@ -134,6 +134,25 @@ export async function appendReview(teamFolder: string, key: string, verdict: str
   return line
 }
 
+/**
+ * The spec's text with a Changes requested line and its Rework line appended under `## Review`, and both lines: the
+ * text is what two appendReview calls of the same entries leave, so a send-back writes the pair once and no read
+ * sees one entry without the other.
+ */
+export function withReviewPair(spec: string, note: string, rework: string, now = new Date(), by = PERSON_AUTHOR): { text: string; lines: string[] } {
+  const asked = withReviewLine(spec, 'Changes requested', note, now, by)
+  const reworked = withReviewLine(asked.text, 'Rework', rework, now, by)
+  return { text: reworked.text, lines: [asked.line, reworked.line] }
+}
+
+/** Appends the Changes requested and Rework lines (see withReviewPair) in one write, in place of two appendReview calls. */
+export async function appendReviewPair(teamFolder: string, key: string, note: string, rework: string, now = new Date(), by = PERSON_AUTHOR): Promise<string[]> {
+  const { file } = specPathOf(teamFolder, key)
+  const { text, lines } = withReviewPair(await readFile(file, 'utf8'), note, rework, now, by)
+  await writeFile(file, text, 'utf8')
+  return lines
+}
+
 /** The spec's text with a line appended under `## Review`, as appendReview writes it, and that line. */
 export function withReviewLine(spec: string, verdict: string, note: string, now = new Date(), by = PERSON_AUTHOR): { text: string; line: string } {
   const text = spec.replace(/\r\n/g, '\n').trimEnd()

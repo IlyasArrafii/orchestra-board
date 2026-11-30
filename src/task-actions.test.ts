@@ -11,6 +11,7 @@ import { cleanupLines } from './shared/merge-steps'
 import { BOARD_TERMINAL_TITLE } from './board-terminal'
 import {
   withDependsOn,
+  withReviewPair,
   appendReview,
   applyErrorPaths,
   assignSpec,
@@ -169,6 +170,35 @@ test('a note over several lines keeps its line breaks, indented under its verdic
     const line = await appendReview(dir, key, 'Changes requested', 'Fix these:\r\n1. The header wraps.\n\n2. Copy is missing.\n   - on the branch row\n', new Date('2026-11-09T10:30:00Z'))
     assert.equal(line, 'Changes requested — 2026-11-09 10:30 UTC (user via Orchestra Board). Fix these:\n  1. The header wraps.\n  2. Copy is missing.\n     - on the branch row')
     assert.ok(readFileSync(join(dir, 'tasks', 'agent-a-wrap.md'), 'utf8').endsWith(`## Review\n${line}\n`))
+  }))
+
+test('a hand-back builds the Changes requested and Rework lines as two appendReview calls would, in one text', () =>
+  withFolder(async (dir) => {
+    const now = new Date('2026-11-09T10:30:00Z')
+    const rework = 'Agent A continues with the changes above: amend the task\'s commit, add no commit.'
+    const cases = [
+      {
+        name: 'agent-a-pair-review',
+        spec: '# Task: Ship\n\n**Priority:** P2\n\n## Goal\nGo\n\n## Review\nApproved — 2026-11-08 14:00 UTC (user via Orchestra Board).\n',
+        note: 'Fix the header.'
+      },
+      { name: 'agent-a-pair-no-review', spec: '# Task: Ship\n\n**Priority:** P2\n\n## Goal\nGo\n', note: 'Fix the header.' },
+      {
+        name: 'agent-a-pair-note',
+        spec: '# Task: Ship\n\n**Priority:** P2\n\n## Goal\nGo\n',
+        note: 'Fix these:\r\n1. The header wraps.\n\n2. Copy is missing.\n   - on the branch row\n'
+      }
+    ]
+    for (const entry of cases) {
+      const key = `spec:${entry.name}`
+      const file = join(dir, 'tasks', `${entry.name}.md`)
+      writeFileSync(file, entry.spec)
+      const asked = await appendReview(dir, key, 'Changes requested', entry.note, now)
+      const reworked = await appendReview(dir, key, 'Rework', rework, now)
+      const built = withReviewPair(entry.spec, entry.note, rework, now)
+      assert.equal(built.text, readFileSync(file, 'utf8'))
+      assert.deepEqual(built.lines, [asked, reworked])
+    }
   }))
 
 test('the orca CLI next to the app comes first, never the app itself', () => {
