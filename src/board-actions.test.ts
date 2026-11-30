@@ -6481,6 +6481,38 @@ test('a usage limit with "resets 6:40pm" shows Paused with its reset, notifies o
     })
   ))
 
+test('try again at pauses a worker until one minute after the reset and notifies once', () =>
+  withPauseClock(new Date(2026, 10, 11, 10).toISOString(), (clock) =>
+    withBoard({ 'agent-a-ship-it.md': SHIPPED }, async ({ dir, bin, fake, worker, host }) => {
+      fake.tasks.push({ ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' })
+      boardSees(bin, fake.tasks)
+      await shipItCard(worker)
+      await seeded(host, dir)
+
+      const escalation = limitHit('You’ve hit your usage limit. Add credits or try again at 10:40 AM.')
+      sendMail(bin, escalation)
+      sendMail(bin, escalation)
+      const paused = await waitForCard(worker, (item) => item.attention?.kind === 'paused')
+      assert.equal(paused.label, 'Paused: usage limit, resets 10:40 AM')
+      assert.equal(paused.attention?.resetAt, new Date(2026, 10, 11, 10, 40).toISOString())
+      await waitFor(() => (shown(host).length ? true : undefined))
+      await sleep(800)
+      assert.equal(shown(host).length, 1)
+      assert.equal(shown(host)[0].title, 'Paused: usage limit')
+      assert.match(shown(host)[0].body, /after it resets 10:40 AM\.$/)
+
+      clock.set(new Date(2026, 10, 11, 10, 40, 59).toISOString())
+      await sleep(800)
+      assert.deepEqual(continues(fake), [])
+      clock.set(new Date(2026, 10, 11, 10, 41).toISOString())
+      await waitFor(() => (continues(fake).length ? true : undefined))
+      await sleep(800)
+      assert.equal(continues(fake).length, 1)
+      assert.match(argOf(continues(fake)[0], '--body'), /Continue where you stopped.*worker_done/)
+      assert.equal((await shipItCard(worker))?.attention ?? null, null)
+    })
+  ))
+
 /** The card's history file (state/history/<spec>.json), or undefined while there is none. */
 const historyOf = (dir: string, name: string): CardHistory | undefined => {
   const file = join(dir, 'state', 'history', `${name}.json`)
