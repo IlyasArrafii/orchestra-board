@@ -214,6 +214,81 @@ test('each event is written once with its fields, and a reload in the middle wri
   }, () => removeTempFolder(folder))
 })
 
+test('a read that first shows a verdict and its triage together writes the verdict before the triage start', async () => {
+  const folder = tempFolder()
+  return runWithCleanup(async () => {
+    const observe = observer(new EventLog(() => undefined), folder)
+    const reported = ship({ column: 'Under Review', label: 'Reported', taskId: 'task_1', status: 'completed', report: { subject: 'feat: ship it', body: '', outcome: 'succeeded' } as BoardItem['report'] })
+    // The first read is not news, but it remembers the review's start.
+    await observe([reported, review()])
+    assert.deepEqual(lines(folder), [], 'the first read seeds the card')
+
+    const approved = review({ column: 'Done', status: 'completed', report: { subject: 'Approve: looks right', body: '', outcome: 'succeeded' } as BoardItem['report'] })
+    await observe([reported, approved, triage()], [told('review:task_2', 'Ship it: Agent B approves', approved)])
+    assert.deepEqual(lines(folder).map((line) => line.type), ['reviewed', 'triage-started'])
+    assert.deepEqual(lines(folder).map((line) => [line.verdict, line.agents.lead]), [['approve', undefined], [undefined, 'agent-c']])
+  }, () => removeTempFolder(folder))
+})
+
+test('a read that first shows a report and its review together writes the report before the review start', async () => {
+  const folder = tempFolder()
+  return runWithCleanup(async () => {
+    const observe = observer(new EventLog(() => undefined), folder)
+    await observe([ship({ column: 'In Progress', label: 'Running', taskId: 'task_1', status: 'dispatched' })])
+
+    const reported = ship({ column: 'Under Review', label: 'Reported', taskId: 'task_1', status: 'completed', report: { subject: 'feat: ship it', body: '', outcome: 'succeeded' } as BoardItem['report'] })
+    await observe([reported, review()], [told('report:task_1', 'Ship it: Agent A finished round 1; the review starts', reported)])
+    assert.deepEqual(lines(folder).map((line) => line.type), ['moved', 'reported', 'review-started'])
+  }, () => removeTempFolder(folder))
+})
+
+test('a read that first shows a triage start and its result together keeps the start first', async () => {
+  const folder = tempFolder()
+  return runWithCleanup(async () => {
+    const observe = observer(new EventLog(() => undefined), folder)
+    const reviewed = ship({ column: 'Under Review', label: 'Reported', taskId: 'task_1', status: 'completed' })
+    await observe([reviewed])
+
+    const triaged = triage({ column: 'Done', status: 'completed', report: { subject: 'Triaged', body: '- [ready-for-agent] Retry on timeout (item 1) — task: Retry the upload\n', outcome: 'succeeded' } as BoardItem['report'] })
+    await observe([reviewed, triaged], [told('triage:task_3', 'Ship it: Agent C triaged · 1 item: 1 task; ready to merge', triaged)])
+    assert.deepEqual(lines(folder).map((line) => line.type), ['triage-started', 'triaged'])
+  }, () => removeTempFolder(folder))
+})
+
+test('a start whose own failure is told first still follows the report or verdict it comes from', async () => {
+  const folder = tempFolder()
+  return runWithCleanup(async () => {
+    const observe = observer(new EventLog(() => undefined), folder)
+    const reported = ship({ column: 'Under Review', label: 'Reported', taskId: 'task_1', status: 'completed', report: { subject: 'feat: ship it', body: '', outcome: 'succeeded' } as BoardItem['report'] })
+    // The first read is not news, but it remembers the round's report and the review's start.
+    const firstRead = [reported, review()]
+    await observe(
+      firstRead,
+      boardEvents(firstRead, {
+        name,
+        cardOf: (task) => firstRead.find((entry) => entry.specFile && entry.specFile === (task.reviews ?? task.triages)) ?? null,
+        reviewStarts: () => false,
+        waitsForReviewer: () => false
+      })
+    )
+
+    // The lead's triage failed fast, and it is listed before the card: the board tells its failure before the verdict.
+    const failedTriage = triage({ status: 'failed', report: null })
+    const approved = review({ column: 'Done', status: 'completed', report: { subject: 'Approve: looks right', body: '', outcome: 'succeeded' } as BoardItem['report'] })
+    const items = [failedTriage, approved, reported]
+    await observe(
+      items,
+      boardEvents(items, {
+        name,
+        cardOf: (task) => items.find((entry) => entry.specFile && entry.specFile === (task.reviews ?? task.triages)) ?? null,
+        reviewStarts: () => false,
+        waitsForReviewer: () => false
+      })
+    )
+    assert.deepEqual(lines(folder).map((line) => line.type), ['reviewed', 'triage-started', 'failed'])
+  }, () => removeTempFolder(folder))
+})
+
 test('consults log the asking card and round, agent IDs, and one answer per task across reads and reloads', async () => {
   const folder = tempFolder()
   return runWithCleanup(async () => {

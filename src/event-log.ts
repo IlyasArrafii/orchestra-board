@@ -544,6 +544,31 @@ function renew(memory: Memory, drafts: LogDraft[]): LogDraft[] {
   return drafts.map((draft) => (memory.renewed[draft.id] ? { ...draft, id: `${draft.id}#${memory.renewed[draft.id]}` } : draft))
 }
 
+/** The told line a start follows: a review starts from a report; a triage from a review's verdict. */
+const START_AFTER: Partial<Record<EventType, EventType>> = { 'review-started': 'reported', 'triage-started': 'reviewed' }
+
+/**
+ * One read can first show a card's start together with the report or verdict it follows, when a step of the pass acts on
+ * a newer read than the pass's own first step logged. The board tells lines in item order, so a task's own failure or a
+ * triage's result can sit between its start and that report or verdict. Moving the start down would pass those lines;
+ * instead the report or verdict moves up, just before the card's first such start: each start keeps its place before its
+ * own task's other lines, and the line it follows stays first.
+ */
+function startAfterTold(drafts: LogDraft[]): LogDraft[] {
+  const out = [...drafts]
+  for (const [startType, toldType] of Object.entries(START_AFTER) as [EventType, EventType][]) {
+    const cards = new Set(out.filter((draft) => draft.type === startType).map((draft) => draft.card))
+    for (const card of cards) {
+      const start = out.findIndex((draft) => draft.card === card && draft.type === startType)
+      if (!out.some((draft, index) => index > start && draft.card === card && draft.type === toldType)) continue
+      const told = out.filter((draft) => draft.card === card && draft.type === toldType)
+      for (let index = out.length - 1; index >= 0; index--) if (out[index].card === card && out[index].type === toldType) out.splice(index, 1)
+      out.splice(out.findIndex((draft) => draft.card === card && draft.type === startType), 0, ...told)
+    }
+  }
+  return out
+}
+
 /** A resolver that asks the person something while it resolves a card's conflicts, with its question. */
 export function resolverAsks(card: MergeCard, resolver: { agent: string; name: string; taskId: string }, at: string, question: string): LogDraft {
   const said = oneLine(question)
@@ -704,7 +729,7 @@ export class EventLog {
       }
       // A card Done now keeps no keys: no read derives its events again.
       for (const view of Object.values(next)) if (view.column === 'Done') view.keys = []
-      await this.append(folder, out, logged)
+      await this.append(folder, startAfterTold(out), logged)
       memory.cards = next
       memory.seeded = true
       memory.consults = true
