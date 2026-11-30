@@ -161,6 +161,12 @@ export function readKilledCheck(value: unknown): KilledCheck | null {
   return { requestId: check.requestId, home: { runId: home.runId, terminal: home.terminal } }
 }
 
+class NoKeepaliveError extends Error {
+  constructor(readonly seconds: number) {
+    super(`orca sent no keepalive for ${seconds} s, so the check was started again`)
+  }
+}
+
 /**
  * One `check --wait` process at a time on the board's Run, for as long as the plugin is enabled: started again at
  * once after each answer (mail or none), and after a failure with a back-off that doubles up to a minute. A check
@@ -184,6 +190,7 @@ export class RunWatcher {
    * check answers.
    */
   private killed: KilledCheck | null = null
+  private loggedReplayRequest: string | null = null
   /** A check the watch killed because Orca said its terminal was closed (and why): the next check moves. */
   private closed: { terminal: string; reason: string } | null = null
   /**
@@ -324,11 +331,12 @@ export class RunWatcher {
 
   /**
    * Asks Orca for a killed check's request again, on the Run and terminal it waited on (on the board's new terminal
-   * when that one was closed): Orca replays the batch it handed that check, or answers it now. A replay that fails
-   * had nothing to recover, so it counts as no failure. While the watcher runs, the next check asks again if the
-   * replay is killed before it answers (no keepalive, a moved home, or a closed terminal). If the replay answers,
-   * the watcher handles it and the next check uses a fresh request. If the watcher stops during the replay, the
-   * request stays for the next activation even if the check answers.
+   * when that one was closed): Orca replays the batch it handed that check, or answers it now. The watcher logs a
+   * no-keepalive kill once per request while running. That kill and other replay errors count as no failure.
+   * While the watcher runs, the next check asks again if the replay is killed before it answers (no keepalive,
+   * a moved home, or a closed terminal). If the replay answers, the watcher handles it and the next check uses
+   * a fresh request. If the watcher stops during the replay, the request stays for the next activation even if
+   * the check answers.
    */
   private async replay(check: KilledCheck): Promise<void> {
     this.moved = false
@@ -343,8 +351,11 @@ export class RunWatcher {
       if (this.stopped || !messages.length) return
       this.update({ state: 'watching', lastMessageAt: Date.now() })
       this.deps.onMessages(messages, home)
-    } catch {
-      // Nothing to recover: the next check is a new one.
+    } catch (error) {
+      // The silence timer can fire after a kill for a moved home or a closed terminal.
+      if (this.stopped || this.moved || !(error instanceof NoKeepaliveError) || this.loggedReplayRequest === check.requestId) return
+      this.loggedReplayRequest = check.requestId
+      this.deps.log(`The replay of the board's killed check (request ${check.requestId}) sent no keepalive for ${error.seconds} s, so the request is asked again.`)
     }
   }
 
@@ -436,7 +447,7 @@ export class RunWatcher {
         silence = setTimeout(() => {
           if (this.child === child) this.kill()
           else killTree(child)
-          finish(() => reject(new Error(`orca sent no keepalive for ${Math.round(watchTiming.keepaliveMs / 1000)} s, so the check was started again`)))
+          finish(() => reject(new NoKeepaliveError(Math.round(watchTiming.keepaliveMs / 1000))))
         }, watchTiming.keepaliveMs)
       }
       listen()
