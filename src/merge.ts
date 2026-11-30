@@ -4,7 +4,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import type { CheckoutFile, ItemAttention, MergeCheckConfig, MergeCheckout, MergeStep, MergeTotals, MergeView } from './protocol'
 import { RESOLVE_NOTE_LIMIT } from './shared/model'
 import { porcelainPaths, type GitCall, type UncommittedEntry } from './task-actions'
@@ -252,27 +252,51 @@ export type FailingTest = { file: string; line: number; name: string }
 /** The failing-tests block of a check's output: its tests, and the block cut down to what the Merge section shows. */
 export type FailingTests = { tests: FailingTest[]; block: string }
 
-/** How much of the output runCheck reads for the failing-tests block, which can start long before the tail. */
+/** How much of the output runCheck keeps for the spec reporter's block, which it prints at the end; TAP is read as it streams. */
 const PARSE_WINDOW = 200_000
 
 /** The longest failing-tests block kept: it is saved with the step on every publish and in the card's history. */
 const FAILING_LIMIT = OUTPUT_TAIL
 
+/** How much of one TAP block the reader keeps while it streams: enough for the block the Merge section shows, not its megabytes. */
+const TAP_BLOCK_LIMIT = FAILING_LIMIT * 2
+
+/** How much of one TAP field the reader keeps: beyond the block cap, so a long error still says how many lines are left out. */
+const TAP_FIELD_LIMIT = FAILING_LIMIT * 1.5
+
 const FAILING_HEADER = /^\s*✖ failing tests:\s*$/
 const TEST_AT = /^test at (?:file:\/\/\/?)?(.+?):(\d+)(?::\d+)?\s*$/
 const TEST_NAME = /^✖ (.+?)(?: \([\d.]+m?s\))?\s*$/
 const STACK_FRAME = /^\s+at /
+const TAP_NOT_OK = /^(\s*)not ok(?:\s+\d+)?\s+-\s+(.*?)\s*$/
+const TAP_BLOCK_START = /^\s*---\s*$/
+const TAP_BLOCK_END = /^\s*\.\.\.\s*$/
+const TAP_FIELD = /^(\s*)([A-Za-z][\w-]*):(?:\s+(.*))?$/
+const TAP_BLOCK_SCALAR = /^[|>][+-]?$/
+const TAP_DIRECTIVE = /\s+#\s*(?:SKIP|TODO)\b.*$/i
+
+/** An ANSI escape sequence: colour, a cursor move or a terminal title, which a terminal acts on and a reader cannot use. */
+const ANSI_SEQUENCE = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g
 
 /**
- * The node test runner's "failing tests" block (its spec reporter, which prints it last), or null when the output
- * has none (another reporter, or no test failed). Each test keeps its `test at` line (the path with forward slashes,
- * no column), its name and its error lines up to the first stack frame. The block ends at the first line with no
- * indent that is no `test at` or `✖ <name>` line (Orca's "Plugin tests failed" line), and stops at a test boundary
- * once it would pass FAILING_LIMIT, saying how many tests it leaves out. A test whose own lines pass the limit (a long
- * assertion message) keeps its first lines up to it, the first test too.
+ * Removes the ANSI escape sequences from a check's output. A check runs with FORCE_COLOR in its environment, so node's
+ * spec reporter colours its lines even into a pipe: the codes break the failing-tests parse and the tail a person reads.
  */
-export function failingTests(output: string): FailingTests | null {
-  const lines = output.replace(/\r\n?/g, '\n').split('\n')
+function stripAnsi(output: string): string {
+  return output.replace(ANSI_SEQUENCE, '').replace(/\u001b/g, '')
+}
+
+/** One failure the output names, with the error lines the block shows below its label. */
+type Failure = FailingTest & { lines: string[] }
+
+/**
+ * The node test runner's "failing tests" block (its spec reporter, which prints it last), read from output without
+ * escape codes. Each test keeps its `test at` line (the path with forward slashes, no column), its name and its error
+ * lines up to the first stack frame. The block ends at the first line with no indent that is no `test at` or `✖ <name>`
+ * line (Orca's "Plugin tests failed" line). Empty when the output has no block.
+ */
+function specFailures(text: string): Failure[] {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n')
   let start = -1
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     if (FAILING_HEADER.test(lines[index])) {
@@ -280,9 +304,9 @@ export function failingTests(output: string): FailingTests | null {
       break
     }
   }
-  if (start < 0) return null
-  const entries: Array<FailingTest & { lines: string[] }> = []
-  let current: (FailingTest & { lines: string[]; inStack: boolean }) | null = null
+  if (start < 0) return []
+  const entries: Failure[] = []
+  let current: (Failure & { inStack: boolean }) | null = null
   for (const line of lines.slice(start + 1)) {
     const at = TEST_AT.exec(line)
     if (at) {
@@ -310,7 +334,232 @@ export function failingTests(output: string): FailingTests | null {
     if (STACK_FRAME.test(line)) current.inStack = true
     else current.lines.push(line.replace(/^ {2}/, ''))
   }
-  const tests = entries.filter((entry) => entry.name)
+  return entries
+}
+
+/** An escape the line cap cut in half: nothing of it can be undone, so the kept start of it is dropped. */
+const TAP_CUT_ESCAPE = /\\(?:u\{[0-9a-fA-F]*|u[0-9a-fA-F]{0,3}|x[0-9a-fA-F]?)?$/
+
+/**
+ * A string as node's TAP reporter writes an inspected one: single quotes, double quotes or backticks, its JS escapes
+ * undone. util.inspect picks the quote kind itself, so all three go through the same escape rules.
+ */
+function tapScalar(value: string): string {
+  if (value.length < 2 || !/^['"`]/.test(value[0])) return value
+  const quote = value[0]
+  let body: string
+  if (value.endsWith(quote)) {
+    body = value.slice(1, -1)
+  } else {
+    // util.inspect cuts a one-line value past 10,000 characters as `'start…'... 140000 more characters`.
+    const cut = /^([\s\S]*)\.\.\. \d+ more characters$/.exec(value.slice(1))
+    // A quoted value with no closing quote was cut by the line cap: the text kept is still its start.
+    body = cut && cut[1].endsWith(quote) ? cut[1].slice(0, -1) : value.slice(1).replace(TAP_CUT_ESCAPE, '')
+  }
+  return body.replace(/\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)/g, (_, code: string) => {
+    if (code.startsWith('u{')) return String.fromCodePoint(parseInt(code.slice(2, -1), 16))
+    if (code.startsWith('u') || code.startsWith('x')) return String.fromCharCode(parseInt(code.slice(1), 16))
+    return code === 'n' ? '\n' : code === 'r' ? '\r' : code === 't' ? '\t' : code === 'b' ? '\b' : code === 'f' ? '\f' : code === 'v' ? '\v' : code === '0' ? '\0' : code
+  })
+}
+
+/** The fields the reader uses. node writes a whole expected/actual too, which is never read and never kept. */
+const TAP_READ_FIELDS: Record<string, true> = { location: true, failureType: true, error: true }
+
+/**
+ * The `key: value` fields of one `not ok` YAML block that the reader uses, block scalars (`error: |-`) read as their
+ * lines joined, no more of one than the failing-tests block can show. Other fields are skipped with their scalar's lines.
+ */
+function tapFields(lines: string[], from: number, to: number, keyIndent: number): Record<string, string> {
+  const fields: Record<string, string> = {}
+  for (let index = from; index < to; index += 1) {
+    const field = TAP_FIELD.exec(lines[index])
+    // A nested mapping under expected/actual can hold a `location:` or `error:` key of its own: only the block's
+    // own keys describe the test.
+    if (!field || field[1].length !== keyIndent) continue
+    const value = (field[3] ?? '').trim()
+    const scalar = TAP_BLOCK_SCALAR.test(value)
+    const indent = field[1].length
+    let next = index + 1
+    if (scalar) {
+      for (; next < to; next += 1) {
+        const line = lines[next]
+        if (line.trim() && line.match(/^\s*/)![0].length <= indent) break
+      }
+    }
+    if (!TAP_READ_FIELDS[field[2]]) {
+      index = next - 1
+      continue
+    }
+    if (!scalar) {
+      fields[field[2]] = tapScalar(value)
+      continue
+    }
+    const content: string[] = []
+    let size = 0
+    for (let at = index + 1; at < next && size <= TAP_FIELD_LIMIT; at += 1) {
+      content.push(lines[at])
+      size += lines[at].length + 1
+    }
+    while (content.length && !content[content.length - 1].trim()) content.pop()
+    // The block's own indent, found without spreading a field of 160,000 lines over Math.min.
+    let inner = Infinity
+    for (const line of content) {
+      if (!line.trim()) continue
+      const own = line.match(/^\s*/)![0].length
+      if (own < inner) inner = own
+    }
+    if (inner === Infinity) inner = 0
+    fields[field[2]] = content.map((line) => line.slice(inner)).join('\n')
+    index = next - 1
+  }
+  return fields
+}
+
+/**
+ * The file and line of a TAP test's `location`, whose inspected string is already unescaped. The Merge section names
+ * it as the spec reporter does: relative to the check's folder, with forward slashes, and absolute only across a drive.
+ */
+function tapLocation(location: string, cwd?: string): Pick<FailingTest, 'file' | 'line'> | null {
+  // The path can hold a colon of its own (a drive): the last one or two groups of digits are the line and column.
+  const at = /^(.*):(\d+):\d+$/.exec(location) ?? /^(.*):(\d+)$/.exec(location)
+  if (!at) return null
+  let file = at[1]
+  if (cwd) {
+    const inside = relative(cwd, file)
+    if (inside && !isAbsolute(inside)) file = inside
+  }
+  return { file: file.replace(/\\/g, '/'), line: Number(at[2]) }
+}
+
+/**
+ * Reads the `not ok` blocks of node's TAP reporter, from output that may arrive in chunks, and keeps each failure as
+ * its block closes. runCheck feeds it every chunk so a failure early in a long run is kept, while only the end of the
+ * output is kept for the tail.
+ */
+class TapReader {
+  private readonly cwd: string | undefined
+  private readonly failures: Failure[] = []
+  private pending = ''
+  private header: { line: string; name: string; indent: number } | null = null
+  private block: string[] = []
+  private blockIndent = 0
+  private blockSize = 0
+
+  constructor(cwd?: string) {
+    this.cwd = cwd
+  }
+
+  push(chunk: string): void {
+    // Only the new chunk is scanned: an unbroken line of many chunks must not be re-read and re-sliced each time.
+    let start = 0
+    for (;;) {
+      const end = chunk.indexOf('\n', start)
+      if (end < 0) break
+      this.append(chunk.slice(start, end))
+      this.line(this.pending)
+      this.pending = ''
+      start = end + 1
+    }
+    this.append(chunk.slice(start))
+  }
+
+  /** Keeps the start of a line: past the block cap the reader keeps nothing more of it, and never more than the cap. */
+  private append(text: string): void {
+    const room = TAP_BLOCK_LIMIT - this.pending.length
+    if (room > 0) this.pending += text.length > room ? text.slice(0, room) : text
+  }
+
+  /** The failures read so far, once the output ended: an unclosed block is dropped, as the reporter always closes one. */
+  end(): Failure[] {
+    if (this.pending) this.line(this.pending)
+    this.pending = ''
+    this.header = null
+    this.block = []
+    this.blockSize = 0
+    return this.failures
+  }
+
+  private line(raw: string): void {
+    // Colour is stripped per line: an escape sequence never spans one, so a coloured reporter parses the same.
+    const line = stripAnsi(raw.replace(/\r$/, ''))
+    if (!this.header) {
+      const header = TAP_NOT_OK.exec(line)
+      if (header) this.header = { line, name: header[2], indent: header[1].length }
+      return
+    }
+    if (!this.block.length) {
+      // The YAML block starts one indent deeper than the `not ok` line; a line without one is no node test failure.
+      const indent = line.match(/^\s*/)![0].length
+      if (TAP_BLOCK_START.test(line) && indent > this.header.indent) {
+        this.block = [this.header.line, line]
+        this.blockIndent = indent
+        this.blockSize = this.header.line.length + line.length + 2
+        return
+      }
+      this.header = null
+      this.line(line)
+      return
+    }
+    // A whole expected/actual can be megabytes: past the cap a line is still read to find the block's end, not kept.
+    if (this.blockSize < TAP_BLOCK_LIMIT) {
+      this.block.push(line)
+      this.blockSize += line.length + 1
+    }
+    // An assertion diff writes a bare `...` deeper in its `error: |-`; only the block's own closing line, at the
+    // indent of its `---`, ends it.
+    if (TAP_BLOCK_END.test(line) && line.match(/^\s*/)![0].length === this.blockIndent) this.close()
+  }
+
+  private close(): void {
+    const header = this.header
+    const block = this.block
+    this.header = null
+    this.block = []
+    this.blockSize = 0
+    if (!header) return
+    // A block cut at the cap has no closing line: read the lines kept, not the last one as if it were `...`.
+    const last = block[block.length - 1]
+    const closed = last !== undefined && TAP_BLOCK_END.test(last) && last.match(/^\s*/)![0].length === this.blockIndent
+    const fields = tapFields(block, 2, closed ? block.length - 1 : block.length, this.blockIndent)
+    // The spec block names a failing suite (a describe callback or a hook that throws) and the tests a hook cancelled;
+    // only a parent or suite that reports a failed subtest is left out, since the spec block names the subtest alone.
+    if (fields.failureType === 'subtestsFailed') return
+    const name = header.name.replace(TAP_DIRECTIVE, '').trim().replace(/\\([\\#])/g, '$1')
+    if (!name || !fields.location) return
+    const at = tapLocation(fields.location, this.cwd)
+    if (!at) return
+    const error = fields.error ?? ''
+    this.failures.push({ ...at, name, lines: error ? error.split('\n') : [] })
+  }
+}
+
+/** The failing tests of node's TAP reporter in `text`, each `not ok` line with the YAML block under it. */
+function tapFailures(text: string, cwd?: string): Failure[] {
+  const reader = new TapReader(cwd)
+  reader.push(text)
+  return reader.end()
+}
+
+/**
+ * The failing tests a failed check's output names: node's spec reporter block (coloured or not), else node's TAP
+ * reporter. The block is cut at a test boundary once it would pass FAILING_LIMIT, saying how many tests it leaves out;
+ * a test whose own lines pass the limit (a long assertion message) keeps its first lines up to it. Null when the
+ * output marks no node test failure (another runner, no test failed), and the step then shows the tail alone.
+ */
+export function failingTests(output: string, cwd?: string): FailingTests | null {
+  const text = stripAnsi(output)
+  return failingIn(text, tapFailures(text, cwd))
+}
+
+/** The one choice of format: the spec reporter's block first, last in the output, else the TAP reader's failures. */
+function failingIn(text: string, tap: Failure[]): FailingTests | null {
+  return failingFrom(specFailures(text)) ?? failingFrom(tap)
+}
+
+/** The capped block of the named failures, or null when none has a name. */
+function failingFrom(failures: Failure[]): FailingTests | null {
+  const tests = failures.filter((entry) => entry.name)
   if (!tests.length) return null
   const parts: string[] = []
   let size = 0
@@ -379,9 +628,14 @@ export const runCheck: CheckRunner = (command, cwd, env, timeoutMs, signal) =>
     // A window larger than the tail, so a failing-tests block that starts before the tail is read whole.
     let output = ''
     let timedOut = false
+    // TAP prints a failure where it happens, so its blocks are kept as they close; only the spec block, printed last,
+    // is read from the end of the output.
+    const tap = new TapReader(cwd)
     const add = (chunk: unknown) => {
-      output += String(chunk)
+      const text = String(chunk)
+      output += text
       if (output.length > PARSE_WINDOW * 2) output = output.slice(-PARSE_WINDOW)
+      tap.push(text)
     }
     const child = spawn(command, { cwd, env, shell: true, windowsHide: true })
     // Decoded as a stream: a chunk can end inside a multi-byte character such as the runner's ✖.
@@ -398,8 +652,11 @@ export const runCheck: CheckRunner = (command, cwd, env, timeoutMs, signal) =>
     const done = (code: number | null, extra = '') => {
       clearTimeout(timer)
       signal?.removeEventListener('abort', stop)
-      const all = output + extra
-      resolve({ code, output: all.slice(-OUTPUT_TAIL), timedOut, failing: code === 0 ? null : failingTests(all.slice(-PARSE_WINDOW)) })
+      // Colour is stripped here, before the tail is kept and before the failing tests are read: the Merge section
+      // shows plain text, and the parser must see the lines it matches.
+      const all = stripAnsi(output + extra)
+      const failing = code === 0 ? null : failingIn(all.slice(-PARSE_WINDOW), tap.end())
+      resolve({ code, output: all.slice(-OUTPUT_TAIL), timedOut, failing })
     }
     child.on('error', (error) => done(null, `\n${error.message}`))
     child.on('close', (code) => done(code))

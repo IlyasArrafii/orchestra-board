@@ -1,6 +1,6 @@
 // Approve & merge against a temporary git repository: the landing shape, the merge in a temporary worktree, the
 // discovered checks and the --no-ff landing.
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -356,6 +356,569 @@ const ONE_FAILING = [
   'Plugin tests failed (node exited with 1).',
   ''
 ].join('\r\n')
+
+/** The same failing file as ONE_FAILING, as the spec reporter prints it piped with FORCE_COLOR=1. */
+const ONE_FAILING_COLOURED = [
+  '\u001b[32m✔ adds one and one \u001b[90m(0.4181ms)\u001b[39m\u001b[39m',
+  '\u001b[31m✖ a triage keeps the commit \u001b[90m(0.4346ms)\u001b[39m\u001b[39m',
+  '\u001b[34mℹ tests 2\u001b[39m',
+  '\u001b[34mℹ fail 1\u001b[39m',
+  '',
+  '\u001b[31m✖ failing tests:\u001b[39m',
+  '',
+  'test at one.test.mjs:8:1',
+  '\u001b[31m✖ a triage keeps the commit \u001b[90m(0.4346ms)\u001b[39m\u001b[39m',
+  "  AssertionError [ERR_ASSERTION]: undefined == 'abc1234'",
+  '      at TestContext.<anonymous> \u001b[90m(file:///C:/work/plugin/\u001b[39mone.test.mjs:9:10\u001b[90m)\u001b[39m',
+  '  \u001b[90m    at Test.runInAsyncScope (node:async_hooks:228:14)\u001b[39m',
+  "    code: \u001b[32m'ERR_ASSERTION'\u001b[39m,",
+  '    actual: \u001b[90mundefined\u001b[39m,'
+].join('\r\n')
+
+/** The same failing test file, as node's spec reporter prints it (the end of the output, where the block is). */
+const ONE_FAILING_PLAIN = [
+  '✖ failing tests:',
+  '',
+  'test at one.test.mjs:8:1',
+  '✖ a triage keeps the commit (0.4346ms)',
+  "  AssertionError [ERR_ASSERTION]: undefined == 'abc1234'",
+  '      at TestContext.<anonymous> (file:///C:/work/plugin/one.test.mjs:9:10)',
+  '      at Test.runInAsyncScope (node:async_hooks:228:14) {',
+  "    code: 'ERR_ASSERTION',",
+  '    actual: undefined,'
+].join('\n')
+
+/** Where the captured checks ran: TAP gives absolute paths, which are named relative to it as the spec block does. */
+const CHECK_CWD = 'C:\\work\\plugin'
+
+/** The same failing test file, as node's TAP reporter prints it (Node 24): no `failing tests` block, one YAML block per test. */
+const ONE_FAILING_TAP = [
+  'TAP version 13',
+  '# Subtest: adds one and one',
+  'ok 1 - adds one and one',
+  '  ---',
+  '  duration_ms: 0.3722',
+  "  type: 'test'",
+  '  ...',
+  '# Subtest: a triage keeps the commit',
+  'not ok 2 - a triage keeps the commit',
+  '  ---',
+  '  duration_ms: 0.3671',
+  "  type: 'test'",
+  String.raw`  location: 'C:\\work\\plugin\\one.test.mjs:8:1'`,
+  "  failureType: 'testCodeFailure'",
+  '  error: "undefined == \'abc1234\'"',
+  "  code: 'ERR_ASSERTION'",
+  "  name: 'AssertionError'",
+  "  expected: 'abc1234'",
+  "  operator: '=='",
+  '  stack: |-',
+  '    TestContext.<anonymous> (file:///C:/work/plugin/one.test.mjs:9:10)',
+  '    Test.runInAsyncScope (node:async_hooks:228:14)',
+  '  ...',
+  '1..2',
+  '# tests 2',
+  '# fail 1',
+  ''
+].join('\n')
+
+/** A file whose nested subtest fails: the spec block names the subtest alone, not the parent that failed with it. */
+const SUBTEST_FAILING_PLAIN = [
+  '✖ failing tests:',
+  '',
+  'test at sub.test.mjs:6:13',
+  '✖ inner fails (0.6007ms)',
+  '  AssertionError [ERR_ASSERTION]: 1 == 2',
+  '      at TestContext.<anonymous> (file:///C:/work/plugin/sub.test.mjs:7:14) {',
+  '    code: \'ERR_ASSERTION\',',
+  '    actual: 1,'
+].join('\n')
+
+/** The same file from the TAP reporter: the inner test, its parent (`subtestsFailed`) and its suite are all `not ok`. */
+const SUBTEST_FAILING_TAP = [
+  'TAP version 13',
+  '# Subtest: group of cases',
+  '    # Subtest: parent that holds a failing subtest',
+  '        # Subtest: inner fails',
+  '        not ok 1 - inner fails',
+  '          ---',
+  '          duration_ms: 0.5879',
+  "          type: 'test'",
+  String.raw`          location: 'C:\\work\\plugin\\sub.test.mjs:6:13'`,
+  "          failureType: 'testCodeFailure'",
+  "          error: '1 == 2'",
+  "          code: 'ERR_ASSERTION'",
+  '          stack: |-',
+  '            TestContext.<anonymous> (file:///C:/work/plugin/sub.test.mjs:7:14)',
+  '            Test.runInAsyncScope (node:async_hooks:228:14)',
+  '          ...',
+  '        1..1',
+  '    not ok 1 - parent that holds a failing subtest',
+  '      ---',
+  '      duration_ms: 0.9443',
+  "      type: 'test'",
+  String.raw`      location: 'C:\\work\\plugin\\sub.test.mjs:5:3'`,
+  "      failureType: 'subtestsFailed'",
+  "      error: '1 subtest failed'",
+  "      code: 'ERR_TEST_FAILURE'",
+  '      ...',
+  '    1..1',
+  'not ok 1 - group of cases',
+  '  ---',
+  '  duration_ms: 1.2473',
+  "  type: 'suite'",
+  String.raw`  location: 'C:\\work\\plugin\\sub.test.mjs:4:1'`,
+  "  failureType: 'subtestsFailed'",
+  "  error: '1 subtest failed'",
+  "  code: 'ERR_TEST_FAILURE'",
+  '  ...',
+  '# Subtest: a passing sibling',
+  'ok 2 - a passing sibling',
+  '1..2',
+  ''
+].join('\n')
+
+/** A test file with one failing test, run through the shell by the tests below. */
+const FAILING_SOURCE = [
+  "import { test } from 'node:test'",
+  "import assert from 'node:assert'",
+  '',
+  "test('adds one and one', () => {",
+  '  assert.equal(1 + 1, 2)',
+  '})',
+  '',
+  "test('a triage keeps the commit', () => {",
+  "  assert.equal(undefined, 'abc1234')",
+  '})',
+  ''
+].join('\n')
+
+test('a coloured spec failure names the same test and block as the plain one', () => {
+  const plain = failingTests(ONE_FAILING_PLAIN)
+  const coloured = failingTests(ONE_FAILING_COLOURED)
+  assert.ok(plain && coloured)
+  assert.deepEqual(coloured.tests, plain.tests)
+  assert.equal(failingDetail(coloured), '1 failing test: one.test.mjs:8 a triage keeps the commit')
+  assert.equal(coloured.block, plain.block)
+  assert.ok(!coloured.block.includes('\u001b'), 'the block holds no escape character')
+})
+
+test("node's TAP reporter: the failing test's file, line, name and error, as the spec block gives them", () => {
+  const tap = failingTests(ONE_FAILING_TAP, CHECK_CWD)
+  assert.ok(tap)
+  assert.deepEqual(tap.tests, [{ file: 'one.test.mjs', line: 8, name: 'a triage keeps the commit' }])
+  assert.equal(failingDetail(tap), '1 failing test: one.test.mjs:8 a triage keeps the commit')
+  assert.equal(tap.block, "one.test.mjs:8 a triage keeps the commit\n  undefined == 'abc1234'")
+})
+
+test('TAP names the failing subtest alone, as the spec block does, not its parent', () => {
+  const spec = failingTests(SUBTEST_FAILING_PLAIN)
+  const tap = failingTests(SUBTEST_FAILING_TAP, CHECK_CWD)
+  assert.ok(spec && tap)
+  assert.deepEqual(tap.tests, spec.tests)
+  assert.deepEqual(tap.tests, [{ file: 'sub.test.mjs', line: 6, name: 'inner fails' }])
+  assert.equal(tap.block, 'sub.test.mjs:6 inner fails\n  1 == 2')
+})
+
+/** A file whose describe callback throws: the spec block names the suite, and its TAP block says `type: 'suite'`. */
+const SUITE_FAILING_PLAIN = [
+  '✖ failing tests:',
+  '',
+  'test at suite.test.mjs:3:1',
+  '✖ settings load (0.4609ms)',
+  '  Error: boom in suite',
+  '      at SuiteContext.<anonymous> (file:///C:/work/plugin/suite.test.mjs:4:9)'
+].join('\n')
+
+const SUITE_FAILING_TAP = [
+  'TAP version 13',
+  '# Subtest: settings load',
+  'not ok 1 - settings load',
+  '  ---',
+  '  duration_ms: 0.3326',
+  "  type: 'suite'",
+  String.raw`  location: 'C:\\work\\plugin\\suite.test.mjs:3:1'`,
+  "  failureType: 'testCodeFailure'",
+  "  error: 'boom in suite'",
+  "  code: 'ERR_TEST_FAILURE'",
+  '  stack: |-',
+  '    SuiteContext.<anonymous> (file:///C:/work/plugin/suite.test.mjs:4:9)',
+  '  ...',
+  '1..1',
+  ''
+].join('\n')
+
+/** A file whose before hook fails: the spec block names the cancelled test and the suite, TAP marks them both `not ok`. */
+const HOOK_FAILING_PLAIN = [
+  '✖ failing tests:',
+  '',
+  'test at hook.test.mjs:7:3',
+  '✖ reads settings',
+  "  'test did not finish before its parent and was cancelled'",
+  '',
+  'test at hook.test.mjs:3:1',
+  '✖ settings load (0.8843ms)',
+  '  Error: hook broke',
+  '      at SuiteContext.<anonymous> (file:///C:/work/plugin/hook.test.mjs:5:11)'
+].join('\n')
+
+const HOOK_FAILING_TAP = [
+  'TAP version 13',
+  '# Subtest: settings load',
+  '    # Subtest: reads settings',
+  '    not ok 1 - reads settings',
+  '      ---',
+  '      duration_ms: 0',
+  "      type: 'test'",
+  String.raw`      location: 'C:\\work\\plugin\\hook.test.mjs:7:3'`,
+  "      failureType: 'cancelledByParent'",
+  "      error: 'test did not finish before its parent and was cancelled'",
+  "      code: 'ERR_TEST_FAILURE'",
+  '      ...',
+  '    1..1',
+  'not ok 1 - settings load',
+  '  ---',
+  '  duration_ms: 0.544',
+  "  type: 'suite'",
+  String.raw`  location: 'C:\\work\\plugin\\hook.test.mjs:3:1'`,
+  "  failureType: 'hookFailed'",
+  "  error: 'hook broke'",
+  "  code: 'ERR_TEST_FAILURE'",
+  '  stack: |-',
+  '    SuiteContext.<anonymous> (file:///C:/work/plugin/hook.test.mjs:5:11)',
+  '  ...',
+  '1..1',
+  ''
+].join('\n')
+
+/** A deep-equal diff: node writes a bare `...` inside `error: |-`, deeper than the block's own closing line. */
+const DIFF_FAILING_TAP = [
+  'TAP version 13',
+  '# Subtest: compares a long list',
+  'not ok 1 - compares a long list',
+  '  ---',
+  '  duration_ms: 2.3345',
+  "  type: 'test'",
+  String.raw`  location: 'C:\\work\\plugin\\diff.test.mjs:7:1'`,
+  "  failureType: 'testCodeFailure'",
+  '  error: |-',
+  '    Expected values to be strictly deep-equal:',
+  '    + actual - expected',
+  '    ... Skipped lines',
+  '',
+  '      [',
+  '        {',
+  '          id: 1',
+  '        },',
+  '        {',
+  '    ...',
+  '        {',
+  '    +     id: -1',
+  '    -     id: 30',
+  '        },',
+  '        {',
+  '          id: 31',
+  '        },',
+  '        {',
+  "  code: 'ERR_ASSERTION'",
+  "  name: 'AssertionError'",
+  '  ...',
+  '1..1',
+  ''
+].join('\n')
+
+/** A message with both quote kinds: utils.inspect writes it in backticks. */
+const QUOTE_FAILING_TAP = [
+  'TAP version 13',
+  '# Subtest: throws both quotes',
+  'not ok 1 - throws both quotes',
+  '  ---',
+  '  duration_ms: 0.4359',
+  "  type: 'test'",
+  String.raw`  location: 'C:\\work\\plugin\\quote.test.mjs:3:1'`,
+  "  failureType: 'testCodeFailure'",
+  '  error: `it\'s "quoted"`',
+  "  code: 'ERR_TEST_FAILURE'",
+  '  ...',
+  '1..1',
+  ''
+].join('\n')
+
+test('a failing suite is named from TAP, as the spec block names it', () => {
+  const spec = failingTests(SUITE_FAILING_PLAIN)
+  const tap = failingTests(SUITE_FAILING_TAP, CHECK_CWD)
+  assert.ok(spec && tap)
+  assert.deepEqual(tap.tests, spec.tests)
+  assert.equal(failingDetail(tap), '1 failing test: suite.test.mjs:3 settings load')
+  assert.equal(tap.block, 'suite.test.mjs:3 settings load\n  boom in suite')
+})
+
+test('a failing before hook names its cancelled test and the suite from TAP, as the spec block does', () => {
+  const spec = failingTests(HOOK_FAILING_PLAIN)
+  const tap = failingTests(HOOK_FAILING_TAP, CHECK_CWD)
+  assert.ok(spec && tap)
+  assert.deepEqual(tap.tests, spec.tests)
+  assert.equal(failingDetail(tap), '2 failing tests: hook.test.mjs:7 reads settings; hook.test.mjs:3 settings load')
+  assert.equal(tap.block, "hook.test.mjs:7 reads settings\n  test did not finish before its parent and was cancelled\n\nhook.test.mjs:3 settings load\n  hook broke")
+})
+
+test("a bare '...' inside an assertion diff stays in TAP's error block, which ends at its '---' indent", () => {
+  const tap = failingTests(DIFF_FAILING_TAP, CHECK_CWD)
+  assert.ok(tap)
+  assert.deepEqual(tap.tests, [{ file: 'diff.test.mjs', line: 7, name: 'compares a long list' }])
+  assert.match(tap.block, /^\s{2}\+ {5}id: -1$/m)
+  assert.match(tap.block, /^\s{2}- {5}id: 30$/m)
+  assert.ok(tap.block.includes('... Skipped lines'))
+})
+
+test('a backticked TAP error message loses its quotes and escapes', () => {
+  const tap = failingTests(QUOTE_FAILING_TAP, CHECK_CWD)
+  assert.ok(tap)
+  assert.equal(failingDetail(tap), '1 failing test: quote.test.mjs:3 throws both quotes')
+  assert.equal(tap.block, 'quote.test.mjs:3 throws both quotes\n  it\'s "quoted"')
+})
+
+/** Runs the node test runner on a file, returning its stdout as it was written (the spec reporter, or TAP with `--test-reporter=tap`). */
+function captureRun(dir: string, args: string[]): string {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  delete env.NODE_TEST_CONTEXT
+  const run = spawnSync(`${testNodeCommand()} ${args.join(' ')}`, { cwd: dir, env, shell: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  assert.equal(run.status, 1, String(run.stderr))
+  return run.stdout
+}
+
+test('TAP with a giant expected/actual field is read without throwing, by the parser and in the board', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-tap-huge-'))
+  writeFileSync(
+    join(dir, 'huge.test.mjs'),
+    ["import { test } from 'node:test'", "import assert from 'node:assert'", '', "test('compares huge strings', () => {", "  assert.strictEqual('a\\n'.repeat(160_000), 'b\\n'.repeat(160_000))", '})', ''].join('\n')
+  )
+  return runWithCleanup(
+    async () => {
+      const tap = captureRun(dir, ['--test', '--test-reporter=tap', 'huge.test.mjs'])
+      assert.ok(tap.length > 1_000_000, `${tap.length} characters`)
+      assert.ok(tap.includes('expected: |-'), 'node writes the expected as a block scalar')
+      const failing = failingTests(tap, dir)
+      assert.ok(failing)
+      assert.deepEqual(failing.tests, [{ file: 'huge.test.mjs', line: 4, name: 'compares huge strings' }])
+      assert.match(failing.block, /Expected values to be strictly equal/)
+      // The board streams the same output through TapReader: a throw there would end the worker.
+      writeFileSync(join(dir, 'tap.txt'), tap)
+      writeFileSync(join(dir, 'emit.mjs'), "import { readFileSync } from 'node:fs'\nprocess.stdout.write(readFileSync(new URL('./tap.txt', import.meta.url), 'utf8'))\nprocess.exit(1)\n")
+      const env: NodeJS.ProcessEnv = { ...process.env }
+      delete env.NODE_TEST_CONTEXT
+      const result = await runCheck(`${testNodeCommand()} emit.mjs`, dir, env, 60_000)
+      assert.equal(result.code, 1)
+      assert.deepEqual(result.failing?.tests, [{ file: 'huge.test.mjs', line: 4, name: 'compares huge strings' }])
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test("TAP test names lose the reporter's escapes, as the spec reporter names them", () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-tap-name-'))
+  writeFileSync(
+    join(dir, 'name.test.mjs'),
+    [
+      "import { test } from 'node:test'",
+      "import assert from 'node:assert'",
+      "test('issue #12 keeps a path', () => { assert.equal(1, 2) })",
+      'test(\'a \\\\ backslash\', () => { assert.equal(1, 2) })',
+      ''
+    ].join('\n')
+  )
+  return runWithCleanup(
+    async () => {
+      const spec = failingTests(captureRun(dir, ['--test', 'name.test.mjs']), dir)
+      const tap = failingTests(captureRun(dir, ['--test', '--test-reporter=tap', 'name.test.mjs']), dir)
+      assert.ok(spec && tap)
+      assert.deepEqual(tap.tests, spec.tests)
+      assert.equal(failingDetail(tap), '2 failing tests: name.test.mjs:3 issue #12 keeps a path; name.test.mjs:4 a \\ backslash')
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test("TAP reads location and error at the block's own keys, not a diff's nested ones", () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-tap-nested-'))
+  writeFileSync(
+    join(dir, 'obj.test.mjs'),
+    [
+      "import { test } from 'node:test'",
+      "import assert from 'node:assert'",
+      "test('redirects to login', () => {",
+      "  assert.deepStrictEqual({ status: 302, location: '/home' }, { status: 302, location: '/login' })",
+      '})',
+      "test('reports the error', () => {",
+      "  assert.deepStrictEqual({ ok: false, error: 'not found' }, { ok: false, error: 'gone' })",
+      '})',
+      "test('a list of names', () => {",
+      "  assert.deepStrictEqual([{ name: 'a', location: 'x' }], [{ name: 'b', location: 'y' }])",
+      '})',
+      ''
+    ].join('\n')
+  )
+  return runWithCleanup(
+    async () => {
+      const spec = failingTests(captureRun(dir, ['--test', 'obj.test.mjs']), dir)
+      const tap = failingTests(captureRun(dir, ['--test', '--test-reporter=tap', 'obj.test.mjs']), dir)
+      assert.ok(spec && tap)
+      assert.deepEqual(tap.tests, spec.tests)
+      assert.equal(
+        failingDetail(tap),
+        '3 failing tests: obj.test.mjs:3 redirects to login; obj.test.mjs:6 reports the error; obj.test.mjs:9 a list of names'
+      )
+      assert.ok(tap.block.includes("  +   location: '/home'"), tap.block)
+      assert.ok(tap.block.includes("  +   error: 'not found'"), tap.block)
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test("TAP unquotes util.inspect's cut one-line message instead of keeping its stray quote", () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-tap-cut-'))
+  writeFileSync(
+    join(dir, 'cut.test.mjs'),
+    ["import { test } from 'node:test'", "test('a huge message', () => { throw new Error('x'.repeat(150_000)) })", ''].join('\n')
+  )
+  return runWithCleanup(
+    async () => {
+      const tap = failingTests(captureRun(dir, ['--test', '--test-reporter=tap', 'cut.test.mjs']), dir)
+      assert.ok(tap)
+      assert.equal(failingDetail(tap), '1 failing test: cut.test.mjs:2 a huge message')
+      assert.ok(tap.block.startsWith('cut.test.mjs:2 a huge message\n  xxxx'), tap.block.slice(0, 40))
+      assert.ok(tap.block.length <= 6000, `${tap.block.length} characters`)
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test('a TAP one-line error cut by the line cap loses its opening quote and its half escape', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-tap-line-'))
+  writeFileSync(
+    join(dir, 'line.test.mjs'),
+    [
+      "import { test } from 'node:test'",
+      "test('a long slash and control message', () => { throw new Error('q' + String.fromCharCode(92).repeat(5993) + String.fromCharCode(1)) })",
+      ''
+    ].join('\n')
+  )
+  return runWithCleanup(
+    async () => {
+      const tap = captureRun(dir, ['--test', '--test-reporter=tap', 'line.test.mjs'])
+      const line = tap.split('\n').find((text) => text.startsWith('  error:'))
+      assert.ok(line && line.length > 12_000, `${line?.length} characters`)
+      const failing = failingTests(tap, dir)
+      assert.ok(failing)
+      assert.equal(failingDetail(failing), '1 failing test: line.test.mjs:2 a long slash and control message')
+      const [, error] = failing.block.split('\n')
+      assert.match(error, /^ {2}q\\+…$/)
+      assert.ok(!failing.block.includes("'"), 'no quote reaches the block')
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test("TAP error messages undo util.inspect's escapes in single quotes, as the spec block shows them", () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-tap-scalar-'))
+  writeFileSync(
+    join(dir, 'scalar.test.mjs'),
+    [
+      "import { test } from 'node:test'",
+      "test('a windows path', () => { throw new Error('missing C:\\\\temp\\\\y.json') })",
+      'test(\'three quote kinds\', () => { throw new Error("it\'s \\"quoted\\" " + String.fromCharCode(96) + "tick" + String.fromCharCode(96)) })',
+      "test('a tab', () => { throw new Error('a\\tb') })",
+      ''
+    ].join('\n')
+  )
+  return runWithCleanup(
+    async () => {
+      const tap = failingTests(captureRun(dir, ['--test', '--test-reporter=tap', 'scalar.test.mjs']), dir)
+      assert.ok(tap)
+      assert.equal(failingDetail(tap), '3 failing tests: scalar.test.mjs:2 a windows path; scalar.test.mjs:3 three quote kinds; scalar.test.mjs:4 a tab')
+      assert.ok(tap.block.includes('missing C:\\temp\\y.json'), tap.block)
+      assert.ok(tap.block.includes('it\'s "quoted" `tick`'), tap.block)
+      assert.ok(tap.block.includes('a\tb'), tap.block)
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test('a TAP path outside the check folder is named relatively, as the spec reporter names it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-tap-relative-'))
+  mkdirSync(join(dir, 'shared'))
+  mkdirSync(join(dir, 'sub'))
+  writeFileSync(
+    join(dir, 'shared', 'x.test.mjs'),
+    ["import { test } from 'node:test'", "import assert from 'node:assert'", "test('outside the folder', () => {", '  assert.equal(1, 2)', '})', ''].join('\n')
+  )
+  return runWithCleanup(
+    async () => {
+      const spec = failingTests(captureRun(join(dir, 'sub'), ['--test', '../shared/x.test.mjs']), join(dir, 'sub'))
+      const tap = failingTests(captureRun(join(dir, 'sub'), ['--test', '--test-reporter=tap', '../shared/x.test.mjs']), join(dir, 'sub'))
+      assert.ok(spec && tap)
+      assert.deepEqual(tap.tests, spec.tests)
+      assert.deepEqual(tap.tests, [{ file: '../shared/x.test.mjs', line: 3, name: 'outside the folder' }])
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test('a TAP failure early in a long run is kept while the output streams', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-tap-long-'))
+  const passes = Array.from({ length: 4000 }, (_, index) => [`# Subtest: case ${index}`, `ok ${index + 3} - case ${index}`, '  ---', "  type: 'test'", '  ...'].join('\n'))
+  const tap = [ONE_FAILING_TAP, ...passes].join('\n')
+  assert.ok(tap.length > 200_000, `${tap.length} characters`)
+  writeFileSync(join(dir, 'tap.txt'), tap)
+  writeFileSync(join(dir, 'emit.mjs'), "import { readFileSync } from 'node:fs'\nprocess.stdout.write(readFileSync(new URL('./tap.txt', import.meta.url), 'utf8'))\nprocess.exit(1)\n")
+  return runWithCleanup(
+    async () => {
+      const env: NodeJS.ProcessEnv = { ...process.env }
+      delete env.NODE_TEST_CONTEXT
+      const result = await runCheck(`${testNodeCommand()} emit.mjs`, dir, env, 60_000)
+      assert.equal(result.code, 1)
+      assert.ok(result.failing, 'the early TAP failure is kept')
+      assert.equal(result.failing.tests.length, 1)
+      assert.equal(result.failing.tests[0].name, 'a triage keeps the commit')
+      assert.ok(result.output.length <= 6000)
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test("a TAP failure's very long error message is capped like the spec block", () => {
+  // A message of many lines, which node writes whole as `error: |-` (only a one-line one is cut at about 10 KB).
+  const lines = Array.from({ length: 3000 }, (_, index) => `    Error line ${index}: ${'y'.repeat(40)}`)
+  const tap = ONE_FAILING_TAP.replace('  error: "undefined == \'abc1234\'"', ['  error: |-', ...lines].join('\n'))
+  assert.ok(tap.length > 150_000, `${tap.length} characters`)
+  const failing = failingTests(tap, CHECK_CWD)
+  assert.ok(failing)
+  assert.equal(failingDetail(failing), '1 failing test: one.test.mjs:8 a triage keeps the commit')
+  assert.ok(failing.block.length <= 6000, `${failing.block.length} characters`)
+  assert.ok(failing.block.startsWith('one.test.mjs:8 a triage keeps the commit\n  Error line 0: yyy'))
+  assert.match(failing.block, /\n {2}… \d+ more lines$/)
+})
+
+test('a coloured check failure keeps a tail without escape codes and names its failing test', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-colour-'))
+  writeFileSync(join(dir, 'a.test.mjs'), FAILING_SOURCE)
+  return runWithCleanup(
+    async () => {
+      const env: NodeJS.ProcessEnv = { ...process.env, FORCE_COLOR: '1' }
+      // The runner sets these in a test child: node --test would inherit one and run nothing, and NO_COLOR loses to FORCE_COLOR.
+      delete env.NODE_TEST_CONTEXT
+      delete env.NO_COLOR
+      const coloured = await runCheck(`${testNodeCommand()} --test a.test.mjs`, dir, env, 60_000)
+      assert.equal(coloured.code, 1)
+      assert.ok(coloured.failing)
+      assert.equal(failingDetail(coloured.failing), '1 failing test: a.test.mjs:8 a triage keeps the commit')
+      assert.ok(coloured.output.length > 0)
+      assert.ok(!coloured.output.includes('\u001b'), 'the tail kept holds no escape character')
+      assert.ok(!coloured.failing.block.includes('\u001b'), 'the block holds no escape character')
+    },
+    () => removeTempFolder(dir)
+  )
+})
 
 test("the node test runner's failing-tests block: each test's file, line, name and assertion lines, without its stack", () => {
   const failing = failingTests(ONE_FAILING)
