@@ -18,6 +18,9 @@ test('the silence timer cannot save a killed check after the watcher stops', asy
   })
   const saved: (KilledCheck | null)[] = []
   let requestId: string | undefined
+  let markSpawned!: () => void
+  // The check has started the moment the spawner asks for it; a pause would race the silence timer below.
+  const spawned = new Promise<void>((resolve) => (markSpawned = resolve))
   const watcher = new RunWatcher({
     home: async () => HOME,
     terminalClosed: async () => null,
@@ -31,11 +34,13 @@ test('the silence timer cannot save a killed check after the watcher stops', asy
   setWatchTiming({ keepaliveMs: timerMs })
   setWaitSpawner((args) => {
     requestId = args.at(-1)
+    markSpawned()
     return child
   })
   try {
     watcher.start()
-    await new Promise<void>((resolve) => setImmediate(resolve))
+    // Stopping once the watcher holds the check's process leaves the timer no time to fire, however slow the machine.
+    await spawned
     assert.ok(requestId)
     assert.ok(watcher.running)
     watcher.stop()
