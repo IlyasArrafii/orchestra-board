@@ -311,9 +311,9 @@ export async function readBoardHome(teamFolder: string): Promise<Partial<BoardHo
   }
 }
 
-async function writeBoardHome(teamFolder: string, home: BoardHome): Promise<void> {
-  await mkdir(dirname(homeFile(teamFolder)), { recursive: true })
-  await writeFile(homeFile(teamFolder), `${JSON.stringify({ ...home, updatedAt: new Date().toISOString() }, null, 2)}\n`, 'utf8')
+/** Writes the board's home whole, as the run records are: a write cut off leaves the earlier file, never half of a new one. */
+function writeBoardHome(teamFolder: string, home: BoardHome): Promise<void> {
+  return writeWhole(homeFile(teamFolder), `${JSON.stringify({ ...home, updatedAt: new Date().toISOString() }, null, 2)}\n`)
 }
 
 /** A row of `orca terminal list`; `lastOutputAt` is in milliseconds; `agentIdentity` names the agent running in it, if any. */

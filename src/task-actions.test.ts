@@ -449,6 +449,23 @@ test('after a burst of run record writes the file parses and the state folder ho
     assert.deepEqual(stateFiles(dir), ['orchestra-runs.json'])
   }))
 
+test('each run record change puts a new file in place, not the earlier file rewritten', () =>
+  withFolder(async (dir) => {
+    const ino = () => statSync(runsFile(dir), { bigint: true }).ino
+    const seed = () => seedRuns(dir, [runRecord({ taskId: 'task_consult', kind: 'consult', key: 'spec:b-consult-x', agent: 'old' }), runRecord({ taskId: 'task_gone', key: 'spec:gone-x', agent: 'old' })])
+    const whole = async (what: string, write: () => Promise<unknown>) => {
+      seed()
+      const before = ino()
+      await write()
+      assert.notEqual(ino(), before, `${what} left a new file at the run records' path`)
+    }
+    await whole('a recordRun', () => recordRun(dir, newRun(1)))
+    await whole('a setRunVerdict', () => setRunVerdict(dir, 'task_consult', 'approve'))
+    await whole('a renameRunRecords', () => renameRunRecords(dir, new Map([['gone-x', 'kept-x']]), 'old', 'fresh'))
+    await whole('a dropRunRecords', () => dropRunRecords(dir, new Set(['spec:gone-x']), new Set(['task_gone'])))
+    assert.deepEqual(stateFiles(dir), ['orchestra-runs.json'], 'no temporary file is left')
+  }))
+
 test('writeWhole whose rename fails for good throws, leaves no temporary file and keeps the earlier file', () =>
   withFolder(async (dir) => {
     const file = join(dir, 'state', 'whole.json')
@@ -920,6 +937,19 @@ test('a board terminal that will not close does not stop the start', () =>
     async (dir, state) => {
       assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_a', runId: 'run_board' })
       assert.deepEqual(closed(state), ['term_b'])
+    }
+  ))
+
+test('a write of the board home puts a new file in place, so a cut-off write never leaves half of one', () =>
+  withHomeOrca(
+    { terminals: [boardTab('term_after')], runs: [{ id: 'run_board', coordinator_handle: 'term_gone' }] },
+    async (dir) => {
+      const file = join(dir, 'state', 'orchestra-board.json')
+      const before = statSync(file, { bigint: true }).ino
+      assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_after', runId: 'run_board' })
+      assert.notEqual(statSync(file, { bigint: true }).ino, before, 'the write left a new file at the home file\'s path')
+      assert.deepEqual(await readBoardHome(dir), { terminal: 'term_after', runId: 'run_board' })
+      assert.deepEqual(stateFiles(dir), ['orchestra-board.json'], 'no temporary file is left')
     }
   ))
 
