@@ -25,7 +25,8 @@ import { setCheckWorktreeRemovalGate, setMergeTiming } from './merge'
 import type { Agent, BoardItem, BoardResult, CleanupResult, Decision, MergeView, NextPick, QuestionRecord, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { CLI_MODULES, CLI_SCRIPT, cliScriptText, ensureCli, readyText } from './board-cli'
-import { answerRunning } from './questions'
+import { answerRunning, QuestionStore } from './questions'
+import { CheckoutWait, PickWait, ReadySince, StartQueue } from './card-wait'
 import { boardCards, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionStatusText, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
@@ -8937,6 +8938,331 @@ const renameSpec = (title: string, fields = '', priority = 'P2') => `---\n\n# Ta
 
 const saveWorkerName = (worker: MountedWorker, name: string, id = SLOT_WORKER.id) =>
   worker.request('team.saveAgent', { agent: { ...SLOT_WORKER, id, name, team: null, model: null, effort: null, color: '#3b82f6', note: '' }, prompt: '# Worker', create: false })
+
+function queueGate(description: string) {
+  const gate = deferred()
+  return {
+    open: gate.resolve,
+    async wait() {
+      const timeout = AbortSignal.timeout(WAIT_MS)
+      await Promise.race([gate.promise, once(timeout, 'abort').then(() => {
+        throw new Error(`Timed out waiting for ${description}`)
+      })])
+    }
+  }
+}
+
+const startQueueWarning = (worker: MountedWorker) => notices(worker).find((message) => message.startsWith('Queued by you, not started:'))
+
+const warningNotices = (worker: MountedWorker) =>
+  worker.posts.flatMap(({ event, payload }) => {
+    if (event !== 'board.notice') return []
+    const { message, tone } = payload as { message: string; tone: string }
+    return tone === 'warning' ? [message] : []
+  })
+
+const storedStartQueue = (host: ReturnType<typeof boardHost>, dir: string) =>
+  (host.data().storage.startQueue as Record<string, Record<string, unknown>> | undefined)?.[dir] ?? {}
+
+const queuedRaceSpecs = {
+  'peer-busy.md': renameSpec('Busy'),
+  'worker-first.md': renameSpec('First', '**Start:** manual\n')
+}
+
+async function queueBehindBusy(worker: MountedWorker, dir: string, ...names: string[]) {
+  await worker.request('task.move', { key: 'spec:peer-busy', to: 'In Progress' })
+  await agedSpecs(worker, dir, names.map((name) => `${name}.md`))
+  const result = await startNextOf(worker, names.map((name) => pick(`spec:${name}`)))
+  assert.equal(result.queued.length, names.length)
+  await waitForBoardWork()
+}
+
+nodeTest('a queued start waiting on Remove card only logs that the card is gone', (t) =>
+  withBoard(queuedRaceSpecs, async ({ dir, bin, fake, worker, host }) => {
+    await queueBehindBusy(worker, dir, 'worker-first')
+    const locked = queueGate('Remove card to take the lock')
+    const release = queueGate('permission to finish removing the card')
+    const queued = queueGate('the automatic start to queue behind the removal')
+    const run = CardQueue.prototype.run
+    t.mock.method(CardQueue.prototype, 'run', function <T>(this: CardQueue, target: string | CardRequest, label: string, job: (lock: CardLock) => Promise<T>) {
+      const key = typeof target === 'string' ? target : target.key
+      if (key !== 'spec:worker-first') return run.call(this, target, label, job) as Promise<T>
+      if (label === 'auto') queued.open()
+      return run.call(this, target, label, label === 'remove' ? async (lock: CardLock) => {
+        // Hold the removal under its real lock before it registers as being removed.
+        locked.open()
+        await release.wait()
+        return job(lock)
+      } : job) as Promise<T>
+    })
+    const removingCard = worker.request('task.remove', { key: 'spec:worker-first' })
+    try {
+      await locked.wait()
+      reported(fake, bin, 'Busy')
+      await loadBoard(worker)
+      await queued.wait()
+    } finally {
+      release.open()
+      await removingCard
+    }
+    await waitForBoardWork()
+    assert.ok(worker.logs.includes('The card spec:worker-first is no longer on the board.'))
+    assert.deepEqual(warningNotices(worker).filter((message) => message.includes('First')), [])
+    assert.deepEqual(storedStartQueue(host, dir), {})
+    assert.deepEqual(fake.starts.map(specArg), ['peer-busy.md'])
+  }, { agents: [SLOT_WORKER, SLOT_PEER], board: { maxWorkers: 1, reviews: 'me' } }))
+
+nodeTest('a queued start whose spec disappears during its start check leaves the entry for settlement', (t) =>
+  withBoard(queuedRaceSpecs, async ({ dir, bin, fake, worker, host }) => {
+    await queueBehindBusy(worker, dir, 'worker-first')
+    const key = 'spec:worker-first'
+    const run = CardQueue.prototype.run
+    let startingCard = false
+    let entryAfterRefusal: unknown
+    t.mock.method(CardQueue.prototype, 'run', function <T>(this: CardQueue, target: string | CardRequest, label: string, job: (lock: CardLock) => Promise<T>) {
+      if (target !== key || label !== 'auto') return run.call(this, target, label, job) as Promise<T>
+      return run.call(this, target, label, async (lock: CardLock) => {
+        startingCard = true
+        try {
+          return await job(lock)
+        } catch (error) {
+          // Capture the entry before the next pass can settle the missing spec.
+          entryAfterRefusal = storedStartQueue(host, dir)[key]
+          throw error
+        } finally {
+          startingCard = false
+        }
+      }) as Promise<T>
+    })
+    const runOrca = fakeOrca(fake)
+    setOrcaRunner(async (args, ...options) => {
+      // Start has taken the lock and reads this list just before it reads the spec.
+      if (startingCard && args[0] === 'orchestration' && args[1] === 'task-list') rmSync(join(dir, 'tasks', 'worker-first.md'))
+      return runOrca(args, ...options)
+    })
+    reported(fake, bin, 'Busy')
+    await loadBoard(worker)
+    await waitFor(() => worker.logs.find((line) => line === '"First" changed while this request waited (started or renamed). Refresh the board.'))
+    assert.deepEqual(entryAfterRefusal, { agent: null })
+    assert.deepEqual(warningNotices(worker).filter((message) => message.includes('First')), [])
+    await loadBoard(worker)
+    await waitForBoardWork()
+    assert.deepEqual(storedStartQueue(host, dir), {})
+    assert.deepEqual(fake.starts.map(specArg), ['peer-busy.md'])
+  }, { agents: [SLOT_WORKER, SLOT_PEER], board: { maxWorkers: 1, reviews: 'me' } }))
+
+test('a queued start refused by Orca drops the entry and warns once', () =>
+  withBoard(queuedRaceSpecs, async ({ dir, bin, fake, worker, host }) => {
+    await queueBehindBusy(worker, dir, 'worker-first')
+    fake.failSpec = 'worker-first.md'
+    fake.failStart = 'Orca refused this start.'
+    reported(fake, bin, 'Busy')
+    await loadBoard(worker)
+    const warning = await waitFor(() => startQueueWarning(worker))
+    assert.match(warning, /Queued by you, not started: "First" \(.*Orca refused this start.*\)\. It waits for Start again\./)
+    await loadBoard(worker)
+    await waitForBoardWork()
+    assert.deepEqual(storedStartQueue(host, dir), {})
+    assert.deepEqual(notices(worker).filter((message) => message === warning), [warning])
+  }, { agents: [SLOT_WORKER, SLOT_PEER], board: { maxWorkers: 1, reviews: 'me' } }))
+
+nodeTest('a checkout-waiting card assigned during the queue read keeps the queue readable', (t) =>
+  withBoard({ 'worker-first.md': queuedRaceSpecs['worker-first.md'], 'peer-second.md': renameSpec('Second', '**Start:** manual\n**Branch:** current\n') },
+    async ({ dir, worker }) => {
+      await agedSpecs(worker, dir, ['worker-first.md', 'peer-second.md'])
+      assert.deepEqual((await startNextOf(worker, [pick('spec:worker-first')])).checkout, ['First'])
+      await waitForBoardWork()
+      const assigning = queueGate('Assign to take the lock')
+      const releaseAssign = queueGate('the queue to read its candidates')
+      const assigned = queueGate('Assign to move the queue entry')
+      const run = CardQueue.prototype.run
+      t.mock.method(CardQueue.prototype, 'run', function <T>(this: CardQueue, target: string | CardRequest, label: string, job: (lock: CardLock) => Promise<T>) {
+        return run.call(this, target, label, label === 'assign' ? async (lock: CardLock) => {
+          assigning.open()
+          await releaseAssign.wait()
+          const result = await job(lock)
+          assigned.open()
+          return result
+        } : job) as Promise<T>
+      })
+      const saving = worker.request('task.assign', { key: 'spec:worker-first', agent: 'peer' })
+      try {
+        await assigning.wait()
+        const entries = ReadySince.prototype.entries
+        let pause = true
+        t.mock.method(ReadySince.prototype, 'entries', async function (this: ReadySince, folder: string) {
+          // slotState reads the ready stamps after finding the checkout-waiting key.
+          if (pause) {
+            pause = false
+            releaseAssign.open()
+            await assigned.wait()
+          }
+          return entries.call(this, folder)
+        })
+        const during = await loadBoard(worker)
+        assert.equal(during.items.find((item) => item.key === 'spec:worker-first')?.slot?.checkout, true)
+      } finally {
+        releaseAssign.open()
+        await saving
+      }
+      const after = await loadBoard(worker)
+      const moved = after.items.find((item) => item.key === 'spec:peer-first')
+      assert.deepEqual([moved?.slot?.checkout, moved?.slot?.byYou], [true, { agent: null }])
+      assert.ok(!worker.logs.some((line) => line.includes('The queue for worker slots was not read')))
+      assert.ok((await readyOf(worker)).cards.some((card) => card.key === 'spec:peer-first'))
+      assert.deepEqual((await startNextOf(worker, [pick('spec:peer-second')])).started, [{ title: 'Second', agent: 'Peer' }])
+    }, { agents: [SLOT_WORKER, SLOT_PEER], board: { branch: 'new' }, git: true, uncommitted: { 'work.txt': 'unfinished\n' } }))
+
+/** Pause a stored record's move after the rename has moved its spec on disk. */
+function holdWaitingRecordMove(t: TestContext, records: Pick<StartQueue, 'rename'>, key: string) {
+  const held = queueGate(`the spec for ${key} to move`)
+  const release = queueGate(`permission to move the record for ${key}`)
+  const rename = records.rename
+  t.mock.method(records, 'rename', async function (this: typeof records, folder: string, from: string, to: string) {
+    if (from === key) {
+      held.open()
+      await release.wait()
+    }
+    await rename.call(this, folder, from, to)
+  })
+  return { held, release }
+}
+
+/**
+ * Give the pass time to reach the guarded operation while the rename is paused. This delay cannot prove the pass
+ * reached the guard. A slow pass can miss the race, so removing the wait should be checked in a separate run.
+ */
+async function letPassReachRenameWait(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 1000))
+}
+
+nodeTest('queue settlement waits for a moved spec to get its queued entry', (t) =>
+  withBoard(queuedRaceSpecs, async ({ dir, worker, host }) => {
+    await queueBehindBusy(worker, dir, 'worker-first')
+    assert.deepEqual(storedStartQueue(host, dir), { 'spec:worker-first': { agent: null } })
+    const { held, release } = holdWaitingRecordMove(t, StartQueue.prototype, 'spec:worker-first')
+    const saving = saveWorkerName(worker, 'New Worker')
+    try {
+      await held.wait()
+      const during = await loadBoard(worker)
+      assert.ok(during.items.some((item) => item.key === 'spec:new-worker-first'))
+      await letPassReachRenameWait()
+    } finally {
+      release.open()
+      await saving
+    }
+    await loadBoard(worker)
+    await waitForBoardWork()
+    assert.deepEqual(storedStartQueue(host, dir), { 'spec:new-worker-first': { agent: null } })
+  }, { agents: [SLOT_WORKER, SLOT_PEER], board: { maxWorkers: 1 } }))
+
+nodeTest('queue settlement writing to storage waits for a rename before updating ready order', (t) =>
+  withBoard({
+    ...queuedRaceSpecs,
+    'peer-second.md': renameSpec('Second', '**Start:** manual\n'),
+    'peer-obsolete.md': renameSpec('Obsolete', '**Start:** manual\n')
+  }, async ({ dir, worker, host }) => {
+    await queueBehindBusy(worker, dir, 'worker-first', 'peer-second', 'peer-obsolete')
+    const readyFile = join(dir, 'state', 'ready.md')
+    assert.match(readFileSync(readyFile, 'utf8'), /1\. P2 \| First \| Worker[^\n]*\n2\. P2 \| Second \| Peer/)
+    const { held, release } = holdWaitingRecordMove(t, ReadySince.prototype, 'spec:worker-first')
+    const writing = queueGate('settlement to write the queue without the obsolete entry')
+    const releaseWrite = queueGate('permission to finish the settlement write')
+    let pause = true
+    host.respond('storage.set', async ({ key }: { key: string }) => {
+      if (key === 'startQueue' && pause) {
+        pause = false
+        writing.open()
+        await releaseWrite.wait()
+      }
+      return { ok: true }
+    })
+    let saving: Promise<unknown> | undefined
+    try {
+      rmSync(join(dir, 'tasks', 'peer-obsolete.md'))
+      const refreshing = loadBoard(worker)
+      await writing.wait()
+      saving = saveWorkerName(worker, 'New Worker')
+      await held.wait()
+      releaseWrite.open()
+      await refreshing
+      const during = await loadBoard(worker)
+      assert.ok(during.items.some((item) => item.key === 'spec:new-worker-first'))
+      await letPassReachRenameWait()
+    } finally {
+      releaseWrite.open()
+      release.open()
+      await saving
+    }
+    await waitForBoardWork()
+    const after = await loadBoard(worker)
+    assert.deepEqual(after.items.find((item) => item.key === 'spec:new-worker-first')?.slot?.byYou, { agent: null })
+    assert.match(readFileSync(readyFile, 'utf8'), /1\. P2 \| First \| New Worker[^\n]*\n2\. P2 \| Second \| Peer/)
+  }, { agents: [SLOT_WORKER, SLOT_PEER], board: { maxWorkers: 1 } }))
+
+for (const wait of ['pickWait', 'checkoutWait'] as const) {
+  const picker = wait === 'pickWait'
+  nodeTest(picker ? 'picker retries wait for a rename before settling picker waits' : 'ready starts wait for a rename before settling checkout waits', (t) =>
+    withBoard({},
+      async ({ dir, worker, host }) => {
+        await waitFor(() => notices(worker).find((message) => message.includes(picker ? 'Assigned and queued' : 'Not started: "Waiting"')))
+        await waitForBoardWork()
+        const waiting = () => (host.data().storage[wait] as Record<string, string[]>)[dir]
+        assert.deepEqual(waiting(), ['spec:worker-waiting'])
+        const pass = queueGate('the pass after its queue settlement')
+        const resume = queueGate('permission for the pass to reach the next settlement')
+        let pause = true
+        const holdPass = async () => {
+          if (!pause) return
+          pause = false
+          pass.open()
+          await resume.wait()
+        }
+        if (picker) {
+          // The pass reads question counts in notifyBoard, then reads due answers just before importing inbox.
+          // An extra earlier read would shift this hold and could stop the test from catching a missing retry wait.
+          const read = QuestionStore.prototype.read
+          let reads = 0
+          t.mock.method(QuestionStore.prototype, 'read', async function (this: QuestionStore, folder: string) {
+            if (++reads === 2) await holdPass()
+            return read.call(this, folder)
+          })
+        } else {
+          // Finish retryPicks' settlement first so its own rename guard cannot hold startReady back.
+          const settle = PickWait.prototype.settle
+          t.mock.method(PickWait.prototype, 'settle', async function (this: PickWait, ...args: Parameters<typeof settle>) {
+            await settle.apply(this, args)
+            await holdPass()
+          })
+        }
+        const { held, release } = holdWaitingRecordMove(t, picker ? PickWait.prototype : CheckoutWait.prototype, 'spec:worker-waiting')
+        let saving: Promise<unknown> | undefined
+        try {
+          await loadBoard(worker)
+          await pass.wait()
+          saving = saveWorkerName(worker, 'New Worker')
+          await held.wait()
+          const during = await loadBoard(worker)
+          assert.ok(during.items.some((item) => item.key === 'spec:new-worker-waiting'))
+          resume.open()
+          await letPassReachRenameWait()
+        } finally {
+          resume.open()
+          release.open()
+          await saving
+        }
+        await waitForBoardWork()
+        assert.deepEqual(waiting(), ['spec:new-worker-waiting'])
+      }, {
+        agents: [SLOT_WORKER, SLOT_PEER],
+        board: { ...LEAD_PICKS, maxWorkers: 1, branch: picker ? 'current' : 'new' },
+        git: !picker,
+        uncommitted: picker ? undefined : { 'work.txt': 'unfinished\n' },
+        inbox: picker
+          ? { 'a.md': '# Task: Busy\n\n**Priority:** P1\n**Assignee:** Peer\n\nWork.\n', 'b.md': '# Task: Waiting\n\n**Assignee:** Worker\n\nWork.\n' }
+          : { 'a.md': '# Task: Waiting\n\n**Assignee:** Worker\n\nWork.\n' }
+      }))
+}
 
 test('renaming a worker preserves the queue order and a manual card starts when a slot frees after reload', () =>
   withBoard(
