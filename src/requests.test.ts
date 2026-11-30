@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import type { BoardItem } from './protocol'
-import { claimRequest, findRequestCard, finishRequest, INTERRUPTED_MESSAGE, parseRequest, readyRequests, recoverRequests, REQUESTS_DIR } from './requests'
+import { claimRequest, findRequestCard, finishRequest, INTERRUPTED_MESSAGE, parseRequest, readyRequests, recoverRequests, REQUESTS_DIR, STEER_INTERRUPTED_MESSAGE } from './requests'
 
 test('a request names an action, a task and, except for start, an agent', () => {
   assert.deepEqual(parseRequest('{"action":"assign","task":" Build the API ","agent":"Agent A"}'), { action: 'assign', task: 'Build the API', agent: 'Agent A' })
@@ -97,5 +97,30 @@ test('requests are claimed once, answered in done/, and one cut off by a restart
     assert.deepEqual(JSON.parse(readFileSync(join(requests, 'done', 'a.json'), 'utf8')), { ok: false, message: INTERRUPTED_MESSAGE })
     assert.deepEqual(JSON.parse(readFileSync(join(requests, 'done', 'b.json'), 'utf8')), { ok: true, message: 'started' }, 'an outcome already written stays')
     assert.deepEqual((await readyRequests(dir, Date.now() + 60_000)).ready, ['half.json'], 'a file left half-written is answered once it is old, as not JSON')
+  }, () => removeTempFolder(dir))
+})
+
+test('a steer request cut off by a restart says its update may be recorded and may have reached the worker', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-steer-recovery-'))
+  return runWithCleanup(async () => {
+    const requests = join(dir, REQUESTS_DIR)
+    const processing = join(requests, 'processing')
+    mkdirSync(processing, { recursive: true })
+    writeFileSync(join(processing, 'steer.json'), '{"action":"steer","task":"Build the API","agent":"agent-a","update":"Log the version."}')
+    writeFileSync(join(processing, 'assign.json'), '{"action":"assign","task":"Build the API","agent":"agent-a"}')
+    writeFileSync(join(processing, 'broken.json'), 'not json')
+    writeFileSync(join(processing, 'bad-steer.json'), '{"action":"steer","task":"Build the API"}')
+    assert.deepEqual((await recoverRequests(dir)).sort(), ['assign.json', 'bad-steer.json', 'broken.json', 'steer.json'])
+    assert.deepEqual(readdirSync(processing), [], 'processing/ is emptied')
+    const steer = JSON.parse(readFileSync(join(requests, 'done', 'steer.json'), 'utf8'))
+    assert.deepEqual(steer, { ok: false, message: STEER_INTERRUPTED_MESSAGE })
+    assert.ok(steer.message.startsWith('The board restarted while it ran this steer'), 'the message names the steer')
+    assert.ok(steer.message.includes('may be recorded in the spec as a `Steer` line'), 'the line may be recorded')
+    assert.ok(steer.message.includes('may have reached the worker'), 'the send may have happened')
+    assert.ok(steer.message.includes("check the worker's session before you send it again"), 'the worker session decides')
+    assert.ok(!steer.message.includes('send the request again if it did not happen'), 'tasks shows no steer, so it gives no such advice')
+    for (const name of ['assign.json', 'broken.json', 'bad-steer.json']) {
+      assert.deepEqual(JSON.parse(readFileSync(join(requests, 'done', name), 'utf8')), { ok: false, message: INTERRUPTED_MESSAGE }, `${name} keeps the generic message`)
+    }
   }, () => removeTempFolder(dir))
 })

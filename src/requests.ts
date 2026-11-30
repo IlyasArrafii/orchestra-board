@@ -33,6 +33,9 @@ export type RequestOutcome = { ok: boolean; message: string }
 
 export const INTERRUPTED_MESSAGE =
   'The board restarted while it ran this request, so it was not run again. Check the card with `orchestra-board tasks`, and send the request again if it did not happen.'
+/** A steer cut off by a restart: its line and its send may both have happened, so it names the worker's session. */
+export const STEER_INTERRUPTED_MESSAGE =
+  "The board restarted while it ran this steer, so it was not run again. The update may be recorded in the spec as a `Steer` line and may have reached the worker: check the worker's session before you send it again."
 
 /**
  * One request file: `{ "action": "assign" | "start" | "review" | "steer" | "remove", "task": "<title or spec file>", "agent": "<name or id>" }`,
@@ -162,7 +165,9 @@ async function writeOutcome(teamFolder: string, name: string, outcome: RequestOu
 /**
  * At the worker's start: a request still in processing/ was claimed by a worker that stopped before it finished.
  * It is never run again, since it may have started an agent already; its outcome says it was interrupted (an
- * outcome already written stays). Returns the names it marked.
+ * outcome already written stays). A steer says instead that its update may be recorded and may have reached the
+ * worker: no card shows a steer, so the generic advice to check `tasks` cannot be followed for it. Returns the
+ * names it marked.
  */
 export async function recoverRequests(teamFolder: string): Promise<string[]> {
   const dir = join(teamFolder, REQUESTS_DIR, PROCESSING_DIR)
@@ -171,12 +176,23 @@ export async function recoverRequests(teamFolder: string): Promise<string[]> {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.json')) continue
     if (!existsSync(join(teamFolder, REQUESTS_DIR, DONE_DIR, entry.name))) {
-      await writeOutcome(teamFolder, entry.name, { ok: false, message: INTERRUPTED_MESSAGE })
+      const message = (await isSteerRequest(join(dir, entry.name))) ? STEER_INTERRUPTED_MESSAGE : INTERRUPTED_MESSAGE
+      await writeOutcome(teamFolder, entry.name, { ok: false, message })
       marked.push(entry.name)
     }
     await rm(join(dir, entry.name), { force: true })
   }
   return marked
+}
+
+/** Whether the file parses as a steer request; a file that cannot be read is not one. */
+async function isSteerRequest(file: string): Promise<boolean> {
+  try {
+    const request = parseRequest(await readFile(file, 'utf8'))
+    return !('error' in request) && request.action === 'steer'
+  } catch {
+    return false
+  }
 }
 
 const simple = (text: string) => text.replace(/\s+/g, ' ').trim().toLowerCase()
