@@ -89,7 +89,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { cardNamed, isAction, latestReportOf, linkedSpecFile, parseTriage, parseUtc, personSendBackPending, questionOpen, reportedFailed } from './shared/model'
+import { cardNamed, isAction, latestReportOf, linkedSpecFile, parseUtc, personSendBackPending, questionOpen, reportedFailed, triageReportItems } from './shared/model'
 import { withSentenceStop } from './shared/sentence'
 import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, roundsHoldMergeText, reviewOfRound, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
@@ -284,6 +284,12 @@ export default function activate(orca: OrcaWorkerApi): void {
    */
   let cacheFolder: string | null = null
   let fullItems = new Map<string, BoardItem>()
+  /**
+   * The saved full-report text of each finished triage whose Orca report lists no items in the board's format, by task
+   * id (null: the card's history keeps none). Read once per task and applied to every rebuild of fullItems (refresh),
+   * so a refresh between the hand-over and a reader cannot lose the text; cleared when a report is saved.
+   */
+  const triageSavedText = new Map<string, string | null>()
   const cardReads = new WeakMap<BoardItem, number>()
   let teamState: TeamState | null = null
   let signature = ''
@@ -575,6 +581,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const [script, state] = folder ? await Promise.all([reader.read(folder), readTeamState(folder)]) : [emptySnapshot(null), NO_TEAM]
       for (const item of script.items) cardReads.set(item, stamp)
       fullItems = new Map(script.items.map((item) => [item.key, item]))
+      // A triage's saved report the board read before: every version of fullItems carries it for its readers.
+      withTriageSavedTexts()
       // A rename the read shows is over; one it does not show yet (the read raced the assign) stays.
       for (const next of [...renamedSinceRead.keys()]) if (fullItems.has(next)) renamedSinceRead.delete(next)
       for (const spec of [...linkedSinceRead.keys()]) if (fullItems.has(spec)) linkedSinceRead.delete(spec)
@@ -1269,29 +1277,45 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       }
     }
     if (!reports.length || stopped) return
+    // A report file is kept before the read that first tells of the task: a triage's notice and event log line count
+    // its saved report's items (handOverTriageReports). A report this pass cannot place yet is kept after the read.
+    const kept = new Set<string>()
+    for (const message of reports) {
+      if (stopped) return
+      const saved = await keepFullReport(folder, message).catch((error: unknown) => {
+        orca.log(`A full report (${message.id}) was not kept: ${errorMessage(error)}`)
+        return false
+      })
+      if (saved) kept.add(String(messagePayload(message).taskId ?? ''))
+    }
     // The report moved the card: read the board now, and the pass after it starts the review or the next card.
     await freshLoad()
     for (const message of reports) {
       if (stopped) return
+      if (kept.has(String(messagePayload(message).taskId ?? ''))) continue
       await keepFullReport(folder, message).catch((error: unknown) => orca.log(`A full report (${message.id}) was not kept: ${errorMessage(error)}`))
     }
   }
 
   /**
    * A report that names a report file (`reportPath`, in the agent's own folder, which gets cleaned): the board copies
-   * its text into the history of the card the task belongs to (a round of the work, a review or a consult of a round),
-   * so Full report still reads after the folder and the branch are gone. It only reads the agent's file. The report's
-   * task is found on the board read just after the report (the message, else Orca's task result, names the file).
-   * This is the fast path; the pass after each load saves a report this one missed (saveMissedReports).
+   * its text into the history of the card the task belongs to (a round of the work, a review, a consult or a triage of
+   * a round), so Full report still reads after the folder and the branch are gone. It only reads the agent's file. The
+   * report's task is found in what the board read last (the message, else Orca's task result, names the file); the
+   * caller keeps one it cannot place yet after the read. This is the fast path; the pass after each load saves a report
+   * this one missed (saveMissedReports).
    */
-  async function keepFullReport(folder: string, message: InboxMessage): Promise<void> {
+  async function keepFullReport(folder: string, message: InboxMessage): Promise<boolean> {
     const { taskId, reportPath } = messagePayload(message)
-    if (!taskId) return
+    if (!taskId) return false
     const target = reportTarget(taskId, [...fullItems.values()], reportPath)
-    if (!target) return
+    if (!target) return false
     const saved = await saveFullReport(folder, target.card.key, target.task, target.path, await runWorktree(folder, taskId))
+    // The saved text may have changed: the next read keeps it for the triage again.
+    triageSavedText.delete(taskId)
     if (saved.relative) orca.log(`The report path of "${target.title}" was not absolute, and its task has no worktree to read it in: ${target.path}`)
     else if (saved.missing) orca.log(`The report file of "${target.title}" was gone when the agent reported: ${saved.path}`)
+    return true
   }
 
   /**
@@ -1354,12 +1378,54 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           const file = reportFilePath(target.path, worktree)
           if (!file || !existsSync(file)) continue
           await saveFullReport(folder, target.card.key, target.task, target.path, worktree)
+          triageSavedText.delete(taskId)
           reportsChecked.add(taskId)
         } catch (error) {
           reportsChecked.add(taskId)
           orca.log(`The full report of "${target.title}" (${taskId}) was not kept: ${errorMessage(error)}`)
         }
       }
+    }
+  }
+
+  /**
+   * Hands each finished triage the text of its saved full report when Orca's report lists no items in the board's
+   * format, so the notice, the event log, the questions and the send-back read its items by one rule. The text is kept
+   * by task id (triageSavedText), read once per task, and every rebuild of fullItems carries it (refresh); the card's
+   * history is read once per card.
+   */
+  async function handOverTriageReports(folder: string): Promise<void> {
+    const histories = new Map<string, CardHistory | null>()
+    for (const item of fullItems.values()) {
+      if (!item.triages || item.status !== 'completed' || !item.taskId) continue
+      if (triageSavedText.has(item.taskId)) continue
+      // Orca's report wins whatever the saved one holds: only a triage it lists no items for needs the saved text.
+      if (triageReportItems({ report: item.report, rounds: item.rounds }).items.length) {
+        triageSavedText.set(item.taskId, null)
+        continue
+      }
+      const card = cardOf(item)
+      if (!histories.has(card.key)) {
+        try {
+          histories.set(card.key, await readCardHistory(folder, card.key))
+        } catch (error) {
+          orca.log(`The saved report of "${card.title}" was not read: ${errorMessage(error)}`)
+          continue
+        }
+      }
+      triageSavedText.set(item.taskId, savedReport(histories.get(card.key) ?? null, item.taskId)?.text ?? null)
+    }
+    withTriageSavedTexts()
+  }
+
+  /** fullItems with each finished triage's saved report text applied, wherever the board handed one over. */
+  function withTriageSavedTexts(): void {
+    for (const [key, item] of fullItems) {
+      if (!item.triages || !item.taskId) continue
+      const text = triageSavedText.get(item.taskId)
+      if (!text || item.savedReportText === text) continue
+      if (triageReportItems({ report: item.report, rounds: item.rounds }).items.length) continue
+      fullItems.set(key, { ...item, savedReportText: text })
     }
   }
 
@@ -4441,7 +4507,7 @@ ${section}` }
       for (const triage of triageTasksOf(card, all, renamed)) {
         if (triage.status !== 'completed' || !triage.taskId) continue
         const at = new Date(parseUtc(triage.completedAt) ?? parseUtc(triage.time) ?? Date.now()).toISOString()
-        found.push({ card: card.key, title: card.title, spec: card.specFile, triage: triage.key, taskId: triage.taskId, round: triage.triageRound ?? null, lead: triage.persona, at, items: parseTriage(latestReportOf(triage)?.body).items })
+        found.push({ card: card.key, title: card.title, spec: card.specFile, triage: triage.key, taskId: triage.taskId, round: triage.triageRound ?? null, lead: triage.persona, at, items: triageReportItems(triage).items })
       }
     }
     return found
@@ -5152,6 +5218,10 @@ ${section}` }
    */
   async function notifyBoard(folder: string): Promise<void> {
     if (!cache?.ok || !teamState) return
+    // A report file the mail did not keep is kept before the board tells of its task, so a triage's notice and event
+    // log line count its saved report's items the first time they are written.
+    await saveMissedReports(folder).catch((error) => orca.log(`The reports the mail missed were not kept: ${errorMessage(error)}`))
+    await handOverTriageReports(folder)
     const config = teamState.config
     // A card being removed is not news: its stopped worker would read as a failed task.
     const items = [...fullItems.values()].filter((item) => !removing.keys.has(item.key))

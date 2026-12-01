@@ -1168,6 +1168,22 @@ export function parseTriage(body: string | null | undefined): { items: TriageIte
   return { items, raw }
 }
 
+/** What a triage's items are read from: its latest Orca report, and the saved full report the board handed over. */
+export type TriageText = Pick<BoardItem, 'rounds' | 'report'> & { savedReportText?: string | null }
+
+/**
+ * A triage's items, by the board's one rule: Orca's latest report when it lists items in the board's format, else the
+ * saved full report (`savedReportText`, which the board hands over only then). Both texts parse the same way, and
+ * `raw` comes from the text the items were read from. A saved report that lists no items either leaves the body's
+ * reading, so a triage with no items in either text still reads as one that gave none.
+ */
+export function triageReportItems(triage: TriageText): { items: TriageItem[]; raw: string[] } {
+  const body = parseTriage(latestReportOf(triage)?.body)
+  if (body.items.length || !triage.savedReportText) return body
+  const saved = parseTriage(triage.savedReportText)
+  return saved.items.length ? saved : body
+}
+
 /**
  * A triage spec's item list, from its `## Items` section: each item's number and the agents its source names
  * (`<n>. (<agent>, round <r>, <kind>; …) <text>`). An item of a list written before items named their agents has no
@@ -1239,7 +1255,7 @@ export function triageHandbackNote(triage: { lead: string; round: number; blocks
 
 /** The blocking items of a finished triage, in the board's format. */
 function triageBlocks(triage: BoardItem): TriageItem[] {
-  return parseTriage(latestReportOf(triage)?.body).items.filter((entry) => entry.outcome === 'blocks')
+  return triageReportItems(triage).items.filter((entry) => entry.outcome === 'blocks')
 }
 
 /**
@@ -2004,11 +2020,11 @@ export function answeredText(question: QuestionRecord, name: (id: string) => str
  * same task twice). `ready` holds the cards Start all starts without asking, each once: they wait for Start and have
  * an agent, assigned or suggested.
  */
-export function triageTaskRows(body: string | null | undefined, cards: BoardItem[]): { rows: Array<{ title: string; item: BoardItem | null }>; ready: BoardItem[] } {
+export function triageTaskRows(triage: TriageText, cards: BoardItem[]): { rows: Array<{ title: string; item: BoardItem | null }>; ready: BoardItem[] } {
   const titles = new Set<string>()
   const keys = new Set<string>()
   const rows: Array<{ title: string; item: BoardItem | null }> = []
-  for (const entry of parseTriage(body).items) {
+  for (const entry of triageReportItems(triage).items) {
     if (entry.outcome !== 'ready-for-agent' || !entry.task) continue
     const wanted = entry.task.trim().toLowerCase()
     const item = cardNamed(entry.task, cards)
@@ -3319,7 +3335,7 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
       continue
     }
     if (finished === null) continue
-    const parsed = parseTriage(report?.body)
+    const parsed = triageReportItems(triage)
     const blocks = parsed.items.some((entry) => entry.outcome === 'blocks')
     // A triage is read-only: one that changed the task's worktree is said first, since the review never saw that change.
     const changed = triage.rounds?.at(-1)?.worktreeChanged

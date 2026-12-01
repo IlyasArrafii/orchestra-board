@@ -4,7 +4,7 @@
 import { access, open, readFile, rename, rm } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { Agent, BoardItem, FollowUpWhy, MergeView, QuestionRecord, RoundCommit, RoundPick, SavedReportInfo, TaskRound, TriageListed } from './protocol'
-import { briefField, briefSection, cardNamed, followUpCards, followUps, followUpWhy, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, parseTriage, personaName, triageCounts, triageListOf, triageRunning, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
+import { briefField, briefSection, cardNamed, followUpCards, followUps, followUpWhy, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, personaName, triageCounts, triageListOf, triageReportItems, triageRunning, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
 import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
 import { consultAnswerFile, writeWhole, type CardConsult, type CardReport, type RecordedRun, type RemovedCard } from './task-actions'
 
@@ -583,10 +583,14 @@ export function keptTriageItems(history: CardHistory | null, taskId: string | nu
   return taskId ? history?.linked?.find((entry) => entry.taskId === taskId)?.items : undefined
 }
 
-/** A triage's items from Orca's latest report, falling back to its saved report when the body has no items. */
-function triageReportItems(body: string | null | undefined, saved: string | null | undefined): TriageItem[] {
-  const { items } = parseTriage(body)
-  return items.length || !saved ? items : parseTriage(saved).items
+/**
+ * A triage's board item with the text of its saved full report, handed over only when Orca's report lists no items in
+ * the board's format, so every reader takes the items by triageReportItems; otherwise the item unchanged.
+ */
+export function withTriageSavedReport(triage: BoardItem, history: CardHistory | null): BoardItem {
+  if (!triage.triages || triageReportItems(triage).items.length) return triage
+  const saved = savedReport(history, triage.taskId ?? '')?.text
+  return saved ? { ...triage, savedReportText: saved } : triage
 }
 
 type CardTriage = {
@@ -637,7 +641,7 @@ export function cardTriagesOf(card: BoardItem, all: BoardItem[], history: CardHi
   // Keep the order the board linked triages of the same round, including the saved history order.
   return [...tasks.values()].sort((a, b) => a.round - b.round).map((task) => ({
     ...task,
-    reportItems: triageReportItems(task.report?.body, task.saved?.text)
+    reportItems: triageReportItems({ report: task.report, savedReportText: task.saved?.text }).items
   }))
 }
 
@@ -694,7 +698,8 @@ export async function cardDetail(item: BoardItem, all: BoardItem[], context: Det
   // A triage's item list the history kept, for when its spec no longer holds it (triageListOf).
   const triageTasks = triageTasksOf(item, all, context.renamed).map((task) => {
     const items = keptTriageItems(history, task.taskId)
-    return { ...linked(task), ...(items?.length ? { triageItems: items } : {}) }
+    const triage = withTriageSavedReport(linked(task), history)
+    return { ...triage, ...(items?.length ? { triageItems: items } : {}) }
   })
   const triages = taskCard ? cardTriagesOf(item, all, history, context.renamed) : []
   const triaged = triages.flatMap((triage) => triage.reportItems)

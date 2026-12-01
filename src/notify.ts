@@ -3,7 +3,7 @@
 // when; this module keeps the rules, the sent keys and the clock. Node only.
 import { NOTIFY_SETTINGS, type BoardItem, type NotifyKind } from './protocol'
 import type { InboxMessage } from './task-actions'
-import { latestReportOf, parseTriage, reportedFailed, reportedFailedText, reportedReviewFailureText, reportedTriageFailureText, reviewChangesWait, reviewVerdict, triageSummary, type ReviewVerdict, type RoundsHold } from './shared/model'
+import { latestReportOf, reportedFailed, reportedFailedText, reportedReviewFailureText, reportedTriageFailureText, reviewChangesWait, reviewVerdict, triageReportItems, triageSummary, type ReviewVerdict, type RoundsHold } from './shared/model'
 
 /**
  * One thing the person hears about. `key` names the Orca task (or the card) and the event, so it is told once;
@@ -179,7 +179,7 @@ export function boardEvents(
         const text = report ? reportedTriageFailureText(lead, report.subject) : `${lead}'s triage stopped without a report`
         events.push({ key: `failed:${item.taskId}`, kind: 'problems', title: 'Triage stopped', body: `${title}: ${text}; the card waits for you.`, tone: 'warning', item })
       } else if (item.status === 'completed') {
-        const { items: triaged } = parseTriage(latestReportOf(item)?.body)
+        const { items: triaged } = triageReportItems(item)
         const blocks = triaged.filter((entry) => entry.outcome === 'blocks').length
         events.push({
           key: `triage:${item.taskId}`,

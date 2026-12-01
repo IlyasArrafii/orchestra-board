@@ -279,6 +279,11 @@ export type BoardItem = {
    * it), read when its spec no longer holds the list.
    */
   triageItems?: TriageListed[] | null
+  /**
+   * The board's reading of a finished triage: the text of its saved full report, handed over only when Orca's report
+   * lists no items in the board's format, so every reader takes the items by one rule (triageReportItems).
+   */
+  savedReportText?: string | null
   /** A task a lead's triage wrote: the title of the task it follows up (`**Follow-up of:**`). */
   followUpOf?: string | null
   /** A follow-up's `**From:**` line, as written ("Agent Lead (agent-lead), through inbox/"): the lead whose triage wrote it. */
