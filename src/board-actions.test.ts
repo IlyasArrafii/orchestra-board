@@ -2912,6 +2912,17 @@ for (const failure of ['launch rejected', 'review failed'] as const) {
     }, true))
 }
 
+test("Approve & merge of a held card writes the review it reworked and the hold into the merge commit", () =>
+  withHeldRework(async ({ dir, worker }) => {
+    await worker.request('task.merge', { key: TASK_A_KEY })
+    const done = await mergeEnd(worker)
+    assert.equal(done.phase, 'merged', done.message ?? undefined)
+    const body = String(git(dirname(dir), 'log', '-1', '--format=%B', 'main'))
+    assert.ok(body.includes('Review of round 1: Request changes by Agent B: Request changes: the header wraps'), body)
+    assert.ok(body.includes("Round 2 reworked Agent B's review of round 1 and was not reviewed again (Review rounds: 1)"), body)
+    assert.ok(!body.includes('\nReview: '), `no review line for the merged round, which was not reviewed: ${body}`)
+  }, true))
+
 test('a reload during the start of a held rework’s extra review recovers the start once', () =>
   withHeldRework(async ({ dir, bin, fake, worker, host }) => {
     const gate = deferred()
