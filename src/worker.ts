@@ -223,6 +223,13 @@ const startsOnceClean = (count: number) => `Once that is done, the board starts 
 /** After inbox cards the picker assigned whose launch failed (see applyPick). */
 const startsAgain = (count: number) => `The board starts ${count === 1 ? 'it' : 'them'} again with its next refresh.`
 
+/**
+ * The Done notice after Approve & merge: the card, the merge into its base, and what the cleanup did. A refresh that
+ * finishes the board's own merge whose Merged mark failed posts the same notice, so both callers share this wording.
+ */
+const mergedDoneBody = (title: string, base: string, merge: string, cleanup: string | null | undefined) =>
+  `"${title}" is Done · Merged into ${base} (${merge}).${cleanup ? ` ${cleanup}` : ''}`
+
 /** Why an automatic pick did not end in a start: the refusals startCard and applyPick mark. */
 type PickFailure = { started?: boolean; changed?: boolean; uncommitted?: boolean; assigned?: { name: string; key: string } }
 
@@ -2288,9 +2295,12 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     }
   }
 
-  /** Whether the card still holds something a cleanup keeps: an open session, and on Merged its worktree or branch. */
-  async function leftAfterCleanup(folder: string, item: BoardItem): Promise<boolean> {
-    const input = cleanupLeftInput(folder, item, await readRuns(folder))
+  /**
+   * Whether the card still holds something a cleanup keeps: an open session, and on Merged its worktree or branch.
+   * `known`: a caller that read the card before the board wrote the verdict it is finishing.
+   */
+  async function leftAfterCleanup(folder: string, item: BoardItem, known?: { branch: string | null; merged: boolean }): Promise<boolean> {
+    const input = cleanupLeftInput(folder, item, await readRuns(folder), known)
     return Boolean(await cleanupLeft(cleanupDeps(), input).catch(() => null))
   }
 
@@ -2298,6 +2308,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * After each refresh: an Under Review card whose own branch (orchestra/...) git shows merged into the branch it was
    * made from (outsideMerge) gets the Merged verdict, naming the merge commit, and the Merged cleanup, under its lock.
    * It only records a merge someone made with git: it never merges or pushes. Other columns are not checked.
+   * A card whose history already holds a landing is the board's own merge whose Merged mark failed: its Merge section
+   * is updated as Clean up after a merge does, and its Done notice reads as Approve & merge's own.
    */
   async function finishOutsideMerges(folder: string): Promise<void> {
     const candidates = [...fullItems.values()].filter(checksOutsideMerge)
@@ -2315,8 +2327,16 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         const message = await onCard(seen.key, 'merged', seen, async (item, lock) => {
           // A person's move while this waited for the lock (a new round, a verdict) wins.
           if (item.column !== 'Under Review' || item.branch !== seen.branch) return null
+          // The landing says the board merged it and could not write the Merged line: the merge is the board's own.
+          const landed = Boolean((await readCardHistory(folder, lock.key))?.landing)
           await recordOutsideMerge(folder, lock.key, found)
-          const after = await cleanUpCard(folder, item, lock.key, true)
+          const cleaned = await cleanUpCardResult(folder, item, lock.key, true)
+          if (landed) {
+            const left = await leftAfterCleanup(folder, item, { branch: item.branch, merged: true })
+            await cleanedAfterMerge(folder, item, cleaned.message, cleaned.result, left)
+            return { key: `done:${item.taskId ?? item.key}`, body: mergedDoneBody(item.title, found.base, found.merge, cleaned.message) }
+          }
+          const after = cleaned.message
           return { key: `done:${item.taskId ?? item.key}`, body: `"${item.title}" is Done · Merged: ${found.branch} was merged into ${found.base} outside the board (${found.merge}).${after ? ` ${after}` : ''}` }
         })
         if (!message) continue
@@ -2686,7 +2706,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     if ((await readCardHistory(folder, seen.key))?.landing) await mergeViews.delete(folder, seen.key)
     if (done.final.message) notice(`"${done.title}": ${done.final.message}`, 'warning')
     // The same key as a merge found outside the board and a Merged verdict, so the card is told Done once.
-    else await notify(folder, { key: done.doneKey, kind: 'done', title: 'Done · Merged', body: `"${done.title}" is Done · Merged into ${base} (${done.short}).${done.final.cleanup ? ` ${done.final.cleanup}` : ''}`, tone: 'success' })
+    else await notify(folder, { key: done.doneKey, kind: 'done', title: 'Done · Merged', body: mergedDoneBody(done.title, base, done.short, done.final.cleanup), tone: 'success' })
     if (done.final.cleanup) orca.log(`The cleanup after "${done.title}" merged: ${done.final.cleanup}`)
     void load(true)
   }
@@ -5421,13 +5441,14 @@ ${section}` }
 
   /**
    * A cleanup on a card Approve & merge landed (Clean up, or the cleanup the board ran by itself): its Merge section says
-   * what it did, and whether anything is left (`left`, when the caller read it already).
+   * what it did, and whether anything is left (`left`, when the caller read it already). The merge's warning said a
+   * refresh would finish the card; once the cleanup ran, it is no longer true and the warning goes.
    */
   async function cleanedAfterMerge(folder: string, item: BoardItem, message: string, result: CleanupResult | null, left?: boolean): Promise<void> {
     try {
       const history = await readCardHistory(folder, item.key)
       if (!history?.landing) return
-      const next: MergeView = { ...history.landing, cleanup: message, cleanupLeft: left ?? (await leftAfterCleanup(folder, item)), cleanupResult: result, updatedAt: new Date().toISOString() }
+      const next: MergeView = { ...history.landing, message: null, cleanup: message, cleanupLeft: left ?? (await leftAfterCleanup(folder, item)), cleanupResult: result, updatedAt: new Date().toISOString() }
       await writeLanding(folder, item, history.branch, next)
       orca.panels.post('merge.changed', next)
     } catch (error) {
