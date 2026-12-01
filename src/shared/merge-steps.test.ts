@@ -1,7 +1,7 @@
 import { assert, test } from 'orca/testing'
-import type { MergeStep, MergeView } from '../protocol'
+import type { CleanupResult, MergeStep, MergeView } from '../protocol'
 import { interrupted } from '../merge'
-import { mergeGroups, shortCommand, stepGroups } from './merge-steps'
+import { cleanupGroup, mergeGroups, shortCommand, stepGroups } from './merge-steps'
 
 const step = (kind: MergeStep['kind'], name: string, state: MergeStep['state'], ms: number | null = null): MergeStep => ({
   kind,
@@ -83,6 +83,42 @@ test('steps saved before they had kinds of their own: the first merge step is th
   assert.deepEqual(stepGroups([...shape(), step('merge', 'Merge into main', 'failed')]).at(-1), 'checks')
   // No project checks: the trial and the merge back to back.
   assert.deepEqual(stepGroups([step('merge', 'Merge into main', 'passed'), step('merge', 'Merge --no-ff into main', 'passed')]), ['checks', 'merge'])
+})
+
+const cleanup = (worktree: CleanupResult['worktree'], branch: CleanupResult['branch'] = { state: 'done', reason: '', detail: '' }): CleanupResult => ({
+  sessions: { closed: 2, moved: 0, kept: [], error: null },
+  worktree,
+  branch
+})
+
+test('a cleanup that removed everything folds the Cleanup group with "3 of 3"', () => {
+  const done = cleanup({ state: 'done', reason: '', detail: '' })
+  assert.deepEqual(cleanupGroup(done, { left: false }), { state: 'passed', passed: 3, total: 3, open: false })
+  // A part with nothing to do counts as passed (a cleanup that keeps neither a worktree nor a branch).
+  const none = cleanup({ state: 'none', reason: '', detail: '' }, { state: 'none', reason: '', detail: '' })
+  assert.deepEqual(cleanupGroup(none, { left: false }), { state: 'passed', passed: 3, total: 3, open: false })
+})
+
+test('a cleanup that kept a part opens the Cleanup group with its count, and the part is not passed', () => {
+  assert.deepEqual(cleanupGroup(cleanup({ state: 'kept', reason: 'a program holds the folder open', detail: '' }), { left: false }), { state: 'kept', passed: 2, total: 3, open: true })
+  // Orca could not read its worker list: the sessions part is kept.
+  const unreadable: CleanupResult = { ...cleanup({ state: 'done', reason: '', detail: '' }), sessions: { closed: 0, moved: 0, kept: [], error: 'unreachable' } }
+  assert.deepEqual(cleanupGroup(unreadable, { left: false }), { state: 'kept', passed: 2, total: 3, open: true })
+})
+
+test('a card that still holds something keeps the Cleanup group open, even when its cleanup removed everything', () => {
+  assert.deepEqual(cleanupGroup(cleanup({ state: 'done', reason: '', detail: '' }), { left: true }), { state: 'kept', passed: 3, total: 3, open: true })
+  assert.deepEqual(cleanupGroup(null, { left: true }), { state: 'kept', passed: null, total: null, open: true })
+})
+
+test('a cleanup that waits for the lead is open with no count and is not passed', () => {
+  assert.deepEqual(cleanupGroup(cleanup({ state: 'done', reason: '', detail: '' }), { left: false, waiting: true }), { state: 'waiting', passed: null, total: null, open: true })
+  assert.deepEqual(cleanupGroup(null, { left: true, waiting: true }), { state: 'waiting', passed: null, total: null, open: true })
+})
+
+test('a card merged before the cleanup was kept part by part has no parts to count: its sentence shows, open', () => {
+  assert.deepEqual(cleanupGroup(null, { left: false }), { state: 'passed', passed: null, total: null, open: true })
+  assert.deepEqual(cleanupGroup(undefined, { left: false }), { state: 'passed', passed: null, total: null, open: true })
 })
 
 test('a command that starts with an absolute path to a program shows the program\'s name and its arguments', () => {

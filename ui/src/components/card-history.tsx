@@ -453,6 +453,8 @@ export function ReportTab({ card, loaded, error, agents, now, merge }: { card: B
   // A task card with a branch of its own and at least one commit on it (also one the board saved before deleting the branch).
   const ownBranch = Boolean(isTaskCard(card) && card.branch && card.branch !== 'new' && card.branch !== 'current')
   const diffable = ownBranch && rounds.some((round) => (round.commits ?? []).length > 0)
+  // A task card's rounds list their commits and files (a review, a consult or a triage changes none).
+  const changes = !linkOf(card)
   return (
     <div className="space-y-3">
       {rounds.map((round, index) => (
@@ -464,13 +466,20 @@ export function ReportTab({ card, loaded, error, agents, now, merge }: { card: B
           agents={agents}
           now={now}
           loaded={loaded}
-          changes={!linkOf(card)}
+          changes={changes}
           onViewChanges={diffable && index === 0 ? () => setViewing(true) : undefined}
           merge={
             index === 0 && merge?.shown ? (
               // Next step's Go to merge scrolls here.
               <div data-merge-section>
-                <MergeSection card={card} now={now} merge={merge} onViewChanges={diffable ? () => setViewing(true) : undefined} />
+                <MergeSection
+                  card={card}
+                  now={now}
+                  merge={merge}
+                  // The round block above lists this round's commits: the merged section does not say them again.
+                  commitsListed={Boolean(loaded && changes && round.commits?.length)}
+                  onViewChanges={diffable ? () => setViewing(true) : undefined}
+                />
               </div>
             ) : undefined
           }
