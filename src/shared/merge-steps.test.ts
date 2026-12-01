@@ -57,7 +57,7 @@ test('while Approve & merge runs, the groups fill in order and the running one i
 
 test('a run the board stopped mid-checks leaves its group skipped and open, never running', () => {
   const view = { key: 'k', phase: 'checking', steps: [...shape(), step('trial', 'Merges cleanly with main', 'passed', 1000), step('check', 'typecheck', 'running'), step('check', 'test', 'pending')] } as MergeView
-  const saved = interrupted({ folder: { k: view } }).folder.k
+  const saved = interrupted({ folder: { k: view } }).views.folder.k
   assert.equal(saved.phase, 'failed')
   assert.deepEqual(mergeGroups(saved.steps).map((group) => [group.id, group.state, group.open, group.passed]), [
     ['ready', 'passed', false, 4],

@@ -83,7 +83,7 @@ import { actedDraft, actedOf, actionDraft, addQuestions, followCards, answerDue,
 import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
 import { AttentionStore, settleFailedStop, dispatchHealth, workerEnded, hiddenMark, readKilledCheck, RunWatcher, terminalClosed, watchTiming, withAttention, type AttentionEntry, type DispatchHealth } from './run-watch'
-import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeCard, mergeDrafts, resolverAsks, type LogDraft } from './event-log'
+import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeCard, mergeDrafts, resolverAsks, stoppedCheckDraft, type LogDraft } from './event-log'
 import { boardEvents, classifyEscalation, clock, CONTINUE_NOTE, notifyKinds, pauseTiming, reviewerWaits, roundNumber, SentLog, showsNotification, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
@@ -587,6 +587,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       for (const next of [...renamedSinceRead.keys()]) if (fullItems.has(next)) renamedSinceRead.delete(next)
       for (const spec of [...linkedSinceRead.keys()]) if (fullItems.has(spec)) linkedSinceRead.delete(spec)
       teamState = state
+      // A stored Approve & merge the board stopped while its checks ran is told once, now that its card is read.
+      if (folder) await tellStoppedChecks(folder)
       // What `orchestra-board watch` reads: the cards with their links, and the board's sign of life.
       if (folder) await writeWatchState(folder)
       // The marks of tasks that reported, settled or left the board go (the board's memory, not a card change).
@@ -2354,6 +2356,23 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       if (landings.get(id) === settled) landings.delete(id)
     })
     return next
+  }
+
+  /** Team folders whose stopped checks were told in this activation: the event log's own keys cover a reload, the plugin log's line does not. */
+  const stoppedTold = new Set<string>()
+
+  /**
+   * A stored Approve & merge that the start turned failed because the board stopped while its checks ran (interrupted),
+   * told once: its failure line in the event log and one plugin-log line naming the cards. Runs once the board has read
+   * the folder, so the line carries the card's title, spec, round and worker as the other Merge lines do.
+   */
+  async function tellStoppedChecks(folder: string): Promise<void> {
+    if (stoppedTold.has(folder)) return
+    const stopped = await mergeViews.stoppedChecks(folder)
+    if (!stopped.length) return
+    stoppedTold.add(folder)
+    await events.write(folder, stopped.map((view) => stoppedCheckDraft(view, mergeCard(view.key, fullItems.get(view.key)))))
+    orca.log(`Approve & merge stopped while the checks ran, so nothing was merged; Approve & merge runs them again: ${stopped.map((view) => fullItems.get(view.key)?.title ?? view.key).join(', ')}`)
   }
 
   /** Keeps a card's Merge section and shows it in every open editor. */
