@@ -3,8 +3,8 @@
 // full reports). Node only.
 import { access, open, readFile, rename, rm } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
-import type { Agent, BoardItem, FollowUpWhy, MergeView, QuestionRecord, RoundCommit, RoundPick, SavedReportInfo, TaskRound, TriageListed } from './protocol'
-import { briefField, briefSection, cardNamed, followUpCards, followUps, followUpWhy, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, personaName, triageCounts, triageListOf, triageReportItems, triageRunning, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
+import type { Agent, BoardItem, CardLinkTargets, FollowUpWhy, MergeView, OmittedDoneCard, QuestionRecord, RoundCommit, RoundPick, SavedReportInfo, TaskRound, TriageListed } from './protocol'
+import { briefField, briefSection, cardNamed, dependencyResolver, followUpCards, followUps, followUpWhy, indexByTask, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, personaName, triageCounts, triageListOf, triageReportItems, triageRunning, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
 import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
 import { consultAnswerFile, writeWhole, type CardConsult, type CardReport, type RecordedRun, type RemovedCard } from './task-actions'
 
@@ -708,7 +708,28 @@ export async function cardDetail(item: BoardItem, all: BoardItem[], context: Det
   const followUps = written.cards.map(({ brief: _brief, rounds: _rounds, ...card }) => ({ ...card, report: card.report ? { ...card.report, body: '' } : null }))
   const counts = triages.length ? triageCounts(triaged) : null
   const why = item.followUpOf ? (await followUpReasons(item, all, context.teamFolder, context.renamed)).why : []
-  return withoutDuplicateReport({ ...item, rounds, reviewTasks, consultTasks, triageTasks, followUps, followUpWhy: why, triageCounts: counts, removedFollowUps: written.removed })
+  // Where its own links lead on the full board, so its details can show a link to a card the snapshot leaves out.
+  const targets = cardLinkTargets(item, all, context.renamed)
+  return withoutDuplicateReport({ ...item, rounds, reviewTasks, consultTasks, triageTasks, followUps, followUpWhy: why, triageCounts: counts, removedFollowUps: written.removed, ...(targets ? { linkTargets: targets } : {}) })
+}
+
+/**
+ * Where the card's own links lead on the full board, by the rules board.load resolves its link map with: each
+ * `**Depends on:**` entry and its `**Follow-up of:**` through the board's own resolver (renames included), each Orca
+ * dependency by its task ID. A link that names no card, and one that names the card itself, has no entry.
+ */
+function cardLinkTargets(item: BoardItem, all: BoardItem[], renamed: RenameMap = {}): CardLinkTargets | null {
+  const resolve = dependencyResolver(all, renamed)
+  const byTask = indexByTask(all)
+  const refs = new Map<string, OmittedDoneCard>()
+  const deps = new Map<string, OmittedDoneCard>()
+  const record = (ref: string, target: BoardItem | null, links: Map<string, OmittedDoneCard>) => {
+    if (target && target.key !== item.key) links.set(ref, { key: target.key, title: target.title })
+  }
+  for (const ref of [...item.dependsOn, ...(item.followUpOf ? [item.followUpOf] : [])]) record(ref, resolve(ref, item), refs)
+  for (const id of item.deps) record(id, byTask.get(id) ?? null, deps)
+  if (!refs.size && !deps.size) return null
+  return { ...(refs.size ? { refs: Object.fromEntries(refs) } : {}), ...(deps.size ? { deps: Object.fromEntries(deps) } : {}) }
 }
 
 /** Orca refuses a panel answer over 1 MiB; board.item stops a little below it, leaving room for the envelope. */

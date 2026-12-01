@@ -23,6 +23,7 @@ import {
   mergeBlocker,
   needsReviewer,
   nextStep,
+  omittedLinksOf,
   jevNobodyFits,
   jevActsAlone,
   jevNote,
@@ -369,7 +370,7 @@ export function DetailDialog({
   const agent = agents.find((entry) => entry.id === item.persona)
   const team = agent?.team ? snapshot.teams.find((entry) => entry.id === agent.team) : undefined
   const editable = editableBeforeStart(item)
-  const links = linkedCards(item, snapshot.items, snapshot.renamed, snapshot.omittedDoneLinks)
+  const links = linkedCards(item, snapshot.items, snapshot.renamed, omittedLinksOf(item, snapshot.items, snapshot.omittedDoneLinks))
   const brief = briefBody(detail?.brief ?? '')
   const card = cardWithDetail(item, detail)
   // A review from the Reviewer tab, or a consult from History: both open in the left column until Back.

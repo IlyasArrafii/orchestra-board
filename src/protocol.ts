@@ -325,6 +325,14 @@ export type BoardItem = {
    */
   removedFollowUps?: Array<{ title: string; outOfScope: string | null }>
   /**
+   * Only `board.item`: where each of this card's own links leads on the full board, by its `**Depends on:**` and
+   * `**Follow-up of:**` text and by Orca dependency task ID. It reads them against the whole board, by the rules the
+   * board's load resolves links with, so the answer holds whichever snapshot the details show: a target the snapshot
+   * holds is that card, and one it does not hold is an older Done card left out of the load. board.load never sends it:
+   * its snapshot names one hop of links, so a chain of follow-ups does not grow the load.
+   */
+  linkTargets?: CardLinkTargets
+  /**
    * Only `board.item`, for a Done card: what it still holds (open sessions, and on Merged its worktree or branch), which
    * Clean up (`task.cleanup`) closes and removes. Left out when nothing is left or Orca could not be read.
    */
@@ -712,6 +720,17 @@ export type CardIssue = { line: 'Assignee' | 'Reviewer' | 'Depends on' | 'Prompt
 export type CardProblem = { key: string; title: string; fixable: boolean; issues: CardIssue[] }
 
 export type OmittedDoneCard = { key: string; title: string }
+
+/**
+ * Where the own links of one card lead on the full board: for each link, the card it names there, by its key (the one
+ * board.item takes) and its title. A link that names no card has no entry.
+ */
+export type CardLinkTargets = {
+  /** Exact `**Depends on:**` entry or `**Follow-up of:**` text → the card it names on the full board. */
+  refs?: Record<string, OmittedDoneCard>
+  /** Orca dependency task ID → the card it names on the full board. */
+  deps?: Record<string, OmittedDoneCard>
+}
 
 /**
  * Links resolved against the full board. Only loaded sources and omitted Done targets appear.

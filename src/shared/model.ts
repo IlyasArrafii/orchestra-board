@@ -1718,6 +1718,33 @@ function namedDependencyKey(ref: string, source: BoardItem, items: BoardItem[], 
   return omittedLinkKey(omitted, source.key, 'refs', ref) ?? dependencyCard(ref, source, items, renamed)?.key
 }
 
+/**
+ * The snapshot's links to left-out cards, plus where a card's own links lead as `board.item` reads them
+ * (`linkTargets`), for a card the snapshot does not hold: a target it does not hold is an older Done card left out of
+ * the load, as a shown card's link to one reads. A target the snapshot holds is that card (the snapshot's own match),
+ * and a card the snapshot holds keeps the snapshot's links as they are: its rows come from the snapshot.
+ */
+export function omittedLinksOf(item: BoardItem, items: BoardItem[], omitted?: OmittedDoneLinks): OmittedDoneLinks | undefined {
+  const targets = item.linkTargets
+  if (!targets || items.some((other) => other.key === item.key)) return omitted
+  const held = new Set(items.map((other) => other.key))
+  const titles = new Map(Object.entries(omitted?.titles ?? {}))
+  const leftOut = (links: Record<string, OmittedDoneCard> | undefined): Record<string, string> | undefined => {
+    const kept = new Map<string, string>()
+    for (const [ref, target] of Object.entries(links ?? {})) {
+      if (held.has(target.key)) continue
+      kept.set(ref, target.key)
+      titles.set(target.key, target.title)
+    }
+    return kept.size ? Object.fromEntries(kept) : undefined
+  }
+  const refs = leftOut(targets.refs)
+  const deps = leftOut(targets.deps)
+  if (!refs && !deps) return omitted
+  const source = { ...omitted?.sources[item.key], ...(refs ? { refs } : {}), ...(deps ? { deps } : {}) }
+  return { titles: Object.fromEntries(titles), sources: { ...omitted?.sources, [item.key]: source } }
+}
+
 /** Reuse lookups for a fixed board, including references repeated across its history. */
 export function dependencyResolver(items: BoardItem[], renamed: RenameMap = {}) {
   const matches = new Map<string, BoardItem | null>()
