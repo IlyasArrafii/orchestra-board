@@ -2210,17 +2210,6 @@ export function jevNote(pick: JevPick, role: JevRole, bar = true): string {
   return bar ? `${base}, under the ${percent(JEV_ASSIGNEE_BAR)} bar` : base
 }
 
-/**
- * The reviewer the board starts by itself when the worker reports (reviews `auto`), never the implementer: the
- * spec's `**Reviewer:**` line, else, when Jev picks, Jev's reviewer whenever Jev is clear that some agent can review
- * (jevVerdict), whatever the pick's probability, else, unless Jev says nobody fits, the best Good or Strong fit. Null
- * when there is no clear one: reviews `ask`, you pick (picker `me`), the lead named nobody, or nobody fits. The board
- * then asks you.
- */
-export function automaticReviewer(item: BoardItem, board: Pick<BoardPolicy, 'picker' | 'reviews'>, agents: Agent[], decision: Decision | undefined, renamed: RenameMap = {}): string | null {
-  return automaticReviewerPick(item, board, agents, decision, renamed)?.agent ?? null
-}
-
 /** A reviewer the board picked, and how, as the card's history keeps it. */
 export type ReviewerChoice = { agent: string; how: PickHow }
 
@@ -2234,8 +2223,11 @@ const fitHow = (decision: Decision | undefined, agent: string): PickHow => {
 }
 
 /**
- * automaticReviewer's reviewer with how it was picked: the `**Reviewer:**` line, Jev's reviewer whenever Jev is clear
- * that some agent can review (jevVerdict), at any probability, or the best fit.
+ * The team's rules for the reviewer the board starts by itself (boardReviewerPick's last case), never the implementer,
+ * and how it was picked: the spec's `**Reviewer:**` line, else, when Jev picks, Jev's reviewer whenever Jev is clear
+ * that some agent can review (jevVerdict), whatever the pick's probability, else, unless Jev says nobody fits, the
+ * best Good or Strong fit. Null when there is no clear one: reviews `ask`, you pick (picker `me`), the lead named
+ * nobody, or nobody fits. The board then asks you.
  */
 export function automaticReviewerPick(
   item: BoardItem,
@@ -2803,7 +2795,7 @@ export const NO_CONSULTANT = 'No teammate clearly fits; decide from the spec.'
  * The teammate who answers a worker's consult, among `candidates` (active agents with a CLI, never the asker). A
  * consult answers one decision now, with no second try, so Jev's pick needs a clear Noul and at least
  * JEV_CONSULT_BAR; the card's reviewer, which only reads and can be redone, needs the clear Noul alone. When Jev's
- * Noul says nobody fits, nobody answers, as automaticReviewer skips its fallback; otherwise, without a clear pick (or
+ * Noul says nobody fits, nobody answers, as automaticReviewerPick skips its fallback; otherwise, without a clear pick (or
  * without Jev), the worker's suggestion, then the card's reviewer, then the best Good or Strong fit of the card. Null:
  * nobody.
  */

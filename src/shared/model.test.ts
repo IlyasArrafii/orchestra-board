@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
+import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
 import { parseMarkdown } from './markdown'
 import { lightDoneItem } from '../board-source'
 
@@ -588,20 +588,20 @@ test('the reviewer the board starts by itself is clear and never the implementer
   })
   const unsure = (probability: number, anyFits: number) => ({ ...decision('dewi', { 'agent-archive': 3 }), reviewer: { agent: 'dewi', probability, anyFits } })
   const auto = { picker: 'jev' as const, reviews: 'auto' as const }
-  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Agent Archive' }, auto, team, undefined), 'agent-archive', "the spec's Reviewer line first")
-  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'agent-a' }, auto, team, decision('agent-archive', {})), null, 'a Reviewer line naming the implementer starts nothing')
-  assert.equal(automaticReviewer(reported, auto, team, decision('dewi', { 'agent-archive': 3 })), 'dewi', "Jev's reviewer")
-  assert.equal(automaticReviewer(reported, auto, team, unsure(0.5, 0.7)), 'dewi', "Jev's reviewer with a clear Noul")
-  assert.equal(automaticReviewer(reported, auto, team, unsure(0.49, 0.9)), 'dewi', "Jev's reviewer at any probability: Jev is clear that some agent can review")
-  assert.equal(automaticReviewer(reported, auto, team, unsure(0.9, 0.69)), 'agent-archive', 'Jev unsure whether anyone fits: the best clear fit')
-  assert.equal(automaticReviewer(reported, auto, team, unsure(0.9, 0.3)), null, 'Jev says nobody fits: no fallback, you are asked')
-  assert.equal(automaticReviewer(reported, auto, team, decision('agent-a', { 'agent-a': 3, 'agent-archive': 2 })), 'agent-archive', 'the implementer is skipped for the best other clear fit')
-  assert.equal(automaticReviewer(reported, auto, team, decision(null, { 'agent-a': 3, 'agent-archive': 1 })), null, 'no clear fit: you are asked')
-  assert.equal(automaticReviewer(reported, auto, team, undefined), null, 'no Jev decision yet')
-  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Agent Archive' }, { picker: 'lead', reviews: 'auto' }, team, undefined), 'agent-archive')
-  assert.equal(automaticReviewer(reported, { picker: 'lead', reviews: 'auto' }, team, decision('agent-archive', { 'agent-archive': 3 })), null, 'the lead named nobody')
-  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Agent Archive' }, { picker: 'me', reviews: 'auto' }, team, decision('agent-archive', {})), null, 'you pick')
-  assert.equal(automaticReviewer({ ...reported, proposedReviewer: 'Agent Archive' }, { picker: 'jev', reviews: 'ask' }, team, decision('agent-archive', {})), null, 'reviews ask')
+  assert.equal(automaticReviewerPick({ ...reported, proposedReviewer: 'Agent Archive' }, auto, team, undefined)?.agent ?? null, 'agent-archive', "the spec's Reviewer line first")
+  assert.equal(automaticReviewerPick({ ...reported, proposedReviewer: 'agent-a' }, auto, team, decision('agent-archive', {}))?.agent ?? null, null, 'a Reviewer line naming the implementer starts nothing')
+  assert.equal(automaticReviewerPick(reported, auto, team, decision('dewi', { 'agent-archive': 3 }))?.agent ?? null, 'dewi', "Jev's reviewer")
+  assert.equal(automaticReviewerPick(reported, auto, team, unsure(0.5, 0.7))?.agent ?? null, 'dewi', "Jev's reviewer with a clear Noul")
+  assert.equal(automaticReviewerPick(reported, auto, team, unsure(0.49, 0.9))?.agent ?? null, 'dewi', "Jev's reviewer at any probability: Jev is clear that some agent can review")
+  assert.equal(automaticReviewerPick(reported, auto, team, unsure(0.9, 0.69))?.agent ?? null, 'agent-archive', 'Jev unsure whether anyone fits: the best clear fit')
+  assert.equal(automaticReviewerPick(reported, auto, team, unsure(0.9, 0.3))?.agent ?? null, null, 'Jev says nobody fits: no fallback, you are asked')
+  assert.equal(automaticReviewerPick(reported, auto, team, decision('agent-a', { 'agent-a': 3, 'agent-archive': 2 }))?.agent ?? null, 'agent-archive', 'the implementer is skipped for the best other clear fit')
+  assert.equal(automaticReviewerPick(reported, auto, team, decision(null, { 'agent-a': 3, 'agent-archive': 1 }))?.agent ?? null, null, 'no clear fit: you are asked')
+  assert.equal(automaticReviewerPick(reported, auto, team, undefined)?.agent ?? null, null, 'no Jev decision yet')
+  assert.equal(automaticReviewerPick({ ...reported, proposedReviewer: 'Agent Archive' }, { picker: 'lead', reviews: 'auto' }, team, undefined)?.agent ?? null, 'agent-archive')
+  assert.equal(automaticReviewerPick(reported, { picker: 'lead', reviews: 'auto' }, team, decision('agent-archive', { 'agent-archive': 3 }))?.agent ?? null, null, 'the lead named nobody')
+  assert.equal(automaticReviewerPick({ ...reported, proposedReviewer: 'Agent Archive' }, { picker: 'me', reviews: 'auto' }, team, decision('agent-archive', {}))?.agent ?? null, null, 'you pick')
+  assert.equal(automaticReviewerPick({ ...reported, proposedReviewer: 'Agent Archive' }, { picker: 'jev', reviews: 'ask' }, team, decision('agent-archive', {}))?.agent ?? null, null, 'reviews ask')
 })
 
 
@@ -642,16 +642,16 @@ test("the same reviewer pick decides the same way in a team of two, three and si
   })
   for (const size of [3, 6]) {
     const team = Array.from({ length: size }, (_, n) => worker(`w${n}`))
-    assert.equal(automaticReviewer(reported, auto, team, decision(0.66, 0.9)), 'w1', `a team of ${size}: 66% with a clear Noul starts`)
-    assert.equal(automaticReviewer(reported, auto, team, decision(0.45, 0.9)), 'w1', `a team of ${size}: 45% with a clear Noul starts too`)
-    assert.equal(automaticReviewer(reported, auto, team, decision(0.9, 0.5)), null, `a team of ${size}: an unsure Noul waits`)
-    assert.equal(automaticReviewer(reported, auto, team, decision(0.9, 0.2)), null, `a team of ${size}: nobody fits`)
+    assert.equal(automaticReviewerPick(reported, auto, team, decision(0.66, 0.9))?.agent ?? null, 'w1', `a team of ${size}: 66% with a clear Noul starts`)
+    assert.equal(automaticReviewerPick(reported, auto, team, decision(0.45, 0.9))?.agent ?? null, 'w1', `a team of ${size}: 45% with a clear Noul starts too`)
+    assert.equal(automaticReviewerPick(reported, auto, team, decision(0.9, 0.5))?.agent ?? null, null, `a team of ${size}: an unsure Noul waits`)
+    assert.equal(automaticReviewerPick(reported, auto, team, decision(0.9, 0.2))?.agent ?? null, null, `a team of ${size}: nobody fits`)
   }
   // A team of two has one reviewer candidate: Jev is asked no Choice, so the pick has probability 1 and the Noul decides alone.
   const pair = [worker('w0'), worker('w1')]
-  assert.equal(automaticReviewer(reported, auto, pair, decision(1, 0.9)), 'w1', 'a team of two: a clear Noul starts the only candidate')
-  assert.equal(automaticReviewer(reported, auto, pair, decision(1, 0.5)), null, 'a team of two: an unsure Noul waits')
-  assert.equal(automaticReviewer(reported, auto, pair, decision(1, 0.2)), null, 'a team of two: nobody fits')
+  assert.equal(automaticReviewerPick(reported, auto, pair, decision(1, 0.9))?.agent ?? null, 'w1', 'a team of two: a clear Noul starts the only candidate')
+  assert.equal(automaticReviewerPick(reported, auto, pair, decision(1, 0.5))?.agent ?? null, null, 'a team of two: an unsure Noul waits')
+  assert.equal(automaticReviewerPick(reported, auto, pair, decision(1, 0.2))?.agent ?? null, null, 'a team of two: nobody fits')
 })
 
 const team: Agent[] = [

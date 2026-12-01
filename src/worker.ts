@@ -91,7 +91,7 @@ import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, ty
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
 import { cardNamed, isAction, latestReportOf, linkedSpecFile, parseUtc, personSendBackPending, questionOpen, reportedFailed, triageReportItems } from './shared/model'
 import { withSentenceStop } from './shared/sentence'
-import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, roundsHoldMergeText, reviewOfRound, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
+import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, roundsHoldMergeText, reviewOfRound, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -4150,9 +4150,12 @@ ${section}` }
 
   /**
    * After each refresh: reviews start by themselves. A card whose worker reported and whose round has no review gets
-   * one, through the card queue, when the team's rules name a clear reviewer (reviews `auto`; see automaticReviewer).
-   * Without one the card waits for you in the decisions bar; when Jev picks and has no decision for the card yet, Jev
-   * is asked, and its answer runs a pass (reviewDecided). A review in reviewWait (a start a reload or a restart cut
+   * one, through the card queue, when boardReviewer (boardReviewerPick) names a reviewer: the round before's reviewer
+   * after a round the board sent back by itself or the lead's send-back, whatever Start reviews says, else a reviewer
+   * by the team's rules (reviews `auto`: the `**Reviewer:**` line, Jev's clear pick, or a clear best fit). The held
+   * rework of the last review round gets no reviewer, and waits for you. A card the rule names no reviewer for, or
+   * whose board start failed, waits for you in the decisions bar; when Jev picks and has no decision for the card yet,
+   * Jev is asked, and its answer runs a pass (reviewDecided). A review in reviewWait (a start a reload or a restart cut
    * off, the board's or a person's) is finished with its reviewer, whatever the setting, and starts the spec already
    * written; the wait it finishes is the one the storage holds under the card's lock, so a start that a person ran
    * instead (refused, and so gone) is never repeated.
@@ -5268,7 +5271,10 @@ ${section}` }
         },
         roundsUsed: (item) => roundsUsedHold(item, config.board.reviewRounds),
         reviewRounds: config.board.reviewRounds,
-        // Its review runs or the board starts it in this pass: a reviewer of this round, a start cut off, or a clear pick.
+        // Its review runs or the board starts it in this pass: a reviewer of this round, a start cut off, or a pick by
+        // the rule. A card in `asked` whose board start failed (reviewFailed) is not counted as starting: boardReviewer
+        // still names a reviewer for it, yet it waits for you in the decisions bar, and boardEvents asks this before
+        // waitsForReviewer, so its report would read that the review starts next to the notice to pick a reviewer.
         reviewStarts: (item) =>
           Boolean(item.reviewer && item.reviewer.round === roundNumber(item)) ||
           Boolean(pending[item.key] && reviewWaits(item, pending[item.key])) ||
