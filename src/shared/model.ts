@@ -3683,19 +3683,27 @@ export const FAILURE_EXCERPT_LIMIT = 60
 /** The lines a failure note quotes from the end of an output that marks no failure. */
 export const FAILURE_TAIL = 20
 
-/** A line that starts a list of failures in a common test runner's output: node's, jest's, rspec's, pytest's, TAP. */
-const FAILURE_START = [/^\s*✖ failing tests:?\s*$/i, /^\s*FAIL\b/, /^\s*Failures:\s*$/, /^\s*=+.*\bFAILURES\b.*=+\s*$/, /^\s*not ok\b/]
+/** A header a common test runner prints once before every failure: node's, jest's, rspec's, pytest's. */
+const FAILURE_HEADER = [/^\s*✖ failing tests:?\s*$/i, /^\s*Summary of all failing tests\s*$/i, /^\s*Failures:\s*$/, /^\s*=+.*\bFAILURES\b.*=+\s*$/]
+/** A line that starts one failure in a common test runner's output: go test's, jest's and vitest's, TAP's. */
+const FAILURE_LINE = [/^\s*--- FAIL:/, /^\s*FAIL\b/, /^\s*not ok\b(?!.*#\s*TODO)/i]
+/** A line a runner prints about a package or test that did not fail: go test's passing and test-free packages. */
+const FAILURE_SUMMARY = [/^\s*ok\s+\S+\s+(?:\(cached\)|[\d.]+s)\s*$/, /^\s*\?\s+\S+\s+\[no test files\]\s*$/]
+const FAILURE_MARKERS = [...FAILURE_HEADER, ...FAILURE_LINE, ...FAILURE_SUMMARY]
 
 /**
- * The lines of a failed check's output a Send back's note quotes: from the last line that starts a list of failures
- * to the end (`found`), else the last FAILURE_TAIL lines; at most FAILURE_EXCERPT_LIMIT, then a line saying how many
- * were left out. Color codes are dropped. Null for an empty output.
+ * The lines of a failed check's output a Send back's note quotes: from the last header to the end, else from the first
+ * line that starts one failure to the end, else the last FAILURE_TAIL lines; `found` says a failure was found, not the
+ * tail. A part that holds only marker lines and blanks is a summary, not a failure, so it falls back to the tail. At
+ * most FAILURE_EXCERPT_LIMIT, then a line saying how many were left out. Color codes are dropped. Null for empty output.
  */
 export function failureExcerpt(output: string): { text: string; found: boolean } | null {
   const lines = output.replace(/\x1b\[[0-9;]*m/g, '').replace(/\s+$/, '').split(/\r?\n/)
   if (lines.length === 1 && !lines[0].trim()) return null
   let start = -1
-  for (let index = lines.length - 1; index >= 0 && start < 0; index--) if (FAILURE_START.some((pattern) => pattern.test(lines[index]))) start = index
+  for (let index = lines.length - 1; index >= 0 && start < 0; index--) if (FAILURE_HEADER.some((pattern) => pattern.test(lines[index]))) start = index
+  if (start < 0) start = lines.findIndex((line) => FAILURE_LINE.some((pattern) => pattern.test(line)))
+  if (start >= 0 && lines.slice(start).every((line) => !line.trim() || FAILURE_MARKERS.some((pattern) => pattern.test(line)))) start = -1
   const part = start >= 0 ? lines.slice(start) : lines.slice(-FAILURE_TAIL)
   const kept = part.slice(0, FAILURE_EXCERPT_LIMIT)
   const left = part.length - kept.length
