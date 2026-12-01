@@ -1235,6 +1235,16 @@ function steerItem(steer: NonNullable<ReviewTarget['steers']>[number]): string[]
 }
 
 /**
+ * A card's slug in its spec file name: the name without the owner prefix the board reads for it, a current agent ID or
+ * the old ID a failed rename left. A name that starts with no agent ID is the slug already.
+ */
+function cardSlug(name: string, config: TeamConfig): string {
+  // The prefix that matched, not the ID `renamed` leads to: they differ in length, and only the prefix is in the name.
+  const owner = specOwner(name, config.agents.map((agent) => agent.id)) ?? specOwner(name, Object.keys(config.renamed))
+  return owner ? name.slice(owner.length + 1) : name
+}
+
+/**
  * A read-only review spec for one round of a card: the reviewer's prompts, then a brief that points
  * at the original spec and quotes the worker's report. `**Reviews:**` links it back to the card.
  */
@@ -1243,7 +1253,7 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
   if (!reviewer) fail(`There is no agent "${reviewerId}".`)
   const implementer = config.agents.find((agent) => agent.id === target.persona)
   const head = await promptHead(teamFolder, reviewer as Agent)
-  const base = target.name.startsWith(`${target.persona}-`) ? target.name.slice(target.persona.length + 1) : target.name
+  const base = cardSlug(target.name, config)
   const name = uniqueName(teamFolder, (reviewer as Agent).id, `review-${base}${target.round > 1 ? `-r${target.round}` : ''}`)
   const title = `Review — ${target.title}`
   const report = target.report
@@ -1633,7 +1643,7 @@ export async function createConsultSpec(
   const asker = config.agents.find((agent) => agent.id === target.asker)
   const askerName = asker?.name ?? target.asker
   const head = await promptHead(teamFolder, consultant as Agent)
-  const base = target.name.startsWith(`${target.asker}-`) ? target.name.slice(target.asker.length + 1) : target.name
+  const base = cardSlug(target.name, config)
   const name = uniqueName(teamFolder, (consultant as Agent).id, `consult-${base}-r${target.round}-${n}`)
   const title = `Consult — ${target.title} (${askerName}, round ${target.round}, ${n})`
   // The consultant starts in the task's worktree, which has no team folder (it is gitignored): the path is absolute.
@@ -1877,7 +1887,7 @@ export async function createTriageSpec(teamFolder: string, config: TeamConfig, t
   const worker = config.agents.find((agent) => agent.id === target.worker)
   const workerName = worker?.name ?? target.worker
   const head = await promptHead(teamFolder, lead as Agent)
-  const base = target.name.startsWith(`${target.worker}-`) ? target.name.slice(target.worker.length + 1) : target.name
+  const base = cardSlug(target.name, config)
   const name = uniqueName(teamFolder, (lead as Agent).id, `triage-${base}-r${target.round}`)
   const title = `Triage — ${target.title} (round ${target.round})`
   // The lead starts in the task's worktree, which has no team folder (it is gitignored): every path is absolute.
@@ -1971,7 +1981,7 @@ export async function createAnswerSpec(teamFolder: string, config: TeamConfig, t
   const lead = findAgent(leadId, config.agents, config.renamed)
   if (!lead) fail(`There is no agent "${leadId}".`)
   const head = await promptHead(teamFolder, lead as Agent)
-  const base = target.name.startsWith(`${target.worker}-`) ? target.name.slice(target.worker.length + 1) : target.name
+  const base = cardSlug(target.name, config)
   const { n } = context.question
   const name = uniqueName(teamFolder, (lead as Agent).id, `answer-${base}-q${n}`)
   const title = `Answer — ${target.title} (question ${n})`

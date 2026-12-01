@@ -2952,6 +2952,19 @@ export function specOwner(name: string, ids: string[]): string | null {
   return ids.filter((id) => name.startsWith(`${id}-`)).sort((a, b) => b.length - a.length)[0] ?? null
 }
 
+/**
+ * The agent a spec file name belongs to, as the board reads a leftover: the longest current ID it starts with, else
+ * the longest old ID in `renamed` that leads to a current agent. An old ID is read only after every current one, so
+ * a name that starts with both (`ana` and the old `ana-archive`) belongs to the current agent.
+ */
+export function specOwnerWithRenamed(name: string, ids: string[], renamed: RenameMap = {}): string | null {
+  const current = specOwner(name, ids)
+  if (current) return current
+  const old = specOwner(name, Object.keys(renamed))
+  const next = old ? renamed[old] : null
+  return next && ids.includes(next) ? next : null
+}
+
 /** The ID form of an agent's name ("Dewi Lestari" → dewi-lestari), as long as an ID made from a name may be; '' when it has none. */
 export function idForm(name: string): string {
   return slugify(name, 28)

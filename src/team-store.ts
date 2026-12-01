@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Agent, BoardPolicy, BranchMode, ConsultMode, MergeCheckConfig, Picker, ReviewMode, Team, TeamConfig, TeamExport, TeamState } from './protocol'
-import { DEFAULT_MAX_WORKERS, idFromName, maxWorkersOf, namesAgent, nextAgentId, renamedFrom, reviewRoundsOf, specOwner } from './shared/model'
+import { DEFAULT_MAX_WORKERS, idFromName, maxWorkersOf, namesAgent, nextAgentId, renamedFrom, reviewRoundsOf, specOwner, specOwnerWithRenamed } from './shared/model'
 import { renameCardHistories } from './card-detail'
 import { readRuns, renameRunRecords, writeSpecWhole } from './task-actions'
 
@@ -293,14 +293,14 @@ async function moveToTrash(file: string, id: string): Promise<void> {
   await rename(file, join(trash, `${id}-${stamp}.md`))
 }
 
-/** Spec files per agent, by the longest agent ID each file name starts with. */
-export async function specCounts(teamFolder: string, ids: string[]): Promise<Record<string, number>> {
+/** Spec files per agent, by the owner the board reads from each file name: a current ID, or an old one `renamed` leads back. */
+export async function specCounts(teamFolder: string, ids: string[], renamed: Record<string, string> = {}): Promise<Record<string, number>> {
   const counts: Record<string, number> = {}
   const tasks = join(teamFolder, 'tasks')
   if (!existsSync(tasks)) return counts
   for (const name of await readdir(tasks)) {
     if (!name.endsWith('.md')) continue
-    const owner = specOwner(name.slice(0, -3), ids)
+    const owner = specOwnerWithRenamed(name.slice(0, -3), ids, renamed)
     if (owner) counts[owner] = (counts[owner] ?? 0) + 1
   }
   return counts
@@ -312,7 +312,7 @@ export async function readTeamState(teamFolder: string): Promise<TeamState> {
   const teams: Record<string, string> = {}
   for (const agent of config.agents) agents[agent.id] = await readPrompt(teamFolder, 'agents', agent.id)
   for (const team of config.teams) teams[team.id] = await readPrompt(teamFolder, 'teams', team.id)
-  return { config, prompts: { agents, teams }, specCounts: await specCounts(teamFolder, config.agents.map((agent) => agent.id)) }
+  return { config, prompts: { agents, teams }, specCounts: await specCounts(teamFolder, config.agents.map((agent) => agent.id), config.renamed) }
 }
 
 function fail(errors: string[]): never {
@@ -577,7 +577,7 @@ export async function saveAgent(
 export async function deleteAgent(teamFolder: string, id: string): Promise<TeamState> {
   const config = await readConfig(teamFolder)
   if (!config.agents.some((agent) => agent.id === id)) fail([`There is no agent with ID "${id}".`])
-  const count = (await specCounts(teamFolder, config.agents.map((agent) => agent.id)))[id] ?? 0
+  const count = (await specCounts(teamFolder, config.agents.map((agent) => agent.id), config.renamed))[id] ?? 0
   if (count) fail([`${id} has ${count} spec file(s) in tasks/. Deactivate the agent instead of deleting it.`])
   if (config.board.lead === id && config.board.picker === 'lead') fail([`${id} picks the agents for the board. Choose another picker or lead in Settings → Decisions first.`])
   config.agents = config.agents.filter((agent) => agent.id !== id)

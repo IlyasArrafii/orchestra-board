@@ -333,6 +333,23 @@ test("in a temporary repository, a consult spec holds the worker's text and the 
     }, () => removeTempFolder(repo))
   }))
 
+test('a consult for a card left under its agent\'s old ID is named from its slug, with no old ID', () =>
+  withTeam(async (dir) => {
+    const renamed: TeamConfig = { ...config, renamed: { 'writer-old': 'agent-a' } }
+    const target = { name: 'writer-old-ship-it', specFile: 'tasks/writer-old-ship-it.md', title: 'Ship it', priority: 'P1' as const, asker: 'agent-a', taskId: 'task_7', round: 2 }
+    const spec = await createConsultSpec(dir, renamed, target, 'agent-b', 'Port?', 1, {
+      picked: 'the card\'s reviewer',
+      acceptance: '- [ ] The API listens on the configured port.',
+      reviewLines: [],
+      reports: [],
+      reviews: [],
+      consults: [],
+      code: { reason: 'Orca names no worktree' }
+    })
+    assert.equal(spec.key, 'spec:agent-b-consult-ship-it-r2-1')
+    assert.match(readFileSync(spec.specPath, 'utf8'), /^\*\*Consults:\*\* tasks\/writer-old-ship-it\.md \(2\)$/m)
+  }))
+
 test("the asker gets the consultant's whole report; one too long for a reply ends with the file that keeps it", () => {
   assert.equal(consultAnswer('Agent B', { subject: 'Approve: use 8080', body: 'The gateway proxies it.' }), 'Agent B answers your consult (read-only; nothing was committed):\n\n**Approve: use 8080**\n\nThe gateway proxies it.')
   assert.match(consultAnswer('Agent B', { subject: 'Could not read it', outcome: 'failed' }), /^Agent B could not fully answer/)
