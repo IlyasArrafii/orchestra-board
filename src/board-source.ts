@@ -67,9 +67,9 @@ export function normalizeSnapshot(snapshot: ScriptSnapshot): ScriptSnapshot {
   return snapshot
 }
 
-/** board.load leaves out the brief, report body and rounds that board.item sends. */
+/** board.load leaves out the brief, report body and rounds that board.item sends, and a triage's saved report text. */
 export function lightItem(item: BoardItem): BoardItem {
-  const { brief: _brief, rounds: _rounds, reviewTasks: _reviews, consultTasks: _consults, triageTasks: _triages, followUps: _followUps, ...rest } = item
+  const { brief: _brief, rounds: _rounds, reviewTasks: _reviews, consultTasks: _consults, triageTasks: _triages, followUps: _followUps, savedReportText: _saved, ...rest } = item
   return { ...rest, report: item.report ? { ...item.report, body: '' } : null }
 }
 

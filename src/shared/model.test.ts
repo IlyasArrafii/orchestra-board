@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave } from './model'
+import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave } from './model'
 import { parseMarkdown } from './markdown'
 import { lightDoneItem } from '../board-source'
 
@@ -1508,6 +1508,43 @@ test("a triage report reads one item per line, and only blocking items in the bo
   assert.equal(triageVerdict(card(), [changed], 'Lead')?.changed, '`git status` changed')
 })
 
+test("a triage's items come from Orca's report when it lists them, else from the saved full report the board hands over", () => {
+  const L = { id: 'lea', name: 'Lead' }
+  const card = item({ key: 'spec:a-x', column: 'Under Review', state: 'reviewed', persona: 'a', specFile: 'tasks/a-x.md', taskId: 'task_2', olderTaskIds: ['task_1'], status: 'completed' })
+  const saved = '- [blocks] The parser drops CRLF — bug: AC 2 fails on Windows\n- [ready-for-agent] Retry on timeout — task: Retry the upload\n- [needs-info] Quota — What is the quota?'
+  const triage = (body: string, savedReportText?: string) =>
+    item({
+      key: 'spec:lea-triage-x-r2',
+      persona: 'lea',
+      triages: 'tasks/a-x.md',
+      triageRound: 2,
+      status: 'completed',
+      createdAt: '2026-11-10T09:00:00Z',
+      completedAt: '2026-11-10T09:30:00Z',
+      report: { outcome: 'succeeded', subject: 'Triaged', body, filesModified: [] },
+      ...(savedReportText ? { savedReportText } : {})
+    })
+  const pointing = triage('See the full report.', saved)
+  assert.equal(triageSummary(triageReportItems(pointing).items), '3 items: 1 blocker, 1 task, 1 question')
+  assert.deepEqual(triageVerdict(card, [pointing], 'Lead')?.blocks.map((entry) => entry.text), ['The parser drops CRLF'])
+  assert.deepEqual(triageSendBack(card, pointing, L)?.note, "Lead's triage of round 2: these items block the merge.\n\n1. The parser drops CRLF — bug: AC 2 fails on Windows")
+  const steps = historySteps({ ...card, triageTasks: [pointing] }, [agent('lea', 'Lead')])
+  assert.equal(steps.find((step) => step.title.startsWith('Lead triaged'))?.title, 'Lead triaged · 3 items: 1 blocker, 1 task, 1 question')
+  assert.equal(steps.find((step) => step.title.startsWith('Lead triaged'))?.aside, 'blocks the merge')
+  assert.ok(!steps.some((step) => /The triage gave no items in the board's format/.test(step.detail)))
+  assert.deepEqual(triageTaskRows(pointing, [item({ key: 'spec:a-retry', title: 'Retry the upload', specFile: 'tasks/a-retry.md' })]).rows.map((row) => row.title), ['Retry the upload'])
+  // Orca's report wins whatever the saved report holds; neither text keeps the old reading.
+  const listed = triage('- [wontfix] Rename the API — out of scope', saved)
+  assert.equal(triageSummary(triageReportItems(listed).items), '1 item: 1 wontfix')
+  assert.deepEqual(triageVerdict(card, [listed], 'Lead')?.blocks, [])
+  assert.equal(triageSummary(triageReportItems(triage('No items here.')).items), "no items in the board's format")
+  // A saved report that lists no items either leaves the body's reading, raw lines included: a triage with no items
+  // in either text reads as one that gave none.
+  const neither = triage('- [note] Read the release notes', '- [x] The parser drops CRLF\n- [note] Read the release notes')
+  assert.deepEqual(triageReportItems(neither), parseTriage('- [note] Read the release notes'))
+  assert.equal(triageSummary(triageReportItems(neither).items), "no items in the board's format")
+})
+
 test('a triage is linked to its card like a consult, and its follow-ups wait for Start', () => {
   const card = item({ key: 'spec:a-x', column: 'Under Review', title: 'Ship it', specFile: 'tasks/a-x.md', persona: 'a' })
   const triage = item({ key: 'spec:lea-triage-x-r1', column: 'Done', persona: 'lea', specFile: 'tasks/lea-triage-x-r1.md', triages: 'tasks/a-x.md', triageRound: 1 })
@@ -2586,6 +2623,7 @@ test('cached dependency lookups match direct lookups for spec-less rounds and re
 test("a triage's History entry lists each task once, in any case, in the order of its first line", () => {
   const retry = item({ key: 'spec:agent-a-retry-it', title: 'Retry it', specFile: 'tasks/agent-a-retry-it.md', persona: 'agent-a', startManual: true, state: 'waiting' })
   const docs = item({ key: 'spec:agent-b-write-docs', title: 'Write docs', specFile: 'tasks/agent-b-write-docs.md', persona: '-', proposedAssignee: 'agent-b', startManual: true, state: 'waiting' })
+  const withBody = (body: string | null) => ({ report: body === null ? null : { outcome: 'succeeded', subject: '', body, filesModified: [] } })
   const body = [
     '- [ready-for-agent] Retry on timeout — enhancement — task: Retry it',
     '- [wontfix] Rename — no',
@@ -2593,14 +2631,14 @@ test("a triage's History entry lists each task once, in any case, in the order o
     '- [ready-for-agent] Retry on slow links — same fix — task: RETRY IT',
     '- [ready-for-agent] Gone — never written — task: Ghost'
   ].join('\n')
-  const { rows, ready } = triageTaskRows(body, [retry, docs])
+  const { rows, ready } = triageTaskRows(withBody(body), [retry, docs])
   assert.deepEqual(rows.map((row) => [row.title, row.item?.key ?? null]), [['Retry it', 'spec:agent-a-retry-it'], ['Write docs', 'spec:agent-b-write-docs'], ['Ghost', null]], 'one row per task, by its first line')
   assert.equal(rows.filter((row) => row.item && waitsForStart(row.item)).length, 2, 'one Start per task')
   assert.deepEqual(ready.map((card) => card.key), ['spec:agent-a-retry-it', 'spec:agent-b-write-docs'], 'Start all counts each task once')
-  assert.deepEqual(triageTaskRows('- [ready-for-agent] x — task: Retry it', [{ ...retry, persona: '-' }]).ready, [], 'no agent: Start all leaves it out')
-  const bySpec = triageTaskRows('- [ready-for-agent] a — task: Retry it\n- [ready-for-agent] b — task: tasks/agent-a-retry-it.md', [retry])
+  assert.deepEqual(triageTaskRows(withBody('- [ready-for-agent] x — task: Retry it'), [{ ...retry, persona: '-' }]).ready, [], 'no agent: Start all leaves it out')
+  const bySpec = triageTaskRows(withBody('- [ready-for-agent] a — task: Retry it\n- [ready-for-agent] b — task: tasks/agent-a-retry-it.md'), [retry])
   assert.deepEqual([bySpec.rows.map((row) => row.title), bySpec.ready.length], [['Retry it'], 1], 'its title and its spec file name one card: one row')
-  assert.deepEqual(triageTaskRows(null, [retry]), { rows: [], ready: [] })
+  assert.deepEqual(triageTaskRows(withBody(null), [retry]), { rows: [], ready: [] })
 })
 
 const lead = 'Lead (lead), through inbox/'

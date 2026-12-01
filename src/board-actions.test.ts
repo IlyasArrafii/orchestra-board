@@ -27,7 +27,7 @@ import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { CLI_MODULES, CLI_SCRIPT, cliScriptText, ensureCli, readyText } from './board-cli'
 import { answerRunning, QuestionStore } from './questions'
 import { CheckoutWait, CleanupWait, PickWait, ReadySince, ReviewWait, StartQueue } from './card-wait'
-import { boardCards, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionOpen, questionStatusText, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
+import { boardCards, cardReviewStatus, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionOpen, questionStatusText, removableFollowUp, triageTaskRows, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
 
@@ -7441,6 +7441,119 @@ test("a triage that changes the task's worktree is caught when it ends, though n
     { git: true, agents: [AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 } }
   ), () => removeTempFolder(wt))
 })
+
+const FULL_TRIAGE = [
+  '- [blocks] Retry on timeout — bug: the upload hangs, AC 3 fails',
+  '- [ready-for-agent] Cache the list — task: Cache the agent list',
+  '- [needs-info] Quota — What is the provider quota per minute?'
+].join('\n')
+
+test("a triage whose Orca report only points to its saved full report is read with the report's items: told, logged, asked and sent back once", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker, host } = ctx
+      const scratch = mkdtempSync(join(tmpdir(), 'orchestra-agent-'))
+      return runWithCleanup(async () => {
+        const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+        await approvedRound(ctx, TWO_FOLLOW_UPS)
+        await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+        await startRecorded(dir, fake.tasks[2].id)
+        // The lead's report body only points to its full report, which holds the items.
+        const reportFile = join(scratch, 'triage-ship-it.md')
+        writeFileSync(reportFile, `# Triage — Ship it\n\n${FULL_TRIAGE}\n`)
+        const gate = deferred()
+        fake.holds['orchestration worker-start'] = gate.promise
+        try {
+          Object.assign(finish(fake.tasks[2], 'Triaged', 'See the full report.'), {
+            completed_at: new Date().toISOString().slice(0, 19).replace('T', ' '),
+            result: JSON.stringify({ outcome: 'succeeded', subject: 'Triaged', body: 'See the full report.', filesModified: [], reportPath: reportFile })
+          })
+          boardSees(bin, fake.tasks)
+          // The first telling counts the saved report's items, never "ready to merge".
+          const line = await refreshUntil(worker, () => eventLines(dir).find((entry) => entry.type === 'triaged'))
+          assert.deepEqual([line.summary, line.blocks, line.tasks], ['3 items: 1 blocker, 1 task, 1 question', ['Retry on timeout'], ['Cache the agent list']])
+          assert.deepEqual(line.questions.map((question: { text: string }) => question.text), ['What is the provider quota per minute?'])
+          await waitFor(() => shown(host).find((notification) => notification.title === 'Triage finished' && /3 items: 1 blocker, 1 task, 1 question; an item blocks the merge/.test(notification.body)))
+          await waitFor(() => notices(worker).find((message) => /Agent C triaged · 3 items: 1 blocker, 1 task, 1 question; an item blocks the merge/.test(message)))
+          assert.ok(!notices(worker).some((message) => /Agent C triaged · .*ready to merge/.test(message)), 'no ready-to-merge telling')
+          assert.equal(eventLines(dir).filter((entry) => entry.type === 'triaged').length, 1, 'one triaged line')
+          // The details take the same items: History, its task rows and the Merge section.
+          const answer = (await worker.request('board.item', { key: TASK_A_KEY })) as { item: BoardItem }
+          const detail = answer.item
+          const agents = [AGENT_A, AGENT_B, AGENT_C].map((agent) => ({ ...agent, team: null, model: null, effort: null, color: '', note: '' }))
+          const steps = historySteps(detail, agents)
+          const triagedStep = steps.find((step) => step.title.startsWith('Agent C triaged'))
+          assert.equal(triagedStep?.title, 'Agent C triaged · 3 items: 1 blocker, 1 task, 1 question')
+          assert.equal(triagedStep?.aside, 'blocks the merge')
+          assert.match(triagedStep?.detail ?? '', /- \*\*Blocks this task:\*\* Retry on timeout/)
+          assert.ok(!steps.some((step) => /The triage gave no items in the board's format/.test(step.detail)))
+          const triageTask = detail.triageTasks?.[0]
+          assert.ok(triageTask)
+          assert.deepEqual(triageTaskRows(triageTask, detail.followUps ?? []).rows.map((row) => row.title), ['Cache the agent list'])
+          assert.deepEqual(cardReviewStatus(detail, detail.triageTasks, { board: { reviewRounds: 1 }, agents, renamed: {} }).triage?.blocks.map((item) => item.text), ['Retry on timeout'])
+          // The question only the saved report holds is the lead's question of the card.
+          const asked = await waitFor(() => (existsSync(join(dir, 'state', 'questions.json')) ? storedQuestions(dir).find((question) => question.card === TASK_A_KEY) : undefined))
+          assert.deepEqual([asked.text, asked.outcome, asked.lead], ['What is the provider quota per minute?', 'needs-info', 'agent-c'])
+        } finally {
+          gate.resolve()
+          delete fake.holds['orchestration worker-start']
+        }
+        // It goes back to its worker with the lead's reasons, once, though Orca's report named no items.
+        await refreshUntil(worker, () => (fake.tasks.length === 4 ? fake.tasks[3] : undefined))
+        await startRecorded(dir, fake.tasks[3].id)
+        await waitFor(() => notices(worker).find((message) => message.startsWith("Sent back for what the lead's triage says blocks the merge")))
+        assert.match(spec(), /\nChanges requested — .+ \(Agent C via Orchestra Board\)\. Agent C's triage of round 1: these items block the merge\.\n {2}1\. Retry on timeout — bug: the upload hangs, AC 3 fails\nRework/)
+        await settle(worker)
+        assert.equal((spec().match(/^Changes requested — /gm) ?? []).length, 1, 'sent back once')
+        assert.equal(triageStarts(fake).length, 1, 'one triage per round')
+      }, () => removeTempFolder(scratch))
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+  ))
+
+test("a triage's report file the mail keeps before the read counts its items the first time the card is told", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker, host } = ctx
+      const scratch = mkdtempSync(join(tmpdir(), 'orchestra-agent-'))
+      return runWithCleanup(async () => {
+        await approvedRound(ctx, TWO_FOLLOW_UPS)
+        await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+        await startRecorded(dir, fake.tasks[2].id)
+        // The report arrives with its file named, and the mail keeps it before the read that first sees the triage
+        // finished (the production order), so the telling counts the saved report's items and never says "ready to merge".
+        const reportFile = join(scratch, 'triage-ship-it.md')
+        writeFileSync(reportFile, `# Triage — Ship it\n\n${FULL_TRIAGE}\n`)
+        const gate = deferred()
+        fake.holds['orchestration worker-start'] = gate.promise
+        try {
+          sendMail(bin, { type: 'worker_done', subject: 'Triaged', body: 'See the full report.', payload: { taskId: fake.tasks[2].id, dispatchId: 'ctx_task_3', outcome: 'succeeded', reportPath: reportFile } })
+          Object.assign(finish(fake.tasks[2], 'Triaged', 'See the full report.'), {
+            completed_at: new Date().toISOString().slice(0, 19).replace('T', ' '),
+            result: JSON.stringify({ outcome: 'succeeded', subject: 'Triaged', body: 'See the full report.', filesModified: [], reportPath: reportFile })
+          })
+          boardSees(bin, fake.tasks)
+          const line = await refreshUntil(worker, () => eventLines(dir).find((entry) => entry.type === 'triaged'))
+          assert.deepEqual([line.summary, line.blocks, line.tasks], ['3 items: 1 blocker, 1 task, 1 question', ['Retry on timeout'], ['Cache the agent list']])
+          await waitFor(() => shown(host).find((notification) => notification.title === 'Triage finished' && /3 items: 1 blocker, 1 task, 1 question; an item blocks the merge/.test(notification.body)))
+          await waitFor(() => notices(worker).find((message) => /Agent C triaged · 3 items: 1 blocker, 1 task, 1 question; an item blocks the merge/.test(message)))
+          assert.ok(!notices(worker).some((message) => /Agent C triaged · .*ready to merge/.test(message)), 'no ready-to-merge telling')
+          assert.equal(eventLines(dir).filter((entry) => entry.type === 'triaged').length, 1, 'one triaged line')
+        } finally {
+          gate.resolve()
+          delete fake.holds['orchestration worker-start']
+        }
+        // The saved text stays with every later read as well: the send-back plans from it.
+        await refreshUntil(worker, () => (fake.tasks.length === 4 ? fake.tasks[3] : undefined))
+        await startRecorded(dir, fake.tasks[3].id)
+        await waitFor(() => notices(worker).find((message) => message.startsWith("Sent back for what the lead's triage says blocks the merge")))
+        assert.match(taskASpec(dir), /\nChanges requested — .+ \(Agent C via Orchestra Board\)\. Agent C's triage of round 1: these items block the merge\.\n {2}1\. Retry on timeout — bug: the upload hangs, AC 3 fails\nRework/)
+      }, () => removeTempFolder(scratch))
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+  ))
 
 // Steer: an update to a running worker's task, on its dispatch, recorded as a Steer line; never a round.
 const steerNotes = (fake: FakeOrca) => fake.sent.filter((args) => argOf(args, '--subject') === 'Update to your task')

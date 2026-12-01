@@ -11,7 +11,7 @@ import { roundNumber, type BoardEvent } from './notify'
 import { STATE_DIR } from './board-cli'
 import { writeWhole } from './task-actions'
 import { roundPersona } from './card-detail'
-import { briefSection, cardNamed, isQuestionOutcome, isTaskCard, isWorkCard, latestReportOf, linkOf, namedAgent, ownerOf, parseTriage, reportedFailed, reviewSubject, reviewVerdict, triageSummary, triageTaskTitles, VERDICT_LABEL, type RenameMap } from './shared/model'
+import { briefSection, cardNamed, isQuestionOutcome, isTaskCard, isWorkCard, latestReportOf, linkOf, namedAgent, ownerOf, reportedFailed, reviewSubject, reviewVerdict, triageReportItems, triageSummary, triageTaskTitles, VERDICT_LABEL, type RenameMap } from './shared/model'
 
 export const EVENTS_FILE = 'events.ndjson'
 export const OLD_EVENTS_FILE = 'events.1.ndjson'
@@ -418,7 +418,7 @@ export function eventDraft(event: BoardEvent, cardOf: (item: BoardItem) => Board
     case 'review':
       return base('reviewed', { round: item.reviewRound ?? roundOf(card), agents: { ...(worker ? { worker } : {}), reviewer: item.persona }, verdict: reviewVerdict(item.report?.subject), ...mark })
     case 'triage': {
-      const { items: triaged } = parseTriage(latestReportOf(item)?.body)
+      const { items: triaged } = triageReportItems(item)
       return base('triaged', {
         round: item.triageRound ?? roundOf(card),
         agents: { ...(worker ? { worker } : {}), lead: item.persona },

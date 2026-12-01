@@ -10,7 +10,6 @@ import {
   countsAsFailed,
   formatDuration,
   isTaskCard,
-  latestReportOf,
   linkOf,
   historySteps,
   parseUtc,
@@ -602,8 +601,7 @@ function TriageTasks({ card, triageKey, agents, actions }: { card: BoardItem; tr
   const [busy, setBusy] = useState(false)
   const triage = card.triageTasks?.find((entry) => entry.key === triageKey)
   if (!triage || triage.status !== 'completed') return null
-  const report = latestReportOf(triage)
-  const { rows, ready } = triageTaskRows(report?.body, card.followUps ?? [])
+  const { rows, ready } = triageTaskRows(triage, card.followUps ?? [])
   if (!rows.length) return null
   const startAll = async () => {
     setBusy(true)
