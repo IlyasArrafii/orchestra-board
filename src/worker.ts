@@ -2921,7 +2921,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const title = fullItems.get(view.key)?.title ?? view.key
       if (ok) {
         publishMerge(folder, { ...view, phase: 'resolved', resolver, steps: [], conflicts: [], message: null })
-        return { ok, text: `${resolver.name} resolved the conflicts of "${title}": ${report} Approve & merge checks it again.` }
+        return { ok, text: `${resolver.name} resolved the conflicts of "${title}": ${withSentenceStop(report)} Approve & merge checks it again.` }
       }
       const { message, ...resolverChange } = await restoreAfterResolver(folder, view)
       const reason = message ? withSentenceStop(report) : report

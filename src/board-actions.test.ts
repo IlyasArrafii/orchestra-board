@@ -3713,6 +3713,27 @@ for (const reported of [true, false]) {
   })
 }
 
+for (const [report, ended] of [['Resolved both changes', false], ['Resolved both changes.', true]] as const) {
+  test(`a successful resolver report ${ended ? 'that ends with a stop' : 'with no final stop'} gets one stop before the board's sentence`, () => {
+    let wt = ''
+    return runWithCleanup(() => withBoard(
+      resolverSpecs,
+      async ({ dir, bin, fake, worker }) => {
+        const repo = dirname(dir)
+        wt = await shipConflict(repo, bin, fake, worker)
+        const { view } = (await worker.request('task.resolve', { key: SHIP_KEY })) as { view: MergeView }
+        assert.ok(view.resolver?.dispatchId)
+        sendMail(bin, { type: 'worker_done', subject: report, payload: { taskId: view.resolver.taskId, dispatchId: view.resolver.dispatchId, outcome: 'succeeded' } })
+        const shown = await waitFor(() => notices(worker).find((message) => message.startsWith(`${AGENT_B.name} resolved the conflicts of`)))
+        assert.equal(shown, `${AGENT_B.name} resolved the conflicts of "Ship it": ${report}${ended ? '' : '.'} Approve & merge checks it again.`)
+        const resolved = await waitFor(() => mergePosts(worker).find((entry) => entry.phase === 'resolved'))
+        assert.equal(resolved.resolver?.report, report, 'the card keeps the report as it came')
+      },
+      { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: AGENT_B.id } }
+    ), () => removeTempFolder(wt))
+  })
+}
+
 test("Stop, a failed report and a dead resolver each abort the rebase the resolver left in the task's worktree, back at the reviewed commit, and say so", () => {
   let wt = ''
   return runWithCleanup(() => withBoard(
@@ -3760,6 +3781,40 @@ test("Stop, a failed report and a dead resolver each abort the rebase the resolv
     { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: 'agent-b' } }
   ), () => removeTempFolder(wt))
 })
+
+for (const ending of ['Stop', 'a gone resolver'] as const) {
+  test(`${ending} puts one stop after the board's could-not-abort sentence, whose git error has none`, () => {
+    let wt = ''
+    return runWithCleanup(() => withBoard(
+      resolverSpecs,
+      async ({ dir, bin, fake, worker }) => {
+        const repo = dirname(dir)
+        wt = await shipConflict(repo, bin, fake, worker)
+        const { view } = (await worker.request('task.resolve', { key: SHIP_KEY })) as { view: MergeView }
+        const resolver = view.resolver
+        assert.ok(resolver?.dispatchId)
+        // An empty rebase-merge folder reads as a rebase in the middle whose abort git fails on, naming the missing file.
+        const marker = String(git(wt, 'rev-parse', '--git-path', 'rebase-merge')).trim()
+        mkdirSync(marker, { recursive: true })
+        let message: string | null
+        if (ending === 'Stop') {
+          message = ((await worker.request('task.stopResolve', { key: SHIP_KEY })) as { view: MergeView }).view.message
+        } else {
+          fake.shows[resolver.dispatchId as string] = { runId: 'run_board', taskId: resolver.taskId, liveness: 'exited', state: 'ready' }
+          const gone = await resolveStatus(worker)
+          assert.equal(gone.phase, 'conflict')
+          message = gone.message
+        }
+        const error = `warning: could not read '${marker}/head-name': No such file or directory`
+        assert.ok(!/[.!?]$/.test(error), 'git’s error ends without a stop')
+        const began = ending === 'Stop' ? `${AGENT_B.name} was stopped before it reported.` : `${AGENT_B.name} stopped without reporting.`
+        const couldNotAbort = `The board could not abort what it left in the task's worktree: ${error}.`
+        assert.equal(message, `${began} ${couldNotAbort} Resolve the conflicts again, or click Approve & merge to check ${view.base} again.`)
+      },
+      { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: AGENT_B.id } }
+    ), () => removeTempFolder(wt))
+  })
+}
 
 for (const ending of ['Stop', 'a gone resolver', 'a failed report'] as const) {
   test(`${ending} names the unreported branch tip and the checked commit when the resolver finished its rebase`, () => {

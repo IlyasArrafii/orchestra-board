@@ -9,3 +9,7 @@ test('a sentence gets a period only when it has text and no final stop', () => {
     assert.equal(withSentenceStop(sentence), sentence)
   }
 })
+
+test('a text clipped with an ellipsis counts as ended and gets no second stop', () => {
+  assert.equal(withSentenceStop('A report clipped here…'), 'A report clipped here…')
+})
