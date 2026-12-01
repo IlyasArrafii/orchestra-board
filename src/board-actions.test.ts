@@ -1904,6 +1904,10 @@ test('two passes over one review whose start Orca could not make write one pair 
       })
       await worker.request('board.load', { force: true })
       await worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
+      // The review's own refresh starts a pass that read the board before the review finished. Let it end: otherwise
+      // the hold below can stop that pass in its review step instead of the hand-back, and the load that asks for one
+      // more turn is used up by the turn that then plans the hand-back.
+      await waitForBoardWork()
       finish(fake.tasks[1], 'Request changes: the header wraps', '1. Wrap the header.')
       boardSees(bin, fake.tasks)
 
@@ -1912,7 +1916,7 @@ test('two passes over one review whose start Orca could not make write one pair 
       holdTaskList = true
       await worker.request('board.load', { force: true })
       try {
-        await waitFor(() => (held ? true : undefined))
+        await waitFor(() => (held ? true : undefined), WAIT_MS, "the pass to stop in Orca's task list")
         await worker.request('board.load', { force: true })
       } finally {
         holdTaskList = false
@@ -1922,7 +1926,7 @@ test('two passes over one review whose start Orca could not make write one pair 
       // The first turn writes the pair and its start fails; the second starts the worker with the pair in once. The
       // second turn is already queued by the pass itself (a refresh asked for it), so a passive wait sees it without
       // reading the board again: a refresh would replace the read both turns plan from, which is what this checks.
-      await waitFor(() => (fake.tasks.length === 3 ? true : undefined))
+      await waitFor(() => (fake.tasks.length === 3 ? true : undefined), WAIT_MS, "the pass's second turn to start the worker")
       await refreshUntil(worker, async () => (await readRuns(dir)).find((run) => run.taskId === fake.tasks[2]?.id), 'the board to record the rework start')
       assert.equal(fake.starts.filter((args) => args.some((arg) => arg.endsWith('agent-a-ship-it.md'))).length, 1, 'the worker started once')
       assert.equal(fake.starts.length, 2, 'the review and that one start')
