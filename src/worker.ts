@@ -72,7 +72,7 @@ import { diffRange, insideFolder, readDiff, readDiffFile, readLines, safeTreePat
 import { runGit } from './git-history'
 import { boardSignature, childEnv, countColumns, emptySnapshot, lightDoneItem, lightItem, limitBoardLoad, resolveTeamFolder, statusBarView } from './board-source'
 import { BoardReader, readBoard, reviewLinesOf, SharedReads } from './board-read'
-import { awaitingPick, awaitingWorker, CheckoutWait, CleanupWait, PickWait, ReadySince, ReviewWait, reviewWaits, roundOf, startable, StartQueue, unstarted, type PendingReview, type QueuedStart } from './card-wait'
+import { awaitingPick, awaitingWorker, CheckoutWait, CleanupWait, PickWait, ReadySince, ReviewWait, reviewWaits, roundOf, sameReviewStart, startable, StartQueue, unstarted, type PendingReview, type QueuedStart } from './card-wait'
 import { busyCards, CHECKOUT_LABEL, readyList, SLOT_LABEL, slotMarks, slotPlan, startsNow, type SlotPlan } from './worker-slots'
 import { DecisionEngine } from './decisions'
 import { safeBranch } from './git-history'
@@ -263,6 +263,16 @@ let boardWorkObserverForTests: ((work: Promise<unknown>) => void) | null = null
 /** Tests observe work that may finish after deactivation, before removing their fixture. */
 export function setBoardWorkObserverForTests(observer: typeof boardWorkObserverForTests): void {
   boardWorkObserverForTests = observer
+}
+
+let afterReviewsReadForTests: ((pending: Record<string, PendingReview>) => Promise<void>) | null = null
+
+/**
+ * Tests only (see board-actions.test.ts): a pass waits here after it read the reviews waiting to start, so a test can act
+ * inside that window. Null in the board itself, read each time a pass reaches it.
+ */
+export function setAfterReviewsReadGateForTests(gate: typeof afterReviewsReadForTests): void {
+  afterReviewsReadForTests = gate
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -4144,7 +4154,8 @@ ${section}` }
    * Without one the card waits for you in the decisions bar; when Jev picks and has no decision for the card yet, Jev
    * is asked, and its answer runs a pass (reviewDecided). A review in reviewWait (a start a reload or a restart cut
    * off, the board's or a person's) is finished with its reviewer, whatever the setting, and starts the spec already
-   * written.
+   * written; the wait it finishes is the one the storage holds under the card's lock, so a start that a person ran
+   * instead (refused, and so gone) is never repeated.
    */
   async function startReviews(folder: string): Promise<void> {
     await saveReportedRounds(folder)
@@ -4154,6 +4165,7 @@ ${section}` }
     while (renaming) await renaming
     await reviewWait.settle(folder, fullItems)
     const pending = await reviewWait.entries(folder)
+    await afterReviewsReadForTests?.(pending)
     const failedBefore = JSON.stringify([...reviewErrors.keys()])
     for (const key of [...reviewErrors.keys()]) {
       const item = fullItems.get(key)
@@ -4178,13 +4190,25 @@ ${section}` }
       reviewTried.add(tried)
       try {
         // A waiting review decides by its reviewer only (startReview's `pending`); a card without one, by the team's rules.
-        const done = await onCard(seen.key, 'review', seen, (item, lock) =>
-          entry && reviewWaits(item, entry)
-            ? startReview(folder, lock, item, undefined, async () => null, entry)
-            : needsReviewer(item)
+        // The waits were read before this loop, so under the card's lock its own is read again: a start that ran since
+        // (a person's, refused or not) is not repeated from the wait this pass read first.
+        let taken = false
+        const done = await onCard(seen.key, 'review', seen, async (item, lock) => {
+          if (!entry) {
+            return needsReviewer(item)
               ? startReview(folder, lock, item, undefined, async (_config, open) => open ?? boardReviewer(item, config, decided))
-              : Promise.resolve(null)
-        )
+              : null
+          }
+          const waiting = (await reviewWait.entries(folder))[lock.key]
+          if (!waiting || !sameReviewStart(waiting, entry) || !reviewWaits(item, waiting)) {
+            taken = true
+            return null
+          }
+          return startReview(folder, lock, item, undefined, async () => null, waiting)
+        })
+        // The person's start got there first and took its wait with it (or another round's or reviewer's is there): the
+        // review is the person's to decide, so this pass starts nothing and leaves that wait as it is.
+        if (taken) continue
         if (!done) {
           await reviewWait.delete(folder, seen.key)
           continue
