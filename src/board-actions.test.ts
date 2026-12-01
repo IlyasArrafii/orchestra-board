@@ -491,6 +491,7 @@ async function withBoard(
   setWatchTiming(options.timing ?? null)
   setMergeTiming(null)
   setCheckWorktreeRemovalGate(null)
+  workerModule.setAfterReviewsReadGateForTests(null)
   const watchChildren = trackBoardWork(bin)
   setWaitSpawner((args, env) => {
     const controlled = options.waitChild?.(args)
@@ -590,6 +591,7 @@ async function withBoard(
       setWatchTiming(null)
       setMergeTiming(null)
       setCheckWorktreeRemovalGate(null)
+      workerModule.setAfterReviewsReadGateForTests(null)
     },
     // The watcher may stop a child before its script logs a PID. Wait for the children this fixture actually spawned.
     () => watchChildren.wait(WAIT_MS),
@@ -2931,6 +2933,53 @@ for (const failure of ['launch rejected', 'review failed'] as const) {
       assert.match(readFileSync(join(dirname(dir), 'README.md'), 'utf8'), /reworked/)
     }, true))
 }
+
+test("a pass that read a held rework's waiting review before Orca refused the person's start starts no review", () =>
+  withHeldRework(async ({ dir, bin, fake, worker, host }) => {
+    // The pass waits right after its read of the reviews waiting to start: the person's start runs, and is refused, in
+    // that window. The stand-in's launch holds until `launch` opens, so the wait is there before the pass reads it.
+    const passRead = deferred()
+    const release = deferred()
+    const launch = deferred()
+    workerModule.setAfterReviewsReadGateForTests(async (pending) => {
+      if (!pending[TASK_A_KEY]) return
+      passRead.resolve()
+      await release.promise
+    })
+    fake.holds['orchestration worker-start'] = launch.promise
+    const review = worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
+    try {
+      await waitFor(() => Object.keys(waitingReviews(host, dir)).length || undefined, WAIT_MS, 'the start to keep its wait')
+      const pass = worker.request('board.load', { force: true })
+      await passRead.promise
+      fake.failStart = 'Orca could not open a terminal.'
+      launch.resolve()
+      await assert.rejects(review, /could not open a terminal/)
+      assert.deepEqual(waitingReviews(host, dir), {}, 'the refused start took its wait with it')
+      fake.failStart = undefined
+      // The pass goes on with the wait it read before the refusal, and the card is free again.
+      release.resolve()
+      await pass
+      await waitForBoardWork()
+    } finally {
+      release.resolve()
+      launch.resolve()
+      delete fake.holds['orchestration worker-start']
+    }
+    assert.equal(fake.starts.length, 3, 'the board leaves the next review to the person')
+    assert.equal(fake.tasks.length, 3, 'the refused start made no review task')
+    const card = await taskACard(worker)
+    assert.ok(card && roundsUsedHold(card, 1), 'the card stays held')
+    // The person decides: the next Start review starts the review once, from the spec this round already had.
+    const again = (await worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })) as { message: string }
+    assert.match(again.message, /^Agent B is reviewing it \(Orca task task_4\), from the review spec this round already had\.$/)
+    assert.equal(fake.starts.length, 4)
+    boardSees(bin, fake.tasks)
+    const running = await taskACard(worker)
+    assert.equal(running?.reviewer?.status, 'dispatched')
+    assert.deepEqual(waitingReviews(host, dir), {})
+    assert.equal(fake.starts.length, 4, 'a later pass starts no second review')
+  }))
 
 test("Approve & merge of a held card writes the review it reworked and the hold into the merge commit", () =>
   withHeldRework(async ({ dir, worker }) => {

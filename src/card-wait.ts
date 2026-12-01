@@ -171,6 +171,12 @@ export const roundOf = (item: Pick<BoardItem, 'taskId' | 'olderTaskIds'>) => (it
 export const reviewWaits = (item: BoardItem, review: PendingReview | undefined) => Boolean(review) && item.column === 'Under Review' && roundOf(item) === review?.round
 
 /**
+ * Whether two reads of a card's waiting review are the same start of the same review: its round, its reviewer, and when
+ * it began (each start renews `since`, so a later request on the card reads as another one).
+ */
+export const sameReviewStart = (a: PendingReview, b: PendingReview) => a.round === b.round && a.reviewer === b.reviewer && a.since === b.since
+
+/**
  * Reviews picked (by the board or a person) whose reviewer has not started yet, by team folder and card key, kept
  * until the reviewer starts. A review start cut off by a reload or a restart, after its spec was written and before
  * the launch, is finished by a later board pass, once: the pass starts the spec already written. When the live board
