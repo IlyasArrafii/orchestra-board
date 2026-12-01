@@ -478,7 +478,9 @@ export function MergeSection({ card, now, merge, onViewChanges }: { card: BoardI
         <p className="flex items-center gap-1.5 text-xs text-status-review [overflow-wrap:anywhere]">
           <Pause className="size-3.5 shrink-0" />
           <span>
-            {resolver.name} paused without reporting (since <time dateTime={pausedSince} title={fullTime.format(Date.parse(pausedSince))}>{clockTime.format(Date.parse(pausedSince))}</time>).
+            {resolver.resetAt
+              ? `${resolver.name} paused: usage limit, resets ${resolver.resets ?? 'soon'}`
+              : <>{resolver.name} paused without reporting (since <time dateTime={pausedSince} title={fullTime.format(Date.parse(pausedSince))}>{clockTime.format(Date.parse(pausedSince))}</time>).</>}
             {resolver.waiting ? ' It has shown no activity since, and waits for you.' : ''}
           </span>
         </p>

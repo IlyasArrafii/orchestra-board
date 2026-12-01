@@ -401,6 +401,7 @@ test('watch --needs-you prints the marked lines and the needs-you lines in the l
       event('spec:ship', 'Ship it', 'Agent A finished round 2; review rounds used (1 of 1), it waits for you', { type: 'reported', waitsForYou: true }),
       event('spec:ship', 'Ship it', 'The tests: running', { type: 'merge-step' }),
       event('spec:ship', 'Ship it', 'The tests: failed (exit 1)', { type: 'merge-step', state: 'failed', waitsForYou: true }),
+      event('spec:ship', 'Ship it', 'Agent B paused at a usage limit while resolving the conflicts (resets 6:40pm)', { type: 'paused', reason: 'limit', agents: { worker: 'agent-a', resolver: 'agent-b' } }),
       event('spec:ship', 'Ship it', 'Agent B needs you: Which base?', { type: 'needs-you' })
     )
     const last = 'Ship it · Agent B needs you: Which base?'
@@ -413,6 +414,8 @@ test('watch --needs-you prints the marked lines and the needs-you lines in the l
       'Ship it · The tests: failed (exit 1)',
       last
     ])
+    // A usage limit with a reset waits for the reset, not for the person: --needs-you leaves its paused line out.
+    assert.ok(!waited.some((line) => /paused at a usage limit/.test(line)))
     // Each is the line plain watch prints; the unmarked column change, report and running step are left out.
     for (const line of waited) assert.ok(has(plain, line), `plain watch prints: ${line}`)
     assert.ok(!waited.some((line) => /Under Review|the review starts|The tests: running/.test(line)))
