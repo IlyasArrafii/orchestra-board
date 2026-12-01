@@ -1014,6 +1014,108 @@ test("a failure note's excerpt quotes from the failure list to the end, else the
   assert.equal(failureExcerpt(' \n \n'), null)
 })
 
+test("a failure excerpt starts at the last header even when per-test lines come before it", () => {
+  const tap = ['not ok 1 - adds', "  message: 'expected 3 to be 4'", 'not ok 2 - subtracts', "  message: 'expected -1 to be 1'", '✖ failing tests:', 'not ok 3 - adds', "  message: 'expected 3 to be 4'"].join('\n')
+  const quoted = failureExcerpt(tap)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('✖ failing tests:'), 'from the header, not from the first per-test line')
+})
+
+test("a go test failure excerpt starts at the first failing test and holds every failing test's details", () => {
+  const output = [
+    '--- FAIL: TestAdd (0.00s)',
+    '    add_test.go:12: got 3, want 4',
+    '--- FAIL: TestSub (0.00s)',
+    '    sub_test.go:7: got -1, want 1',
+    'FAIL',
+    'exit status 1',
+    'FAIL\texample/math\t0.012s',
+    'FAIL'
+  ].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('--- FAIL: TestAdd (0.00s)'), 'from the first failing test, not from the summary')
+  assert.ok(quoted?.text.includes('add_test.go:12: got 3, want 4'))
+  assert.ok(quoted?.text.includes('sub_test.go:7: got -1, want 1'))
+})
+
+test('a go test build failure quotes the compiler errors, not its summary lines', () => {
+  const output = ['# example/math', './add.go:5:2: undefined: missing', './sub.go:9:6: not enough arguments in call to add', 'FAIL\texample/math [build failed]', 'FAIL'].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, false, 'a summary is not the failure')
+  assert.equal(quoted?.text, output, 'all of it, being shorter than the last 20 lines')
+  assert.ok(quoted?.text.includes('./add.go:5:2: undefined: missing'))
+  const several = ['# example/broken', './broken.go:3:2: undefined: missing', 'FAIL\texample/broken [build failed]', 'ok  \texample/good\t0.001s', 'FAIL'].join('\n')
+  const fromSeveral = failureExcerpt(several)
+  assert.equal(fromSeveral?.found, false, "a passing package's line is a summary too, not the failure")
+  assert.equal(fromSeveral?.text, several)
+  assert.ok(fromSeveral?.text.includes('./broken.go:3:2: undefined: missing'))
+})
+
+test('a jest failure excerpt starts at the first failing file and holds every one; its summary header comes first when present', () => {
+  const details = ['  ● math › adds', '    expect(received).toBe(expected)', '    Expected: 4', '    Received: 3']
+  const output = ['FAIL src/add.test.ts', ...details, 'PASS src/sub.test.ts', 'FAIL src/square.test.ts', '  ● math › squares', '    Expected: 9', '    Received: 8'].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('FAIL src/add.test.ts'), 'from the first failing file, not the last')
+  assert.ok(quoted?.text.includes('● math › adds') && quoted?.text.includes('● math › squares'), 'both failures')
+  const summary = ['PASS src/add.test.ts', 'FAIL src/sub.test.ts', ...details, '', 'Summary of all failing tests', 'FAIL src/sub.test.ts', ...details].join('\n')
+  const fromSummary = failureExcerpt(summary)
+  assert.equal(fromSummary?.found, true)
+  assert.ok(fromSummary?.text.startsWith('Summary of all failing tests'), 'from the summary header')
+})
+
+test('a vitest failure excerpt starts at the first failing test and holds every one', () => {
+  const output = [' FAIL  src/add.test.ts > math > adds', 'AssertionError: expected 3 to be 4', ' FAIL  src/sub.test.ts > math > subtracts', 'AssertionError: expected -1 to be 1'].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith(' FAIL  src/add.test.ts > math > adds'), 'from the first, not the last')
+  assert.ok(quoted?.text.includes(' FAIL  src/sub.test.ts > math > subtracts'))
+})
+
+test("a TAP failure excerpt starts at the first failing subtest, not at its suite's line after them", () => {
+  const output = [
+    '1..3',
+    '    not ok 1 - adds',
+    '      ---',
+    "      message: 'expected 3 to be 4'",
+    '      ...',
+    '    ok 2 - passes',
+    '    not ok 3 - subtracts',
+    '      ---',
+    "      message: 'expected -1 to be 1'",
+    '      ...',
+    'not ok 1 - math',
+    '  ---',
+    "  message: 'suite failed'",
+    '  ...'
+  ].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('    not ok 1 - adds'), 'from the first failing subtest')
+  assert.ok(quoted?.text.includes('    not ok 3 - subtracts'))
+})
+
+test("a TAP failure excerpt leaves out an early todo test's line and starts at the first real failure", () => {
+  const output = [
+    'TAP version 13',
+    'not ok 1 - early todo # TODO',
+    '  ---',
+    '  duration_ms: 0.253',
+    "  type: 'test'",
+    '  ...',
+    'ok 2 - passes',
+    'not ok 3 - fails',
+    '  ---',
+    "  message: 'expected 1 to equal 2'",
+    '  ...'
+  ].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('not ok 3 - fails'), 'from the real failure, not the todo line')
+  assert.ok(!quoted?.text.includes('early todo'), 'the todo line is before the quote')
+})
+
 test('a linked card shows its column, or a Done card its verdict', () => {
   assert.equal(linkStatus(item({ key: 'a', column: 'Under Review', state: 'reviewed' })), 'Under Review')
   assert.equal(linkStatus(item({ key: 'b', column: 'Done', state: 'merged' })), 'Merged')
