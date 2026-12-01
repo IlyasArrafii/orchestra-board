@@ -570,3 +570,49 @@ test('a Closed card uses its earlier reported round when its latest round failed
     'a card closed before work started'
   )
 })
+
+test('a Done · Failed, resolved card reports as a Closed card, from its reported round to the Closed verdict', () => {
+  const card = item({
+    key: 'spec:ana-x', column: 'Done', state: 'failed-resolved', label: 'Failed, resolved', status: 'failed',
+    taskId: 't2', olderTaskIds: ['t1'], completedAt: '2026-11-11T00:00:00Z',
+    rounds: [
+      round(1, 't1', { subject: 'First round reported' }, { createdAt: '2026-11-10T08:00:00Z', completedAt: '2026-11-10T08:30:00Z' }),
+      round(2, 't2', null, { status: 'failed', createdAt: '2026-11-10T09:00:00Z', completedAt: '2026-11-10T09:30:00Z' })
+    ],
+    review: { verdict: 'Closed', lines: ['Closed — 2026-11-10 12:00 UTC (user via Orchestra Board). Stopped after the second attempt.'] }
+  })
+  assert.equal(cardReportAvailable(card, null), true)
+  const text = report({ item: card, all: [card], history: null })
+  assert.match(text, /\*\*Outcome:\*\* Closed without a merge/)
+  assert.match(text, /- Merge · closed without a merge/)
+  assert.match(text, /## Merge\n\nNo Approve & merge ran: the card was closed without a merge\./)
+  // The card's own completion is later than the Closure, so the Took line's end can only be the verdict's time.
+  assert.match(text, /\*\*Took:\*\* 4h, from 2026-11-10 08:00 UTC to 2026-11-10 12:00 UTC/)
+  assert.match(text, /First round reported/)
+  assert.ok(!/Failed, resolved/.test(text), 'the report has one wording per verdict, the Closed one')
+})
+
+test('a Done · Failed, resolved card whose only round its worker reported as failed has a Full report', () => {
+  const card = item({
+    key: 'spec:ana-x', column: 'Done', state: 'failed-resolved', label: 'Failed, resolved', status: 'failed',
+    rounds: [round(1, 't1', { outcome: 'failed', subject: 'The check fails outside the change' }, { status: 'failed' })],
+    review: { verdict: 'Closed', lines: ['Closed — 2026-11-10 12:00 UTC (user via Orchestra Board). Stopped.'] }
+  })
+  assert.equal(cardReportBlocker(card, null), null)
+  assert.equal(cardReportAvailable(card, null), true)
+  const text = report({ item: card, all: [card], history: null })
+  assert.match(text, /\*\*Outcome:\*\* Closed without a merge/)
+  assert.match(text, /The check fails outside the change/)
+})
+
+test('a Done · Failed, resolved card with no reported round has no Full report', () => {
+  const card = item({
+    key: 'spec:ana-x', column: 'Done', state: 'failed-resolved', label: 'Failed, resolved', status: 'failed',
+    rounds: [round(1, 't1', null, { status: 'failed' })],
+    review: { verdict: 'Closed', lines: ['Closed — 2026-11-10 12:00 UTC (user via Orchestra Board). Stopped.'] }
+  })
+  const blocker = '"Ship it" has no reported round, so its Full report would be empty.'
+  assert.equal(cardReportBlocker(card, null), blocker)
+  assert.equal(cardReportAvailable(card, null), false)
+  assert.ok(!blocker.includes('Merged or Closed'), 'the refusal says nothing about a later verdict')
+})
