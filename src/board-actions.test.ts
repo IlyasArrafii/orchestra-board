@@ -26,7 +26,7 @@ import type { Agent, BoardItem, BoardResult, CleanupResult, Decision, MergeView,
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { CLI_MODULES, CLI_SCRIPT, cliScriptText, ensureCli, readyText } from './board-cli'
 import { answerRunning, QuestionStore } from './questions'
-import { CheckoutWait, PickWait, ReadySince, StartQueue } from './card-wait'
+import { CheckoutWait, CleanupWait, PickWait, ReadySince, ReviewWait, StartQueue } from './card-wait'
 import { boardCards, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionOpen, questionStatusText, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
@@ -11316,6 +11316,134 @@ test('a waiting review follows a renamed agent and starts its existing spec once
     },
     { agents: [AGENT_A, AGENT_B], board: { reviews: 'auto', picker: 'lead', lead: AGENT_B.id } }
   ))
+
+nodeTest('a review waiting to start keeps its wait when an agent rename lands while the pass runs toward it', (t) =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker, host }) => {
+      const refused = 'Orca could not open a terminal.'
+      fake.failStart = refused
+      fake.tasks.push(taskA('task_1'))
+      boardSees(bin, fake.tasks)
+      const refusals = () => notices(worker).filter((message) => message.includes(refused))
+      await worker.command('orchestra-board.refresh')
+      await waitFor(() => refusals()[0])
+      await waitForBoardWork()
+      // The review's spec was written and its start refused: the kept wait is what finishes it.
+      const spec = specArg(fake.starts[0])
+      assert.deepEqual(waitingReviews(host, dir), { [TASK_A_KEY]: { round: 1, reviewer: AGENT_B.id } })
+      // The team's rules pick no reviewer now, so only that wait starts this review.
+      const team = (await worker.request('team.load')) as TeamState
+      await worker.request('team.saveBoard', { board: { ...team.config.board, reviews: 'ask' } })
+
+      // Hold the pass at the end of its queue settlement, so the review settlement it guards is reached while the
+      // rename is still moving the review's own entry.
+      const pass = queueGate('the pass after its queue settlement')
+      const resume = queueGate('permission for the pass to reach the review settlement')
+      let pause = true
+      const stamp = ReadySince.prototype.stamp
+      t.mock.method(ReadySince.prototype, 'stamp', async function (this: ReadySince, ...args: Parameters<typeof stamp>) {
+        await stamp.apply(this, args)
+        if (!pause) return
+        pause = false
+        pass.open()
+        await resume.wait()
+      })
+      const { held, release } = holdWaitingRecordMove(t, ReviewWait.prototype, TASK_A_KEY)
+      let saving: Promise<unknown> | undefined
+      try {
+        await loadBoard(worker)
+        await pass.wait()
+        saving = saveEngineerName(worker, 'Renamed Engineer')
+        await held.wait()
+        // A refresh lands: the board lists the cards under their new names.
+        const during = await loadBoard(worker)
+        assert.ok(during.items.some((item) => item.key === RENAMED_TASK_A_KEY))
+        resume.open()
+        await letPassReachRenameWait()
+      } finally {
+        resume.open()
+        release.open()
+        await saving
+      }
+      await waitForBoardWork()
+      // The wait kept the entry for the rename to move; the start the pass then tried was refused again.
+      assert.deepEqual(waitingReviews(host, dir), { [RENAMED_TASK_A_KEY]: { round: 1, reviewer: AGENT_B.id } })
+      fake.failStart = undefined
+      // A person's refresh retries the start the pass gave up on.
+      await loadBoard(worker)
+      await waitFor(() => reviewStarted(worker)[0])
+      await waitForBoardWork()
+      // Once, from the spec already written.
+      assert.deepEqual(fake.made.map(specArg), [spec])
+      assert.deepEqual(host.data().storage.reviewWait, {})
+    },
+    { agents: [AGENT_A, AGENT_B], board: { reviews: 'auto', picker: 'lead', lead: AGENT_B.id } }
+  ))
+
+nodeTest('a cleanup waiting for the lead keeps its wait when an agent rename lands while the pass runs toward it', (t) => {
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker, host } = ctx
+      const repo = dirname(dir)
+      wt = taskACommit(repo, fake)
+      const triage = await triageWorks(ctx)
+      keepSessions(ctx)
+      await worker.request('task.merge', { key: TASK_A_KEY })
+      const merged = await mergeEnd(worker)
+      assert.equal(merged.phase, 'merged', merged.message ?? undefined)
+      assert.equal(merged.cleanup, TRIAGE_WAITS)
+      await refreshUntil(worker, () => cleanupLog(dir).includes(`cleanup: ${TRIAGE_WAITS}`) || undefined)
+      await waitForBoardWork()
+      assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [TASK_A_KEY] })
+
+      // Hold the pass past startReviews' wait for a rename, before its review settlement, so the cleanup settlement
+      // it guards is reached while the rename is still moving the cleanup's own entry.
+      const pass = queueGate("the pass past startReviews' rename wait, before its review settlement")
+      const resume = queueGate('permission for the pass to reach the cleanup settlement')
+      let pause = true
+      const settleReviews = ReviewWait.prototype.settle
+      t.mock.method(ReviewWait.prototype, 'settle', async function (this: ReviewWait, ...args: Parameters<typeof settleReviews>) {
+        if (pause) {
+          pause = false
+          pass.open()
+          await resume.wait()
+        }
+        return settleReviews.apply(this, args)
+      })
+      const { held, release } = holdWaitingRecordMove(t, CleanupWait.prototype, TASK_A_KEY)
+      let saving: Promise<unknown> | undefined
+      try {
+        await loadBoard(worker)
+        await pass.wait()
+        saving = saveEngineerName(worker, 'Renamed Engineer')
+        await held.wait()
+        // A refresh lands: the board lists the cards under their new names.
+        const during = await loadBoard(worker)
+        assert.ok(during.items.some((item) => item.key === RENAMED_TASK_A_KEY))
+        resume.open()
+        await letPassReachRenameWait()
+      } finally {
+        resume.open()
+        release.open()
+        await saving
+      }
+      await waitForBoardWork()
+      assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [RENAMED_TASK_A_KEY] })
+      assert.ok(existsSync(wt), 'the worktree stays while the lead works')
+
+      // The lead reports: the cleanup runs by itself, on the card under its new name.
+      triageReports(ctx, triage, ASKS)
+      const cleaned = await refreshUntil(worker, () => mergePosts(worker).find((entry) => entry.key === RENAMED_TASK_A_KEY && entry.cleanupResult))
+      assert.equal(cleaned.cleanupLeft, false)
+      assert.ok(!existsSync(wt), 'the worktree was removed')
+      assert.deepEqual(host.data().storage.cleanupWait, {})
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ), () => removeTempFolder(wt))
+})
 
 /** The worker and the board reader talk to separate stand-ins. Both see Orca settle the dispatch on Stop. */
 function mirrorCleanupStops({ bin, fake }: Ctx, ...taskIds: string[]): void {

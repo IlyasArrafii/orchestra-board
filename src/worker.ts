@@ -2175,6 +2175,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * twice. The person has nothing to decide: the card's Merge section shows what it did, and so do the log and the event log.
    */
   async function finishWaitingCleanups(folder: string): Promise<void> {
+    // A refresh can see a moved card before its cleanup wait has moved. A settle that ran now would drop the entry
+    // the rename is about to move, and the Done card's cleanup would never run by itself once the lead's run ended.
     while (renaming) await renaming
     await cleanupWait.settle(folder, fullItems)
     let finished = false
@@ -4081,6 +4083,8 @@ ${section}` }
   async function startReviews(folder: string): Promise<void> {
     await saveReportedRounds(folder)
     await saveMissedReports(folder)
+    // A refresh can see a renamed card before its review wait has moved. A settle that ran now would drop the entry
+    // the rename is about to move, and the review the board cut off would never start with its reviewer.
     while (renaming) await renaming
     await reviewWait.settle(folder, fullItems)
     const pending = await reviewWait.entries(folder)
