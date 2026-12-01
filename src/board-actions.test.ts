@@ -731,8 +731,9 @@ nodeTest('board.load fits 3000 Done cards by leaving out the oldest groups and b
     const name = `done-${index}`
     const date = new Date(Date.UTC(2026, 9, 2, 0, index)).toISOString().slice(0, 16).replace('T', ' ')
     add(name, doneTitle(index), 'completed', [
-      `**Follow-up of:** ${index === 0 ? doneTitle(6) : index === 3 ? 'Work running' : 'Improve storage reconciliation'}`,
+      `**Follow-up of:** ${index === 0 ? doneTitle(6) : index === 3 ? 'Work running' : index === 7 ? doneTitle(6) : index === 300 ? 'tasks/' + specName('done-7') : 'Improve storage reconciliation'}`,
       ...(index === 4 ? ['**Depends on:** Work running'] : []),
+      ...(index === 7 ? [`**Depends on:** ${doneTitle(300)}; Missing storage task`] : []),
       ...(index === total - 1 ? [`**Depends on:** tasks/${specName('done-7')}; Missing storage task`] : []),
       '**From:** Lead (lead), through inbox/',
       '',
@@ -744,6 +745,7 @@ nodeTest('board.load fits 3000 Done cards by leaving out the oldest groups and b
     ].join('\n'))
     tasks[tasks.length - 1].completed_at = `${date}:00`
     if (index === 5) tasks[tasks.length - 1].deps = JSON.stringify(['task_running'])
+    if (index === 7) tasks[tasks.length - 1].deps = JSON.stringify(['task_done-300'])
     if (index === total - 1) {
       tasks[tasks.length - 1].run_id = 'run_recent_storage'
       tasks[tasks.length - 1].deps = JSON.stringify(['task_done-300', 'task_done-7'])
@@ -839,6 +841,24 @@ nodeTest('board.load fits 3000 Done cards by leaving out the oldest groups and b
       assert.equal(item.review?.lines.length, 2)
       assert.equal(item.reviewTasks?.[0]?.key, `${itemKey}-Reviews`)
     }
+
+    // A card the load left out still gets where its own links lead on the full board, by the key board.item takes.
+    const leftOutKey = key('done-7')
+    assert.equal(byKey.has(leftOutKey), false)
+    const leftOut = ((await worker.request('board.item', { key: leftOutKey })) as { item: BoardItem }).item
+    assert.deepEqual(leftOut.linkTargets, {
+      refs: {
+        [doneTitle(6)]: { key: key('done-6'), title: doneTitle(6) },
+        [doneTitle(300)]: { key: key('done-300'), title: doneTitle(300) }
+      },
+      deps: { 'task_done-300': { key: key('done-300'), title: doneTitle(300) } }
+    }, 'its Follow-up of, a Depends on entry and an Orca dependency each name another left-out card; a title that names none names no target')
+    // One link, the same text, written by a shown card and by a left-out card: both resolve it to the same left-out key.
+    const sharedRef = `tasks/${specName('done-7')}`
+    assert.equal(result.snapshot.omittedDoneLinks?.sources[key(newest)]?.refs?.[sharedRef], key('done-7'))
+    const leftOutParent = ((await worker.request('board.item', { key: key('done-300') })) as { item: BoardItem }).item
+    assert.equal(leftOutParent.linkTargets?.refs?.[sharedRef]?.key, result.snapshot.omittedDoneLinks?.sources[key(newest)]?.refs?.[sharedRef])
+    assert.equal(leftOut.linkTargets?.deps?.['task_done-300']?.key, result.snapshot.omittedDoneLinks?.sources[key(newest)]?.deps?.['task_done-300'])
   }, { agents: [{ id: 'worker', name: 'Worker', role: 'Developer', agent: 'claude', active: true }], board: { reviews: 'ask' } })
 })
 

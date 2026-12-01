@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave } from './model'
+import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
 import { parseMarkdown } from './markdown'
 import { lightDoneItem } from '../board-source'
 
@@ -833,6 +833,54 @@ test('linked work tasks: an opened omitted card lists incoming links from loaded
   assert.deepEqual(linksFor(parent).blocks, [], 'a follow-up appears once even when it also depends on the parent')
   assert.deepEqual(linksFor(dependency).blocks.map((link) => link.item.key), [source.key])
   assert.deepEqual(linksFor(task).blocks.map((link) => link.item.key), [source.key])
+})
+
+test('linked work tasks: a card the snapshot left out reads its own links to left-out cards as left out, and opens them', () => {
+  const parent = item({ key: 'spec:oldest-design', title: 'Oldest design', column: 'Done' })
+  const dependency = item({ key: 'spec:oldest-schema', title: 'Oldest schema', column: 'Done' })
+  const blocker = item({ key: 'spec:oldest-blocker', title: 'Oldest blocker', column: 'Done', taskId: 'task_old' })
+  const held = item({ key: 'spec:held', title: 'Held schema', column: 'In Progress', state: 'working' })
+  const card = item({
+    key: 'spec:middle',
+    title: 'Middle',
+    column: 'Done',
+    followUpOf: 'Oldest design',
+    dependsOn: ['Oldest schema', 'Held schema', 'Gone'],
+    deps: ['task_old'],
+    linkTargets: {
+      refs: {
+        'Oldest design': { key: parent.key, title: parent.title },
+        'Oldest schema': { key: dependency.key, title: dependency.title },
+        'Held schema': { key: held.key, title: held.title }
+      },
+      deps: { task_old: { key: blocker.key, title: blocker.title } }
+    }
+  })
+  // The snapshot the details open over: only the held card is on it, the card itself is one of the oldest left out.
+  const links = linkedCards(card, [held], {}, omittedLinksOf(card, [held]))
+  assert.deepEqual(links.followUpOf?.omitted, { key: parent.key, title: parent.title }, 'its Follow-up of an older Done card reads as left out')
+  assert.equal(links.followUpOf?.item, null)
+  assert.deepEqual(links.omittedBlockedBy, [{ key: dependency.key, title: dependency.title }, { key: blocker.key, title: blocker.title }], 'its Depends on and its Orca dependency to left-out cards, each its own card')
+  assert.deepEqual(links.blockedBy.map(({ item: linked }) => linked.key), [held.key], 'a target the snapshot holds is that card')
+  assert.deepEqual(links.missing, ['Gone'], 'a title that names no card stays not on the board')
+})
+
+test('linked work tasks: a card the snapshot holds keeps the snapshot\'s links, whatever board.item names', () => {
+  const design = item({ key: 'spec:design', title: 'Design', column: 'In Progress', state: 'working' })
+  const other = item({ key: 'spec:other', title: 'Other', column: 'Done' })
+  const card = item({
+    key: 'spec:ui',
+    title: 'UI',
+    column: 'Backlog',
+    state: 'waiting',
+    dependsOn: ['Design', 'Gone'],
+    // board.item names a target the snapshot does not hold: a held card's rows still come from the snapshot.
+    linkTargets: { refs: { Design: { key: 'spec:left-out', title: other.title } } }
+  })
+  const plain = linkedCards(card, [design, other, card])
+  assert.deepEqual(linkedCards(card, [design, other, card], {}, omittedLinksOf(card, [design, other, card])), plain, 'the snapshot\'s own match stands')
+  assert.deepEqual(plain.blockedBy.map(({ item: linked }) => linked.key), [design.key])
+  assert.deepEqual(plain.missing, ['Gone'])
 })
 
 test('linked work tasks: a card blocks the cards whose Depends on names it and its Orca dependents, each once', () => {
