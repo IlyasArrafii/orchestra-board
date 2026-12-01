@@ -190,6 +190,7 @@ import {
   type BoardHome,
   type CleanupDeps,
   type CleanupInput,
+  type CleanupLeftInput,
   type ConsultContext,
   type InboxMessage,
   type OrcaTaskRow,
@@ -2287,13 +2288,14 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   /**
-   * What a reading of what a card's cleanup left takes: its task IDs, its branch and whether it is Merged. A caller that
-   * knows better than the card passes the branch and merged: Approve & merge holds the card it read before the board
-   * marked it Merged.
+   * What a reading of what a card's cleanup left takes: its task IDs, its branch, whether it is Merged, and the team
+   * folder whose state/ remembers the sessions Orca holds no terminal for. A caller that knows better than the card
+   * passes the branch and merged: Approve & merge holds the card it read before the board marked it Merged.
    */
-  function cleanupLeftInput(folder: string, item: BoardItem, runs: RecordedRun[], known?: { branch: string | null; merged: boolean }): Omit<CleanupInput, 'saveHistory' | 'teamFolder'> {
+  function cleanupLeftInput(folder: string, item: BoardItem, runs: RecordedRun[], known?: { branch: string | null; merged: boolean }): CleanupLeftInput {
     return {
       repoRoot: dirname(folder),
+      teamFolder: folder,
       taskIds: cardTaskIds(item, [...fullItems.values()], runs, teamState?.config.renamed),
       branch: known?.branch ?? item.branch,
       merged: known?.merged ?? item.state === 'merged'

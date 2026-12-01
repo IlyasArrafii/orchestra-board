@@ -15,7 +15,7 @@ import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup, trackBoard
 import { testNodeCommand } from './test-node-command'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
-import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readRuns, removeCardSteps, setOrcaRunner, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
+import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
 import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca, type OrcaCall } from './board-read'
 import { BOARD_LOAD_BUDGET_BYTES, BOARD_LOAD_BUDGET_OBJECTS, panelCost } from './board-source'
 import { CardQueue, type CardLock, type CardRequest } from './card-queue'
@@ -3399,6 +3399,40 @@ test("Approve & merge removes the worktree and the branch when round 1's session
       assert.equal(after.cleanupLeft, false)
     },
     { git: true, agents: [AGENT_B], workers }
+  ), () => removeTempFolder(wt))
+})
+
+test("Approve & merge closes a session Orca holds no terminal for, removes the worktree, and leaves the card nothing for Clean up", () => {
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipCommits(repo, fake, 1)
+      // Round 1's Dispatch has a terminal handle in Orca's list, and Orca holds no terminal for it: nothing to close.
+      fake.releases.ctx_task_1 = { state: 'retained', reason: 'no_owned_resource' }
+      const tasks = approvedShip()
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      await worker.request('board.load', { force: true })
+      await worker.request('task.merge', { key: SHIP_KEY })
+      const done = await mergeEnd(worker)
+      assert.equal(done.phase, 'merged', `${done.message} ${JSON.stringify(done.steps)}`)
+      assert.match(done.cleanup ?? '', /^Closed 1 session of the task\. 1 session had no terminal left to close\. Removed the worktree and deleted the branch orchestra\/agent-a-ship-it/)
+      assert.ok(!(done.cleanup ?? '').includes('kept open'), done.cleanup ?? '')
+      assert.ok(!hasShipBranch(repo), 'the cleanup deleted the branch')
+      assert.ok(!existsSync(wt), "the task's worktree is removed")
+      const told = await waitFor(() => notices(worker).find((text) => text.includes('is Done · Merged')))
+      assert.match(told, /Removed the worktree and deleted the branch orchestra\/agent-a-ship-it/)
+      assert.ok(!told.includes('kept open'), told)
+      // Nothing is left over: the Merge section offers no Clean up, nor does the card's details.
+      await worker.request('board.load', { force: true })
+      const after = ((await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }).view
+      assert.equal(after.cleanupLeft, false)
+      const detail = (await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }
+      assert.equal(detail.item.cleanup ?? null, null, 'no Left over row')
+    },
+    { git: true, agents: [AGENT_B], workers: [retained('task_1'), retained('task_2')] }
   ), () => removeTempFolder(wt))
 })
 
@@ -8216,6 +8250,69 @@ test('a card with no Orca task whose spec cannot be deleted reports the history 
     assert.ok(!/Nothing was changed/.test(outcome.message), 'the deleted history file is reported')
     assert.ok(!existsSync(join(dir, 'state', 'history', 'agent-a-ship-it.json')))
   }, () => removeTempFolder(dir))
+})
+
+test("Remove card goes past a session Orca holds no terminal for, stops at one Orca keeps, and keeps what it recorded when a later step fails", () => {
+  const folders: string[] = []
+  return runWithCleanup(async () => {
+    const team = () => {
+      const dir = mkdtempSync(join(tmpdir(), 'orchestra-team-'))
+      folders.push(dir)
+      return dir
+    }
+    const orcaOf = (release: { state: string; reason?: string }) => async (args: string[]) => {
+      const command = args.slice(0, 2).join(' ')
+      if (command === 'orchestration worker-list') {
+        return { workers: [{ dispatchId: 'ctx_task_1', taskId: 'task_1', terminal: 'term_work', terminalState: 'retained' }], scope: { source: 'all' } }
+      }
+      if (command === 'orchestration worker-release') return { dispatchId: args[3], ...release }
+      throw new Error(`No answer for orca ${args.join(' ')}`)
+    }
+    const untouched = async (): Promise<never> => {
+      throw new Error('a card with no branch calls neither git nor worktrees')
+    }
+    const input = (dir: string) => ({
+      repoRoot: dir,
+      teamFolder: dir,
+      card: { key: 'agent-a-ship-it', title: 'Ship it', specFile: null },
+      taskIds: ['task_1'],
+      running: [],
+      branch: null,
+      files: [],
+      fileTasks: {},
+      keys: ['agent-a-ship-it']
+    })
+
+    // Orca holds no terminal for the Dispatch: the step passes and the removal goes on.
+    const noTerminal = team()
+    const removed = await removeCardSteps({ orca: orcaOf({ state: 'retained', reason: 'no_owned_resource' }), git: untouched, stop: async () => undefined }, input(noTerminal))
+    assert.equal(removed.ok, true, removed.message)
+    assert.match(removed.message, /^Removed "Ship it"\. 1 session had no terminal left to close\. Recorded its Orca task as removed \(task_1\)\.$/)
+    assert.ok(!removed.message.includes('kept open'), removed.message)
+    assert.deepEqual([...(await readNoTerminalSessions(noTerminal))], ['ctx_task_1'], 'remembered for the card Left over if it ever came back')
+
+    // A session Orca keeps still stops the removal there.
+    const kept = team()
+    const stopped = await removeCardSteps({ orca: orcaOf({ state: 'retained', reason: 'user_kept' }), git: untouched, stop: async () => undefined }, input(kept))
+    assert.equal(stopped.ok, false)
+    assert.match(stopped.message, /^"Ship it" was not removed: closing its sessions failed: Orca kept open: ctx_task_1 \(retained, user_kept\)\. Nothing was changed\. Not done: remove its worktree and branch; record its Orca tasks as removed; delete its files\./)
+    assert.deepEqual([...(await readNoTerminalSessions(kept))], [])
+
+    // A later step failing leaves the card on the board: what the sessions step recorded stays, so Left over counts nothing.
+    const later = team()
+    mkdirSync(join(later, 'notes', 'no-terminal.md'), { recursive: true })
+    writeFileSync(join(later, 'notes', 'no-terminal.md', 'note.txt'), 'nothing to see')
+    const failed = await removeCardSteps(
+      { orca: orcaOf({ state: 'retained', reason: 'no_owned_resource' }), git: untouched, stop: async () => undefined },
+      { ...input(later), files: ['notes/no-terminal.md'] }
+    )
+    assert.equal(failed.ok, false)
+    assert.match(failed.message, /deleting its files failed: .+ The card stays on the board/)
+    assert.match(failed.message, /Done: 1 session had no terminal left to close\./)
+    // The record of the card's Orca tasks is taken back with the failure; the sessions Orca holds no terminal for stay.
+    assert.deepEqual(removedRecord(later), [], 'the removal is rolled back')
+    assert.deepEqual([...(await readNoTerminalSessions(later))], ['ctx_task_1'])
+  }, () => folders.forEach((dir) => removeTempFolder(dir)))
 })
 
 test("a session that is not the card's open in its worktree refuses the removal, and nothing changes; a busy terminal there is listed", () => {

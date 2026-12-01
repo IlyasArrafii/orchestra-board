@@ -83,20 +83,22 @@ export type CleanupLine = { label: 'Sessions' | 'Worktree' | 'Branch'; state: Cl
 
 /**
  * The Cleanup step's lines, one per part. The text names no dispatch ID: the sessions Orca kept show their reasons,
- * and the tooltip lists each with its ID.
+ * and the tooltip lists each with its ID, next to the ones that had moved to a later round (a result saved before the
+ * board recorded those IDs has their count only, and shows as it did).
  */
 export function cleanupLines(result: CleanupResult): CleanupLine[] {
   const { sessions } = result
   const kept = sessions.kept.length ? `${sessions.kept.length} kept open (${[...new Set(sessions.kept.map((entry) => entry.reason))].join('; ')})` : ''
   const closed = sessions.closed ? `closed ${sessions.closed}` : ''
   const moved = sessions.moved ? `${sessions.moved} moved to a later round` : ''
+  const movedIds = (sessions.movedIds ?? []).map((dispatchId) => `${dispatchId}: moved to a later round`)
   const sessionLine: CleanupLine = sessions.error
     ? { label: 'Sessions', state: 'kept', text: "kept open: Orca's worker list could not be read", title: sessions.error }
     : {
         label: 'Sessions',
         state: kept ? 'kept' : closed || moved ? 'done' : 'none',
         text: [closed, moved, kept].filter(Boolean).join(', ') || 'none was open',
-        title: sessions.kept.map((entry) => `${entry.dispatchId}: ${entry.reason}`).join('\n')
+        title: [...movedIds, ...sessions.kept.map((entry) => `${entry.dispatchId}: ${entry.reason}`)].join('\n')
       }
   const line = (label: 'Worktree' | 'Branch', part: CleanupPart, done: string): CleanupLine => ({
     label,

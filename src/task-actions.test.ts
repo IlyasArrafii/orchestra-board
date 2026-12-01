@@ -42,8 +42,10 @@ import {
   porcelainEntries,
   porcelainPaths,
   readBoardHome,
+  readNoTerminalSessions,
   readRuns,
   readSpecBranch,
+  recordNoTerminalSessions,
   recordOutsideMerge,
   recordRun,
   refuseUncommitted,
@@ -1354,9 +1356,9 @@ test('when every row on a terminal reads retained, worker-release tells them apa
     result.message,
     'Closed 1 session of the task. 1 session had moved to a later round. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into release/1.0).'
   )
-  // The Cleanup step shows the moved session next to the closed one.
-  assert.deepEqual(result.result.sessions, { closed: 1, moved: 1, kept: [], error: null })
-  assert.deepEqual(cleanupLines(result.result)[0], { label: 'Sessions', state: 'done', text: 'closed 1, 1 moved to a later round', title: '' })
+  // The Cleanup step shows the moved session next to the closed one, its Dispatch ID in the tooltip only.
+  assert.deepEqual(result.result.sessions, { closed: 1, moved: 1, movedIds: ['ctx_task_r1'], kept: [], error: null })
+  assert.deepEqual(cleanupLines(result.result)[0], { label: 'Sessions', state: 'done', text: 'closed 1, 1 moved to a later round', title: 'ctx_task_r1: moved to a later round' })
 })
 
 test('a retained session whose terminal no other Dispatch owns stays open and keeps the worktree', async () => {
@@ -1440,6 +1442,88 @@ test('a worktree with uncommitted changes is never removed, even when its branch
   assert.deepEqual(removes(orcaCalls), [])
   assert.equal(message, 'No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes (src/a.ts, notes.txt).')
 })
+
+/**
+ * The team folder of a test that needs a record in its state/, one per test: a cleanup that finds a session with no
+ * terminal left writes it there, while every other cleanup test leaves a state/ as it is.
+ */
+function runInTeam(step: (folder: string) => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-no-terminal-'))
+  return runWithCleanup(() => step(dir), () => removeTempFolder(dir))
+}
+
+const NO_TERMINAL = { ctx_task_1: { state: 'retained', reason: 'no_owned_resource' } }
+const ONE_RETAINED = [onTerminal('task_1', 'term_work', 'retained')]
+
+test('a session Orca holds no terminal for is closed: Merged removes the worktree and the branch, and Left over stops counting it', () =>
+  runInTeam(async (dir) => {
+    const fake = fakeCleanup({ workers: ONE_RETAINED, worktrees: TASK_WORKTREES, git: gone, release: NO_TERMINAL })
+    const { message, result } = await cleanUpTaskResult(fake.deps, {
+      repoRoot: CHECKOUT,
+      teamFolder: dir,
+      saveHistory: async () => undefined,
+      taskIds: ['task_1'],
+      branch: 'orchestra/agent-a-ship',
+      merged: true
+    })
+    assert.equal(message, '1 session had no terminal left to close. Removed the worktree and deleted the branch orchestra/agent-a-ship, was abc1234 (merged into release/1.0).')
+    assert.ok(!message.includes('kept open'), message)
+    assert.deepEqual(removes(fake.orcaCalls), [['worktree', 'rm', '--worktree', 'id:r::C:/wt/ship', '--delete-branch']], 'the worktree is removed and its branch deleted')
+    // The structured result counts it among the closed ones: its tick follows.
+    assert.deepEqual(result.sessions, { closed: 1, moved: 0, kept: [], error: null })
+    assert.deepEqual(cleanupLines(result)[0], { label: 'Sessions', state: 'done', text: 'closed 1', title: '' })
+    // The board remembered Orca's answer for that Dispatch: Left over has nothing left to show.
+    const sent = released(fake.orcaCalls).length
+    assert.deepEqual(await cleanupLeft(fake.deps, { repoRoot: CHECKOUT, teamFolder: dir, taskIds: ['task_1'], branch: 'orchestra/agent-a-ship', merged: true }), null)
+    assert.equal(released(fake.orcaCalls).length, sent, 'reading what is left releases nothing')
+  }))
+
+test("a retained session answered user_kept is still kept: the worktree and the branch stay and the message gives Orca's reason", () =>
+  runInTeam(async (dir) => {
+    const fake = fakeCleanup({ workers: ONE_RETAINED, worktrees: TASK_WORKTREES, git: gone, release: { ctx_task_1: { state: 'retained', reason: 'user_kept' } } })
+    const { message, result } = await cleanUpTaskResult(fake.deps, {
+      repoRoot: CHECKOUT,
+      teamFolder: dir,
+      saveHistory: async () => undefined,
+      taskIds: ['task_1'],
+      branch: 'orchestra/agent-a-ship',
+      merged: true
+    })
+    assert.equal(message, 'Orca kept open: ctx_task_1 (retained, user_kept). Kept the worktree and the branch orchestra/agent-a-ship: a session of the task may still be open in it.')
+    assert.deepEqual(removes(fake.orcaCalls), [])
+    assert.deepEqual(result.sessions, { closed: 0, moved: 0, kept: [{ dispatchId: 'ctx_task_1', reason: 'retained, user_kept' }], error: null })
+    // Left over still counts it, and nothing was recorded for it.
+    assert.deepEqual(await cleanupLeft(fake.deps, { repoRoot: CHECKOUT, teamFolder: dir, taskIds: ['task_1'], branch: 'orchestra/agent-a-ship', merged: true }), {
+      sessions: 1,
+      worktree: 'C:/wt/ship',
+      branch: null
+    })
+    assert.deepEqual([...(await readNoTerminalSessions(dir))], [])
+  }))
+
+test('reading what a card has left releases nothing and remembers nothing, whatever its rows read', () =>
+  runInTeam(async (dir) => {
+    const workers = [onTerminal('task_1', 'term_work', 'retained'), onTerminal('task_2', 'term_work', 'retained'), onTerminal('task_3', 'term_other', 'active')]
+    const fake = fakeCleanup({ workers, worktrees: TASK_WORKTREES })
+    assert.deepEqual(await cleanupLeft(fake.deps, { repoRoot: CHECKOUT, teamFolder: dir, taskIds: ['task_1', 'task_2', 'task_3'], branch: 'orchestra/agent-a-ship', merged: true }), {
+      sessions: 2,
+      worktree: 'C:/wt/ship',
+      branch: null
+    })
+    assert.deepEqual(fake.orcaCalls.map((args) => args.slice(0, 2).join(' ')), ['orchestration worker-list', 'worktree list'], 'no worker-release, and no state/ file')
+    assert.deepEqual([...(await readNoTerminalSessions(dir))], [])
+  }))
+
+test('the sessions with no terminal left are remembered, a Dispatch once, and two cleanups writing at once keep both', () =>
+  runInTeam(async (dir) => {
+    assert.deepEqual([...(await readNoTerminalSessions(dir))], [], 'no file reads as none')
+    await Promise.all([recordNoTerminalSessions(dir, ['ctx_a']), recordNoTerminalSessions(dir, ['ctx_b'])])
+    assert.deepEqual([...(await readNoTerminalSessions(dir))].sort(), ['ctx_a', 'ctx_b'])
+    await recordNoTerminalSessions(dir, ['ctx_a'])
+    assert.deepEqual([...(await readNoTerminalSessions(dir))].sort(), ['ctx_a', 'ctx_b'], 'a Dispatch is recorded once')
+    writeFileSync(join(dir, 'state', 'no-terminal-sessions.json'), '{ broken')
+    assert.deepEqual([...(await readNoTerminalSessions(dir))], [], 'a broken file reads as none')
+  }))
 
 /** Orca deleted the files of the task's worktree, but another program holds its folder open: Orca keeps it, with why. */
 const HELD = 'C:/wt/ship is open in another program. Close that program and delete again.'
