@@ -114,6 +114,29 @@ test('a longer branch name with the expected prefix does not match either marker
   }
 })
 
+test('lineMap keeps a side\'s numbers when the other file changes a thousand lines of a five-thousand-line file', () => {
+  const base = Array.from({ length: 5000 }, (_, n) => `line ${n + 1}`)
+  const other: string[] = []
+  const expected: (number | null)[] = new Array(base.length).fill(null)
+  let at = 0
+  for (let block = 0; block < 10; block += 1) {
+    const from = block * 400 + 300
+    for (; at < from; at += 1) {
+      other.push(base[at])
+      expected[at] = other.length
+    }
+    for (let n = 0; n < 100; n += 1) other.push(`inserted ${block} ${n}`)
+    at += 100
+  }
+  for (; at < base.length; at += 1) {
+    other.push(base[at])
+    expected[at] = other.length
+  }
+  assert.equal(other.length, base.length, 'a thousand inserted and a thousand removed')
+  assert.deepEqual(lineMap(base, other), expected)
+  assert.equal(lineMap(base, other, 1_000_000), null, 'past the work budget')
+})
+
 test('lineMap matches each line to its line in the other file; inserted lines have none; too many edits give up', () => {
   assert.deepEqual(lineMap(['a', 'b', 'c'], ['a', 'b', 'c']), [1, 2, 3])
   assert.deepEqual(lineMap(['x', 'y', 'a', 'b'], ['a', 'b']), [null, null, 1, 2], 'lines the other file lacks')
@@ -133,7 +156,7 @@ test("renumber gives a side its own file's numbers, and none at all without that
   const without = renumber(parts, 'task', null)
   assert.deepEqual([without[0].kind === 'context' && without[0].task, conflictsOf(without)[0].task.numbers], [[null, null], [null]], 'no file at this path: no numbers')
   assert.deepEqual(without[0].kind === 'context' && without[0].base, [1, 2], 'the other side keeps its numbers')
-  const unrelated = Array.from({ length: 1200 }, (_, n) => `other ${n}`)
+  const unrelated = Array.from({ length: 12_000 }, (_, n) => `other ${n}`)
   assert.deepEqual(conflictsOf(renumber(parts, 'base', unrelated))[0].base.numbers, [null], 'past what lineMap matches: no numbers, not the merged count')
 })
 

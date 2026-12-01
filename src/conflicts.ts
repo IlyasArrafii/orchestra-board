@@ -88,67 +88,116 @@ export function parseConflicts(text: string, baseBranch: string, taskBranch: str
 }
 
 /**
- * For each line of `from`, its 1-based line in `to` when a shortest edit script (Myers) keeps it, else null. Null
- * overall when the two differ by more than `maxEdits` lines: the caller keeps its own numbers then.
+ * How much work one lineMap may do: the shortest edit script's edits times the two lists' lengths, after the common
+ * head and tail are trimmed. About 100 million keeps the longest call near 200 ms: the files a busy file's branch
+ * waits behind (thousands of lines, a thousand changed) still match, and one call cannot hold up the board for long.
  */
-export function lineMap(from: string[], to: string[], maxEdits = 500): (number | null)[] | null {
+const LINE_MAP_BUDGET = 100_000_000
+
+type Range = { a0: number; a1: number; b0: number; b1: number }
+
+/**
+ * Where an optimal edit script of `a[a0..a1]` against `b[b0..b1]` meets, found with the linear-space Myers search:
+ * the middle snake's divide and conquer, two frontiers of one furthest x per diagonal (forward from the start and
+ * backward from the end) until they overlap. Null once the edits found times `length`, the two whole trimmed lists'
+ * lengths, passes `budget`; the caller keeps its own numbers then. The frontiers are the search's only per-step
+ * memory, so it grows with the lists' lengths, not edits × length.
+ */
+function splitPoint(a: Int32Array, b: Int32Array, a0: number, a1: number, b0: number, b1: number, length: number, budget: number): { x: number; y: number } | null {
+  const n = a1 - a0
+  const m = b1 - b0
+  const max = Math.ceil((n + m) / 2)
+  const offset = max + 1
+  const size = 2 * max + 3
+  const forward = new Int32Array(size).fill(-1)
+  const backward = new Int32Array(size).fill(-1)
+  forward[offset + 1] = 0
+  backward[offset + 1] = 0
+  const delta = n - m
+  const odd = (delta & 1) !== 0
+  for (let d = 0; d <= max; d += 1) {
+    if (2 * d * length > budget) return null
+    for (let k = -d; k <= d; k += 2) {
+      const at = k + offset
+      let x = k === -d || (k !== d && forward[at - 1] < forward[at + 1]) ? forward[at + 1] : forward[at - 1] + 1
+      let y = x - k
+      while (x < n && y < m && a[a0 + x] === b[b0 + y]) {
+        x += 1
+        y += 1
+      }
+      forward[at] = x
+      if (!odd || x > n || y > m) continue
+      const mirror = delta - k + offset
+      if (mirror >= 0 && mirror < size && backward[mirror] !== -1 && x >= n - backward[mirror]) return { x: a0 + x, y: b0 + y }
+    }
+    for (let k = -d; k <= d; k += 2) {
+      const at = k + offset
+      let x = k === -d || (k !== d && backward[at - 1] < backward[at + 1]) ? backward[at + 1] : backward[at - 1] + 1
+      let y = x - k
+      while (x < n && y < m && a[a1 - x - 1] === b[b1 - y - 1]) {
+        x += 1
+        y += 1
+      }
+      backward[at] = x
+      if (odd || x > n || y > m) continue
+      const mirror = delta - k + offset
+      if (mirror < 0 || mirror >= size || forward[mirror] === -1) continue
+      const x1 = forward[mirror]
+      if (x1 < n - x) continue
+      return { x: a0 + x1, y: b0 + x1 - (delta - k) }
+    }
+  }
+  return null
+}
+
+/**
+ * For each line of `from`, its 1-based line in `to` when a shortest edit script (Myers) keeps it, else null. Null
+ * overall when the two differ by more than `budget` allows (the edits times both lists' trimmed lengths): the
+ * caller keeps its own numbers then.
+ */
+export function lineMap(from: string[], to: string[], budget = LINE_MAP_BUDGET): (number | null)[] | null {
   const map: (number | null)[] = new Array(from.length).fill(null)
+  // Comparing integers keeps the search's inner loop cheap: each distinct line is numbered once, in both lists.
+  const ids = new Map<string, number>()
+  const id = (line: string): number => {
+    let known = ids.get(line)
+    if (known === undefined) {
+      known = ids.size
+      ids.set(line, known)
+    }
+    return known
+  }
+  const a = Int32Array.from(from, id)
+  const b = Int32Array.from(to, id)
   let head = 0
-  while (head < from.length && head < to.length && from[head] === to[head]) {
+  while (head < from.length && head < to.length && a[head] === b[head]) {
     map[head] = head + 1
     head += 1
   }
   let tail = 0
-  while (tail < from.length - head && tail < to.length - head && from[from.length - 1 - tail] === to[to.length - 1 - tail]) {
+  while (tail < from.length - head && tail < to.length - head && a[from.length - 1 - tail] === b[to.length - 1 - tail]) {
     map[from.length - 1 - tail] = to.length - tail
     tail += 1
   }
-  const a = from.slice(head, from.length - tail)
-  const b = to.slice(head, to.length - tail)
-  if (!a.length || !b.length) return map
-  const max = Math.min(a.length + b.length, maxEdits)
-  const offset = max + 1
-  const v = new Int32Array(2 * max + 3)
-  // v as it was before each step d, for walking the path back.
-  const trace: Int32Array[] = []
-  let edits = -1
-  for (let d = 0; d <= max && edits < 0; d += 1) {
-    trace.push(v.slice())
-    for (let k = -d; k <= d; k += 2) {
-      let x = k === -d || (k !== d && v[k - 1 + offset] < v[k + 1 + offset]) ? v[k + 1 + offset] : v[k - 1 + offset] + 1
-      let y = x - k
-      while (x < a.length && y < b.length && a[x] === b[y]) {
-        x += 1
-        y += 1
-      }
-      v[k + offset] = x
-      if (x >= a.length && y >= b.length) {
-        edits = d
-        break
-      }
+  const length = from.length + to.length - 2 * head - 2 * tail
+  const stack: Range[] = [{ a0: head, a1: from.length - tail, b0: head, b1: to.length - tail }]
+  while (stack.length) {
+    let { a0, a1, b0, b1 } = stack.pop() as Range
+    while (a0 < a1 && b0 < b1 && a[a0] === b[b0]) {
+      map[a0] = b0 + 1
+      a0 += 1
+      b0 += 1
     }
-  }
-  if (edits < 0) return null
-  let x = a.length
-  let y = b.length
-  for (let d = edits; d > 0; d -= 1) {
-    const before = trace[d]
-    const k = x - y
-    const prevK = k === -d || (k !== d && before[k - 1 + offset] < before[k + 1 + offset]) ? k + 1 : k - 1
-    const prevX = before[prevK + offset]
-    const prevY = prevX - prevK
-    while (x > prevX && y > prevY) {
-      x -= 1
-      y -= 1
-      map[head + x] = head + y + 1
+    while (a0 < a1 && b0 < b1 && a[a1 - 1] === b[b1 - 1]) {
+      a1 -= 1
+      b1 -= 1
+      map[a1] = b1 + 1
     }
-    x = prevX
-    y = prevY
-  }
-  while (x > 0 && y > 0) {
-    x -= 1
-    y -= 1
-    map[head + x] = head + y + 1
+    if (a0 >= a1 || b0 >= b1) continue
+    const split = splitPoint(a, b, a0, a1, b0, b1, length, budget)
+    if (!split) return null
+    stack.push({ a0, a1: split.x, b0, b1: split.y })
+    stack.push({ a0: split.x, a1, b0: split.y, b1 })
   }
   return map
 }
