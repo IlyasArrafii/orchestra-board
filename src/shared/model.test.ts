@@ -1,8 +1,7 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine } from './model'
+import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageUnplaced, triageVerdict, waitsForStart, automaticReviewer, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave } from './model'
 import { parseMarkdown } from './markdown'
-import { cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave } from './model'
 import { lightDoneItem } from '../board-source'
 
 test('merge check edits survive a save that returns the same saved checks in a new array', () => {
@@ -2192,7 +2191,6 @@ test('live review status names current hand-back signers and falls back to the s
     )
     const step = nextStep({ ...context, item: triaged, decision: undefined, review: reviewOf(2, 'Approve: clean'), triage: triageStatus.triage })
     assert.ok(step?.text.includes(`the board sent the card back once already, for ${lead}'s triage of round 1`))
-
   }
   assert.deepEqual(held.review?.lines, holdLines)
   assert.deepEqual(triaged.review?.lines, leadLines)
@@ -2296,9 +2294,18 @@ test("the round the lead's send-back started is not held: on its report the boar
     assert.equal(renamedStep?.text, `The board starts Agent B's review of the fix for Agent D's triage of round ${triaged}.`)
   }
   // The round's review spec reads what the round had to fix from the hand-back note.
-  assert.deepEqual(roundTriageFix([...boardRound(1), ...leadRound(2, ['Retry on timeout — bug', 'Close the file'])], 3), { lead: 'Agent C', round: 2, items: ['Retry on timeout — bug', 'Close the file'] })
-  assert.equal(roundTriageFix(boardRound(1), 2), null, "a review's round")
-  assert.equal(roundTriageFix(leadRound(1), 1), null, 'the first round')
+  assert.deepEqual(roundTriageFix([...boardRound(1), ...leadRound(2, ['Retry on timeout — bug', 'Close the file'])], 3, LEAD_TEAM, {}), { lead: 'Agent C', round: 2, items: ['Retry on timeout — bug', 'Close the file'] })
+  assert.equal(roundTriageFix(boardRound(1), 2, LEAD_TEAM, {}), null, "a review's round")
+  assert.equal(roundTriageFix(leadRound(1), 1, LEAD_TEAM, {}), null, 'the first round')
+})
+
+test("the fix of a lead's triage names the lead by their current name, else as the note gives it", () => {
+  const lines = [...boardRound(1), ...leadRound(2, ['Retry on timeout — bug', 'Close the file'])]
+  const fix = { lead: 'Agent C', round: 2, items: ['Retry on timeout — bug', 'Close the file'] }
+  assert.deepEqual(roundTriageFix(lines, 3, LEAD_TEAM, {}), fix, 'no rename: the name as the note gives it')
+  const renamedTeam = [...LEAD_TEAM.slice(0, 2), agent('agent-d', 'Agent D')]
+  assert.deepEqual(roundTriageFix(lines, 3, renamedTeam, { 'agent-c': 'agent-d' }), { ...fix, lead: 'Agent D' }, 'the old name resolves to the agent it was renamed to')
+  assert.deepEqual(roundTriageFix(lines, 3, renamedTeam, {}), fix, 'no agent of the team matches it: the name as the note gives it')
 })
 
 test("a second blocking triage of the card waits for you: the board sends it back by itself once, and triageVerdict still gives Send back's items and note", () => {

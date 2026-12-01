@@ -3977,7 +3977,7 @@ ${section}` }
               date: entry.when !== null ? new Date(entry.when).toISOString().slice(0, 16).replace('T', ' ') : entry.date,
               note: entry.note
             })),
-            triageFix: roundTriageFix(full.review?.lines ?? [], round),
+            triageFix: roundTriageFix(full.review?.lines ?? [], round, config.agents, config.renamed),
             diff: await reviewDiff(folder, item)
           },
           reviewerId

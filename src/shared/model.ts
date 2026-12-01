@@ -504,9 +504,18 @@ export function automaticRounds(lines: string[]): number {
 }
 
 /**
- * The send-backs the board made by itself for the card's lead's triage, oldest first: the lead's current name
- * and the triaged round. The board makes one per card; a card sent back under an older rule may hold more.
- * The person's Send back with the lead's reasons is not one of them.
+ * The name a hand-back's signer goes by now: the name of the team's agent the signed name resolves to (namedAgent,
+ * following `renamed`), else the name as signed.
+ */
+function signerName(signed: string, agents: Agent[], renamed?: RenameMap): string {
+  return namedAgent(signed, agents, renamed)?.name ?? signed
+}
+
+/**
+ * The send-backs the board made by itself for the card's lead's triage, oldest first: the lead's current name (the
+ * team's agent the signed name resolves to, else the name as signed) and the triaged round. The board makes one per
+ * card; a card sent back under an older rule may hold more. The person's Send back with the lead's reasons is not one
+ * of them.
  */
 export function leadSendBacks(lines: string[], agents: Agent[] = [], renamed?: RenameMap): Array<{ lead: string; round: number }> {
   return roundStarts(lines)
@@ -516,14 +525,15 @@ export function leadSendBacks(lines: string[], agents: Agent[] = [], renamed?: R
 
 function handbackSigner(entry: ReviewEntry, agents: Agent[], renamed?: RenameMap): string {
   const signed = (entry.by ?? '').replace(BOARD_AUTHOR, '').trim()
-  return namedAgent(signed, agents, renamed)?.name ?? signed
+  return signerName(signed, agents, renamed)
 }
 
 /**
  * What round `round` had to fix when a lead's triage sent the card back (the board's send-back, or the person's Send
- * back with the lead's reasons): the lead, the triaged round and the blocking items of the note. Null for any other round.
+ * back with the lead's reasons): the lead's current name (the team's agent the note's name resolves to, else the name
+ * as the note gives it), the triaged round and the blocking items of the note. Null for any other round.
  */
-export function roundTriageFix(lines: string[], round: number): { lead: string; round: number; items: string[] } | null {
+export function roundTriageFix(lines: string[], round: number, agents: Agent[], renamed: RenameMap): { lead: string; round: number; items: string[] } | null {
   if (round < 2) return null
   const started = roundStarts(lines)[round - 2]
   const named = started ? handbackOf(started) : null
@@ -533,7 +543,7 @@ export function roundTriageFix(lines: string[], round: number): { lead: string; 
     .slice(1)
     .map((line) => line.trim().replace(/^\d+[.)]\s*/, ''))
     .filter(Boolean)
-  return { lead: named.who, round: named.round, items }
+  return { lead: signerName(named.who, agents, renamed), round: named.round, items }
 }
 
 /**
@@ -690,7 +700,10 @@ export function reviewRoundsFlow(reviewRounds: number): string {
   return `${rounds}: ${Array.from({ length: rounds }, () => 'review → rework').join(' → ')} → waits for you.`
 }
 
-/** A held rework (roundsUsedHold): the reworked `round`, the `reviewed` round whose review asked for it, the reviewer's current name when known, and the setting. */
+/**
+ * A held rework (roundsUsedHold): the reworked `round`, the `reviewed` round whose review asked for it, the reviewer's
+ * current name (the team's agent the signed name resolves to, else the name as signed), and the setting.
+ */
 export type RoundsHold = { round: number; reviewed: number; reviewer: string; rounds: number }
 
 /**
@@ -2220,7 +2233,7 @@ export function boardReviewerPick(
   const asked = item.taskId && lastRoundAutomatic(item.review?.lines ?? []) ? roundReviewerId(item, items, item.olderTaskIds.length) : null
   const again = asked ? findAgent(asked, agents, renamed) : null
   // After the lead's send-back, that round's reviewer reviews the fix: the triage reads and never reviews the code.
-  const triaged = again ? roundTriageFix(item.review?.lines ?? [], item.olderTaskIds.length + 1) : null
+  const triaged = again ? roundTriageFix(item.review?.lines ?? [], item.olderTaskIds.length + 1, agents, renamed) : null
   if (again && again.id !== item.persona) return { agent: again.id, how: { by: 'fallback', why: triaged ? "reviewed the round the lead's triage sent back" : 'reviewed the round it sent back' } }
   return automaticReviewerPick(item, board, agents, decision, renamed)
 }
@@ -2647,8 +2660,8 @@ export function nextStep(input: NextStepInput): NextStep | null {
     const auto = input.reviewFailed ? null : boardReviewerPick(item, input.items ?? [], board, agents, decision, renamed)
     if (auto) {
       // The fix for a lead's triage is always reviewed, and its review checks the blocking items.
-      const fix = item.taskId ? roundTriageFix(item.review?.lines ?? [], round) : null
-      const of = fix ? ` of the fix for ${namedAgent(fix.lead, agents, renamed)?.name ?? fix.lead}'s triage of round ${fix.round}` : ''
+      const fix = item.taskId ? roundTriageFix(item.review?.lines ?? [], round, agents, renamed) : null
+      const of = fix ? ` of the fix for ${fix.lead}'s triage of round ${fix.round}` : ''
       return { case: 'review-starts', waiter: 'board', text: `The board starts ${name(auto.agent)}'s review${of}.`, actions: [], suggested: from(auto), round }
     }
     // With Jev as the picker and no decision yet, the board asks Jev and then starts the review or asks you; with no

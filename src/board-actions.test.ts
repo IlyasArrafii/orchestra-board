@@ -7261,6 +7261,37 @@ test("a blocking item goes back to the worker with the lead's reasons, using no 
     { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
   ))
 
+test("after the lead is renamed, the fix's review brief names the lead's current name", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      // Review rounds 1 and Start reviews on ask: the review approves, and the lead's triage blocks.
+      await approvedRound(ctx, TWO_FOLLOW_UPS)
+      await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+      await startRecorded(dir, fake.tasks[2].id)
+      finish(fake.tasks[2], 'Triaged: 1 blocker', '- [blocks] Retry on timeout — bug: the upload hangs, AC 3 fails')
+      boardSees(bin, fake.tasks)
+      // The board sends the card back with the lead's note, and Agent A reports the fix.
+      await refreshUntil(worker, () => fake.tasks.length === 4 || undefined)
+      await startRecorded(dir, fake.tasks[3].id)
+      // Agent C is renamed Agent D between the send-back and the fix's review.
+      const team = (await worker.request('team.load')) as TeamState
+      const lead = team.config.agents.find((agent) => agent.id === 'agent-c') as Agent
+      const state = (await worker.request('team.saveAgent', { agent: { ...lead, name: 'Agent D' }, prompt: '# Agent D\nYou lead.\n', create: false })) as TeamState
+      assert.deepEqual(state.config.renamed, { 'agent-c': 'agent-d' })
+      finish(fake.tasks[3], 'fix: retry on timeout')
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => fake.starts.find((args) => specArg(args) === 'agent-b-review-ship-it-r2.md'))
+      const reviewSpec = readFileSync(join(dir, 'tasks', 'agent-b-review-ship-it-r2.md'), 'utf8')
+      assert.match(reviewSpec, /\n## What this round had to fix\nAgent D's triage of round 1 found these items block the merge, .*Check each one against the change/)
+      assert.match(reviewSpec, /\n1\. Retry on timeout — bug: the upload hangs, AC 3 fails\n/)
+      // The lines the board signed keep the name they were signed with, as the card's record.
+      assert.match(readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8'), /\(Agent C via Orchestra Board\)\. Agent C's triage of round 1: these items block the merge\./)
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+  ))
+
 test("a triage send-back planned from an older read credits the person when their pair is already written", () =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
