@@ -186,6 +186,25 @@ export function followCards(state: QuestionsState, cards: Array<{ key: string; t
   closeForRemoved(state, removed, at)
 }
 
+/**
+ * A card's questions after an agent rename moved its spec from `from` to `to`: every question of the card moves,
+ * whatever its status, so the card's History keeps them and an answer the lead has not acted on yet still runs. The
+ * number, answer, run and closing stay as they are; `spec` is the file's new name (`tasks/<to>.md`). When `to` already
+ * holds questions none move, since two questions of one card would share a number: `kept` names the card then, so the
+ * caller can log it. A question that is not of `from` is left alone.
+ */
+export function moveCardQuestions(state: QuestionsState, from: string, to: string, spec: string): { moved: number; kept: string | null } {
+  if (from === to) return { moved: 0, kept: null }
+  const mine = state.questions.filter((question) => question.card === from)
+  if (!mine.length) return { moved: 0, kept: null }
+  if (state.questions.some((question) => question.card === to)) return { moved: 0, kept: mine[0].title }
+  for (const question of mine) {
+    question.card = to
+    question.spec = spec
+  }
+  return { moved: mine.length, kept: null }
+}
+
 // ---- the answer ----
 
 /** What the person sends: an answer's text, a dismiss, or an action marked done; `relayedBy`: the agent that relayed it. */

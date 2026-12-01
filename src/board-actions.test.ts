@@ -27,7 +27,7 @@ import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { CLI_MODULES, CLI_SCRIPT, cliScriptText, ensureCli, readyText } from './board-cli'
 import { answerRunning, QuestionStore } from './questions'
 import { CheckoutWait, PickWait, ReadySince, StartQueue } from './card-wait'
-import { boardCards, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionStatusText, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
+import { boardCards, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionOpen, questionStatusText, removableFollowUp, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
 import { cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
 
@@ -10868,6 +10868,160 @@ test('with the lead inactive an answer waits for the lead and runs once it is ac
       assert.equal(eventLines(dir).filter((line) => line.type === 'acted').at(-1)?.outcome, 'no-lead')
       await settle(worker, 2)
       assert.equal(answerStarts(fake).length, 1)
+    },
+    QUESTIONS_TEAM
+  ))
+
+/** The agent `id` as Agent A gets renamed from its name, with the prompt Settings sends. */
+async function renameAgent(worker: MountedWorker, id: string, name: string): Promise<TeamState> {
+  const team = (await worker.request('team.load')) as TeamState
+  const agent = team.config.agents.find((entry) => entry.id === id) as Agent
+  return (await worker.request('team.saveAgent', { agent: { ...agent, name, team: null, model: null, effort: null, color: '', note: '' }, prompt: `# ${agent.name}`, create: false })) as TeamState
+}
+
+const ACTED_AT = '2026-11-18T11:00:00.000Z'
+const actedQuestion = (n: number) => ({
+  ...answeredQuestion(SHIP_IT, n),
+  status: 'acted' as const,
+  run: { key: `spec:agent-c-answer-ship-it-q${n}`, taskId: `task_${n + 1}`, lead: 'agent-c', at: '2026-11-18T10:30:00.000Z' },
+  acted: { outcome: 'ready-for-agent' as const, text: 'Agent C wrote a task from your answer: Retry the upload', task: 'Retry the upload', at: ACTED_AT }
+})
+
+const SHIPPED_A = `${TASK_A.trimEnd()}\n\n## Review\nMerged — 2026-11-09 10:00 UTC (user via Orchestra Board).\n`
+const questionSteps = (item: BoardItem | null) =>
+  historySteps(item as BoardItem, [AGENT_A, AGENT_B, AGENT_C].map((agent) => ({ ...agent, team: null, model: null, effort: null, color: '', note: '' }))).filter((step) => /^Question \d+ for you$/.test(step.title))
+
+test("an agent rename moves a Done card's acted-on and dismissed questions with its spec, so its History shows them under the new name", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIPPED_A },
+    async ({ dir, worker }) => {
+      await waitForBoardWork()
+      holdQuestions(dir, actedQuestion(1), { ...answeredQuestion(SHIP_IT, 2), status: 'dismissed', answer: null, closed: { by: 'dismissed', relayedBy: null, at: ACTED_AT } })
+      await refreshUntil(worker, () => storedQuestions(dir).length === 2 && storedQuestions(dir).every((question) => !questionOpen(question)) || undefined)
+
+      await renameAgent(worker, 'agent-a', 'Bagus')
+      const moved = storedQuestions(dir)
+      assert.deepEqual(moved.filter((question) => question.card === 'spec:agent-a-ship-it'), [], 'no question under the old key')
+      assert.deepEqual(
+        moved.map((question) => [question.n, question.status, question.spec]),
+        [
+          [1, 'acted', 'tasks/bagus-ship-it.md'],
+          [2, 'dismissed', 'tasks/bagus-ship-it.md']
+        ]
+      )
+      const { item } = (await worker.request('board.item', { key: 'spec:bagus-ship-it' })) as { item: BoardItem }
+      assert.deepEqual(
+        questionSteps(item).map((step) => [step.title, step.aside]),
+        [
+          ['Question 1 for you', 'acted on · Agent C wrote a task from your answer: Retry the upload'],
+          ['Question 2 for you', 'dismissed by you']
+        ]
+      )
+      assert.equal(item.title, 'Ship it')
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('after an agent rename, an answered question whose run had not started runs once on the card under the new name', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, fake, worker }) => {
+      await waitForBoardWork()
+      holdQuestions(dir, answeredQuestion(SHIP_IT))
+      await refreshUntil(worker, () => storedQuestions(dir)[0]?.status === 'waits-for-lead' || undefined)
+      assert.equal(answerStarts(fake).length, 0, 'the lead is inactive, so no run starts yet')
+
+      await renameAgent(worker, 'agent-a', 'Bagus')
+      assert.deepEqual(storedQuestions(dir).map((question) => [question.card, question.status]), [['spec:bagus-ship-it', 'waits-for-lead']])
+
+      const team = (await worker.request('team.load')) as TeamState
+      const lead = team.config.agents.find((agent) => agent.id === 'agent-c') as Agent
+      await worker.request('team.saveAgent', { agent: { ...lead, active: true }, prompt: `# ${lead.name}`, create: false })
+      const taskId = await waitFor(() => storedQuestions(dir)[0]?.run?.taskId)
+      assert.equal(answerStarts(fake).length, 1, 'one run')
+      assert.deepEqual(fake.starts.map(specArg), ['agent-c-answer-ship-it-q1.md'])
+      const answerSpec = String(answerTasks(fake)[0].spec)
+      assert.ok(answerSpec.includes('**Answers:** tasks/bagus-ship-it.md (question 1)'), answerSpec)
+      const question = storedQuestions(dir)[0]
+      assert.deepEqual([question.card, question.status, question.run?.lead, question.run?.taskId], ['spec:bagus-ship-it', 'answered', 'agent-c', taskId])
+      await settle(worker, 2)
+      assert.equal(answerStarts(fake).length, 1, 'still one run')
+    },
+    { ...QUESTIONS_TEAM, agents: [AGENT_A, AGENT_B, { ...AGENT_C, active: false }] }
+  ))
+
+const ANSWER_SPEC =
+  '# Agent C\n\n---\n\n# Task: Answer — Retry policy (question 1)\n\n**Priority:** P1\n**Start:** manual\n**Answers:** tasks/agent-a-ship-it.md\n\nAct on it.\n'
+
+test("an agent rename moves a question whose lead run is acting; when the run reports, it lands on the question under the new name", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A, 'agent-c-answer-ship-it-q1.md': ANSWER_SPEC },
+    async ({ dir, bin, fake, worker }) => {
+      const answerTask: OrcaTaskRow = { id: 'task_2', spec: ANSWER_SPEC, status: 'dispatched', task_title: 'Agent C: Answer — Retry policy (question 1)', created_at: '2026-11-09 08:30:00' }
+      fake.tasks.push(answerTask)
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      holdQuestions(dir, { ...answeredQuestion(SHIP_IT), status: 'answered', run: { key: 'spec:agent-c-answer-ship-it-q1', taskId: answerTask.id, lead: 'agent-c', at: '2026-11-18T10:30:00.000Z' } })
+      await refreshUntil(worker, () => storedQuestions(dir)[0]?.run?.taskId === answerTask.id || undefined)
+
+      await renameAgent(worker, 'agent-a', 'Bagus')
+      const moved = storedQuestions(dir)[0]
+      assert.deepEqual([moved.card, moved.status, moved.run?.taskId, moved.acted], ['spec:bagus-ship-it', 'answered', answerTask.id, null])
+
+      Object.assign(finish(answerTask, 'Answer', 'Done.\n\n- [wontfix] Retry policy — never — record: out-of-scope/retry-policy.md'), { completed_at: orcaNow() })
+      boardSees(bin, fake.tasks)
+      const recorded = await waitForRecordedAnswer(dir, answerTask.id)
+      assert.deepEqual([recorded.card, recorded.status, recorded.acted?.outcome, recorded.run?.taskId], ['spec:bagus-ship-it', 'acted', 'wontfix', answerTask.id])
+      const { item } = (await worker.request('board.item', { key: 'spec:bagus-ship-it' })) as { item: BoardItem }
+      assert.deepEqual(questionSteps(item).map((step) => [step.title, step.aside]), [['Question 1 for you', 'acted on · Agent C recorded your answer as a wontfix: Retry policy (out-of-scope/retry-policy.md)']])
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('when the new key already holds questions, an agent rename keeps the old ones and completes, naming the card in the log', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, worker }) => {
+      await waitForBoardWork()
+      holdQuestions(
+        dir,
+        { ...actedQuestion(1), card: 'spec:bagus-ship-it', spec: 'tasks/bagus-ship-it.md' },
+        { ...actedQuestion(2), card: 'spec:bagus-ship-it', spec: 'tasks/bagus-ship-it.md' },
+        actedQuestion(1)
+      )
+      await refreshUntil(worker, () => storedQuestions(dir).length === 3 || undefined)
+
+      const state = await renameAgent(worker, 'agent-a', 'Bagus')
+      assert.ok(state.config.agents.some((agent) => agent.id === 'bagus'), 'the rename completed')
+      assert.deepEqual(
+        storedQuestions(dir).filter((question) => question.card === 'spec:agent-a-ship-it').map((question) => question.n),
+        [1],
+        'the old key keeps its question'
+      )
+      assert.deepEqual(storedQuestions(dir).filter((question) => question.card === 'spec:bagus-ship-it').map((question) => question.n), [1, 2])
+      assert.ok(
+        worker.logs.some((line) => line === 'Rename agent-a-ship-it → bagus-ship-it: "Ship it" already has questions under tasks/bagus-ship-it.md, so those of tasks/agent-a-ship-it.md stay.'),
+        JSON.stringify(worker.logs)
+      )
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('a rename that changes only the agent name leaves state/questions.json as it was', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, worker }) => {
+      await waitForBoardWork()
+      holdQuestions(dir, actedQuestion(1))
+      await refreshUntil(worker, () => existsSync(join(dir, 'state', 'questions.json')) || undefined)
+      await settle(worker, 2)
+      const before = readFileSync(join(dir, 'state', 'questions.json'), 'utf8')
+
+      const state = await renameAgent(worker, 'agent-a', 'AGENT A')
+      assert.ok(state.config.agents.some((agent) => agent.id === 'agent-a'), 'the ID stays')
+      await settle(worker, 2)
+      assert.equal(readFileSync(join(dir, 'state', 'questions.json'), 'utf8'), before)
+      assert.deepEqual(storedQuestions(dir).map((question) => [question.card, question.n]), [['spec:agent-a-ship-it', 1]])
     },
     QUESTIONS_TEAM
   ))
