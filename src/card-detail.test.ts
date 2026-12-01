@@ -327,6 +327,22 @@ const secondTriage = (patch: Partial<BoardItem>) =>
   triageOf({ key: 'spec:triage-r2', specFile: 'tasks/triage-r2.md', triageRound: 2, taskId: 'task_t2', ...patch })
 const followUpCard = (title: string, patch: Partial<BoardItem> = {}) =>
   item({ key: `spec:agent-a-${title.toLowerCase().replace(/ /g, '-')}`, title, specFile: `tasks/agent-a-${title.toLowerCase().replace(/ /g, '-')}.md`, column: 'Backlog', state: 'not-started', status: null, followUpOf: 'Ship it', followUpFrom: 'Lead (lead), through inbox/', ...patch })
+// A lead that reported its triage as failed: Orca says failed and the report says so, with items still in its body.
+const failedTriage = (patch: Partial<BoardItem> = {}) =>
+  triageOf({ status: 'failed', report: { ...triageReport('- [ready-for-human] Which base? — the spec names two\n- [wontfix] Rewrite the parser — not worth it'), outcome: 'failed' }, ...patch })
+
+/** A team folder whose history for PARENT keeps one triage, one only the history file holds (its card is gone). */
+function keptTriageHistory(team: string): void {
+  mkdirSync(join(team, 'state', 'history'), { recursive: true })
+  const saved = {
+    path: 'report.md',
+    savedAt: '2026-11-10T10:00:00.000Z',
+    missing: false,
+    cut: false,
+    text: '- [ready-for-agent] Retry on timeout — the upload hangs — task: Retry the upload\n- [wontfix] Rewrite it — no'
+  }
+  writeFileSync(join(team, 'state', 'history', 'agent-a-ship-it.json'), JSON.stringify({ version: 1, savedAt: '', rounds: [], linked: [{ kind: 'triage', key: 'spec:lead-triage-ship-it', round: 1, taskId: 'task_gone', report: saved }] }))
+}
 
 test("a follow-up's details quote each line of its parent's triage that names it, as Why lines; none when no line names it", async () => {
   const retry = followUpCard('Retry the upload')
@@ -345,32 +361,71 @@ test("a follow-up's details quote each line of its parent's triage that names it
 test("a follow-up's Why line also comes from a triage that only its parent's history file kept", async () => {
   const team = mkdtempSync(join(tmpdir(), 'orchestra-why-'))
   return runWithCleanup(async () => {
-    mkdirSync(join(team, 'state', 'history'), { recursive: true })
-    const saved = { path: 'report.md', savedAt: '2026-11-10T10:00:00.000Z', missing: false, cut: false, text: '- [ready-for-agent] Retry on timeout — the upload hangs — task: Retry the upload\n- [wontfix] Rewrite it — no' }
-    writeFileSync(
-      join(team, 'state', 'history', 'agent-a-ship-it.json'),
-      JSON.stringify({ version: 1, savedAt: '', rounds: [], linked: [{ kind: 'triage', key: 'spec:lead-triage-ship-it', round: 1, taskId: 'task_gone', report: saved }] })
-    )
+    keptTriageHistory(team)
     const retry = followUpCard('Retry the upload')
     const context = { repoRoot: null, teamFolder: team, runs: [], agents }
     const detail = await cardDetail(retry, [PARENT, retry], context)
     assert.deepEqual(detail.followUpWhy, [{ item: 'Retry on timeout', reason: 'the upload hangs' }])
+
+    const latest = secondTriage({ report: triageReport('- [ready-for-agent] Retry on disconnect — the upload stops — task: Retry the upload\n- [needs-info] Which base?') })
+    assert.deepEqual((await cardDetail(retry, [PARENT, latest, retry], context)).followUpWhy, [
+      { item: 'Retry on timeout', reason: 'the upload hangs' },
+      { item: 'Retry on disconnect', reason: 'the upload stops' }
+    ])
+    // The triage card is still on the board with an empty Orca report: the full report the history kept for its task.
+    const kept = triageOf({ taskId: 'task_gone', report: triageReport('Triaged.') })
+    assert.deepEqual((await cardDetail(retry, [PARENT, kept, retry], { repoRoot: null, teamFolder: team, runs: [], agents })).followUpWhy, [
+      { item: 'Retry on timeout', reason: 'the upload hangs' }
+    ])
+  }, () => removeTempFolder(team))
+})
+
+test("a follow-up's Why line still comes from a triage reported as failed", async () => {
+  const retry = followUpCard('Retry the upload')
+  const failed = failedTriage({ report: triageReport('- [ready-for-human] Which base? — the spec names two\n- [ready-for-agent] Retry on timeout — the upload hangs — task: Retry the upload') })
+  assert.deepEqual((await cardDetail(retry, [PARENT, failed, retry], { repoRoot: null, runs: [], agents })).followUpWhy, [{ item: 'Retry on timeout', reason: 'the upload hangs' }])
+})
+
+test("the Also line counts a triage that only the card's history file kept, alone and with a second triage on the board", async () => {
+  const team = mkdtempSync(join(tmpdir(), 'orchestra-also-'))
+  return runWithCleanup(async () => {
+    keptTriageHistory(team)
+    const retry = followUpCard('Retry the upload')
+    const context = { repoRoot: null, teamFolder: team, runs: [], agents }
     const parent = await cardDetail(PARENT, [PARENT, retry], context)
     assert.deepEqual(parent.triageCounts, { questions: 0, wontfix: 1 })
     assert.equal(alsoLine(parent.triageCounts), 'Also: 1 wontfix → History')
 
     const latest = secondTriage({ report: triageReport('- [ready-for-agent] Retry on disconnect — the upload stops — task: Retry the upload\n- [needs-info] Which base?') })
     const mixed = [PARENT, latest, retry]
-    assert.deepEqual((await cardDetail(retry, mixed, context)).followUpWhy, [
-      { item: 'Retry on timeout', reason: 'the upload hangs' },
-      { item: 'Retry on disconnect', reason: 'the upload stops' }
-    ])
     assert.equal(alsoLine((await cardDetail(PARENT, mixed, context)).triageCounts), 'Also: 1 question for you · 1 wontfix → History')
     // The triage card is still on the board with an empty Orca report: the full report the history kept for its task.
     const kept = triageOf({ taskId: 'task_gone', report: triageReport('Triaged.') })
-    assert.deepEqual((await cardDetail(retry, [PARENT, kept, retry], { repoRoot: null, teamFolder: team, runs: [], agents })).followUpWhy, [{ item: 'Retry on timeout', reason: 'the upload hangs' }])
-    assert.deepEqual((await cardDetail(PARENT, [PARENT, kept, retry], { repoRoot: null, teamFolder: team, runs: [], agents })).triageCounts, { questions: 0, wontfix: 1 })
+    assert.deepEqual((await cardDetail(PARENT, [PARENT, kept, retry], context)).triageCounts, { questions: 0, wontfix: 1 })
   }, () => removeTempFolder(team))
+})
+
+test('the Also line counts nothing of a triage reported as failed, though its report lists a question and a wontfix item', async () => {
+  const detail = await cardDetail(PARENT, [PARENT, failedTriage()], { repoRoot: null, runs: [], agents })
+  assert.deepEqual(detail.triageCounts, { questions: 0, wontfix: 0 })
+  assert.equal(alsoLine(detail.triageCounts), null)
+})
+
+test('the Also line counts nothing of a triage blocked with its worker ended, but a gate still pending counts', async () => {
+  const context = { repoRoot: null, runs: [], agents }
+  const stopped = await cardDetail(PARENT, [PARENT, failedTriage({ status: 'blocked', workerEnded: true })], context)
+  assert.deepEqual(stopped.triageCounts, { questions: 0, wontfix: 0 })
+  assert.equal(alsoLine(stopped.triageCounts), null)
+  const gated = await cardDetail(PARENT, [PARENT, failedTriage({ status: 'blocked', workerEnded: false })], context)
+  assert.deepEqual(gated.triageCounts, { questions: 1, wontfix: 1 }, 'a gate pending is not an end')
+})
+
+test('the Also line counts a completed triage over an earlier failed one that listed the same wontfix item', async () => {
+  const failed = failedTriage({ report: triageReport('- [wontfix] Rewrite the parser — not worth it') })
+  const completed = secondTriage({ report: triageReport('- [wontfix] Rewrite the parser — not worth it\n- [needs-info] Is the log kept?') })
+  const detail = await cardDetail(PARENT, [PARENT, failed, completed], { repoRoot: null, runs: [], agents })
+  assert.deepEqual(detail.triageCounts, { questions: 1, wontfix: 1 })
+  assert.equal(alsoLine(detail.triageCounts), 'Also: 1 question for you · 1 wontfix → History')
 })
 
 test('the Also line counts a repeated question once across triages', async () => {
