@@ -245,7 +245,7 @@ test('a review spec carries the reviewer prompts, links back to the card and quo
     assert.ok(body.includes('> ***'), 'a --- line in the report cannot split the spec')
     assert.ok(body.includes('**Read-only:**'))
     assert.ok(body.includes('`apps/api/src/login.ts`'))
-    assert.ok(body.includes(`- ${FOREGROUND_RULE}`), 'a reviewer runs its checks in the foreground and reports before its turn ends')
+    assert.equal(body.split(FOREGROUND_RULE).length - 1, 1, 'the review spec carries the shared rule once')
     const again = await createReviewSpec(dir, config, target, 'agent-archive')
     assert.notEqual(again.key, spec.key, 'a second review of the same round gets its own file')
     await assert.rejects(() => createReviewSpec(dir, config, target, 'ghost'), /no agent/)
@@ -353,7 +353,9 @@ test('an answer spec for a card left under its agent\'s old ID is named from its
       code: { path: null, checkout: false }
     })
     assert.equal(basename(spec.specPath), 'agent-archive-answer-ship-it-q2.md')
-    assert.match(readFileSync(spec.specPath, 'utf8'), /^\*\*Answers:\*\* tasks\/writer-old-ship-it\.md \(question 2\)$/m)
+    const body = readFileSync(spec.specPath, 'utf8')
+    assert.match(body, /^\*\*Answers:\*\* tasks\/writer-old-ship-it\.md \(question 2\)$/m)
+    assert.equal(body.split(FOREGROUND_RULE).length - 1, 1, 'the answer spec carries the shared rule once')
   }))
 
 test('launch flags come from team.json, and the lead is never started', () => {

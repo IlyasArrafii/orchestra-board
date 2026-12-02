@@ -411,5 +411,5 @@ function zonedTime(year: number, month: number, day: number, hour: number, minut
 /** The message the board sends a session paused by a usage limit, once the limit has reset. */
 export const CONTINUE_NOTE = {
   subject: 'Continue',
-  body: 'The usage limit has reset. Continue where you stopped, run any long checks in the foreground, and finish with worker_done.'
+  body: 'The usage limit has reset. Continue where you stopped, run any long checks to their end, and finish with worker_done.'
 }

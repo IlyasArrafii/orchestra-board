@@ -2,7 +2,12 @@
 // reads Orca's escalations that only pause a worker (an idle turn, a usage limit).
 import { assert, test } from 'orca/testing'
 import type { BoardItem } from './protocol'
-import { boardEvents, classifyEscalation, lastOutputLine, notifyKinds, readReset, reviewerWaits, SentLog, showsNotification, waitKey } from './notify'
+import { boardEvents, classifyEscalation, CONTINUE_NOTE, lastOutputLine, notifyKinds, readReset, reviewerWaits, SentLog, showsNotification, waitKey } from './notify'
+
+test('the usage-limit reset note asks the worker to run long checks to their end', () => {
+  assert.match(CONTINUE_NOTE.body, /run any long checks to their end/)
+  assert.ok(!CONTINUE_NOTE.body.includes('in the foreground'))
+})
 
 const IDLE_BODY = [
   'Worker structworker_1 ended its turn without sending worker_done for task "Ana: Build it" (task_1).',
