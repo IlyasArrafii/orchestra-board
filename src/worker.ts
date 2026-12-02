@@ -4709,7 +4709,10 @@ ${section}` }
       } catch (error) {
         if (!(error instanceof OrcaError && error.timedOut)) answerTried.add(tag)
         const text = errorMessage(error)
-        if (stopped || answerErrors.get(question.card) === text) orca.log(text)
+        // A refusal because the card changed or went while the run waited for its lock is not news: only logs it. Its
+        // answer waits for the board to retry it (a refresh, or a lead saved in Settings), and a removed card's
+        // questions close with it.
+        if (stopped || (error as { changed?: boolean }).changed || answerErrors.get(question.card) === text) orca.log(text)
         else {
           answerErrors.set(question.card, text)
           notice(`The lead's run on your answer to question ${question.n} of "${card.title}" did not start: ${text}`, 'warning')
@@ -5223,9 +5226,10 @@ ${section}` }
         }
         ;(outcome.wasHeld ? freed : retry ? restarted : started).push(`"${seen.title}" by ${outcome.name}`)
       } catch (error) {
-        const flags = error as { started?: boolean; uncommitted?: boolean }
-        // A card already refused was told about once; trying it again in a race with a new change only logs.
-        if (flags.started || (flags.uncommitted && retry)) orca.log(errorMessage(error))
+        const flags = error as { started?: boolean; changed?: boolean; uncommitted?: boolean }
+        // A card already refused was told about once; trying it again in a race with a new change only logs. So does a
+        // card someone changed or removed while the start waited for its lock: the next pass reads it as it is then.
+        if (flags.started || flags.changed || (flags.uncommitted && retry)) orca.log(errorMessage(error))
         else if (flags.uncommitted) notice(`Not started: "${seen.title}" (${errorMessage(error).replace(/\.$/, '')}). ${startsOnceClean(1)}`, 'warning')
         else await notifyWait(folder, { key: waitKey('start', seen.key), kind: 'waits', title: 'Waits for you', body: `"${seen.title}" is ready but did not start: ${errorMessage(error)}`, tone: 'warning', item: seen })
       }
