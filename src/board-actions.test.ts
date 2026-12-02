@@ -9045,7 +9045,7 @@ nodeTest('two removals that share a replacement and a dependent take their locks
         const settled = await Promise.race([
           Promise.allSettled([removalA, removalB]),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error('The two removals waited for each other.')), 3000)
+            timer = setTimeout(() => reject(new Error('The two removals waited for each other.')), WAIT_MS)
           })
         ])
         assert.deepEqual(settled.map((outcome) => outcome.status), ['fulfilled', 'fulfilled'])
