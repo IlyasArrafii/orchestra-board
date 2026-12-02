@@ -28,7 +28,7 @@ import { CLI_MODULES, CLI_SCRIPT, cliScriptText, ensureCli, readyText } from './
 import { answerRunning, QuestionStore } from './questions'
 import { CheckoutWait, CleanupWait, PickWait, ReadySince, ReviewWait, StartQueue } from './card-wait'
 import { boardCards, cardReviewStatus, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionOpen, questionStatusText, removableFollowUp, triageTaskRows, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
-import { cleanupLines, mergeGroups } from './shared/merge-steps'
+import { cleanupGroup, cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
@@ -11996,6 +11996,100 @@ test("a card merged by Approve & merge while the lead's triage works keeps its w
       await settle(worker, 2)
       await worker.request('task.cleanup', { key: TASK_A_KEY })
       assert.deepEqual([releases(fake), fake.calls.filter((call) => call === 'worktree rm').length], [3, 1], 'the cleanup ran once')
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ), () => removeTempFolder(wt))
+})
+
+// Windows refuses to replace a read-only file, which is how the Merged mark is made to fail here; elsewhere the test is
+// reported as skipped rather than passing without asserting anything.
+nodeTest("a merge whose Merged mark failed is finished by the next refresh as the board's own merge, with the cleanup in its Merge section", { skip: process.platform !== 'win32' && 'a read-only file blocks its replacement only on Windows' }, () => {
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipCommits(repo, fake, 1)
+      const tasks = approvedShip()
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      await worker.request('board.load', { force: true })
+      const spec = join(dir, 'tasks', 'agent-a-ship-it.md')
+      chmodSync(spec, 0o444)
+      let failed: MergeView | undefined
+      try {
+        await worker.request('task.merge', { key: SHIP_KEY })
+        failed = await mergeEnd(worker)
+      } finally {
+        chmodSync(spec, 0o644)
+      }
+      assert.equal(failed?.phase, 'merged', `${failed?.message} ${JSON.stringify(failed?.steps)}`)
+      assert.match(failed?.message ?? '', /could not mark the card Merged/)
+      assert.equal(failed?.cleanup ?? null, null, 'the failure skipped the cleanup')
+      const merge = String(git(repo, 'rev-parse', '--short', 'HEAD')).trim()
+
+      const notice = await refreshUntil(worker, () => notices(worker).find((text) => text.includes('is Done · Merged')))
+      assert.match(notice, new RegExp(`^"Ship it" is Done · Merged into main \\(${merge}\\)\\. Closed 2 sessions of the task\\. Removed the worktree and deleted the branch orchestra/agent-a-ship-it`))
+      assert.ok(!notice.includes('outside the board'), notice)
+      const answered = (await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }
+      const stored = answered.view
+      assert.equal(stored.message, null, 'the failure message is cleared once the refresh finished the card')
+      assert.match(stored.cleanup ?? '', /^Closed 2 sessions of the task\. Removed the worktree and deleted the branch orchestra\/agent-a-ship-it/)
+      assert.deepEqual([stored.cleanupResult?.worktree.state, stored.cleanupResult?.branch.state, stored.cleanupLeft], ['done', 'done', false])
+      assert.deepEqual(stored.cleanupResult?.sessions, { closed: 2, moved: 0, kept: [], error: null })
+      // What the Merge section shows with that landing: its Cleanup group, its parts, its count, folded.
+      assert.deepEqual(cleanupGroup(stored.cleanupResult, { left: stored.cleanupLeft }), { state: 'passed', passed: 3, total: 3, open: false })
+    },
+    { git: true, agents: [AGENT_B], workers: [retained('task_1'), retained('task_2')] }
+  ), () => removeTempFolder(wt))
+})
+
+nodeTest("a merge whose Merged mark failed while the lead's triage works shows the wait in its Merge section, then the cleanup once the triage reports", { skip: process.platform !== 'win32' && 'a read-only file blocks its replacement only on Windows' }, () => {
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      const repo = dirname(dir)
+      wt = taskACommit(repo, fake)
+      const triage = await triageWorks(ctx)
+      keepSessions(ctx)
+      const spec = join(dir, 'tasks', 'agent-a-ship-it.md')
+      chmodSync(spec, 0o444)
+      let failed: MergeView | undefined
+      try {
+        await worker.request('task.merge', { key: TASK_A_KEY })
+        failed = await mergeEnd(worker)
+      } finally {
+        chmodSync(spec, 0o644)
+      }
+      assert.equal(failed?.phase, 'merged', `${failed?.message} ${JSON.stringify(failed?.steps)}`)
+      assert.match(failed?.message ?? '', /could not mark the card Merged/)
+
+      // The refresh while the triage works: the landing reads as Approve & merge's own does when the cleanup waits.
+      const waiting = await refreshUntil(worker, async () => {
+        const answered = (await worker.request('task.mergeStatus', { key: TASK_A_KEY })) as { view: MergeView | null }
+        const view = answered.view
+        return view?.cleanup === TRIAGE_WAITS ? view : undefined
+      })
+      assert.deepEqual([waiting.message, waiting.cleanupResult ?? null, waiting.cleanupLeft], [null, null, true])
+      assert.ok(existsSync(wt) && hasBranch(repo, 'orchestra/agent-a-ship-it'), "the triage's worktree and branch stay")
+      const notice = await waitFor(() => notices(worker).find((text) => text.includes('is Done · Merged')))
+      assert.match(notice, /is Done · Merged into main \([0-9a-f]+\)\. The cleanup waits: Agent C's triage of round 1 is still running\./)
+      assert.ok(!notice.includes('outside the board'), notice)
+
+      // The triage reports: the cleanup runs by itself and the landing gets its parts.
+      triageReports(ctx, triage, ASKS)
+      const after = await refreshUntil(worker, async () => {
+        const answered = (await worker.request('task.mergeStatus', { key: TASK_A_KEY })) as { view: MergeView | null }
+        const view = answered.view
+        return view?.cleanupResult ? view : undefined
+      })
+      assert.equal(after.message, null, 'the failure message stays cleared')
+      assert.match(after.cleanup ?? '', /^Closed 3 sessions of the task\. Removed the worktree and deleted the branch orchestra\/agent-a-ship-it/)
+      assert.deepEqual([after.cleanupResult?.worktree.state, after.cleanupResult?.branch.state, after.cleanupLeft], ['done', 'done', false])
+      assert.deepEqual(after.cleanupResult?.sessions, { closed: 3, moved: 0, kept: [], error: null })
+      assert.ok(!existsSync(wt) && !hasBranch(repo, 'orchestra/agent-a-ship-it'), 'the cleanup removed them')
     },
     { ...QUESTIONS_TEAM, git: true }
   ), () => removeTempFolder(wt))
