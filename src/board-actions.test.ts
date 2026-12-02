@@ -2997,6 +2997,23 @@ test("Approve & merge of a held card writes the review it reworked and the hold 
     assert.ok(!body.includes('\nReview: '), `no review line for the merged round, which was not reviewed: ${body}`)
   }, true))
 
+test("Approve & merge of a held card whose agent got a new ID after its review started writes the review it reworked", () =>
+  withHeldRework(async ({ dir, worker }) => {
+    await saveEngineerName(worker, 'Renamed Engineer')
+    const board = (await worker.request('board.load', { force: true })) as BoardResult
+    assert.ok(board.ok)
+    const card = board.snapshot.items.find((item) => item.key === RENAMED_TASK_A_KEY)
+    assert.ok(card && roundsUsedHold(card, 1), 'the renamed card still waits on the held rework')
+    assert.equal(card.specFile, 'tasks/renamed-engineer-ship-it.md')
+    await worker.request('task.merge', { key: RENAMED_TASK_A_KEY })
+    const done = await mergeEnd(worker)
+    assert.equal(done.phase, 'merged', done.message ?? undefined)
+    const body = String(git(dirname(dir), 'log', '-1', '--format=%B', 'main'))
+    assert.ok(body.includes('Review of round 1: Request changes by Agent B: Request changes: the header wraps'), body)
+    assert.ok(body.includes("Round 2 reworked Agent B's review of round 1 and was not reviewed again (Review rounds: 1)"), body)
+    assert.ok(!/^Review:/m.test(body), `no review line for the merged round, which was not reviewed: ${body}`)
+  }, true))
+
 test('a reload during the start of a held rework’s extra review recovers the start once', () =>
   withHeldRework(async ({ dir, bin, fake, worker, host }) => {
     const gate = deferred()

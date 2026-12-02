@@ -2778,7 +2778,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   function mergeReason(item: BoardItem): MergeReason {
     const agents = teamState?.config.agents ?? []
     const hold = roundsUsedHold(item, reviewRounds(), agents, teamState?.config.renamed)
-    const review = hold ? reviewOfRound(item, fullItems.values(), hold.reviewed) : item.reviewer?.round === roundNumber(item) ? roundReview(item) : null
+    const review = hold ? reviewOfRound(item, fullItems.values(), hold.reviewed, teamState?.config.renamed) : item.reviewer?.round === roundNumber(item) ? roundReview(item) : null
     const verdict = reviewVerdict(review?.report?.subject)
     return {
       title: item.title,

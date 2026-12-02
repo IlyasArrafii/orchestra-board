@@ -815,19 +815,32 @@ export function reviewStartOrder(a: Pick<BoardItem, 'taskId' | 'createdAt'>, b: 
 }
 
 /**
- * A card's review of a round, as the board links it (board-read.ts): a started review before one not started, then the
- * review started last (its Orca task created last), the later spec name breaking a tie. Null when the card has none.
+ * A card's review of a round, as the reader links it (board-read.ts, findSpecItem): the review whose `**Reviews:**` line
+ * names the card's spec file, without regard to letter case, or names a file no item has any more under the agent's new
+ * ID that `renamed` moves (renamedSpecFile, for a review already in Orca when its agent was renamed). A file still on the
+ * board stays the card it names, so a card left under an agent's old ID keeps its reviews. Among a round's reviews a
+ * started one comes before one not started, then the one started last (its Orca task created last), the later spec name
+ * breaking a tie. Null when the card has none.
  */
-export function reviewOfRound(item: Pick<BoardItem, 'specFile'>, items: Iterable<BoardItem>, round: number): BoardItem | null {
+export function reviewOfRound(
+  item: Pick<BoardItem, 'specFile'>, items: Iterable<BoardItem>, round: number, renamed: RenameMap = {}
+): BoardItem | null {
   if (!item.specFile) return null
-  const reviews = [...items].filter((entry) => entry.reviews === item.specFile && entry.reviewRound === round && entry.persona !== '-')
+  const all = [...items]
+  const target = item.specFile.toLowerCase()
+  const present = new Set(all.flatMap((entry) => (entry.specFile ? [entry.specFile.toLowerCase()] : [])))
+  const reviews = all.filter((entry) => {
+    if (!entry.reviews || entry.reviewRound !== round || entry.persona === '-') return false
+    const named = entry.reviews.toLowerCase()
+    return named === target || (!present.has(named) && renamedSpecFile(entry.reviews, renamed)?.toLowerCase() === target)
+  })
   reviews.sort((a, b) => reviewStartOrder(a, b) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
   return reviews.pop() ?? null
 }
 
 /** The agent who reviewed a round of a card (reviewOfRound), or null when its review is not read. */
-export function roundReviewerId(item: BoardItem, items: Iterable<BoardItem>, round: number): string | null {
-  return reviewOfRound(item, items, round)?.persona ?? null
+export function roundReviewerId(item: BoardItem, items: Iterable<BoardItem>, round: number, renamed: RenameMap = {}): string | null {
+  return reviewOfRound(item, items, round, renamed)?.persona ?? null
 }
 
 /**
@@ -2292,7 +2305,7 @@ export function boardReviewerPick(
 ): ReviewerChoice | null {
   if (roundsUsedHold(item, board.reviewRounds)) return null
   // The reviewer of the round before, by its review card's agent id: the line's name is only for reading.
-  const asked = item.taskId && lastRoundAutomatic(item.review?.lines ?? []) ? roundReviewerId(item, items, item.olderTaskIds.length) : null
+  const asked = item.taskId && lastRoundAutomatic(item.review?.lines ?? []) ? roundReviewerId(item, items, item.olderTaskIds.length, renamed) : null
   const again = asked ? findAgent(asked, agents, renamed) : null
   // After the lead's send-back, that round's reviewer reviews the fix: the triage reads and never reviews the code.
   const triaged = again ? roundTriageFix(item.review?.lines ?? [], item.olderTaskIds.length + 1, agents, renamed) : null
