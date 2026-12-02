@@ -593,10 +593,11 @@ test('a start writes the failure of a merge stopped while its checks ran, and no
     assert.equal(written[0].waitsForYou, true)
     assert.ok(!lines(folder).some((line) => line.card === 'spec:agent-b-other'))
 
-    // A second start from the same stored views, with nothing saved in between, writes none again.
+    // A second start from the same stored views, with nothing saved in between and a new log that writes what the
+    // files hold, writes none again.
     const again = await new MergeViews(storage, () => undefined).stoppedChecks(folder)
     assert.equal(again.length, 1)
-    await log.write(folder, again.map((entry) => stoppedCheckDraft(entry, mergeCard(entry.key, ship()))))
+    await new EventLog(() => undefined).write(folder, again.map((entry) => stoppedCheckDraft(entry, mergeCard(entry.key, ship()))))
     assert.equal(lines(folder).length, 1)
   }, () => removeTempFolder(folder))
 })

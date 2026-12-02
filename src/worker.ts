@@ -248,7 +248,11 @@ const pickNow = (agent: string, how: PickHow): RoundPick => ({ agent, how, at: n
 /** The team picker's worker for a card, and how it was picked; null with the reason when there is no clear one. */
 type WorkerChoice = { agent: string | null; why: string; how?: PickHow }
 
-type MergeRun = { controller: AbortController; cleaning: boolean; done: Promise<void> }
+/**
+ * `landing`: the run has reached its merge into the team's checkout, which a stop does not abort. `liveError`: the run
+ * threw an error while it was not stopped, so the catch tells it even when the stop lands during the cleanup.
+ */
+type MergeRun = { controller: AbortController; cleaning: boolean; landing: boolean; liveError: boolean; done: Promise<void> }
 
 const disposers: Array<() => void> = []
 
@@ -2527,7 +2531,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         stored = await mergeViews.get(folder, seen.key)
       }
       if (stopped) throw codedError('action_failed', 'The board stopped before Approve & merge could start.')
-      const run: MergeRun = { controller: new AbortController(), cleaning: false, done: Promise.resolve() }
+      const run: MergeRun = { controller: new AbortController(), cleaning: false, landing: false, liveError: false, done: Promise.resolve() }
       // The readiness checks yield, so another click can take the lock before this one is ready.
       if (merging.has(id)) continue
       merging.set(id, run)
@@ -2537,6 +2541,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       publishMerge(folder, view)
       run.done = checkAndLand(folder, seen, view, run)
         .catch((error: unknown) => {
+          // The stop that cut off the checks wrote nothing; the next start tells its stored section. An error the run
+          // threw while it was not stopped is its own news, even when the stop lands during the cleanup, and a run
+          // already merging into the team's checkout is not aborted, so whatever it says is true and is told.
+          if (run.controller.signal.aborted && !run.landing && !run.liveError) return
           for (const entry of view.steps) if (entry.state === 'running' || entry.state === 'pending') entry.state = entry.state === 'running' ? 'failed' : 'skipped'
           publishMerge(folder, { ...view, phase: 'failed', message: `Nothing was merged: ${errorMessage(error)}` })
         })
@@ -2601,7 +2609,11 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   /** Approve & merge's run (see task.merge): it fills `view` and shows each change. */
   async function checkAndLand(folder: string, seen: BoardItem, view: MergeView, run: MergeRun): Promise<void> {
     const { signal } = run.controller
-    const show = () => publishMerge(folder, view)
+    // A stop that cut off the checks writes nothing, including a publish still to come from work its abort did not
+    // stop (the trial merge's). The stored section stays as last saved, and the next start tells it once.
+    const show = () => {
+      if (!signal.aborted) publishMerge(folder, view)
+    }
     const refuse = (message: string) => {
       Object.assign(view, { phase: 'failed', message })
       show()
@@ -2644,11 +2656,16 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const env = checkEnv(repoRoot, base, branch)
       for (const [index, check] of checks.entries()) {
         const entry = steps[index]
-        if (signal.aborted) throw new Error('the board stopped while the checks ran.')
+        // The stop cut off the checks: it writes nothing for them. The stored section stays as last saved, and the
+        // next start tells it the way an Orca restart does (the stop's own line, once).
+        if (signal.aborted) return
         entry.state = 'running'
         show()
         const at = Date.now()
         const result = await runCheck(check.command, join(temp.path, check.cwd), env, CHECK_TIMEOUT_MS, signal)
+        // A result read while the run was not aborted is news, even when the stop comes right after it. A killed
+        // check is the stop's doing, not a failure: the stop writes nothing for it.
+        if (signal.aborted) return
         entry.ms = Date.now() - at
         if (result.code === 0) {
           entry.state = 'passed'
@@ -2665,6 +2682,11 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         for (const rest of steps.slice(index + 1)) rest.state = 'skipped'
         return refuse(`${check.name} failed (\`${check.command}\`), so nothing was merged.`)
       }
+    } catch (error) {
+      // Note whether the run was still live when it threw, before the cleanup below can be cut off by the stop: an
+      // error thrown after the stop stays unwritten.
+      run.liveError = !signal.aborted
+      throw error
     } finally {
       run.cleaning = view.phase === 'failed' || view.phase === 'conflict'
       if (beforeCheckWorktreeRemoval) await beforeCheckWorktreeRemoval(temp.path)
@@ -2672,7 +2694,12 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       checkWorktrees.delete(temp.path)
       if (left) orca.log(left)
     }
-    if (signal.aborted) throw new Error('the board stopped while the checks ran.')
+    // A stop that lands during the worktree's removal ends the run here, unwritten: the next start tells the stored
+    // section as a stopped run.
+    if (signal.aborted) return
+    // Every check passed: from here the run merges into the checkout, which the stop does not abort, so everything it
+    // writes is true and is told.
+    run.landing = true
     await landCard(folder, seen, view, commit)
   }
 

@@ -3130,8 +3130,8 @@ test('Approve & merge still refuses a second click while a check runs', () => {
 })
 
 test('a reload while Approve & merge runs its checks tells the merge failed once: the log line, the plugin log, the skipped section', () => {
-  const releaseFile = '.orca-team/state/release-check'
-  const command = `${testNodeCommand()} -e "setInterval(() => { if (require('node:fs').existsSync(require('node:path').join(process.env.ORCHESTRA_CHECKOUT, '${releaseFile}'))) process.exit(1) }, 50)"`
+  // The check blocks until the board's stop kills it (no wall-clock timer): it must not end on its own.
+  const command = `${testNodeCommand()} -e "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)"`
   let worktree = ''
   return runWithCleanup(() => withBoard(
     { 'agent-a-ship-it.md': TASK_A },
@@ -3146,7 +3146,11 @@ test('a reload while Approve & merge runs its checks tells the merge failed once
       const savedViews = () => (host.data().storage.mergeViews ?? {}) as Record<string, Record<string, MergeView>>
       await waitFor(() => savedViews()[dir]?.[TASK_A_KEY]?.steps.some((step) => step.name === 'Project check' && step.state === 'running'))
 
-      // The reloaded board holds the stored section; the run that was cut off stays blocked in its check, so it writes nothing.
+      // The plugin reload stops the old worker: the stop kills the check and writes nothing for what it cut off.
+      await worker.deactivate()
+      await checksCleanedUp(repo)
+
+      // The reloaded board holds the stored section; the run that was cut off wrote nothing, so it tells the stop.
       const reloaded = await mountCheckedWorker(workerModule, { host: boardHost(dir, { storage: structuredClone(host.data().storage) }) })
       try {
         await reloaded.request('board.load', { force: true })
@@ -3175,6 +3179,190 @@ test('a reload while Approve & merge runs its checks tells the merge failed once
         await reloaded.request('board.load', { force: true }).catch(() => undefined)
         await reloaded.deactivate()
       }
+    },
+    { git: true, agents: [AGENT_A, AGENT_B], workers: [retained('task_1')], board: { checks: [{ name: 'Project check', command }] } }
+  ), () => { if (worktree) return removeTempFolderWithRetry(worktree) })
+})
+
+test('a plugin reload that stops Approve & merge while its checks run tells the stop once, from the next start, and leaves the stored section checking', () => {
+  // The check blocks until the board's stop kills it (no wall-clock timer): it must not end on its own.
+  const command = `${testNodeCommand()} -e "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)"`
+  let worktree = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker, host }) => {
+      const repo = dirname(dir)
+      worktree = taskACommit(repo, fake)
+      await approvedRound({ bin, fake, worker }, NO_FOLLOW_UPS)
+      const started = (await worker.request('task.merge', { key: TASK_A_KEY })) as { view: MergeView }
+      assert.equal(started.view.phase, 'checking')
+      await waitFor(() => eventLines(dir).find((line) => line.type === 'merge-step' && line.text === 'Project check: running'))
+      // The section is saved with the running check: what a reload finds on disk.
+      const storedView = (storage: Record<string, unknown>) => {
+        const views = storage.mergeViews as Record<string, Record<string, MergeView>> | undefined
+        return views?.[dir]?.[TASK_A_KEY]
+      }
+      await waitFor(() => storedView(host.data().storage)?.steps.some((step) => step.kind === 'check' && step.state === 'running'))
+
+      // The plugin reload stops the old worker first: its stop kills the running check and writes nothing for it.
+      await worker.deactivate()
+      await checksCleanedUp(repo)
+      const failedLines = () =>
+        eventLines(dir).filter(
+          (line) => line.card === TASK_A_KEY && line.type === 'merge-step' && (line.waitsForYou || /^(?:Project check: failed|nothing was merged)/.test(line.text))
+        )
+      assert.deepEqual(failedLines(), [], 'the stopped worker tells nothing for the check its stop cut off')
+      assert.equal(storedView(host.data().storage)?.phase, 'checking', 'the stored section still says the checks run')
+      assert.deepEqual(storedView(host.data().storage)?.steps.filter((step) => step.kind === 'check').map((step) => step.state), ['running'])
+
+      // The next start reads the stored section and tells the stop the way an Orca restart does.
+      const reloadedHost = boardHost(dir, { storage: structuredClone(host.data().storage) })
+      const reloaded = await mountCheckedWorker(workerModule, { host: reloadedHost })
+      try {
+        await reloaded.request('board.load', { force: true })
+        const merge = eventLines(dir).filter((line) => line.card === TASK_A_KEY && (line.type === 'merge-started' || line.type === 'merge-step'))
+        assert.deepEqual(merge.map((line) => line.text), [
+          'Approve & merge started',
+          'Merges cleanly with main: running',
+          'Project check: running',
+          'nothing was merged: The board stopped while the checks ran, so nothing was merged. Approve & merge runs them again.'
+        ])
+        assert.equal(new Set(merge.map((line) => line.id)).size, merge.length, 'each line once')
+        assert.deepEqual([merge.at(-1)?.step, merge.at(-1)?.state, merge.at(-1)?.waitsForYou], [null, 'failed', true])
+
+        const view = ((await reloaded.request('task.mergeStatus', { key: TASK_A_KEY })) as { view: MergeView }).view
+        assert.equal(view.phase, 'failed')
+        assert.equal(view.message, 'The board stopped while the checks ran, so nothing was merged. Approve & merge runs them again.')
+        assert.deepEqual(view.steps.filter((step) => step.kind === 'check').map((step) => step.state), ['skipped'])
+
+        const named = reloaded.logs.filter((line) => line.startsWith('Approve & merge stopped while the checks ran'))
+        assert.equal(named.length, 1)
+        assert.ok(named[0].includes('Ship it'), named[0])
+        assert.equal(storedView(reloadedHost.data().storage)?.phase, 'checking', 'the start saved nothing over the stored section')
+      } finally {
+        await reloaded.deactivate()
+      }
+
+      // A further reload finds the same stored section and writes no second failure line: the log's id covers it.
+      const thirdHost = boardHost(dir, { storage: structuredClone(reloadedHost.data().storage) })
+      assert.equal(storedView(thirdHost.data().storage)?.phase, 'checking')
+      const third = await mountCheckedWorker(workerModule, { host: thirdHost })
+      try {
+        await third.request('board.load', { force: true })
+        assert.equal(failedLines().length, 1, 'the stop is told once, also across a further start')
+      } finally {
+        await third.deactivate()
+      }
+    },
+    { git: true, agents: [AGENT_A, AGENT_B], workers: [retained('task_1')], board: { checks: [{ name: 'Project check', command }] } }
+  ), () => { if (worktree) return removeTempFolderWithRetry(worktree) })
+})
+
+test('a plugin reload that stops Approve & merge during the trial merge saves nothing, so the next starts tell the stop once', () => {
+  // A post-checkout hook holds the temporary worktree's checkout: the stop lands in the trial merge, before any check.
+  const command = `${testNodeCommand()} -e "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)"`
+  let worktree = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker, host }) => {
+      const repo = dirname(dir)
+      worktree = taskACommit(repo, fake)
+      await approvedRound({ bin, fake, worker }, NO_FOLLOW_UPS)
+      const posix = (path: string) => path.replace(/\\/g, '/')
+      const startedFile = join(repo, '.git', 'trial-checkout-started')
+      const releaseFile = join(repo, '.git', 'trial-checkout-release')
+      mkdirSync(join(repo, '.git', 'hooks'), { recursive: true })
+      writeFileSync(join(repo, '.git', 'hooks', 'post-checkout'), `#!/bin/sh\ntouch "${posix(startedFile)}"\nwhile [ ! -f "${posix(releaseFile)}" ]; do sleep 0.2; done\n`)
+      chmodSync(join(repo, '.git', 'hooks', 'post-checkout'), 0o755)
+      const storedView = (storage: Record<string, unknown>) => {
+        const views = storage.mergeViews as Record<string, Record<string, MergeView>> | undefined
+        return views?.[dir]?.[TASK_A_KEY]
+      }
+      const started = (await worker.request('task.merge', { key: TASK_A_KEY })) as { view: MergeView }
+      assert.equal(started.view.phase, 'checking')
+      try {
+        await waitFor(() => existsSync(startedFile) || undefined, WAIT_MS, "the temporary worktree's checkout to start")
+        await waitFor(() => storedView(host.data().storage)?.steps.some((step) => step.kind === 'trial' && step.state === 'running'))
+        const stoppedAt = storedView(host.data().storage)?.updatedAt
+        assert.ok(stoppedAt, 'the section was saved with the trial merge running')
+
+        // The storage a new worker reads when the plugin reloads: the section saved while the trial ran. (A second
+        // board mounted now would sweep the temporary worktree in flight, so it is mounted after the run ends.)
+        const stoppedStorage = structuredClone(host.data().storage)
+        await worker.deactivate()
+        // The hook's work goes on to its end: the trial merge finishes and the truncated run removes its worktree.
+        writeFileSync(releaseFile, '')
+        await checksCleanedUp(repo)
+        await waitForBoardWork()
+        assert.equal(storedView(host.data().storage)?.updatedAt, stoppedAt, 'the stopped run saved nothing over the stored section')
+        assert.equal(storedView(host.data().storage)?.phase, 'checking')
+
+        // The start that read the section before the run ended tells the stop.
+        const reloaded = await mountCheckedWorker(workerModule, { host: boardHost(dir, { storage: stoppedStorage }) })
+        try {
+          await reloaded.request('board.load', { force: true })
+        } finally {
+          await reloaded.deactivate()
+        }
+
+        // A further start reads the stored section as it is now, so the stop is told once, not once per start.
+        const thirdHost = boardHost(dir, { storage: structuredClone(host.data().storage) })
+        const third = await mountCheckedWorker(workerModule, { host: thirdHost })
+        try {
+          await third.request('board.load', { force: true })
+          const failureLines = () =>
+            eventLines(dir).filter(
+              (line) => line.card === TASK_A_KEY && line.type === 'merge-step' && (line.waitsForYou || /^(?:Project check: failed|nothing was merged)/.test(line.text))
+            )
+          assert.equal(failureLines().length, 1, 'the stop is told once, also across a further start')
+        } finally {
+          await third.deactivate()
+        }
+      } finally {
+        writeFileSync(releaseFile, '')
+      }
+    },
+    { git: true, agents: [AGENT_A, AGENT_B], workers: [retained('task_1')], board: { checks: [{ name: 'Project check', command }] } }
+  ), () => { if (worktree) return removeTempFolderWithRetry(worktree) })
+})
+
+test('a stop during the cleanup of a run that failed on its own tells that failure, not the stop', () => {
+  // A post-checkout hook holds the temporary worktree's checkout, so the test can make the run throw its own error.
+  const command = `${testNodeCommand()} -e "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)"`
+  let worktree = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker, host }) => {
+      const repo = dirname(dir)
+      worktree = taskACommit(repo, fake)
+      await approvedRound({ bin, fake, worker }, NO_FOLLOW_UPS)
+      const posix = (path: string) => path.replace(/\\/g, '/')
+      const startedFile = join(repo, '.git', 'trial-checkout-started')
+      const releaseFile = join(repo, '.git', 'trial-checkout-release')
+      mkdirSync(join(repo, '.git', 'hooks'), { recursive: true })
+      writeFileSync(join(repo, '.git', 'hooks', 'post-checkout'), `#!/bin/sh\ntouch "${posix(startedFile)}"\nwhile [ ! -f "${posix(releaseFile)}" ]; do sleep 0.2; done\n`)
+      chmodSync(join(repo, '.git', 'hooks', 'post-checkout'), 0o755)
+      const removal = holdCheckWorktreeRemoval()
+      try {
+        await worker.request('task.merge', { key: TASK_A_KEY })
+        await waitFor(() => existsSync(startedFile) || undefined, WAIT_MS, "the temporary worktree's checkout to start")
+        // The run's own error, thrown while it is not stopped: the team setting cannot be read after the trial merge.
+        writeFileSync(join(dir, 'team.json'), '{ not json')
+        writeFileSync(releaseFile, '')
+        await removal.heldPath()
+        // The stop lands while the failed run removes its temporary worktree.
+        await worker.deactivate()
+      } finally {
+        writeFileSync(releaseFile, '')
+        removal.release()
+      }
+      await waitForBoardWork()
+      const failed = eventLines(dir).filter((line) => line.card === TASK_A_KEY && line.type === 'merge-step' && line.state === 'failed')
+      assert.equal(failed.length, 1, 'the error is told once, as before the stop')
+      assert.match(failed[0].text, /^nothing was merged: /)
+      assert.equal(failed[0].waitsForYou, true)
+      const views = host.data().storage.mergeViews as Record<string, Record<string, MergeView>>
+      assert.equal(views[dir][TASK_A_KEY].phase, 'failed')
     },
     { git: true, agents: [AGENT_A, AGENT_B], workers: [retained('task_1')], board: { checks: [{ name: 'Project check', command }] } }
   ), () => { if (worktree) return removeTempFolderWithRetry(worktree) })
@@ -3542,6 +3730,10 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       assert.deepEqual([step?.name, step?.detail], ['Worker typecheck', 'Exit code 2.'])
       assert.match(step?.output ?? '', /src\/worker\.ts\(1,1\): error TS2304/)
       assert.equal(failed.message ?? '', `Worker typecheck failed (\`${command}\`), so nothing was merged.`)
+      // The check failed on its own: the board tells it, marked, as today (no stop, so nothing is kept back).
+      const failedStepLines = () => eventLines(dir).filter((line) => line.card === SHIP_KEY && line.type === 'merge-step' && line.state === 'failed')
+      await waitFor(() => failedStepLines().length || undefined)
+      assert.deepEqual(failedStepLines().map((line) => [line.text, line.waitsForYou]), [['Worker typecheck: failed (Exit code 2.)', true]])
       await unmerged()
 
       // A dirty checkout: the landing shape says which, before any check runs.
