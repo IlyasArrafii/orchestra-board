@@ -3,7 +3,7 @@
 // brief"; one with no assignee yet is tasks/unassigned-<name>.md and starts with the `---` line. Node only.
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { landingMerge, safeBranch, type GitRunner } from './git-history'
@@ -1028,13 +1028,30 @@ async function changeFile(file: string, change: () => Promise<void>): Promise<vo
 }
 
 /**
+ * The name writeWhole gives its temporary files: the file's name, the worker's process ID and a random suffix of
+ * lowercase letters and digits, then `.tmp`. The sweep of leftovers (sweepWriteWholeTemps) matches this shape, and a
+ * test takes the temporary file writeWhole really writes and checks the match, so a change to one breaks the test.
+ */
+const WRITE_WHOLE_TEMP = /^.+\.\d+\.[a-z0-9]+\.tmp$/
+
+/** Whether `name` (a file's name, not a path) is one of writeWhole's temporary files. */
+export function isWriteWholeTemp(name: string): boolean {
+  return WRITE_WHOLE_TEMP.test(name)
+}
+
+/** The temporary file writeWhole writes next to `file`. */
+function tempFileOf(file: string): string {
+  return `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
+}
+
+/**
  * Writes a file whole, then renames it into place: a cut-off write never leaves half a file. A rename that is refused
  * for a moment is tried again; when the write or the rename fails for good, the temporary file is removed and the
  * error thrown, so the folder and the earlier file stay as they were. `renameFile` is for tests; callers pass none.
  */
 export async function writeWhole(file: string, text: string, renameFile: RenameFile = rename): Promise<void> {
   await mkdir(dirname(file), { recursive: true })
-  const temp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
+  const temp = tempFileOf(file)
   try {
     await writeFile(temp, text, 'utf8')
     await renameRetrying(temp, file, renameFile)
@@ -1058,6 +1075,44 @@ export async function writeSpecWhole(file: string, text: string, renameFile?: Re
     if (!refused(error)) throw error
     await writeFile(file, text, 'utf8')
   }
+}
+
+/** The folders writeWhole writes files in, relative to the team folder. */
+const SWEPT_DIRS = ['state', join('state', 'history'), 'tasks']
+/** A write takes milliseconds; ten minutes never takes the temporary file of a write still in flight. */
+const LEFTOVER_AGE_MS = 10 * 60 * 1000
+
+/**
+ * Removes the temporary files writeWhole left in the team folder's state/, state/history/ and tasks/, last changed more
+ * than ten minutes ago: a worker stopped or reloaded between writing one and renaming it. Only names of writeWhole's
+ * shape are removed, and only when they are that old, so another writer's temporary file (requests/, the team file) and
+ * a write still in flight keep theirs. A file that cannot be removed stays, and the sweep goes on. Returns how many it
+ * removed.
+ */
+export async function sweepWriteWholeTemps(teamFolder: string): Promise<number> {
+  const now = Date.now()
+  let removed = 0
+  for (const dir of SWEPT_DIRS) {
+    const folder = join(teamFolder, dir)
+    let names: string[]
+    try {
+      names = await readdir(folder)
+    } catch {
+      continue
+    }
+    for (const name of names) {
+      if (!isWriteWholeTemp(name)) continue
+      const file = join(folder, name)
+      try {
+        if (now - (await stat(file)).mtimeMs <= LEFTOVER_AGE_MS) continue
+        await rm(file, { force: true })
+        removed += 1
+      } catch {
+        // Held by another process, or gone since the listing: the next start tries again.
+      }
+    }
+  }
+  return removed
 }
 
 /**

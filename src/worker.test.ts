@@ -30,7 +30,8 @@ async function waitFor<T>(read: () => T | undefined, ms = WAIT_MS): Promise<T> {
 async function withWorker(
   files: Record<string, string>,
   run: (ctx: { dir: string; worker: MountedWorker }) => Promise<void>,
-  board: Record<string, unknown> = {}
+  board: Record<string, unknown> = {},
+  prepare: (dir: string) => void = () => {}
 ): Promise<void> {
   // The team sits inside a repository of its own, because the board writes a skill into the repository root.
   const repo = mkdtempSync(join(tmpdir(), 'orchestra-repo-'))
@@ -68,6 +69,7 @@ async function withWorker(
     writeFileSync(join(dir, 'inbox', name), text)
     utimesSync(join(dir, 'inbox', name), old, old)
   }
+  prepare(dir)
   const host = mockHost({
     settings: { teamFolder: dir, refreshSeconds: 3600 },
     results: {
@@ -259,3 +261,128 @@ test('agents.detect returns when it read the agents: a cached result keeps its t
       await removeTempFolderWithRetry(userData)
     })
   }))
+
+const TEN_MINUTES_MS = 10 * 60 * 1000
+
+/** Writes `<dir>/<path>` and gives it a last change `ageMs` before now; makes its folders. */
+function writeAged(dir: string, path: string, ageMs: number, text = 'left over\n'): string {
+  const file = join(dir, path)
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, text)
+  const time = new Date(Date.now() - ageMs)
+  utimesSync(file, time, time)
+  return file
+}
+
+/** Waits until the board's detached start-up sweep removes `file`. */
+async function waitGone(file: string): Promise<void> {
+  await waitFor(() => (!existsSync(file) ? true : undefined))
+}
+
+test('when the board starts, it removes a writeWhole temporary file left in state/ more than ten minutes ago', () => {
+  let leftover = ''
+  return withWorker(
+    {},
+    async () => {
+      await waitGone(leftover)
+    },
+    {},
+    (dir) => {
+      leftover = writeAged(dir, 'state/alive.4242.ab12cd.tmp', TEN_MINUTES_MS + 60_000)
+    }
+  )
+})
+
+test('when the board starts, it removes a writeWhole temporary file left in state/history/', () => {
+  let leftover = ''
+  return withWorker(
+    {},
+    async () => {
+      await waitGone(leftover)
+    },
+    {},
+    (dir) => {
+      leftover = writeAged(dir, 'state/history/spec-agent-a-write-the-docs.json.4242.ab12cd.tmp', TEN_MINUTES_MS + 60_000)
+    }
+  )
+})
+
+test('when the board starts, it removes a writeWhole temporary file of a spec in tasks/, and the specs stay', () => {
+  const spec = '# Agent A\nYou build.\n\n---\n\n# Task: Write the docs\n'
+  let leftover = ''
+  return withWorker(
+    {},
+    async ({ dir }) => {
+      await waitGone(leftover)
+      assert.deepEqual(readdirSync(join(dir, 'tasks')), ['agent-a-write-the-docs.md'])
+      assert.equal(readFileSync(join(dir, 'tasks', 'agent-a-write-the-docs.md'), 'utf8'), spec)
+    },
+    {},
+    (dir) => {
+      mkdirSync(join(dir, 'tasks'), { recursive: true })
+      writeFileSync(join(dir, 'tasks', 'agent-a-write-the-docs.md'), spec)
+      leftover = writeAged(dir, 'tasks/agent-a-write-the-docs.md.4242.ab12cd.tmp', TEN_MINUTES_MS + 60_000)
+    }
+  )
+})
+
+test('a writeWhole temporary file last changed less than ten minutes ago stays when the board starts', () => {
+  let leftover = ''
+  let control = ''
+  return withWorker(
+    {},
+    async () => {
+      // An old control file it removes shows the sweep has run, so the recent file can be checked after it.
+      await waitGone(control)
+      assert.ok(existsSync(leftover))
+    },
+    {},
+    (dir) => {
+      leftover = writeAged(dir, 'state/alive.4242.ab12cd.tmp', TEN_MINUTES_MS - 60_000)
+      control = writeAged(dir, 'state/old-alive.7.zz9.tmp', TEN_MINUTES_MS + 60_000)
+    }
+  )
+})
+
+test('when the board starts, it keeps state files, other .tmp files, requests/ and the team file temporary form', () => {
+  const kept: string[] = []
+  let swept = ''
+  return withWorker(
+    {},
+    async () => {
+      await waitGone(swept)
+      for (const file of kept) assert.ok(existsSync(file), `${file} stays`)
+    },
+    {},
+    (dir) => {
+      for (const path of ['state/notes.json', 'state/notes.tmp', 'requests/write-a-guide.tmp', 'requests/guide.1.ab.tmp', 'state/team.json.tmp-4242-1700000000000']) {
+        kept.push(writeAged(dir, path, TEN_MINUTES_MS + 60_000))
+      }
+      swept = writeAged(dir, 'state/alive.4242.ab12cd.tmp', TEN_MINUTES_MS + 60_000)
+    }
+  )
+})
+
+test('a temporary file that cannot be removed does not stop the start, and the sweep goes on', () => {
+  let stuck = ''
+  let removable = ''
+  return withWorker(
+    {},
+    async ({ worker }) => {
+      await waitGone(removable)
+      const board = (await worker.request('board.load', { force: true })) as { ok: boolean }
+      assert.equal(board.ok, true)
+      assert.ok(existsSync(stuck), 'the file that cannot be removed stays')
+    },
+    {},
+    (dir) => {
+      // A directory in the temporary file's shape: rm without recursive refuses it on every platform.
+      stuck = join(dir, 'state', 'alive.4242.ab12cd.tmp')
+      mkdirSync(stuck, { recursive: true })
+      writeFileSync(join(stuck, 'held.txt'), 'held\n')
+      const old = new Date(Date.now() - TEN_MINUTES_MS - 60_000)
+      utimesSync(stuck, old, old)
+      removable = writeAged(dir, 'state/alive.7.zz9.tmp', TEN_MINUTES_MS + 60_000)
+    }
+  )
+})
