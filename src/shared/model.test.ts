@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
+import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementCycle, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
 import { parseMarkdown } from './markdown'
 import { lightDoneItem } from '../board-source'
 
@@ -2291,6 +2291,27 @@ test('a replacement is named by its spec file when another card has its title, a
   assert.deepEqual(moves.gains, ['Gate'], 'Schema is listed already, in another case')
   assert.deepEqual(moves.entries, ['schema', 'Gate'], 'the replacement drops the removed card and keeps its own words')
   assert.equal(replacementMoves(removed, replacement, items.filter((entry) => entry !== namesake)).ref, 'New', 'a unique title names it')
+})
+
+test('replacement cycles follow the moved lines and return titles from the replacement back to itself', () => {
+  const removed = waitingCard('old', 'Old')
+  const replacement = waitingCard('new', 'New', ['Docs'])
+  const docs = waitingCard('docs', 'Docs', ['tasks/old.md'])
+  const chain = (old: BoardItem, by: BoardItem, others: BoardItem[]) => {
+    const items = [old, by, ...others]
+    return replacementCycle(old, by, items, replacementMoves(old, by, items))
+  }
+  assert.deepEqual(chain(removed, replacement, [docs]), ['New', 'Docs', 'New'])
+  assert.deepEqual(chain({ ...removed, dependsOn: ['Docs'] }, { ...replacement, dependsOn: ['Old'] }, [{ ...docs, dependsOn: ['New'] }]), ['New', 'Docs', 'New'])
+
+  const check = waitingCard('check', 'Check', ['Old'])
+  const throughCheck = { ...docs, dependsOn: ['Check'] }
+  assert.deepEqual(chain(removed, replacement, [throughCheck, check]), ['New', 'Docs', 'Check', 'New'])
+  assert.deepEqual(chain({ ...removed, dependsOn: ['Docs'] }, { ...replacement, dependsOn: [] }, [docs]), ['New', 'Docs', 'New'], 'a cycle through the removed card transfers to the replacement')
+  assert.equal(chain(removed, replacement, [{ ...throughCheck, taskId: 'started' }, check]), null, 'a started intermediate breaks the cycle')
+  assert.equal(chain(removed, replacement, [{ ...throughCheck, column: 'Done' }, check]), null)
+  assert.equal(chain(removed, { ...replacement, taskId: 'started' }, [docs]), null)
+  assert.equal(chain(removed, replacement, [throughCheck, { ...check, dependsOn: ['Docs'] }]), null, 'a reachable cycle that excludes the replacement is allowed')
 })
 
 test("Detect again's message names each change among installed and enabled agents, or says nothing changed", () => {
