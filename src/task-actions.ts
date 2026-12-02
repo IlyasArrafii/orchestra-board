@@ -554,20 +554,28 @@ function entryKind(status: string): CheckoutFile['kind'] {
 }
 
 /**
- * The files in `git status --porcelain -z` output, each with its kind: one entry per file, and a rename or copy's
- * source path, which follows its entry, left out.
+ * The entries of `git status --porcelain -z` output with their two-letter status: one entry per file, and a rename or
+ * copy's source path, which follows its entry, left out.
  */
-export function porcelainEntries(output: string): UncommittedEntry[] {
+function statusEntries(output: string): Array<{ path: string; status: string }> {
   const entries = output.split('\0')
-  const found: UncommittedEntry[] = []
+  const found: Array<{ path: string; status: string }> = []
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index]
     if (entry.length < 4) continue
     const status = entry.slice(0, 2)
-    found.push({ path: entry.slice(3), kind: entryKind(status) })
+    found.push({ path: entry.slice(3), status })
     if (/[RC]/.test(status)) index += 1
   }
   return found
+}
+
+/**
+ * The files in `git status --porcelain -z` output, each with its kind: one entry per file, and a rename or copy's
+ * source path, which follows its entry, left out.
+ */
+export function porcelainEntries(output: string): UncommittedEntry[] {
+  return statusEntries(output).map(({ path, status }) => ({ path, kind: entryKind(status) }))
 }
 
 /** The paths in `git status --porcelain -z` output (see porcelainEntries). */
@@ -2477,8 +2485,9 @@ async function removeLanded(deps: CleanupDeps, input: CleanupInput, sessions: { 
     const base = safeBranch(bareBranch(own.baseRef)) ?? (homeBranch || null)
     if (!base) return bothKept(`Kept the worktree and the branch ${branch}: the board cannot tell which branch it was made from.`, 'the board cannot tell which branch it was made from')
     const baseCheckout = rows.find((row) => row.path && row.repoId === home?.repoId && bareBranch(row.branch) === base)?.path ?? null
-    // A worktree whose files Orca already deleted holds nothing to lose, and git cannot run in its folder.
-    const changes = (await isGitWorktree(deps.git, input.repoRoot, path)) ? porcelainPaths(await deps.git(['status', '--porcelain', '-z', '--untracked-files=all'], path)) : []
+    // A worktree whose files Orca already deleted holds nothing to lose, and git cannot run in its folder. A git
+    // read that fails keeps it, with git's own reason, as this block's catch says.
+    const changes = await worktreeUncommitted(deps.git, input.repoRoot, path, own.removalError ?? null)
     const landing = await branchLanding(deps.git, { repoRoot: input.repoRoot, branch, base, baseCheckout, scratchDir })
     // Each reason in full, for the sentence and the tooltip, and short, without the IDs of other sessions, for the line.
     const kept: { full: string; short: string }[] = []
@@ -2514,9 +2523,12 @@ async function removeLanded(deps: CleanupDeps, input: CleanupInput, sessions: { 
       const why = `the card's commits could not be saved to its history first (${errorText(error)})`
       return bothKept(`Kept the worktree and the branch ${branch}: ${why}.`, why)
     }
+    // With Orca's removal half done, git's own clean check counts the files Orca deleted as changes and refuses; the
+    // board has already made the checks that matter, so its retry forces past them.
+    const force = own.removalError ? ['--force'] : []
     let failed: unknown = null
     try {
-      await deps.orca(['worktree', 'rm', '--worktree', `id:${own.id}`, '--delete-branch'], WORKTREE_RM_TIMEOUT_MS)
+      await deps.orca(['worktree', 'rm', '--worktree', `id:${own.id}`, '--delete-branch', ...force], WORKTREE_RM_TIMEOUT_MS)
     } catch (error) {
       failed = error
     }
@@ -2551,6 +2563,21 @@ async function isGitWorktree(git: GitCall, repoRoot: string, path: string): Prom
     if (head && samePath(head.slice('worktree '.length), path)) return !lines.some((line) => line === 'prunable' || line.startsWith('prunable '))
   }
   return existsSync(join(path, '.git'))
+}
+
+/**
+ * The uncommitted files removing `path` would lose, as the cleanup and Remove card's confirmation both read them. With
+ * `removalError` on the worktree's Orca row, a tracked file deleted with nothing staged for it (` D`) is Orca's own
+ * deletion while it removed the worktree, not a change: it is left out. Every other entry is a change that removal
+ * would lose. Empty when the folder is no longer a git worktree (Orca deleted its files); rejects with git's reason
+ * when git could not tell.
+ */
+export async function worktreeUncommitted(git: GitCall, repoRoot: string, path: string, removalError: string | null): Promise<string[]> {
+  if (!(await isGitWorktree(git, repoRoot, path))) return []
+  const output = await git(['status', '--porcelain', '-z', '--untracked-files=all'], path)
+  return statusEntries(output)
+    .filter((entry) => !(removalError && entry.status === ' D'))
+    .map((entry) => entry.path)
 }
 
 /**
@@ -2735,9 +2762,10 @@ export async function cleanupLeft(deps: CleanupDeps, input: CleanupLeftInput): P
 /**
  * The worktree and the branch the board made for a card (orchestra/...), while either is left; null when neither is,
  * and for the team's checkout or a branch the spec named that the board did not make. `id` and `path` are null when
- * only the branch is left; `base` is the branch it was made from, when the board can tell.
+ * only the branch is left; `base` is the branch it was made from, when the board can tell; `removalError` is Orca's
+ * reason its last removal of the worktree did not finish, or null.
  */
-export type RemovalWorktree = { id: string | null; path: string | null; branch: string; base: string | null }
+export type RemovalWorktree = { id: string | null; path: string | null; branch: string; base: string | null; removalError: string | null }
 
 export async function removalWorktree(deps: CleanupDeps, repoRoot: string, branch: string | null): Promise<RemovalWorktree | null> {
   const name = safeBranch(branch)
@@ -2747,12 +2775,13 @@ export async function removalWorktree(deps: CleanupDeps, repoRoot: string, branc
   if (bareBranch(home?.branch) === name) return null
   const own = findTaskWorktree(rows, repoRoot, name)
   if (!own && !(await gitAsks(deps.git, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`], repoRoot))) return null
-  return { id: own?.id ?? null, path: own?.path ?? null, branch: name, base: taskBase(rows, repoRoot, name) }
+  return { id: own?.id ?? null, path: own?.path ?? null, branch: name, base: taskBase(rows, repoRoot, name), removalError: own?.removalError ?? null }
 }
 
 /**
  * What removing the worktree and branch loses: the commits of the branch that are not in its base, and the worktree's
- * uncommitted files. Each is null when git could not tell (no base known, git failed). Reads only.
+ * uncommitted files (worktreeUncommitted: Orca's own deletions left out). Each is null when git could not tell (no
+ * base known, git failed). Reads only.
  */
 export async function removalLoss(git: GitCall, repoRoot: string, worktree: RemovalWorktree): Promise<{ commits: number | null; uncommitted: string[] | null }> {
   const commits = worktree.base
@@ -2761,7 +2790,7 @@ export async function removalLoss(git: GitCall, repoRoot: string, worktree: Remo
         () => null
       )
     : null
-  const uncommitted = worktree.path ? await git(['status', '--porcelain', '-z', '--untracked-files=all'], worktree.path).then(porcelainPaths, () => null) : []
+  const uncommitted = worktree.path ? await worktreeUncommitted(git, repoRoot, worktree.path, worktree.removalError).catch(() => null) : []
   return { commits: commits !== null && Number.isFinite(commits) ? commits : null, uncommitted }
 }
 
