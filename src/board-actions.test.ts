@@ -9722,6 +9722,27 @@ function queueGate(description: string) {
   }
 }
 
+/**
+ * Holds Remove card under the card's real lock, before it registers as being removed, until `release` opens; `queued`
+ * opens when a job with `label` queues on the card behind it.
+ */
+function holdRemoval(t: TestContext, key: string, label: string) {
+  const locked = queueGate('Remove card to take the lock')
+  const release = queueGate('permission to finish removing the card')
+  const queued = queueGate(`the ${label} job to queue behind the removal`)
+  const run = CardQueue.prototype.run
+  t.mock.method(CardQueue.prototype, 'run', function <T>(this: CardQueue, target: string | CardRequest, queuedLabel: string, job: (lock: CardLock) => Promise<T>) {
+    if ((typeof target === 'string' ? target : target.key) !== key) return run.call(this, target, queuedLabel, job) as Promise<T>
+    if (queuedLabel === label) queued.open()
+    return run.call(this, target, queuedLabel, queuedLabel === 'remove' ? async (lock: CardLock) => {
+      locked.open()
+      await release.wait()
+      return job(lock)
+    } : job) as Promise<T>
+  })
+  return { locked, release, queued }
+}
+
 const startQueueWarning = (worker: MountedWorker) => notices(worker).find((message) => message.startsWith('Queued by you, not started:'))
 
 const warningNotices = (worker: MountedWorker) =>
@@ -9750,21 +9771,7 @@ async function queueBehindBusy(worker: MountedWorker, dir: string, ...names: str
 nodeTest('a queued start waiting on Remove card only logs that the card is gone', (t) =>
   withBoard(queuedRaceSpecs, async ({ dir, bin, fake, worker, host }) => {
     await queueBehindBusy(worker, dir, 'worker-first')
-    const locked = queueGate('Remove card to take the lock')
-    const release = queueGate('permission to finish removing the card')
-    const queued = queueGate('the automatic start to queue behind the removal')
-    const run = CardQueue.prototype.run
-    t.mock.method(CardQueue.prototype, 'run', function <T>(this: CardQueue, target: string | CardRequest, label: string, job: (lock: CardLock) => Promise<T>) {
-      const key = typeof target === 'string' ? target : target.key
-      if (key !== 'spec:worker-first') return run.call(this, target, label, job) as Promise<T>
-      if (label === 'auto') queued.open()
-      return run.call(this, target, label, label === 'remove' ? async (lock: CardLock) => {
-        // Hold the removal under its real lock before it registers as being removed.
-        locked.open()
-        await release.wait()
-        return job(lock)
-      } : job) as Promise<T>
-    })
+    const { locked, release, queued } = holdRemoval(t, 'spec:worker-first', 'auto')
     const removingCard = worker.request('task.remove', { key: 'spec:worker-first' })
     try {
       await locked.wait()
@@ -9781,6 +9788,56 @@ nodeTest('a queued start waiting on Remove card only logs that the card is gone'
     assert.deepEqual(storedStartQueue(host, dir), {})
     assert.deepEqual(fake.starts.map(specArg), ['peer-busy.md'])
   }, { agents: [SLOT_WORKER, SLOT_PEER], board: { maxWorkers: 1, reviews: 'me' } }))
+
+nodeTest('an automatic start whose card is removed while it waits for the lock only logs that the card is gone', (t) =>
+  withBoard(
+    { 'agent-a-base.md': slotSpec('Base'), 'agent-a-build-a.md': `${HEAD}# Task: Build A\n\n**Priority:** P1\n**Depends on:** Base\n\nBuild it.\n` },
+    async ({ dir, fake, worker, host }) => {
+      // Nothing starts yet: Base is not Done.
+      await settle(worker)
+      assert.deepEqual(fake.starts, [])
+      const { locked, release, queued } = holdRemoval(t, 'spec:agent-a-build-a', 'auto')
+      const removingCard = worker.request('task.remove', { key: 'spec:agent-a-build-a' })
+      try {
+        await locked.wait()
+        // Base is Done now: the pass reads the card as ready and queues its start behind the removal.
+        await worker.request('task.move', { key: 'spec:agent-a-base', to: 'Done', verdict: 'Closed' })
+        await queued.wait()
+      } finally {
+        release.open()
+        await removingCard
+      }
+      await waitForBoardWork()
+      assert.ok(worker.logs.includes('The card spec:agent-a-build-a is no longer on the board.'))
+      // The person who just removed the card is told nothing: no toast, no desktop notification, no wait for them.
+      assert.deepEqual(warningNotices(worker).filter((message) => message.includes('Build A')), [])
+      assert.deepEqual(shownBodies(host).filter((body) => body.includes('Build A')), [])
+      assert.deepEqual(eventLines(dir).filter((line) => line.type === 'waits' && line.title === 'Build A'), [])
+      assert.deepEqual(fake.starts.map(specArg), [])
+    }
+  ))
+
+test('a ready card whose start Orca refuses is still told to the person once', () =>
+  withBoard(
+    { 'agent-a-base.md': slotSpec('Base'), 'agent-a-build-a.md': `${HEAD}# Task: Build A\n\n**Priority:** P1\n**Depends on:** Base\n\nBuild it.\n` },
+    async ({ dir, fake, worker, host }) => {
+      await settle(worker)
+      assert.deepEqual(fake.starts, [])
+      const refusal = 'Orca could not open a terminal.'
+      fake.failStart = refusal
+      // Base is Done now: the pass starts the card, and Orca refuses the start.
+      await worker.request('task.move', { key: 'spec:agent-a-base', to: 'Done', verdict: 'Closed' })
+      const told = `"Build A" is ready but did not start: ${refusal}`
+      await waitFor(() => notices(worker).find((message) => message === told))
+      await waitForBoardWork()
+      // A refusal on a card still on the board is news: the toast, the desktop notification and a wait for the person.
+      assert.deepEqual(notices(worker).filter((message) => message === told), [told])
+      assert.deepEqual(shownBodies(host).filter((body) => body === told), [told])
+      const waits = eventLines(dir).filter((line) => line.type === 'waits' && line.title === 'Build A')
+      assert.deepEqual(waits.map((line) => [line.why, line.waitsForYou]), [[`is ready but did not start: ${refusal}`, true]])
+      assert.deepEqual(fake.starts.map(specArg), ['agent-a-build-a.md'])
+    }
+  ))
 
 nodeTest('a queued start whose spec disappears during its start check leaves the entry for settlement', (t) =>
   withBoard(queuedRaceSpecs, async ({ dir, bin, fake, worker, host }) => {
@@ -11289,6 +11346,35 @@ test('a refused answer waits for an inactive lead and starts as soon as the lead
       assert.ok(question && answerRunning(question))
     },
     { ...QUESTIONS_TEAM, inbox: {} }
+  ))
+
+nodeTest("the lead's run on an answer whose card is removed while it waits for the lock only logs that the card is gone", (t) =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker, host } = ctx
+      await triageAsked(ctx)
+      const { locked, release, queued } = holdRemoval(t, TASK_A_KEY, 'answer')
+      const removingCard = worker.request('task.remove', { key: TASK_A_KEY })
+      let answered = false
+      try {
+        await locked.wait()
+        // The answer is due now: the pass reads the card as it is and queues the lead's run behind the removal.
+        answered = (await sendAnswer(ctx, 'answer.json', { question: 1, answer: 'Three times.' })).ok
+        await queued.wait()
+      } finally {
+        release.open()
+        await removingCard
+      }
+      assert.equal(answered, true)
+      await waitForBoardWork()
+      assert.ok(worker.logs.includes(`The card ${TASK_A_KEY} is no longer on the board.`))
+      // The person who just removed the card gets no warning notice about the answer's run.
+      assert.deepEqual(warningNotices(worker).filter((message) => message.includes('on your answer')), [])
+      assert.deepEqual(shownBodies(host).filter((body) => body.includes('on your answer')), [])
+      assert.deepEqual(answerStarts(fake), [])
+    },
+    { ...QUESTIONS_TEAM, inbox: {}, git: true }
   ))
 
 test('choosing another lead retries a refused answer once and keeps the existing refusal notice', () =>
