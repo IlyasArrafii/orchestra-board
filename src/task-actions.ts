@@ -935,9 +935,15 @@ function changeRuns<T>(job: () => Promise<T>): Promise<T> {
   return next
 }
 
+let renameRunFileForTests: RenameFile | undefined
+/** Lets tests fail a run-record replacement. Calling with no argument restores the real rename. */
+export function setRenameRunFileForTests(renameFile?: RenameFile): void {
+  renameRunFileForTests = renameFile
+}
+
 /** Writes the run records, the last 500, whole: a write cut off leaves the earlier file, never half of a new one. */
 function writeRuns(teamFolder: string, runs: RecordedRun[]): Promise<void> {
-  return writeWhole(runsFile(teamFolder), `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`)
+  return writeWhole(runsFile(teamFolder), `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, renameRunFileForTests)
 }
 
 /** Records a task the board started, for review automation and for coordinator tooling that should leave it alone. */
@@ -978,7 +984,7 @@ export function consultLinks(runs: RecordedRun[], specs: ConsultSpec[]): Consult
   return [...links.values()]
 }
 
-/** Leaves out the run records of removed cards: those under their keys, and those of their Orca tasks. */
+/** Leaves out run records under the given card keys or belonging to the given Orca tasks. */
 export function dropRunRecords(teamFolder: string, keys: ReadonlySet<string>, taskIds: ReadonlySet<string>): Promise<number> {
   return changeRuns(async () => {
     const runs = await readRuns(teamFolder)
@@ -1055,7 +1061,7 @@ function tempFileOf(file: string): string {
 /**
  * Writes a file whole, then renames it into place: a cut-off write never leaves half a file. A rename that is refused
  * for a moment is tried again; when the write or the rename fails for good, the temporary file is removed and the
- * error thrown, so the folder and the earlier file stay as they were. `renameFile` is for tests; callers pass none.
+ * error thrown, so the folder and the earlier file stay as they were. Tests can supply a replacement for `renameFile`.
  */
 export async function writeWhole(file: string, text: string, renameFile: RenameFile = rename): Promise<void> {
   await mkdir(dirname(file), { recursive: true })
@@ -2903,8 +2909,9 @@ export type RemovalDeps = CleanupDeps & { stop: (dispatchId: string) => Promise<
 
 /**
  * `running`: the card's dispatches still working, each with what it is ("<agent>'s work"). `files`: what to delete, from
- * the team folder, the card's own spec last; `fileTasks` names the Orca tasks of each linked spec among them. `keys`: the card's key and its reviews', consults' and triages', whose run
- * records go. `taskIds`: every Orca task of the card, recorded as removed.
+ * the team folder, the card's own spec last; `fileTasks` names the Orca tasks of each linked spec among them.
+ * `keys`: the card's key and its reviews', consults' and triages'. Run records go for these keys and every Orca task
+ * recorded as removed. `taskIds`: every Orca task of the card to record as removed.
  */
 export type RemovalInput = {
   repoRoot: string
@@ -2924,8 +2931,9 @@ export type RemovalInput = {
 
 /**
  * Remove card, in order: stop the card's running work, close its sessions, remove its worktree (with --force: the
- * person confirmed the loss) and delete its branch, record its Orca tasks as removed, delete its files and leave out
- * its run records. It stops at the first step that fails and says what was done and what was not; a failed last step
+ * person confirmed the loss) and delete its branch, record its Orca tasks as removed, delete its files and drop the
+ * run records under its card keys or for any Orca task recorded as removed. It stops at the first step that fails
+ * and says what was done and what was not; a failed last step
  * takes back the record, so the card stays on the board until every step passed (the tasks of a linked spec already
  * deleted stay hidden: they would come back as cards of their own, which a new removal no longer finds). The run records
  * go just before the card's own spec, the last file: a failure up to then leaves the card with its own rounds. A session
@@ -3027,7 +3035,8 @@ export async function removeCardSteps(deps: RemovalDeps, input: RemovalInput): P
       todo: 'delete its files',
       run: async () => {
         const own = input.card.specFile && input.files.at(-1) === input.card.specFile ? input.card.specFile : null
-        const dropRuns = () => dropRunRecords(input.teamFolder, new Set(input.keys), new Set(input.taskIds))
+        // A retry no longer sees linked specs deleted by a failed attempt, but their task IDs stay recorded.
+        const dropRuns = async () => dropRunRecords(input.teamFolder, new Set(input.keys), await removedTaskIds(input.teamFolder))
         try {
           for (const file of input.files) {
             if (file === own) await dropRuns()
