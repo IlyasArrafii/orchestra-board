@@ -4304,6 +4304,7 @@ test("a resolver's usage limit with a reset pauses it without waiting, notifies 
         await waitFor(() => (shown(host).length ? true : undefined))
         await sleep(800)
         assert.deepEqual(shown(host).map((entry) => entry.title), ['Paused: usage limit'])
+        assert.equal(shown(host)[0].body, `Ship it: ${AGENT_B.name} hit a usage limit while resolving the conflicts; the board continues it after it resets 6:40pm (Asia/Jakarta).`)
 
         // The log has one paused line with the reset and no needs-you line for the resolver.
         const resolverLines = (type: string) => eventLines(dir).filter((line) => line.type === type && line.agents?.resolver === 'agent-b')
@@ -4343,6 +4344,76 @@ test("a resolver's usage limit with a reset pauses it without waiting, notifies 
       { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: 'agent-b' } }
     ), () => removeTempFolder(wt))
   }))
+
+test('a resolver usage-limit notice ends with the stop in its reset time', () =>
+  withPauseClock(new Date(2026, 10, 11, 10).toISOString(), () => {
+    let wt = ''
+    return runWithCleanup(() => withBoard(
+      resolverSpecs,
+      async ({ dir, bin, fake, worker, host }) => {
+        wt = await shipConflict(dirname(dir), bin, fake, worker)
+        await seeded(host, dir)
+        const { view } = (await worker.request('task.resolve', { key: SHIP_KEY })) as { view: MergeView }
+        assert.equal(view.phase, 'resolving')
+        assert.ok(view.resolver?.dispatchId)
+        const limit = limitHit("Details from the agent: You've hit your 5-hour limit · resets 6:40 p.m.")
+        sendMail(bin, { ...limit, payload: { ...limit.payload, taskId: view.resolver.taskId, dispatchId: view.resolver.dispatchId } })
+        await waitFor(() => shown(host)[0])
+        assert.deepEqual(shown(host).map(({ title, body }) => [title, body]), [
+          ['Paused: usage limit', `Ship it: ${AGENT_B.name} hit a usage limit while resolving the conflicts; the board continues it after it resets 6:40 p.m.`]
+        ])
+      },
+      { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: AGENT_B.id } }
+    ), () => removeTempFolder(wt))
+  }))
+
+for (const ending of ['stopped', 'reported success'] as const) {
+  test(`late escalations from a resolver that ${ending} are only logged`, () => {
+    let wt = ''
+    return runWithCleanup(() => withBoard(
+      resolverSpecs,
+      async ({ dir, bin, fake, worker, host }) => {
+        wt = await shipConflict(dirname(dir), bin, fake, worker)
+        await seeded(host, dir)
+        const { view } = (await worker.request('task.resolve', { key: SHIP_KEY })) as { view: MergeView }
+        assert.ok(view.resolver?.dispatchId)
+        const { taskId, dispatchId } = view.resolver
+        if (ending === 'stopped') {
+          const stopped = (await worker.request('task.stopResolve', { key: SHIP_KEY })) as { view: MergeView }
+          assert.equal(stopped.view.phase, 'conflict')
+        } else {
+          sendMail(bin, { type: 'worker_done', subject: 'Resolved both changes', payload: { taskId, dispatchId, outcome: 'succeeded' } })
+          await waitFor(() => mergePosts(worker).find((entry) => entry.phase === 'resolved'))
+        }
+
+        // The Merge view and its event are published separately.
+        const endEvent = ending === 'stopped' ? 'resolver-gone' : 'resolver-reported'
+        const eventsBefore = await waitFor(() => {
+          const lines = eventLines(dir)
+          return lines.some((line) => line.card === SHIP_KEY && line.type === endEvent) ? lines : undefined
+        })
+        const noticeCount = shown(host).length
+        const markBefore = (await shipItCard(worker))?.attention ?? null
+        const mergeBefore = await resolveStatus(worker)
+        const log = `Left an escalation from ${AGENT_B.name} on "Ship it" alone because the resolver is no longer resolving conflicts.`
+        const escalations = [{ type: 'escalation', subject: 'Which change should stay?', payload: {} }]
+        if (ending === 'stopped') {
+          escalations.push(limitHit(LIMIT_BODY), limitHit('The agent hit its usage limit. Try again later.'))
+        }
+        for (const [index, escalation] of escalations.entries()) {
+          sendMail(bin, { ...escalation, payload: { ...escalation.payload, taskId, dispatchId } })
+          await waitFor(() => worker.logs.filter((line) => line === log).length > index || shown(host).length > noticeCount)
+          assert.equal(shown(host).length, noticeCount)
+          assert.equal(worker.logs.filter((line) => line === log).length, index + 1)
+        }
+        assert.deepEqual((await shipItCard(worker))?.attention ?? null, markBefore)
+        assert.deepEqual(await resolveStatus(worker), mergeBefore)
+        assert.deepEqual(eventLines(dir), eventsBefore)
+      },
+      { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { resolver: AGENT_B.id } }
+    ), () => removeTempFolder(wt))
+  })
+}
 
 test('Continue before a resolver usage limit resets lets the same limit pause it again, with one notification and one paused line, and the board continues it after the reset', () =>
   withPauseClock('2026-11-11T10:00:00Z', (clock) => {

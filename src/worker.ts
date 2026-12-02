@@ -1268,13 +1268,13 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     return [...items.values()].find((entry) => entry.reviewer?.key === item.key) ?? item
   }
 
-  /** The item whose current or earlier task is `taskId`, and who works on it (the board's run records first). */
-  async function taskWorker(folder: string, taskId: string | undefined): Promise<{ item: BoardItem | null; name: string }> {
+  /** The item whose current or earlier task is `taskId`, its worker's name, and the latest recorded run for that task. */
+  async function taskWorker(folder: string, taskId: string | undefined): Promise<{ item: BoardItem | null; name: string; run: RecordedRun | undefined }> {
     const item = taskId ? ([...fullItems.values()].find((entry) => entry.taskId === taskId || entry.olderTaskIds.includes(taskId)) ?? null) : null
-    const recorded = taskId ? (await readRuns(folder)).filter((run) => run.taskId === taskId).pop()?.agent : undefined
-    const id = recorded ?? (item && item.persona !== '-' ? item.persona : undefined)
+    const run = taskId ? (await readRuns(folder)).filter((entry) => entry.taskId === taskId).pop() : undefined
+    const id = run?.agent ?? (item && item.persona !== '-' ? item.persona : undefined)
     const agents = teamState?.config.agents ?? []
-    return { item, name: id ? (findAgent(id, agents, teamState?.config.renamed)?.name ?? id) : 'A worker' }
+    return { item, name: id ? (findAgent(id, agents, teamState?.config.renamed)?.name ?? id) : 'A worker', run }
   }
 
   const clip = (text: string, max = 400) => (text.length > max ? `${text.slice(0, max - 1)}…` : text)
@@ -1691,15 +1691,20 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   /**
-   * An escalation (from the worker, or Orca's own about it): a notice, and a mark on its card until the task settles.
-   * Two of Orca's own only pause the card (checkPauses): a worker that ended its turn without worker_done, which says
-   * nothing yet, and a usage limit, which the board tells once and continues after the reset.
+   * Handles active resolvers in the Merge section and logs late resolver escalations.
+   * Worker escalations can notify and mark a current task's card. An idle turn or usage limit can pause the card
+   * (checkPauses), with a notice and automatic continuation when the usage limit has a reset time.
    */
   async function onEscalation(folder: string, message: InboxMessage): Promise<void> {
-    // A conflict resolver's goes to its card's Merge section.
     if (await onResolverEscalation(folder, message)) return
     const { taskId, dispatchId } = messagePayload(message)
-    const { item, name } = await taskWorker(folder, taskId)
+    const { item, name, run } = await taskWorker(folder, taskId)
+    // The run record still identifies the resolver when its Merge view is gone.
+    if (run?.kind === 'resolve') {
+      const card = fullItems.get(run.key)
+      orca.log(`Left an escalation from ${name}${card ? ` on "${card.title}"` : ''} alone because the resolver is no longer resolving conflicts.`)
+      return
+    }
     const subject = clip((message.subject || '').trim() || 'needs you', 200)
     const card = item ? cardOf(item) : null
     // Only a task the card runs now gets a mark: an older round's escalation is over.
@@ -3016,7 +3021,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * does not move; the Merge section shows it paused, with Continue and Stop. An escalation that asks for the person
    * makes the card wait for them at once, and so does a usage limit with no reset time; an idle turn only after 15
    * quiet minutes. A usage limit with a reset time pauses it without waiting: the board continues it after the reset
-   * (resolverCheck), as it does a worker's. True when the escalation was a resolver's.
+   * (resolverCheck), as it does a worker's. Returns true when it handles the escalation for a resolver still resolving conflicts.
    */
   async function onResolverEscalation(folder: string, message: InboxMessage): Promise<boolean> {
     while (renaming) await renaming
@@ -3038,7 +3043,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         key: `limit:${view.resolver.taskId}:${resetAt}`,
         kind: 'problems',
         title: 'Paused: usage limit',
-        body: `${title}: ${name} hit a usage limit while resolving the conflicts; the board continues it after the reset ${read.reset.text}.`,
+        body: withSentenceStop(`${title}: ${name} hit a usage limit while resolving the conflicts; the board continues it after it resets ${read.reset.text}`),
         tone: 'warning'
       })
       publishMerge(folder, { ...view, resolver: { ...view.resolver, pausedAt, activeAt: null, waiting: false, resets: read.reset.text, resetAt } })
