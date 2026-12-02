@@ -121,6 +121,7 @@ import {
   readConsultCode,
   createReviewSpec,
   createSpec,
+  type FullReportRef,
   createTaskWorktree,
   ensureBoardHome,
   gitCall,
@@ -1367,6 +1368,23 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    */
   async function runWorktree(folder: string, taskId: string): Promise<string | null> {
     return selectorPath((await readRuns(folder)).filter((run) => run.taskId === taskId).pop()?.worktree)
+  }
+
+  /**
+   * The worker's full report file of a card's task, for a review or triage brief (fullReportLine): what the card's
+   * history saved for it, else the path the report itself named, resolved as the board resolved it when it saved one (a
+   * relative path in the task's worktree), so a report the board could not save still tells the agent where to read.
+   * Null when the report named no file.
+   */
+  async function fullReportFor(folder: string, card: BoardItem, taskId: string | null): Promise<FullReportRef | null> {
+    if (!taskId) return null
+    const saved = savedReport(await readCardHistory(folder, card.key), taskId)
+    if (saved) return { saved }
+    const round = card.rounds?.find((entry) => entry.taskId === taskId)
+    const named = round?.report?.reportPath ?? (card.taskId === taskId ? card.report?.reportPath : null)
+    if (!named) return null
+    const file = reportFilePath(named, await runWorktree(folder, taskId))
+    return file ? { named: file, relative: false } : { named, relative: true }
   }
 
   /** Task ids whose report file the pass after a load found already saved or could not save (logged once each). */
@@ -4090,6 +4108,8 @@ ${section}` }
             round,
               reportedFailed: reportedFailed(full),
             report: full.report ? { subject: full.report.subject, body: full.report.body, filesModified: full.report.filesModified } : null,
+            // The worker's full report file, which names it and whether it was gone (fullReportLine).
+            fullReport: await fullReportFor(folder, full, full.taskId),
             consults: cardConsults(full, [...fullItems.values()], config.agents, config.renamed),
             steers: roundSteers(full.review?.lines ?? [], round).map((entry) => ({
               who: steerAuthor(entry.by, config.agents),
@@ -4388,6 +4408,7 @@ ${section}` }
       const full = fullItems.get(item.key) ?? item
       const all = [...fullItems.values()]
       const { reports, reviews } = cardHistoryFor(full, all, { runs, agents: config.agents, renamed: config.renamed }, null)
+      const latest = reports.at(-1) ?? null
       const rows = await worktreeRows(cleanupDeps().orca).catch(() => [])
       const base = branch ? taskBase(rows, dirname(folder), branch) : null
       spec = await createTriageSpec(
@@ -4397,7 +4418,9 @@ ${section}` }
         plan.lead.id,
         {
           items: plan.items,
-          report: reports.at(-1) ?? null,
+          report: latest,
+          // The worker's latest full report file, which names it and whether it was gone (fullReportLine).
+          fullReport: await fullReportFor(folder, full, latest?.taskId ?? null),
           reviews,
           openCards: all.filter((card) => isTaskCard(card) && card.column !== 'Done' && card.key !== item.key).map((card) => ({ title: card.title, column: card.column, label: card.label })),
           outOfScope: await readOutOfScope(folder),
