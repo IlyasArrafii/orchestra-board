@@ -1052,6 +1052,59 @@ test('a go test build failure quotes the compiler errors, not its summary lines'
   assert.ok(fromSeveral?.text.includes('./broken.go:3:2: undefined: missing'))
 })
 
+test("a go test -v failure excerpt starts at the failing test's own === RUN line, so the details it prints there are kept", () => {
+  const output = [
+    '=== RUN   TestPass',
+    '    a_test.go:6: fine',
+    '--- PASS: TestPass (0.00s)',
+    '=== RUN   TestOne',
+    '    a_test.go:10: checking one',
+    '    a_test.go:12: One() = 2, want 1',
+    '--- FAIL: TestOne (0.00s)',
+    '=== RUN   TestSubs',
+    '=== RUN   TestSubs/first',
+    '    a_test.go:18: first broke',
+    '=== RUN   TestSubs/second',
+    '--- FAIL: TestSubs (0.00s)',
+    '    --- FAIL: TestSubs/first (0.00s)',
+    '    --- PASS: TestSubs/second (0.00s)',
+    'FAIL',
+    'FAIL\texample/checks\t1.019s',
+    'FAIL'
+  ].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('=== RUN   TestOne'), "from the first failing test's own run line")
+  assert.ok(!quoted?.text.includes('--- PASS: TestPass'), 'the passing test is before the quote')
+  assert.ok(quoted?.text.includes('    a_test.go:10: checking one') && quoted?.text.includes('    a_test.go:12: One() = 2, want 1'), "both of the test's detail lines")
+  assert.ok(quoted?.text.includes('    a_test.go:18: first broke'), "the failing subtest's detail line")
+})
+
+test("a go test -cover run's passing package line is a summary, so the compiler error stays in the last 20 lines", () => {
+  const output = [
+    '# example/cov/broken',
+    'broken/x.go:4:9: cannot use "s" (untyped string constant) as int value in return statement',
+    'FAIL\texample/cov/broken [build failed]',
+    'ok  \texample/cov/other\t1.061s\tcoverage: 100.0% of statements',
+    'FAIL'
+  ].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, false, 'a passing package with its coverage is a summary, not the failure')
+  assert.equal(quoted?.text, output, 'all of it, being shorter than the last 20 lines')
+  assert.ok(quoted?.text.includes('broken/x.go:4:9: cannot use "s"'), 'the compiler error')
+  const cached = [
+    '# example/cov/broken',
+    'broken/x.go:4:9: cannot use "s" (untyped string constant) as int value in return statement',
+    'FAIL\texample/cov/broken [build failed]',
+    'ok  \texample/cov/other\t(cached)\tcoverage: 100.0% of statements',
+    'FAIL'
+  ].join('\n')
+  const fromCached = failureExcerpt(cached)
+  assert.equal(fromCached?.found, false, 'as is the same package line when the run was cached')
+  assert.equal(fromCached?.text, cached)
+  assert.ok(fromCached?.text.includes('broken/x.go:4:9: cannot use "s"'))
+})
+
 test('a jest failure excerpt starts at the first failing file and holds every one; its summary header comes first when present', () => {
   const details = ['  ● math › adds', '    expect(received).toBe(expected)', '    Expected: 4', '    Received: 3']
   const output = ['FAIL src/add.test.ts', ...details, 'PASS src/sub.test.ts', 'FAIL src/square.test.ts', '  ● math › squares', '    Expected: 9', '    Received: 8'].join('\n')
@@ -1114,6 +1167,51 @@ test("a TAP failure excerpt leaves out an early todo test's line and starts at t
   assert.equal(quoted?.found, true)
   assert.ok(quoted?.text.startsWith('not ok 3 - fails'), 'from the real failure, not the todo line')
   assert.ok(!quoted?.text.includes('early todo'), 'the todo line is before the quote')
+})
+
+test("a TAP failure excerpt starts at a test whose name holds an escaped '# TODO', which is not a todo directive", () => {
+  const output = [
+    'TAP version 13',
+    String.raw`# Subtest: keeps \# TODO comments`,
+    String.raw`not ok 1 - keeps \# TODO comments`,
+    '  ---',
+    '  duration_ms: 0.8334',
+    "  type: 'test'",
+    String.raw`  location: 'C:\\work\\plugin\\todo.test.mjs:4:1'`,
+    "  failureType: 'testCodeFailure'",
+    "  error: '1 == 2'",
+    "  code: 'ERR_ASSERTION'",
+    "  expected: 2",
+    '  actual: 1',
+    "  operator: '=='",
+    '  stack: |-',
+    String.raw`    TestContext.<anonymous> (file:///C:/work/plugin/todo.test.mjs:5:10)`,
+    '    Test.runInAsyncScope (node:async_hooks:228:14)',
+    '  ...',
+    '# Subtest: a real todo',
+    'not ok 2 - a real todo # TODO later',
+    '  ---',
+    '  duration_ms: 0.209',
+    "  type: 'test'",
+    '  ...',
+    '# Subtest: adds',
+    'ok 3 - adds',
+    '  ---',
+    '  duration_ms: 0.17',
+    "  type: 'test'",
+    '  ...',
+    '1..3',
+    '# tests 3',
+    '# pass 1',
+    '# fail 1',
+    '# todo 1',
+    ''
+  ].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith(String.raw`not ok 1 - keeps \# TODO comments`), "from the failure whose name holds it")
+  assert.ok(quoted?.text.includes("  error: '1 == 2'"), 'with its details')
+  assert.ok(!quoted?.text.includes('TAP version 13'), 'the lines above it are left out')
 })
 
 test('a linked card shows its column, or a Done card its verdict', () => {
