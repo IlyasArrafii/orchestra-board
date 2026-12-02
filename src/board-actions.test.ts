@@ -6342,6 +6342,7 @@ test("with consults inside the session, a work spec's first start gets the consu
       for (const text of [agentA, cody]) {
         assert.match(text, /When the spec leaves a design decision open, consult before you decide it/)
         assert.equal(rulesOf(text), 1)
+        assert.equal(text.split(FOREGROUND_RULE).length - 1, 1, 'the work spec carries the shared rule once')
         assert.match(text, /Keep this task as one commit on your branch\./)
         assert.match(text, /`git commit --amend`/)
         assert.match(text, /reads the work in progress in this worktree as it is: `git status`, `git diff`, and the new files/)
@@ -6382,8 +6383,16 @@ test('a spec started before the board wrote the commit paragraph gets it at its 
     { agents: [AGENT_B] }
   ))
 
-test('a started spec whose rules section predates the foreground rule stays as it is at a rework, and the rule goes to the worker as the dispatch note', () => {
-  const older = `${PLAIN.trimEnd()}\n\n## Consults and commits\n\nKeep this task as one commit on your branch.\n`
+test('a started spec with earlier check wording keeps its rules at rework and gets the current rule as a dispatch note', () => {
+  const older = [
+    PLAIN.trimEnd(),
+    '\n## Consults and commits\n',
+    'Keep this task as one commit on your branch.\n',
+    'Run long checks (tests, builds, type checks) in the foreground, or wait until they finish: never end your turn while one runs in the background. ' +
+      'Do not end your turn before you send worker_done; a turn that ends without it leaves the task paused until someone looks. ' +
+      'The one exception: right after you ask a question or a consult through the board (`orca orchestration ask`), end your turn, because that is how the answer arrives.',
+    ''
+  ].join('\n')
   return withBoard(
     { 'agent-a-plain.md': older },
     async ({ dir, bin, fake, worker }) => {

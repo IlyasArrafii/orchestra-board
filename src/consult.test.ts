@@ -122,9 +122,12 @@ test('the brokered paragraph says when to consult, what the text holds and what 
     assert.equal(none, 'No teammate can be consulted on this task: decide from the spec and your prompt.', 'no candidate: only that no teammate can be consulted, with no when-to-consult line')
   }))
 
-test('every work spec section ends with the foreground rule, for any CLI: long checks in the foreground, no turn ends before worker_done', () => {
-  assert.match(FOREGROUND_RULE, /^Run long checks \(tests, builds, type checks\) in the foreground, or wait until they finish/)
-  assert.match(FOREGROUND_RULE, /Do not end your turn before you send worker_done/)
+test('the shared rule runs long checks to completion and requires reporting before the turn ends', () => {
+  assert.match(FOREGROUND_RULE, /^Run long checks \(tests, builds, type checks\) to their end, however long they take\./)
+  assert.match(FOREGROUND_RULE, /If a check may outlast a single command you can run, run it in the background and wait until it finishes before continuing\./)
+  assert.match(FOREGROUND_RULE, /A check stopped at a time limit has no result\. Never report it as passed, failed, stalled or hung\. Run it again to its end\./)
+  assert.match(FOREGROUND_RULE, /Never end your turn while a check runs in the background\./)
+  assert.match(FOREGROUND_RULE, /Do not end your turn before you send worker_done; a turn that ends without it leaves the task paused until someone looks\./)
   // The consult paragraph says to end the turn after asking: the rule makes that its one exception, so they agree.
   assert.match(FOREGROUND_RULE, /The one exception: right after you ask a question or a consult through the board \(`orca orchestration ask`\), end your turn, because that is how the answer arrives\./)
   assert.ok(workRulesSection('Consult A.').trimEnd().endsWith(FOREGROUND_RULE))

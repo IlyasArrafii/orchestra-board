@@ -1465,7 +1465,9 @@ export const COMMIT_PARAGRAPH =
  * background, or before worker_done, leaves its task paused until someone looks.
  */
 export const FOREGROUND_RULE =
-  'Run long checks (tests, builds, type checks) in the foreground, or wait until they finish: never end your turn while one runs in the background. ' +
+  'Run long checks (tests, builds, type checks) to their end, however long they take. If a check may outlast a single command you can run, run it in the background and wait until it finishes before continuing. ' +
+  'A check stopped at a time limit has no result. Never report it as passed, failed, stalled or hung. Run it again to its end. ' +
+  'Never end your turn while a check runs in the background. ' +
   'Do not end your turn before you send worker_done; a turn that ends without it leaves the task paused until someone looks. ' +
   'The one exception: right after you ask a question or a consult through the board (`orca orchestration ask`), end your turn, because that is how the answer arrives.'
 
