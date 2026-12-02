@@ -59,6 +59,7 @@ import {
   reviewsRound,
   REVIEW_AXES,
   REVIEW_FINDINGS,
+  isWriteWholeTemp,
   setOrcaRunner,
   setPriority,
   setRunVerdict,
@@ -587,6 +588,18 @@ test('a rename refused once is tried again, and the change is written', () =>
       assert.equal(readFileSync(file, 'utf8'), 'written', code)
     }
     assert.deepEqual(stateFiles(dir), ['EACCES.json', 'EBUSY.json', 'EPERM.json'], 'no temporary file is left')
+  }))
+
+test("the sweep's match accepts the temporary name writeWhole really writes", () =>
+  withFolder(async (dir) => {
+    const file = join(dir, 'state', 'orchestra-board.json')
+    let temporary = ''
+    await writeWhole(file, 'text', async (from, to) => {
+      temporary = from
+      await renameFile(from, to)
+    })
+    assert.ok(temporary, 'writeWhole renamed a temporary file into place')
+    assert.ok(isWriteWholeTemp(basename(temporary)), `${basename(temporary)} is one of writeWhole's temporary files`)
   }))
 
 test('a spec write puts a new file in place, so a read never sees the earlier file rewritten in place', () =>

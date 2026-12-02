@@ -173,6 +173,7 @@ import {
   specPathOf,
   startWorker,
   startsAfresh,
+  sweepWriteWholeTemps,
   dispatchTerminal,
   lastRun,
   reworkLine,
@@ -588,10 +589,23 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   /** The board's reads, in Node (board-read.ts). */
   const reader = new BoardReader({ log: (message) => orca.log(message), read: (folder) => readBoard(folder) })
 
+  /** Team folders this run swept for writeWhole's leftovers: the sweep runs once, when the board starts serving one. */
+  const sweptFolders = new Set<string>()
+
+  /** Removes the temporary files an earlier write of the board left in the team folder, once per start. */
+  async function sweepLeftovers(folder: string): Promise<void> {
+    if (sweptFolders.has(folder)) return
+    sweptFolders.add(folder)
+    const removed = await sweepWriteWholeTemps(folder)
+    if (removed) orca.log(`Removed ${removed} leftover temporary ${removed === 1 ? 'file' : 'files'} in ${folder}`)
+  }
+
   async function refresh(): Promise<BoardResult> {
     await ready
     await attention.ready()
     const folder = await teamFolder()
+    // Clearing clutter must not delay the board: the sweep runs beside the read, and never rejects.
+    if (folder) void detached(sweepLeftovers(folder))
     let result: BoardResult
     try {
       // A job that settles during the read may have changed a card the reader already saw.
