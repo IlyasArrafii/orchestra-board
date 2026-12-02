@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { landingMerge, safeBranch, type GitRunner } from './git-history'
 import { launchFlags, type LaunchSettings } from './launch'
-import type { Agent, BoardItem, CheckoutFile, FollowUpWhy, CleanupLeft, CleanupPart, CleanupResult, Priority, TeamConfig } from './protocol'
+import type { Agent, BoardItem, CheckoutFile, FollowUpWhy, CleanupLeft, CleanupPart, CleanupResult, Priority, SavedReportInfo, TeamConfig } from './protocol'
 import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import { withSentenceStop } from './shared/sentence'
 import type { WorkspaceEntry } from './setup'
@@ -1191,6 +1191,11 @@ export type ReviewTarget = {
   round: number
   reportedFailed: boolean
   report: { subject: string | null; body: string; filesModified: string[] } | null
+  /**
+   * The worker's full report file, when the report named one: the review names it (fullReportLine). Null or left out
+   * when the report named none.
+   */
+  fullReport?: FullReportRef | null
   /** The card's consults through the board, every round, oldest first: the review sees what was settled in them. */
   consults?: CardConsult[]
   /** The updates sent to the round's worker while it ran (its `Steer` lines), oldest first: the review checks them too. */
@@ -1230,6 +1235,33 @@ export const REVIEW_FINDINGS =
   'A verdict first (approve, approve with changes, or request changes), then the findings, most severe first. Each finding is tagged `[spec]` or `[standards]` and has a severity (high, medium or low), a file, a line and a concrete scenario where it goes wrong, for example: `[spec] high · src/x.ts:42 · <scenario>`.'
 
 const REPORT_EXCERPT = 4000
+
+/**
+ * What a brief knows of the worker's full report file (fullReportLine): the record the card's history saved when the
+ * board kept the report, else the path the report itself named when the board kept none, resolved as the board resolved
+ * it (`relative`: not absolute, with no worktree to read it in).
+ */
+export type FullReportRef = { saved: SavedReportInfo } | { named: string; relative: boolean }
+
+/**
+ * The line a review spec and the lead's triage spec get when the worker's report named a full report file (--report-path):
+ * the file at its path, read-only, holding the evidence the report's excerpt leaves out. Nothing in it points at where
+ * the line sits, since a review spec puts it above the excerpt and a triage spec below it. When the board found the
+ * file gone as the worker reported, or kept no copy of it, the same line says so, so the agent knows before it looks; a
+ * path the board could not resolve is said as it is. No line at all when the report named no file. Both briefs take the
+ * line from here, so they say the same thing.
+ */
+export function fullReportLine(full: FullReportRef | null | undefined): string[] {
+  if (!full) return []
+  if ('named' in full) {
+    if (full.relative) return [`- The worker's full report file: it named \`${full.named}\`, which was not an absolute path and had no worktree to be read in, so the board cannot say where the file is; only the report's excerpt is here.`]
+    return [`- The worker's full report file: \`${full.named}\` (read-only; the board kept no copy of it, and it holds the evidence the report's excerpt leaves out).`]
+  }
+  const { saved } = full
+  if (saved.relative) return [`- The worker's full report file: it named \`${saved.path}\`, which was not an absolute path and had no worktree to be read in, so the board cannot say where the file is; only the report's excerpt is here.`]
+  if (saved.missing) return [`- The worker's full report file: \`${saved.path}\` (read-only), but the board found it gone when the worker reported, so only the report's excerpt is left of it: do not go looking for the file.`]
+  return [`- The worker's full report file: \`${saved.path}\` (read-only; it is the Markdown the worker wrote, and it holds the evidence the report's excerpt leaves out).`]
+}
 
 /** The rule a review spec gets for a card with consults: one review is enough, and a design decision is not settled twice. */
 export const SETTLED_RULE =
@@ -1286,6 +1318,7 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
     `- The task spec, with its acceptance criteria: \`${taskSpec}\` (read-only: it is in the team folder, outside your worktree; read it there, do not edit it). Review against those criteria.`,
     `- Implementer: ${implementer ? `${implementer.name} (${implementer.role})` : 'unknown'}${target.taskId ? `; Orca task ${target.taskId}` : ''}.`,
     report?.subject ? `- The worker's report: **${report.subject}**` : '- The worker left no report subject.',
+    ...fullReportLine(target.fullReport),
     ...(body ? ['', ...body.replace(/^---\s*$/gm, '***').split('\n').map((line) => `> ${line}`), ''] : []),
       ...(target.reportedFailed
         ? ['- The worker reported the round as failed. Check whether what failed comes from the change or from outside it (for example, a check that also fails on the base branch). Say which in the verdict.']
@@ -1840,6 +1873,11 @@ export type TriageTarget = { name: string; specFile: string; title: string; prio
 export type TriageContext = {
   items: TriageEntry[]
   report: CardReport | null
+  /**
+   * The worker's full report file of `report`'s task, when the report named one: the triage names it (fullReportLine),
+   * as a review spec does. Null or left out when the report named none.
+   */
+  fullReport?: FullReportRef | null
   reviews: CardReport[]
   openCards: Array<{ title: string; column: string; label: string }>
   outOfScope: Array<{ file: string; text: string }>
@@ -1925,7 +1963,9 @@ export async function createTriageSpec(teamFolder: string, config: TeamConfig, t
     '### The task',
     `- Its spec: \`${taskSpec}\` (read-only: it is in the team folder, outside your worktree; read it there, do not edit it).`,
     `- Worker: ${workerName}${worker?.role ? ` (${worker.role})` : ''}${target.taskId ? `; Orca task ${target.taskId}` : ''}.`,
-    ...(context.report ? reportItem(`${workerName}'s latest report (round ${context.report.round})`, context.report) : none(`${workerName} left no report.`)),
+    ...(context.report
+      ? [...reportItem(`${workerName}'s latest report (round ${context.report.round})`, context.report), ...fullReportLine(context.fullReport)]
+      : none(`${workerName} left no report.`)),
     '',
     '### Reviews',
     ...(context.reviews.length ? context.reviews.flatMap((review) => reportItem(`Round ${review.round}, ${review.who}`, review)) : none('None.')),

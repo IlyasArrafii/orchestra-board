@@ -7112,6 +7112,8 @@ test("a report file is kept whole in the card's history, so Full report reads it
           'the round 1 review to be recorded in history'
         )
         assert.deepEqual([review.key, review.round, review.picked?.agent, review.picked?.how], ['spec:agent-b-review-ship-it', 1, 'agent-b', { by: 'line', line: 'Reviewer' }])
+        // The review spec names the report file the worker saved, at the absolute path it gave, so the reviewer reads it.
+        assert.ok(readFileSync(join(dir, 'tasks', 'agent-b-review-ship-it.md'), 'utf8').includes(`- The worker's full report file: \`${file}\` (read-only;`))
 
         // The agent's folder is cleaned: Full report still reads the copy.
         rmSync(file)
@@ -7153,6 +7155,28 @@ test("a report file is kept whole in the card's history, so Full report reads it
           'one review start notice and one started task for the recorded round 1 review'
         )
       }, () => removeTempFolder(scratch))
+    },
+    { board: { picker: 'lead', lead: 'agent-a' }, agents: [AGENT_B] }
+  ))
+
+test("a report whose file the board could not keep still tells the review where it is", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIPPED },
+    async ({ dir, bin, fake, worker }) => {
+      // The file the report names is already gone when the board looks, and no mail reached it: the round keeps no copy.
+      const file = join(dir, 'agent-run', 'report-ship-it.md')
+      const round1: OrcaTaskRow = Object.assign(shippedTask('task_1', '2026-11-09 08:00:00'), {
+        completed_at: '2026-11-09 09:00:00',
+        result: JSON.stringify({ outcome: 'succeeded', subject: 'Shipped it', body: 'The full report is in report-ship-it.md.', filesModified: [], reportPath: file })
+      })
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await refreshUntil(worker, () => (reviewStarted(worker).length ? true : undefined), 'the round 1 review to start')
+      assert.equal(historyOf(dir, 'agent-a-ship-it')?.rounds.find((round) => round.taskId === 'task_1')?.report, undefined, 'the board kept no copy of the report')
+      assert.ok(
+        readFileSync(join(dir, 'tasks', 'agent-b-review-ship-it.md'), 'utf8').includes(`- The worker's full report file: \`${file}\` (read-only; the board kept no copy of it`),
+        'the review names the file the report named, so the reviewer does not look in the worktree'
+      )
     },
     { board: { picker: 'lead', lead: 'agent-a' }, agents: [AGENT_B] }
   ))

@@ -11,7 +11,7 @@ import { boardEvents } from './notify'
 import { guideText, inboxBrief, parseInboxTask, startsManually } from './inbox'
 import type { Agent, BoardItem, TeamConfig } from './protocol'
 import { collectLeftOvers, leftOvers, parseTriage, triagePlan } from './shared/model'
-import { createReviewSpec, createTriageSpec, FOLLOW_UPS_RULE, readOutOfScope, REVIEW_FOLLOW_UPS_RULE, triageItemSource, triageSpecsOf, workRulesSection, type RecordedRun } from './task-actions'
+import { createReviewSpec, createTriageSpec, FOLLOW_UPS_RULE, fullReportLine, readOutOfScope, REVIEW_FOLLOW_UPS_RULE, triageItemSource, triageSpecsOf, workRulesSection, type RecordedRun } from './task-actions'
 import { DEFAULT_BOARD, normalizeBoard } from './team-store'
 
 const agent = (id: string, name: string, patch: Partial<Agent> = {}): Agent => ({ id, name, role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000', note: '', ...patch })
@@ -103,6 +103,28 @@ test('a triage for a card left under its agent\'s old ID is named from its slug,
     })
     assert.equal(spec.key, 'spec:agent-c-triage-ship-it-r1')
     assert.match(readFileSync(spec.specPath, 'utf8'), /^\*\*Triages:\*\* tasks\/writer-old-ship-it\.md \(round 1\)$/m)
+  }))
+
+test("the triage spec names the worker's full report file under its latest report, and says when the board found it gone", () =>
+  withTeam(async (dir) => {
+    writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), '# Agent A\n\n---\n\n# Task: Ship it\n\nShip it.\n')
+    const report = { round: 1, who: 'Agent A', subject: 'feat: ship it', body: 'The full report is in report.md.', taskId: 'task_1' }
+    const kept = { path: '/tmp/agent-run/report.md', savedAt: '2026-01-01T00:00:00.000Z', missing: false, cut: false }
+    const context = { items: [], reviews: [], openCards: [], outOfScope: [], code: { worktree: null, branch: null, base: null } }
+    const named = readFileSync((await createTriageSpec(dir, config, target, 'agent-c', { ...context, report, fullReport: { saved: kept } })).specPath, 'utf8')
+    const line = fullReportLine({ saved: kept })[0]
+    assert.ok(line.includes('`/tmp/agent-run/report.md`'), 'the absolute path, as the worker gave it')
+    assert.ok(named.includes(`- Agent A's latest report (round 1): **feat: ship it**\n\n  > The full report is in report.md.\n\n${line}\n`), 'under the worker\'s latest report')
+    // Nothing in the line points above or below it: a triage spec puts it after the excerpt, a review spec before it.
+    assert.ok(!/\b(above|below)\b/.test(line))
+    const goneLine = fullReportLine({ saved: { ...kept, missing: true } })[0]
+    const gone = readFileSync((await createTriageSpec(dir, config, target, 'agent-c', { ...context, report, fullReport: { saved: { ...kept, missing: true } } })).specPath, 'utf8')
+    assert.ok(gone.includes(goneLine))
+    assert.ok(goneLine.includes('the board found it gone when the worker reported'))
+    // No file named: no line, and the spec is as it was.
+    const plain = readFileSync((await createTriageSpec(dir, config, target, 'agent-c', { ...context, report })).specPath, 'utf8')
+    assert.ok(!plain.includes("The worker's full report file"))
+    assert.equal(plain, named.replace(`${line}\n`, ''))
   }))
 
 test('the triage spec names each item with every writer, groups the items before any outcome, and asks for one line per group with its items', () =>
