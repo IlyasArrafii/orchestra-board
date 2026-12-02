@@ -4,7 +4,7 @@
 import { ChildProcess, execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { readFile, rename } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -15,7 +15,7 @@ import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup, trackBoard
 import { testNodeCommand } from './test-node-command'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
-import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
+import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, setRenameRunFileForTests, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
 import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca, type OrcaCall } from './board-read'
 import { BOARD_LOAD_BUDGET_BYTES, BOARD_LOAD_BUDGET_OBJECTS, panelCost } from './board-source'
 import { CardQueue, type CardLock, type CardRequest } from './card-queue'
@@ -8249,24 +8249,55 @@ test('when deleting the files fails halfway, the card comes back with its own ro
   ), () => removeTempFolder(wt))
 })
 
-// Windows refuses to replace a read-only file, which is how the write is made to fail here; elsewhere the test is
-// reported as skipped rather than passing without asserting anything.
-nodeTest("when the run records cannot be written, the card's own spec stays and the card comes back with its own rounds", { skip: process.platform !== 'win32' && 'a read-only file blocks its replacement only on Windows' }, () => {
+test('retrying a partial removal drops run records for its deleted linked specs and previously removed tasks', () => withBoard(
+  shipASpecs(),
+  async ({ dir, bin, fake, worker }) => {
+    const history = join(dir, 'state', 'history', 'agent-a-ship-it.json')
+    mkdirSync(history, { recursive: true })
+    const tasks = shipATasks()
+    fake.tasks.push(...tasks)
+    boardSees(bin, tasks)
+    writeFileSync(join(dir, 'state', 'removed-tasks.json'), JSON.stringify({
+      cards: [{ key: 'spec:done', title: 'Done', specFile: null, taskIds: ['task_removed'], removedAt: '2026-11-09T08:00:00Z' }]
+    }))
+    await loadBoard(worker)
+
+    assert.match(await removeError(worker, SHIP_A_KEY) ?? '', /deleting its files failed/)
+    assert.ok(!existsSync(join(dir, 'tasks', 'agent-b-consult-ship-it.md')), 'the linked spec was deleted before the failure')
+    assert.ok((await readRuns(dir)).some((run) => run.taskId === 'task_4'), 'its run record is still present before the retry')
+    rmdirSync(history)
+
+    const result = (await worker.request('task.remove', { key: SHIP_A_KEY })) as { message: string }
+    assert.match(result.message, /^Removed "Ship it"\./)
+    assert.deepEqual(await readRuns(dir), [shipARun('task_other', 'spec:agent-a-other', 'agent-a', 'work')])
+  },
+  { ...REMOVE_TEAM, runs: [...shipARuns(), shipARun('task_removed', 'spec:done', 'agent-a', 'work')], workers: shipAWorkers() }
+))
+
+test("when the run records cannot be written, the card's own spec stays and the card comes back with its own rounds", () => {
   let wt = ''
   return runWithCleanup(() => withBoard(
     shipASpecs(),
     async ({ dir, bin, fake, worker }) => {
       wt = shipAOnDisk(dir, fake)
       const runs = join(dir, 'state', 'orchestra-runs.json')
-      chmodSync(runs, 0o444)
       const tasks = shipATasks()
       fake.tasks.push(...tasks)
       boardSees(bin, tasks)
       await loadBoard(worker)
-      const message = await removeError(worker, SHIP_A_KEY).finally(() => chmodSync(runs, 0o644))
-      assert.match(message ?? '', /"Ship it" was not removed: deleting its files failed: .+ Kept the 2 Orca tasks of the deleted specs recorded as removed \(task_3, task_4\)\. Deleted .*state\/history\/agent-a-ship-it\.json\. The card stays/)
+      const writeError = 'run records could not be replaced'
+      setRenameRunFileForTests(async (from, to) => {
+        if (to === runs) throw new Error(writeError)
+        await rename(from, to)
+      })
+      const message = (await removeError(worker, SHIP_A_KEY).finally(() => setRenameRunFileForTests())) ?? ''
+      assert.ok(message.startsWith(`"Ship it" was not removed: deleting its files failed: ${writeError}.`), message)
+      assert.ok(message.includes('Kept the 2 Orca tasks of the deleted specs recorded as removed (task_3, task_4).'), message)
+      assert.ok(message.includes(`Deleted ${SHIP_A_FILES.slice(0, -1).join(', ')}. The card stays on the board`), message)
       assert.ok(existsSync(join(dir, 'tasks', 'agent-a-ship-it.md')), "the card's own spec is not deleted")
       assert.deepEqual(removedRecord(dir), [{ key: SHIP_A_KEY, title: 'Ship it', taskIds: ['task_3', 'task_4'] }])
+      assert.deepEqual(await readRuns(dir), shipARuns(), 'the run records survive the failed replacement')
+      assert.deepEqual(readdirSync(join(dir, 'state')).filter((name) => name.endsWith('.tmp')), [], 'the failed write leaves no temporary file')
       const after = await loadBoard(worker)
       const card = after.items.find((item) => item.key === SHIP_A_KEY)
       assert.deepEqual([card?.taskId, card?.olderTaskIds], ['task_2', ['task_1']], 'the card is back with its rounds, no inline card for them')
