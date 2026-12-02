@@ -1012,6 +1012,7 @@ const VIEWS_KEY = 'mergeViews'
  */
 export class MergeViews {
   private byFolder: Record<string, Record<string, MergeView>> = {}
+  private stopped: Record<string, MergeView[]> = {}
   private readonly loaded: Promise<void>
   private saving: Promise<void> = Promise.resolve()
 
@@ -1021,10 +1022,19 @@ export class MergeViews {
   ) {
     this.loaded = storage.get(VIEWS_KEY).then(
       (stored) => {
-        if (stored && typeof stored === 'object') this.byFolder = interrupted(stored as Record<string, Record<string, MergeView>>)
+        if (!stored || typeof stored !== 'object') return
+        const read = interrupted(stored as Record<string, Record<string, MergeView>>)
+        this.byFolder = read.views
+        this.stopped = read.stopped
       },
       (error: unknown) => log(`The cards' merge checks could not be read: ${errorText(error)}`)
     )
+  }
+
+  /** The views this start turned failed because the board stopped while their checks ran (interrupted), by folder. */
+  async stoppedChecks(folder: string): Promise<MergeView[]> {
+    await this.loaded
+    return this.stopped[folder] ?? []
   }
 
   async get(folder: string, key: string): Promise<MergeView | null> {
@@ -1074,23 +1084,28 @@ export class MergeViews {
 }
 
 /** Views saved while their checks ran: the board stopped, so those checks ended with it. */
-export function interrupted(stored: Record<string, Record<string, MergeView>>): Record<string, Record<string, MergeView>> {
-  const next: Record<string, Record<string, MergeView>> = {}
-  for (const [folder, views] of Object.entries(stored)) {
-    if (!views || typeof views !== 'object') continue
-    next[folder] = {}
-    for (const [key, view] of Object.entries(views)) {
+export type InterruptedViews = { views: Record<string, Record<string, MergeView>>; stopped: Record<string, MergeView[]> }
+
+export function interrupted(stored: Record<string, Record<string, MergeView>>): InterruptedViews {
+  const views: Record<string, Record<string, MergeView>> = {}
+  const stopped: Record<string, MergeView[]> = {}
+  for (const [folder, saved] of Object.entries(stored)) {
+    if (!saved || typeof saved !== 'object') continue
+    views[folder] = {}
+    for (const [key, view] of Object.entries(saved)) {
       if (!view || typeof view !== 'object' || !Array.isArray(view.steps)) continue
-      next[folder][key] =
+      const next =
         view.phase === 'checking'
           ? {
               ...view,
-              phase: 'failed',
+              phase: 'failed' as const,
               message: 'The board stopped while the checks ran, so nothing was merged. Approve & merge runs them again.',
-              steps: view.steps.map((entry) => (entry.state === 'running' || entry.state === 'pending' ? { ...entry, state: 'skipped' } : entry))
+              steps: view.steps.map((entry) => (entry.state === 'running' || entry.state === 'pending' ? { ...entry, state: 'skipped' as const } : entry))
             }
           : view
+      views[folder][key] = next
+      if (view.phase === 'checking') (stopped[folder] ??= []).push(next)
     }
   }
-  return next
+  return { views, stopped }
 }

@@ -7,7 +7,8 @@ import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { removeTempFolderWithRetry, runWithCleanup } from './test-temp-folder'
 import { CLI_SCRIPT, cliScriptText, ensureCliModules } from './board-cli'
-import type { CardRow, CardsState, LogLine, TaskRow } from './event-log'
+import { stoppedCheckDraft, type CardRow, type CardsState, type LogLine, type TaskRow } from './event-log'
+import type { MergeView } from './protocol'
 
 const WAIT_MS = 30_000
 
@@ -420,6 +421,21 @@ test('watch --needs-you prints the marked lines and the needs-you lines in the l
     for (const line of waited) assert.ok(has(plain, line), `plain watch prints: ${line}`)
     assert.ok(!waited.some((line) => /Under Review|the review starts|The tests: running/.test(line)))
     assert.equal(waited.filter((line) => line === 'Ship it · Agent A finished; pick a reviewer.').length, 1, 'a reviewer to pick prints once')
+  }))
+
+test("watch --needs-you prints the failure line a start wrote for a merge stopped while its checks ran", () =>
+  withTeam(async (t, started) => {
+    const quiet = 'The board has given no sign of life for 2 seconds: it may not be running in Orca, and no event comes until it is back.'
+    t.alive(new Date(Date.now() - 10_000))
+    const needs = watch(t.dir, ['--needs-you'], { ORCHESTRA_WATCH_QUIET_SECONDS: '2' })
+    started.push(needs)
+    await waitFor(() => has(needs, quiet), "the board's silence warning, the sign the watch has taken the log's end")
+    const view = { key: 'spec:ship', phase: 'failed', message: 'The board stopped while the checks ran, so nothing was merged. Approve & merge runs them again.', updatedAt: '2026-11-20T10:00:00.000Z' } as MergeView
+    t.append({ ...stoppedCheckDraft(view, { key: 'spec:ship', title: 'Ship it', spec: null, round: 1, worker: 'agent-a' }), time: new Date().toISOString() })
+    const last = 'Ship it · nothing was merged: The board stopped while the checks ran, so nothing was merged. Approve & merge runs them again.'
+    await waitFor(() => has(needs, last), 'the stopped merge line')
+    await sleep(200)
+    assert.deepEqual(shown(needs).slice(1), [last])
   }))
 
 test("questions prints the open questions, --all the closed ones too, and <task> one card's; answer refuses an empty answer, a missing number and both --dismiss and --done", () =>

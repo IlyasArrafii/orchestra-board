@@ -7,7 +7,8 @@ import { assert, test } from 'orca/testing'
 import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import type { Agent, BoardItem, MergeStep, MergeView } from './protocol'
 import { boardEvents, type BoardEvent } from './notify'
-import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeDrafts, resolverAsks, SEEN_FILE, setEventLogLimit, type LogDraft, type LogLine } from './event-log'
+import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeCard, mergeDrafts, resolverAsks, SEEN_FILE, setEventLogLimit, stoppedCheckDraft, type LogDraft, type LogLine } from './event-log'
+import { MergeViews } from './merge'
 
 function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
   return {
@@ -566,6 +567,38 @@ test('the Merge section: a failed step, a refusal with no step and a resolver go
   assert.deepEqual(mergeDrafts(view({ phase: 'resolving', resolver }), asked, SHIP_CARD, 's'), [])
   const question = resolverAsks(SHIP_CARD, resolver, '2026-11-16T13:00:00Z', 'Keep which side of src/a.ts?')
   assert.deepEqual([question.type, question.agents, question.text], ['needs-you', { worker: 'agent-a', resolver: 'agent-a' }, 'Agent A needs you while resolving the conflicts: Keep which side of src/a.ts?'])
+})
+
+test('a start writes the failure of a merge stopped while its checks ran, and nothing for a view in another phase', async () => {
+  const folder = tempFolder()
+  return runWithCleanup(async () => {
+    const resolver = { agent: 'agent-b', name: 'Agent B', taskId: 'task_7', startedAt: '', report: null }
+    const store: Record<string, unknown> = {
+      mergeViews: {
+        [folder]: {
+          'spec:agent-a-ship-it': view({ phase: 'checking', steps: [step('The tests', 'running')], updatedAt: '2026-11-20T10:00:00.000Z' }),
+          'spec:agent-b-other': view({ key: 'spec:agent-b-other', phase: 'resolving', resolver, updatedAt: '2026-11-20T09:00:00.000Z' })
+        }
+      }
+    }
+    const storage = { get: async (key: string) => store[key], set: async (key: string, value: unknown) => void (store[key] = value) }
+    const stopped = await new MergeViews(storage, () => undefined).stoppedChecks(folder)
+    assert.deepEqual(stopped.map((entry) => entry.key), ['spec:agent-a-ship-it'], 'only the view saved while its checks ran')
+
+    const log = new EventLog(() => undefined)
+    await log.write(folder, stopped.map((entry) => stoppedCheckDraft(entry, mergeCard(entry.key, ship()))))
+    const written = lines(folder)
+    assert.deepEqual(written.map((line) => [line.card, line.type, line.state]), [['spec:agent-a-ship-it', 'merge-step', 'failed']])
+    assert.ok(written[0].text.startsWith('nothing was merged: '), written[0].text)
+    assert.equal(written[0].waitsForYou, true)
+    assert.ok(!lines(folder).some((line) => line.card === 'spec:agent-b-other'))
+
+    // A second start from the same stored views, with nothing saved in between, writes none again.
+    const again = await new MergeViews(storage, () => undefined).stoppedChecks(folder)
+    assert.equal(again.length, 1)
+    await log.write(folder, again.map((entry) => stoppedCheckDraft(entry, mergeCard(entry.key, ship()))))
+    assert.equal(lines(folder).length, 1)
+  }, () => removeTempFolder(folder))
 })
 
 test('the log marks the lines that wait for you, and no others', () => {

@@ -536,6 +536,15 @@ const mergeBase = (card: MergeCard, stamp: string) => (type: EventType, what: st
 /** What a cleanup said, with `left`: it kept something. The cleanup the board runs by itself (once a lead's run ended) writes it too. */
 export const cleanupDraft = (card: MergeCard, text: string, left: boolean, stamp: string): LogDraft => mergeBase(card, stamp)('cleanup', 'cleanup', `cleanup: ${oneLine(text)}`, { left })
 
+/**
+ * A stored Merge section the board stopped while its checks ran (interrupted), as the failure line mergeDrafts writes
+ * for a merge refused with no failed step. The saved view's time is the id's stamp, not the start's, so a second start
+ * before any view is saved again writes the line once. `card` is the card as the board lists it, or its key alone.
+ */
+export function stoppedCheckDraft(view: MergeView, card: MergeCard): LogDraft {
+  return mergeBase(card, view.updatedAt)('merge-step', 'refused', `nothing was merged: ${oneLine(view.message ?? 'The board stopped while the checks ran.')}`, { step: null, state: 'failed', waitsForYou: true })
+}
+
 /** A text on one line, cut at `max` characters. */
 export const clipLine = (text: string, max: number): string => {
   const line = text.replace(/\s+/g, ' ').trim()

@@ -3129,6 +3129,57 @@ test('Approve & merge still refuses a second click while a check runs', () => {
   })
 })
 
+test('a reload while Approve & merge runs its checks tells the merge failed once: the log line, the plugin log, the skipped section', () => {
+  const releaseFile = '.orca-team/state/release-check'
+  const command = `${testNodeCommand()} -e "setInterval(() => { if (require('node:fs').existsSync(require('node:path').join(process.env.ORCHESTRA_CHECKOUT, '${releaseFile}'))) process.exit(1) }, 50)"`
+  let worktree = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker, host }) => {
+      const repo = dirname(dir)
+      worktree = taskACommit(repo, fake)
+      await approvedRound({ bin, fake, worker }, NO_FOLLOW_UPS)
+      const started = (await worker.request('task.merge', { key: TASK_A_KEY })) as { view: MergeView }
+      assert.equal(started.view.phase, 'checking')
+      await waitFor(() => eventLines(dir).find((line) => line.type === 'merge-step' && line.text === 'Project check: running'))
+      // The section is saved with the running check: what a reload finds on disk.
+      const savedViews = () => (host.data().storage.mergeViews ?? {}) as Record<string, Record<string, MergeView>>
+      await waitFor(() => savedViews()[dir]?.[TASK_A_KEY]?.steps.some((step) => step.name === 'Project check' && step.state === 'running'))
+
+      // The reloaded board holds the stored section; the run that was cut off stays blocked in its check, so it writes nothing.
+      const reloaded = await mountCheckedWorker(workerModule, { host: boardHost(dir, { storage: structuredClone(host.data().storage) }) })
+      try {
+        await reloaded.request('board.load', { force: true })
+        const merge = eventLines(dir).filter((line) => line.card === TASK_A_KEY && (line.type === 'merge-started' || line.type === 'merge-step'))
+        assert.deepEqual(
+          merge.map((line) => line.text),
+          [
+            'Approve & merge started',
+            'Merges cleanly with main: running',
+            'Project check: running',
+            'nothing was merged: The board stopped while the checks ran, so nothing was merged. Approve & merge runs them again.'
+          ]
+        )
+        assert.equal(new Set(merge.map((line) => line.id)).size, merge.length, 'each line once')
+        assert.equal(merge.at(-1)?.waitsForYou, true)
+
+        const named = reloaded.logs.filter((line) => line.startsWith('Approve & merge stopped while the checks ran'))
+        assert.equal(named.length, 1)
+        assert.ok(named[0].includes('Ship it'), named[0])
+
+        const view = ((await reloaded.request('task.mergeStatus', { key: TASK_A_KEY })) as { view: MergeView }).view
+        assert.equal(view.phase, 'failed')
+        assert.equal(view.message, 'The board stopped while the checks ran, so nothing was merged. Approve & merge runs them again.')
+        assert.deepEqual(view.steps.filter((step) => step.kind === 'check').map((step) => step.state), ['skipped'])
+      } finally {
+        await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
+    },
+    { git: true, agents: [AGENT_A, AGENT_B], workers: [retained('task_1')], board: { checks: [{ name: 'Project check', command }] } }
+  ), () => { if (worktree) return removeTempFolderWithRetry(worktree) })
+})
+
 test('Approve & merge refuses a retry at the temporary worktree removal cap and accepts the next click', () =>
   withMergeRetryBoard(`${testNodeCommand()} -e "process.exit(1)"`, async ({ repo, worker, approve }) => {
     setMergeTiming({ cleanupWaitMs: 250 })

@@ -1139,7 +1139,7 @@ test("a rebase or merge left half done in the task's worktree is found and abort
 
 test('a run the board stopped while its checks ran reads as failed after a reload', () => {
   const view = { key: 'spec:x', phase: 'checking', steps: [{ kind: 'check', name: 'a', command: 'a', state: 'running', detail: '', output: '', ms: null }] } as unknown as MergeView
-  const next = interrupted({ folder: { 'spec:x': view } }).folder['spec:x']
+  const next = interrupted({ folder: { 'spec:x': view } }).views.folder['spec:x']
   assert.equal(next.phase, 'failed')
   assert.equal(next.steps[0].state, 'skipped')
   assert.match(next.message ?? '', /The board stopped while the checks ran/)
