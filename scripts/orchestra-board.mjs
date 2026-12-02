@@ -454,7 +454,7 @@ const OLD_EVENTS = join(TEAM_FOLDER, 'state', 'events.1.ndjson')
 const CARDS = join(TEAM_FOLDER, 'state', 'cards.json')
 const ALIVE = join(TEAM_FOLDER, 'state', 'alive')
 const OPEN_COLUMNS = ['In Progress', 'Under Review']
-/** How much later than an event a cards.json may be written and still not count as newer than it (see columnOf). */
+/** A read logs its events before cards.json. Allow for events outside a read and clock skew (see columnOf). */
 const CARDS_SKEW_MS = 2000
 
 const folded = (text) => String(text ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
@@ -708,9 +708,9 @@ async function watch(args) {
   addLinked()
 
   // Each card's column as its last event says it ('removed' for a removed card), with the event's time: it counts
-  // until a cards.json written after it, which is the board's whole view. The board writes cards.json at a read and
-  // that read's events after it, so a cards.json written just after an event (CARDS_SKEW_MS, which also covers a file
-  // clock that differs from Date.now) may be from a read that began before it: the event counts over that one.
+  // until a newer cards.json, which is the board's whole view. A read logs its events before it writes cards.json.
+  // Merge, removal, round-started and sent-back events can be written outside a read, so a snapshot written just
+  // after one can still reflect an earlier view. CARDS_SKEW_MS also covers a file clock that differs from Date.now.
   const moved = new Map()
   const rowOf = (key, title) => state.cards.find((row) => row.key === key) ?? state.cards.find((row) => folded(row.title) === folded(title))
   const columnOf = (key, title) => {

@@ -3,7 +3,7 @@
 // A fixture can show an older list after a start, or use a stand-in executable for CLI failures and delays.
 import { ChildProcess, execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { readFile, rename } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
@@ -27,6 +27,7 @@ import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { CLI_MODULES, CLI_SCRIPT, cliScriptText, ensureCli, readyText } from './board-cli'
 import { answerRunning, QuestionStore } from './questions'
 import { CheckoutWait, CleanupWait, PickWait, ReadySince, ReviewWait, StartQueue } from './card-wait'
+import { EventLog, type CardsState, type LogLine } from './event-log'
 import { boardCards, cardReviewStatus, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionOpen, questionStatusText, removableFollowUp, triageTaskRows, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
 import { cleanupGroup, cleanupLines, mergeGroups } from './shared/merge-steps'
 import type { CardHistory } from './card-detail'
@@ -10766,13 +10767,99 @@ test('a suggestion that changes before the press starts the worker the row showe
   ))
 
 /** The board's event log (state/events.ndjson), line by line. */
-const logLines = (dir: string): Array<{ id: string; type: string; card: string; title: string; round: number | null; agents: Record<string, string>; text: string; by?: string }> =>
+const logLines = (dir: string): LogLine[] =>
   existsSync(join(dir, 'state', 'events.ndjson'))
     ? readFileSync(join(dir, 'state', 'events.ndjson'), 'utf8')
         .split('\n')
         .filter(Boolean)
         .map((line) => JSON.parse(line))
     : []
+
+const watchCardsPath = (dir: string) => join(dir, 'state', 'cards.json')
+const watchCards = (dir: string): CardsState | undefined =>
+  existsSync(watchCardsPath(dir)) ? JSON.parse(readFileSync(watchCardsPath(dir), 'utf8')) : undefined
+
+for (const consult of [false, true]) {
+  const ending = consult ? 'the consult answer' : 'the move to Done'
+  nodeTest(`cards.json waits for ${ending} to be logged`, (t) => {
+    const cardFile = 'agent-a-ship-it.md'
+    const consultFile = 'agent-b-consult-ship-it-r1-1.md'
+    const consultSpec = '# Agent B\n\n---\n\n# Task: Consult — Ship it (Agent A, round 1, 1)\n\n**Priority:** P1\n**Consults:** tasks/agent-a-ship-it.md (1)\n\n## Question\nPort?\n'
+    const consultKey = 'spec:agent-b-consult-ship-it-r1-1'
+    const key = consult ? consultKey : TASK_A_KEY
+    return withBoard(
+      { [cardFile]: SHIPPED, ...(consult ? { [consultFile]: consultSpec } : {}) },
+      async ({ dir, bin, fake, worker }) => {
+        const task: OrcaTaskRow = { id: 'task_2', spec: consultSpec, task_title: 'Agent B: Consult', status: 'dispatched', created_at: '2026-11-09 08:10:00' }
+        const work = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+        fake.tasks.push(work)
+        if (consult) fake.tasks.push(task)
+        boardSees(bin, fake.tasks)
+        const published = () => {
+          const state = watchCards(dir)
+          return consult ? state?.tasks.find((row) => row.key === key)?.open : state?.cards.find((row) => row.key === key)?.column
+        }
+        const before = consult ? true : 'In Progress'
+        const after = consult ? false : 'Done'
+        await worker.request('board.load', { force: true })
+        await waitFor(() => published() === before || undefined, WAIT_MS, 'cards.json to show the open work')
+
+        const release = deferred()
+        let held = false
+        const observe = EventLog.prototype.observe
+        t.mock.method(EventLog.prototype, 'observe', async function (this: EventLog, ...args: Parameters<typeof observe>) {
+          if (args[1].some((item) => item.key === key && (consult ? item.status === 'completed' : item.column === 'Done'))) {
+            held = true
+            await release.promise
+          }
+          return observe.apply(this, args)
+        })
+        const line = () => logLines(dir).find((entry) =>
+          entry.card === TASK_A_KEY && (consult ? entry.type === 'consulted' : entry.type === 'moved' && entry.column === 'Done'))
+        try {
+          if (consult) {
+            answered(task, 'Approve: use 8080')
+            boardSees(bin, fake.tasks)
+          } else {
+            work.status = 'completed'
+            boardSees(bin, fake.tasks)
+            decide(dir, cardFile, 'Closed')
+          }
+          await worker.request('board.load', { force: true })
+          await waitFor(() => held || undefined, WAIT_MS, 'the closing read to reach the log')
+          assert.equal(published(), before)
+          assert.equal(line(), undefined)
+        } finally {
+          release.resolve()
+        }
+        const event = await waitFor(line, WAIT_MS, ending)
+        await waitFor(() => published() === after || undefined, WAIT_MS, 'cards.json to show the closed work')
+        assert.ok(statSync(watchCardsPath(dir)).mtimeMs >= Date.parse(event.time), 'the snapshot was written after the ending line')
+      },
+      { agents: [AGENT_B] }
+    )
+  })
+}
+
+test('cards.json still publishes the read when appending its event fails', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIPPED },
+    async ({ dir, bin, fake, worker }) => {
+      const column = () => watchCards(dir)?.cards.find((row) => row.key === TASK_A_KEY)?.column
+      const work = { ...shippedTask('task_1', '2026-11-09 08:00:00'), status: 'dispatched' }
+      fake.tasks.push(work)
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      await waitFor(() => column() === 'In Progress' || undefined, WAIT_MS, 'cards.json to show the card In Progress')
+      mkdirSync(join(dir, 'state', 'events.ndjson'))
+      work.status = 'completed'
+      boardSees(bin, fake.tasks)
+      decide(dir, 'agent-a-ship-it.md', 'Closed')
+      await worker.request('board.load', { force: true })
+      await waitFor(() => column() === 'Done' || undefined, WAIT_MS, 'cards.json to show the card Done despite the failed append')
+      assert.ok(worker.logs.some((line) => line.startsWith("The board's event log was not written: EISDIR")), worker.logs.join('\n'))
+    }
+  ))
 
 /** Agent A's Ship it in its own branch, orchestra/agent-a-ship-it, with its one commit `feat: ship it` in a worktree next to the checkout. */
 const TASK_A_OWN = `# Agent A\nYou build.\n\n---\n\n# Task: Ship it\n\n**Priority:** P1\n**Branch:** orchestra/agent-a-ship-it\n\nShip it.\n`
@@ -10796,7 +10883,8 @@ test("the event log holds a card's way from its start through its report, review
       await worker.request('board.load', { force: true })
       await waitFor(() => existsSync(join(dir, 'state', 'events-seen.json')) || undefined)
       assert.deepEqual(logLines(dir), [])
-      assert.ok(existsSync(join(dir, 'state', 'cards.json')) && existsSync(join(dir, 'state', 'alive')), "the watch's card list and the board's sign of life")
+      await waitFor(() => existsSync(watchCardsPath(dir)) || undefined, WAIT_MS, 'the watch card list in state/cards.json')
+      assert.ok(existsSync(join(dir, 'state', 'alive')), "the board's sign of life")
 
       // The person's Start, then the round's report.
       await worker.request('task.move', { key: TASK_A_KEY, to: 'In Progress', agent: 'agent-a' })
@@ -11117,7 +11205,7 @@ function decide(dir: string, file: string, verdict: 'Merged' | 'Closed'): void {
   writeFileSync(path, `${text}${/\n## Review\n/.test(text) ? '' : '\n## Review\n'}${verdict} — 2026-11-18 10:00 UTC (user).\n`)
 }
 
-test("a triage's two questions are two needs-you lines; an answer is recorded and acted on once by the lead, read-only, in the team's checkout, and its task waits for Start", () =>
+nodeTest("a triage's two questions are two needs-you lines; an answer is recorded and acted on once by the lead, read-only, in the team's checkout, and its task waits for Start", (t) =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
     async (ctx) => {
@@ -11166,7 +11254,32 @@ test("a triage's two questions are two needs-you lines; an answer is recorded an
       const old = new Date(Date.now() - 60_000)
       writeFileSync(join(dir, 'inbox', 'retry-5xx.md'), '# Task: Retry a 5xx three times\n\n**Priority:** P2\n**From:** agent-c\n**Start:** manual\n**Follow-up of:** Ship it\n\nRetry a 5xx three times, with backoff.\n')
       utimesSync(join(dir, 'inbox', 'retry-5xx.md'), old, old)
-      const acted = await leadActs(ctx, run, '- [ready-for-agent] Retry policy — retry a 5xx three times — task: Retry a 5xx three times', 1)
+      const answerRow = () => watchCards(dir)?.tasks.find((row) => row.kind === 'answer' && row.card === TASK_A_KEY)
+      await waitFor(() => answerRow()?.open || undefined, WAIT_MS, 'cards.json to show the open answer run')
+      const release = deferred()
+      let held = false
+      const write = EventLog.prototype.write
+      t.mock.method(EventLog.prototype, 'write', async function (this: EventLog, ...args: Parameters<typeof write>) {
+        if (args[1].some((line) => line.type === 'acted')) {
+          held = true
+          await release.promise
+        }
+        return write.apply(this, args)
+      })
+      const actedLine = () => logLines(dir).find((line) => line.type === 'acted')
+      try {
+        Object.assign(finish(run, 'Answer', 'Done.\n\n- [ready-for-agent] Retry policy — retry a 5xx three times — task: Retry a 5xx three times'), { completed_at: orcaNow() })
+        boardSees(ctx.bin, fake.tasks)
+        await worker.request('board.load', { force: true })
+        await waitFor(() => held || undefined, WAIT_MS, 'the answer outcome to reach the log')
+        assert.equal(answerRow()?.open, true)
+        assert.equal(actedLine(), undefined)
+      } finally {
+        release.resolve()
+      }
+      const acted = await waitFor(actedLine, WAIT_MS, 'the answer outcome in the log')
+      await waitFor(() => answerRow()?.open === false || undefined, WAIT_MS, 'cards.json to show the closed answer run')
+      assert.ok(statSync(watchCardsPath(dir)).mtimeMs >= Date.parse(acted.time), 'the snapshot was written after the answer outcome')
       assert.deepEqual([acted.question, acted.outcome, acted.task, acted.text], [1, 'ready-for-agent', 'Retry a 5xx three times', 'Agent C wrote a task from your answer: Retry a 5xx three times'])
       const followUp = await refreshUntil(worker, async () => ((await worker.request('board.load', { force: true })) as BoardResult & { ok: true }).snapshot.items.find((item) => item.title === 'Retry a 5xx three times'))
       assert.deepEqual([followUp.column, followUp.startManual, followUp.followUpOf], ['Backlog', true, 'Ship it'])

@@ -622,8 +622,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       teamState = state
       // A stored Approve & merge the board stopped while its checks ran is told once, now that its card is read.
       if (folder) await tellStoppedChecks(folder)
-      // What `orchestra-board watch` reads: the cards with their links, and the board's sign of life.
-      if (folder) await writeWatchState(folder)
+      if (folder) await writeAlive(folder)
       // The marks of tasks that reported, settled or left the board go (the board's memory, not a card change).
       if (folder) await attention.settle(folder, script.items)
       await engine.setContext(script.items, state.config.agents, state.prompts.agents)
@@ -1250,11 +1249,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     return load(true)
   }
 
-  /** state/cards.json and state/alive after a read; a failed write is logged, the read goes on. */
-  async function writeWatchState(folder: string): Promise<void> {
-    const resolvers = new Map(mergeViews.current(folder).flatMap((view) => (view.phase === 'resolving' && view.resolver ? [[view.key, view.resolver.agent] as const] : [])))
-    const items = [...fullItems.values()]
-    await events.writeCards(folder, cardsState(items, (item) => cardOf(item), resolvers, teamState?.config.renamed)).catch((error) => orca.log(`state/cards.json was not written: ${errorMessage(error)}`))
+  /** The board's sign of life after each read and every minute. */
+  async function writeAlive(folder: string): Promise<void> {
     await events.alive(folder).catch((error) => orca.log(`state/alive was not written: ${errorMessage(error)}`))
     if (!aliveTick && !stopped) {
       aliveTick = setInterval(() => {
@@ -1266,10 +1262,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   /** The card a task belongs to: the card itself, for a review task the card it reviews, for a consult the card that asked, for a triage or an answer run the card it triages or answers. */
-  function cardOf(item: BoardItem): BoardItem {
-    if (item.consults || item.triages || item.answers) return cardOwner(item, [...fullItems.values()], teamState?.config.renamed) ?? item
+  function cardOf(item: BoardItem, items = fullItems, renamed = teamState?.config.renamed): BoardItem {
+    if (item.consults || item.triages || item.answers) return cardOwner(item, [...items.values()], renamed) ?? item
     if (!item.reviews) return item
-    return [...fullItems.values()].find((entry) => entry.reviewer?.key === item.key) ?? item
+    return [...items.values()].find((entry) => entry.reviewer?.key === item.key) ?? item
   }
 
   /** The item whose current or earlier task is `taskId`, and who works on it (the board's run records first). */
@@ -4603,9 +4599,7 @@ ${section}` }
   }
 
   /** The finished triages of every card on the board, as the question record reads them. */
-  function finishedTriages(): FinishedTriage[] {
-    const all = [...fullItems.values()]
-    const renamed = teamState?.config.renamed
+  function finishedTriages(all: BoardItem[], renamed: TeamConfig['renamed']): FinishedTriage[] {
     const found: FinishedTriage[] = []
     for (const card of all) {
       if (!isTaskCard(card) || removing.keys.has(card.key)) continue
@@ -4623,10 +4617,9 @@ ${section}` }
    * needs-you line each; the first read adds the ones the board holds already, silently), the lead's runs on answers
    * that ended (what it did, compared with the worktree as it found it), and the actions whose `after` card is Done.
    */
-  async function questionsPass(folder: string): Promise<void> {
-    const all = [...fullItems.values()]
-    const renamed = teamState?.config.renamed
-    const triages = finishedTriages()
+  async function questionsPass(folder: string, read: Map<string, BoardItem>, renamed: TeamConfig['renamed']): Promise<void> {
+    const all = [...read.values()]
+    const triages = finishedTriages(all, renamed)
     const drafts: LogDraft[] = []
     const changedTrees: string[] = []
     await questionsStore.change(folder, async (state) => {
@@ -4638,7 +4631,7 @@ ${section}` }
       if (cards.length) followCards(state, cards, now)
       for (const question of state.questions) {
         if (!answerRunning(question) || !question.run) continue
-        const run = fullItems.get(question.run.key) ?? (question.run.taskId ? all.find((item) => item.taskId === question.run?.taskId) : undefined)
+        const run = read.get(question.run.key) ?? (question.run.taskId ? all.find((item) => item.taskId === question.run?.taskId) : undefined)
         const lead = agentNameOf(question.run.lead)
         // A start cut off before Orca named its task (the record has none, and no read shows one) acted on nothing.
         const lost = !question.run.taskId && !run?.taskId && Date.now() - (Date.parse(question.run.at) || 0) > ANSWER_START_LOST_MS && !answersStarting.has(`${question.card}#${question.n}`)
@@ -4668,7 +4661,7 @@ ${section}` }
         const after = cardNamed(question.acted.after, all, { renamed })
         if (after) question.afterKey = after.key
         // Done: merged or closed, or removed (the card it named is gone).
-        const done = after ? after.column === 'Done' : Boolean(question.afterKey) && !fullItems.has(question.afterKey as string)
+        const done = after ? after.column === 'Done' : Boolean(question.afterKey) && !read.has(question.afterKey as string)
         if (!done) continue
         question.afterDue = true
         drafts.push(actionDraft(question, true))
@@ -5331,17 +5324,21 @@ ${section}` }
     // log line count its saved report's items the first time they are written.
     await saveMissedReports(folder).catch((error) => orca.log(`The reports the mail missed were not kept: ${errorMessage(error)}`))
     await handOverTriageReports(folder)
-    const config = teamState.config
-    // A card being removed is not news: its stopped worker would read as a failed task.
-    const items = [...fullItems.values()].filter((item) => !removing.keys.has(item.key))
-    const decided = engine.current()
     const pending = await reviewWait.entries(folder)
+    // A refresh can replace fullItems while the pass waits for the log.
+    const config = teamState.config
+    const read = fullItems
+    const all = [...read.values()]
+    const owner = (item: BoardItem) => cardOf(item, read, config.renamed)
+    // A card being removed is not news: its stopped worker would read as a failed task.
+    const items = all.filter((item) => !removing.keys.has(item.key))
+    const decided = engine.current()
     const asked = new Set(cardsNeedingReviewer({ items, board: config.board, agents: config.agents, decisions: decided, renamed: config.renamed, reviewFailed: [...reviewErrors.keys()] }).map((item) => item.key))
     const name = (persona: string) => findAgent(persona, config.agents, config.renamed)?.name ?? persona
     const told = [
       ...boardEvents(items, {
         name,
-        cardOf: (item) => cardOf(item),
+        cardOf: owner,
         waitsForReviewer: (item) => asked.has(item.key),
         // The lead triages what the approved round leaves over, so the card is not ready to merge yet.
         triageFollows: (card) => {
@@ -5349,7 +5346,7 @@ ${section}` }
           const reviewer = { id, name: name(id) }
           // Every round's follow-ups count, read from the bodies (whom they came from does not matter here).
           const { earlier } = triageRounds(card, items, { runs: [], agents: config.agents, renamed: config.renamed }, null)
-          return Boolean(triagePlan(card, card.reviewer ? fullItems.get(card.reviewer.key) : null, config.board, config.agents, reviewer, { earlier }))
+          return Boolean(triagePlan(card, card.reviewer ? read.get(card.reviewer.key) : null, config.board, config.agents, reviewer, { earlier }))
         },
         roundsUsed: (item) => roundsUsedHold(item, config.board.reviewRounds),
         reviewRounds: config.board.reviewRounds,
@@ -5365,11 +5362,16 @@ ${section}` }
       ...reviewerWaits(items.filter((item) => asked.has(item.key)), name)
     ]
     // The event log first, whatever was told before: the read against the board's last view, and what the board tells.
-    const drafts = told.flatMap((event) => eventDraft(event, (item) => cardOf(item)) ?? [])
+    const drafts = told.flatMap((event) => eventDraft(event, owner) ?? [])
+    const resolvers = new Map(mergeViews.current(folder).flatMap((view) => (view.phase === 'resolving' && view.resolver ? [[view.key, view.resolver.agent] as const] : [])))
+    const observed = withAttention(all, attention.current(folder))
+    const watchState = cardsState(observed, owner, resolvers, config.renamed)
     // A card being removed stays in the log's view: its removal is written by Remove card, with what replaces it.
-    await events.observe(folder, withAttention([...fullItems.values()], attention.current(folder)), drafts, { name, cardOf: (item) => cardOf(item), agents: config.agents, renamed: config.renamed })
+    await events.observe(folder, observed, drafts, { name, cardOf: owner, agents: config.agents, renamed: config.renamed })
     // The lead's questions after the triage that asked them, and what came of the answers.
-    await questionsPass(folder).catch((error) => orca.log(`The lead's questions were not read: ${errorMessage(error)}`))
+    await questionsPass(folder, read, config.renamed).catch((error) => orca.log(`The lead's questions were not read: ${errorMessage(error)}`))
+    // A watch can exit as soon as this file says Done. Publish it after the log has written or reported its failure.
+    await events.writeCards(folder, watchState).catch((error) => orca.log(`state/cards.json was not written: ${errorMessage(error)}`))
     if (!(await sent.seeded(folder))) {
       await sent.add(folder, told.flatMap((event) => [event.key, ...(event.also ?? [])]), true)
       return
