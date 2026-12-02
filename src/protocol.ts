@@ -457,12 +457,13 @@ export type CleanupPart = { state: 'done' | 'kept' | 'none'; reason: string; det
 
 /**
  * What a cleanup did, part by part, next to its sentence (cleanUpTaskResult). `sessions`: how many it closed, how
- * many had moved to a later round (their terminal belongs to a later Dispatch now), the ones Orca kept or that would
- * not close, each with its reason, and `error` when Orca's worker list could not be read (nothing was closed).
+ * many had moved to a later round (their terminal belongs to a later Dispatch now) with their Dispatches in `movedIds`
+ * (absent on a result saved before the board took them down), the ones Orca kept or that would not close, each with its
+ * reason, and `error` when Orca's worker list could not be read (nothing was closed).
  * `worktree` and `branch` are `none` on a cleanup that does not remove them (Closed).
  */
 export type CleanupResult = {
-  sessions: { closed: number; moved: number; kept: { dispatchId: string; reason: string }[]; error: string | null }
+  sessions: { closed: number; moved: number; movedIds?: string[]; kept: { dispatchId: string; reason: string }[]; error: string | null }
   worktree: CleanupPart
   branch: CleanupPart
 }

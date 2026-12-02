@@ -1007,6 +1007,27 @@ async function renameRetrying(from: string, to: string, renameFile: RenameFile):
 }
 
 /**
+ * The changes of one state/ file, one after another (`changeFile`), by file: two removals, or two cleanups, that run
+ * at once each read the file and would each drop the other's change.
+ */
+const fileChanges = new Map<string, Promise<unknown>>()
+
+/**
+ * Runs `change` as one of `file`'s changes, after the one before it: `change` reads the file and writes it whole, so
+ * the last writer always had the earlier one's change in front of it. A change that throws does not stop the ones after
+ * it.
+ */
+async function changeFile(file: string, change: () => Promise<void>): Promise<void> {
+  const queued = (fileChanges.get(file) ?? Promise.resolve()).catch(() => undefined).then(change)
+  fileChanges.set(file, queued)
+  try {
+    await queued
+  } finally {
+    if (fileChanges.get(file) === queued) fileChanges.delete(file)
+  }
+}
+
+/**
  * Writes a file whole, then renames it into place: a cut-off write never leaves half a file. A rename that is refused
  * for a moment is tried again; when the write or the rename fails for good, the temporary file is removed and the
  * error thrown, so the folder and the earlier file stay as they were. `renameFile` is for tests; callers pass none.
@@ -1067,25 +1088,14 @@ export async function removedTaskIds(teamFolder: string): Promise<Set<string>> {
   return new Set((await readRemovedCards(teamFolder)).flatMap((card) => card.taskIds))
 }
 
-/** Writes to state/removed-tasks.json wait for the one before: two removals at once never lose a record. */
-const removedWrites = new Map<string, Promise<unknown>>()
-
 /** Reads the removed cards, applies `change` and writes the file whole, one change at a time per team folder. */
 async function changeRemovedCards(teamFolder: string, change: (cards: RemovedCard[]) => RemovedCard[]): Promise<void> {
   const file = removedFile(teamFolder)
-  const write = (removedWrites.get(file) ?? Promise.resolve())
-    .catch(() => undefined)
-    .then(async () => {
-      const cards = await readRemovedCards(teamFolder)
-      const next = change(cards)
-      if (next !== cards) await writeWhole(file, `${JSON.stringify({ cards: next }, null, 2)}\n`)
-    })
-  removedWrites.set(file, write)
-  try {
-    await write
-  } finally {
-    if (removedWrites.get(file) === write) removedWrites.delete(file)
-  }
+  await changeFile(file, async () => {
+    const cards = await readRemovedCards(teamFolder)
+    const next = change(cards)
+    if (next !== cards) await writeWhole(file, `${JSON.stringify({ cards: next }, null, 2)}\n`)
+  })
 }
 
 /** Adds a removed card; a broken file throws, so it is never written over. */
@@ -2315,7 +2325,10 @@ export async function cleanUpTaskResult(deps: CleanupDeps, input: CleanupInput):
       listError = errorText(error)
     }
   }
-  const sessions = input.taskIds.length ? await releaseSessions(deps.orca, input.taskIds, workers, listError) : { text: '', allClosed: true, result: NO_SESSIONS }
+  const sessions = input.taskIds.length ? await releaseSessions(deps.orca, input.taskIds, workers, listError) : { text: '', allClosed: true, result: NO_SESSIONS, noTerminal: [] }
+  // Remembered so Left over stops counting them: Orca holds no terminal to release again. A record that cannot be
+  // written only means the next read counts them once more, so it never fails the cleanup.
+  if (sessions.noTerminal.length) await recordNoTerminalSessions(input.teamFolder, sessions.noTerminal).catch(() => undefined)
   const landed = input.merged ? await removeLanded(deps, input, { allClosed: sessions.allClosed, workers }) : NOT_REMOVED
   return {
     message: [sessions.text, landed.text].filter(Boolean).join(' '),
@@ -2335,19 +2348,60 @@ const bothKept = (text: string, reason: string, detail = text): Removal => ({ te
 /** What worker-release says when it closed the terminal, is closing it, or had closed it already. */
 const RELEASED = new Set(['released', 'already_released', 'release_pending'])
 
-/** `allClosed` is false when a session may still be open: Orca kept one, one would not close, or the list was not read. */
+const noTerminalFile = (teamFolder: string) => join(teamFolder, 'state', 'no-terminal-sessions.json')
+
+/** How many Dispatches state/no-terminal-sessions.json keeps: enough for the cards on the board, and a bound to the file. */
+const NO_TERMINAL_MAX = 500
+
+/**
+ * The Dispatches whose release answered `no_owned_resource` (state/no-terminal-sessions.json): Orca holds no terminal
+ * for them, now or before, so nothing was left to close and the board counts them as closed. A missing or broken file
+ * reads as none: the record only spares a person a session counted again, so it never fails a read.
+ */
+export async function readNoTerminalSessions(teamFolder: string): Promise<Set<string>> {
+  try {
+    const parsed = JSON.parse((await readFile(noTerminalFile(teamFolder), 'utf8')).replace(/^﻿/, '')) as { sessions?: unknown }
+    return new Set(Array.isArray(parsed.sessions) ? parsed.sessions.filter((id): id is string => typeof id === 'string') : [])
+  } catch {
+    return new Set()
+  }
+}
+
+/**
+ * Records the Dispatches a cleanup found with no terminal left, keeping the last NO_TERMINAL_MAX: their rows stay in
+ * Orca's worker list as `retained`, so Left over would count them again on the next refresh.
+ */
+export async function recordNoTerminalSessions(teamFolder: string, dispatchIds: string[]): Promise<void> {
+  if (!dispatchIds.length) return
+  const file = noTerminalFile(teamFolder)
+  await changeFile(file, async () => {
+    const known = await readNoTerminalSessions(teamFolder)
+    const added = dispatchIds.filter((id) => !known.has(id))
+    if (!added.length) return
+    await writeWhole(file, `${JSON.stringify({ sessions: [...known, ...added].slice(-NO_TERMINAL_MAX) }, null, 2)}\n`)
+  })
+}
+
+/**
+ * `allClosed` is false when a session may still be open: Orca kept one, one would not close, or the list was not read.
+ * `noTerminal` names the Dispatches Orca holds no terminal for (`no_owned_resource`): those count as closed, since
+ * there is nothing to close, and the caller may record them for the card's Left over.
+ */
 export async function releaseSessions(
   orca: OrcaCall,
   taskIds: string[],
   workers: WorkerRow[] | null,
   listError: string
-): Promise<{ text: string; allClosed: boolean; result: CleanupResult['sessions'] }> {
-  if (!workers) return { text: `The task's sessions stay open: Orca's worker list could not be read (${listError}).`, allClosed: false, result: { ...NO_SESSIONS, error: listError } }
+): Promise<{ text: string; allClosed: boolean; result: CleanupResult['sessions']; noTerminal: string[] }> {
+  if (!workers) {
+    return { text: `The task's sessions stay open: Orca's worker list could not be read (${listError}).`, allClosed: false, result: { ...NO_SESSIONS, error: listError }, noTerminal: [] }
+  }
   const open = openSessions(workers, taskIds)
-  if (!open.length) return { text: 'No session of the task was open.', allClosed: true, result: NO_SESSIONS }
+  if (!open.length) return { text: 'No session of the task was open.', allClosed: true, result: NO_SESSIONS, noTerminal: [] }
   const kept: { dispatchId: string; reason: string }[] = []
   const failed: { dispatchId: string; reason: string }[] = []
-  let moved = 0
+  const movedIds: string[] = []
+  const noTerminal: string[] = []
   for (const row of open) {
     const dispatchId = row.dispatchId as string
     try {
@@ -2355,7 +2409,12 @@ export async function releaseSessions(
       if (RELEASED.has(answer?.state ?? '')) continue
       // Its terminal belongs to a later Dispatch now; that one is released with its own row.
       if (answer?.state === 'retained' && answer.reason === 'ownership_transferred') {
-        moved++
+        movedIds.push(dispatchId)
+        continue
+      }
+      // Orca holds no terminal for this Dispatch, now or before: there is nothing for it to close, so it is closed.
+      if (answer?.state === 'retained' && answer.reason === 'no_owned_resource') {
+        noTerminal.push(dispatchId)
         continue
       }
       kept.push({ dispatchId, reason: [answer?.state ?? 'no state', answer?.reason].filter(Boolean).join(', ') })
@@ -2363,15 +2422,24 @@ export async function releaseSessions(
       failed.push({ dispatchId, reason: errorText(error) })
     }
   }
-  const closed = open.length - kept.length - failed.length - moved
+  const closed = open.length - kept.length - failed.length - movedIds.length
+  // A session with no terminal left is already among the closed ones: the sentence says it in its own clause only.
+  const released = closed - noTerminal.length
   const named = (rows: typeof kept) => rows.map((row) => `${row.dispatchId} (${row.reason})`).join(', ')
+  const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`
   const text = [
-    closed ? `Closed ${closed} ${closed === 1 ? 'session' : 'sessions'} of the task.` : '',
-    moved ? `${moved} ${moved === 1 ? 'session had' : 'sessions had'} moved to a later round.` : '',
+    released ? `Closed ${released} ${released === 1 ? 'session' : 'sessions'} of the task.` : '',
+    movedIds.length ? `${plural(movedIds.length, 'session had', 'sessions had')} moved to a later round.` : '',
+    noTerminal.length ? `${plural(noTerminal.length, 'session had', 'sessions had')} no terminal left to close.` : '',
     kept.length ? `Orca kept open: ${named(kept)}.` : '',
     failed.length ? `Not closed: ${named(failed)}.` : ''
   ]
-  return { text: text.filter(Boolean).join(' '), allClosed: !kept.length && !failed.length, result: { closed, moved, kept: [...kept, ...failed], error: null } }
+  return {
+    text: text.filter(Boolean).join(' '),
+    allClosed: !kept.length && !failed.length,
+    result: { closed, moved: movedIds.length, ...(movedIds.length ? { movedIds } : {}), kept: [...kept, ...failed], error: null },
+    noTerminal
+  }
 }
 
 /**
@@ -2625,12 +2693,23 @@ export function recordBoardMerge(teamFolder: string, key: string, found: Outside
 }
 
 /**
- * What a Done card still holds: open sessions, and on Merged its worktree, or with no worktree left its branch
- * (one the board made, not the team checkout's). Null when nothing is left. Reads only.
+ * A reading of what a Done card still holds (cleanupLeft): as cleanUpTaskResult's input, and the team folder whose
+ * state/ remembers the sessions Orca holds no terminal for. Without a folder none is left out.
  */
-export async function cleanupLeft(deps: CleanupDeps, input: Omit<CleanupInput, 'saveHistory' | 'teamFolder'>): Promise<CleanupLeft | null> {
+export type CleanupLeftInput = Omit<CleanupInput, 'saveHistory' | 'teamFolder'> & { teamFolder?: string }
+
+/**
+ * What a Done card still holds: open sessions, and on Merged its worktree, or with no worktree left its branch
+ * (one the board made, not the team checkout's). A session whose release answered `no_owned_resource` is not open: it
+ * is left out as the cleanup closed it. Null when nothing is left. Reads only.
+ */
+export async function cleanupLeft(deps: CleanupDeps, input: CleanupLeftInput): Promise<CleanupLeft | null> {
+  const noTerminal = input.teamFolder ? await readNoTerminalSessions(input.teamFolder) : new Set<string>()
+  const open = input.taskIds.length
+    ? openSessions(await listAllWorkers(deps.orca), input.taskIds).filter((row) => !(row.terminalState === 'retained' && noTerminal.has(row.dispatchId as string)))
+    : []
   // One per terminal: Dispatches that all read `retained` on one terminal are one session.
-  const sessions = input.taskIds.length ? new Set(openSessions(await listAllWorkers(deps.orca), input.taskIds).map((row) => row.terminal)).size : 0
+  const sessions = new Set(open.map((row) => row.terminal)).size
   const branch = safeBranch(input.branch)
   let worktree: string | null = null
   let left: string | null = null
@@ -2758,6 +2837,9 @@ export async function removeCardSteps(deps: RemovalDeps, input: RemovalInput): P
       run: async () => {
         if (!input.taskIds.length) return
         const sessions = await releaseSessions(deps.orca, input.taskIds, await listAllWorkers(deps.orca), '')
+        // A later step may fail and leave the card on the board: the sessions with no terminal left are remembered, so
+        // a Done card's Left over does not count them again.
+        if (sessions.noTerminal.length) await recordNoTerminalSessions(input.teamFolder, sessions.noTerminal).catch(() => undefined)
         if (!sessions.allClosed) throw new Error(sessions.text)
         if (!/^No session/.test(sessions.text)) done.push(sessions.text)
       }

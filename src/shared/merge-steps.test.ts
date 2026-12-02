@@ -1,7 +1,7 @@
 import { assert, test } from 'orca/testing'
 import type { CleanupResult, MergeStep, MergeView } from '../protocol'
 import { interrupted } from '../merge'
-import { cleanupGroup, mergeGroups, shortCommand, stepGroups } from './merge-steps'
+import { cleanupGroup, cleanupLines, mergeGroups, shortCommand, stepGroups } from './merge-steps'
 
 const step = (kind: MergeStep['kind'], name: string, state: MergeStep['state'], ms: number | null = null): MergeStep => ({
   kind,
@@ -109,6 +109,20 @@ test('a cleanup that kept a part opens the Cleanup group with its count, and the
 test('a card that still holds something keeps the Cleanup group open, even when its cleanup removed everything', () => {
   assert.deepEqual(cleanupGroup(cleanup({ state: 'done', reason: '', detail: '' }), { left: true }), { state: 'kept', passed: 3, total: 3, open: true })
   assert.deepEqual(cleanupGroup(null, { left: true }), { state: 'kept', passed: null, total: null, open: true })
+})
+
+test('the Sessions line names the Dispatches of the sessions that moved to a later round in its tooltip only, next to the kept ones', () => {
+  const moved: CleanupResult = { ...cleanup({ state: 'done', reason: '', detail: '' }), sessions: { closed: 1, moved: 1, movedIds: ['ctx_r1'], kept: [], error: null } }
+  assert.deepEqual(cleanupLines(moved)[0], { label: 'Sessions', state: 'done', text: 'closed 1, 1 moved to a later round', title: 'ctx_r1: moved to a later round' })
+  const both: CleanupResult = { ...moved, sessions: { closed: 1, moved: 1, movedIds: ['ctx_r1'], kept: [{ dispatchId: 'ctx_r2', reason: 'retained, user_kept' }], error: null } }
+  assert.deepEqual(cleanupLines(both)[0], { label: 'Sessions', state: 'kept', text: 'closed 1, 1 moved to a later round, 1 kept open (retained, user_kept)', title: 'ctx_r1: moved to a later round\nctx_r2: retained, user_kept' })
+})
+
+test('a cleanup saved before the moved Dispatches were taken down shows the same Sessions line and tooltip as it did', () => {
+  const saved: CleanupResult = { ...cleanup({ state: 'done', reason: '', detail: '' }), sessions: { closed: 1, moved: 1, kept: [], error: null } }
+  assert.deepEqual(cleanupLines(saved)[0], { label: 'Sessions', state: 'done', text: 'closed 1, 1 moved to a later round', title: '' })
+  const savedKept: CleanupResult = { ...saved, sessions: { closed: 0, moved: 0, kept: [{ dispatchId: 'ctx_old', reason: 'busy' }], error: null } }
+  assert.deepEqual(cleanupLines(savedKept)[0], { label: 'Sessions', state: 'kept', text: '1 kept open (busy)', title: 'ctx_old: busy' })
 })
 
 test('a cleanup that waits for the lead is open with no count and is not passed', () => {
