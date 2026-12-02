@@ -8643,6 +8643,55 @@ test('a replacement that is the removed card, a Done card or an unknown card is 
     assert.ok(!existsSync(join(dir, 'state', 'removed-tasks.json')), 'nothing is removed')
   }, REMOVE_AGENTS))
 
+test('Remove card refuses a cycle through a moved dependent and preserves the specs, card, worktree and branch', () => {
+  const branch = 'orchestra/agent-a-old-api'
+  const specs = {
+    ...apiSpecs(),
+    'agent-a-old-api.md': OLD_API.replace('**Priority:** P1', `**Priority:** P1\n**Branch:** ${branch}`),
+    'agent-a-new-api.md': NEW_API.replace('**Depends on:** Old API', '**Depends on:** API docs')
+  }
+  return withBoard(specs, async ({ dir, fake, worker }) => {
+    const repo = dirname(dir)
+    const wt = join(repo, 'old-worktree')
+    git(repo, 'worktree', 'add', '-q', '-b', branch, wt)
+    writeFileSync(join(wt, 'draft.txt'), 'draft\n')
+    fake.worktrees.push({ id: `repo1::${wt}`, repoId: 'repo1', path: wt, branch: `refs/heads/${branch}`, baseRef: 'main' })
+    const head = String(git(wt, 'rev-parse', 'HEAD'))
+    await loadBoard(worker)
+
+    const { plan } = (await worker.request('task.removePlan', { key: OLD_API_KEY, replacedBy: NEW_API_KEY })) as { plan: RemovalPlan }
+    const message = '"New API" would wait for itself: "New API" → "API docs" → "New API". Edit the **Depends on:** line of one of these cards, then remove again.'
+    assert.equal(plan.refused, message)
+    assert.equal(plan.worktree?.branch, branch)
+    assert.equal(plan.worktree?.path, wt)
+    assert.equal(await replaceError(worker, NEW_API_KEY), message)
+    assert.ok((await loadBoard(worker)).items.some((item) => item.key === OLD_API_KEY))
+    assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), Object.keys(specs).sort())
+    for (const [name, value] of Object.entries(specs)) assert.equal(specText(dir, name), value)
+    assert.equal(readFileSync(join(wt, 'draft.txt'), 'utf8'), 'draft\n')
+    assert.equal(String(git(repo, 'rev-parse', branch)), head)
+    assert.match(String(git(repo, 'worktree', 'list', '--porcelain')), /branch refs\/heads\/orchestra\/agent-a-old-api/)
+  }, { ...REMOVE_AGENTS, git: true })
+})
+
+test('orchestra-board remove --replaced-by prints the cycle through an inherited wait and exits 1', () => {
+  const specs = {
+    'agent-a-old-api.md': OLD_API.replace('**Depends on:** Design the schema', '**Depends on:** API docs'),
+    'agent-a-new-api.md': NEW_API,
+    'agent-a-api-docs.md': API_DOCS.replace('**Depends on:** tasks/agent-a-old-api.md; Design the schema', '**Depends on:** New API')
+  }
+  return withBoard(specs, async ({ dir, worker }) => {
+    await loadBoard(worker)
+    const { exitCode, printed, diagnostics } = await runBoardCli(worker, dir, ['remove', 'Old API', '--replaced-by', 'New API'])
+    assert.equal(exitCode, 1, diagnostics)
+    assert.equal(printed, '"New API" would wait for itself: "New API" → "API docs" → "New API". Edit the **Depends on:** line of one of these cards, then remove again.')
+    assert.ok((await loadBoard(worker)).items.some((item) => item.key === OLD_API_KEY))
+    assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), Object.keys(specs).sort())
+    for (const [name, value] of Object.entries(specs)) assert.equal(specText(dir, name), value)
+    assert.ok(!existsSync(join(dir, 'state', 'removed-tasks.json')))
+  }, REMOVE_AGENTS)
+})
+
 test('when a link cannot move, nothing is removed, the specs already written get their text back, and the board says which spec failed', () =>
   withBoard(apiSpecs(), async ({ dir, worker }) => {
     await loadBoard(worker)

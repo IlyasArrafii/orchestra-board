@@ -91,7 +91,7 @@ import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, ty
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
 import { cardNamed, isAction, latestReportOf, linkedSpecFile, parseUtc, personSendBackPending, questionOpen, reportedFailed, triageReportItems } from './shared/model'
 import { withSentenceStop } from './shared/sentence'
-import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, roundsHoldMergeText, reviewOfRound, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
+import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, roundsHoldMergeText, reviewOfRound, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementCycle, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
   appendReview,
@@ -5566,11 +5566,13 @@ ${section}` }
     if (merging.has(`${folder}|${item.key}`)) refusals.push('Approve & merge is running on it: wait until it ends')
     const replacement = replacedBy === null ? null : fullItems.get(replacedBy)
     const replacementRefusal = replacement === undefined ? 'The card named to replace it is no longer on the board: pick another.' : replacement ? replacementRefused(item, replacement) : null
-    const refused = removalBlocked(item) ?? replacementRefusal ?? (refusals.length ? `"${item.title}" cannot be removed now: ${refusals.join('; ')}.` : null)
     const dependents = items
       .filter((other) => other.key !== item.key && other.dependsOn.some((ref) => dependencyCard(ref, other, items, config?.renamed)?.key === item.key))
       .map((other) => other.title)
     const moves = replacement && !replacementRefusal ? replacementMoves(item, replacement, items, config?.renamed) : null
+    const cycle = replacement && moves ? replacementCycle(item, replacement, items, moves, config?.renamed) : null
+    const cycleRefusal = cycle ? `"${cycle[0]}" would wait for itself: ${cycle.map((title) => `"${title}"`).join(' → ')}. Edit the **Depends on:** line of one of these cards, then remove again.` : null
+    const refused = removalBlocked(item) ?? replacementRefusal ?? cycleRefusal ?? (refusals.length ? `"${item.title}" cannot be removed now: ${refusals.join('; ')}.` : null)
     const plan: RemovalPlan = {
       key: item.key,
       title: item.title,

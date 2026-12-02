@@ -1481,7 +1481,7 @@ export type ReplacementMoves = {
 /**
  * How the links follow `replacement` when `removed` goes. A card's entries keep their order and their words; an entry
  * that names the removed card becomes `ref`, and an entry that names a card already listed goes, so no card is named
- * twice. The replacement never waits for itself.
+ * twice. The replacement drops direct waits for the removed card and does not inherit a direct wait for itself.
  */
 export function replacementMoves(removed: BoardItem, replacement: BoardItem, items: BoardItem[], renamed: RenameMap = {}): ReplacementMoves {
   // The title names the replacement only when no other card has it (the reader takes the first card with a title)
@@ -1523,6 +1523,33 @@ export function replacementMoves(removed: BoardItem, replacement: BoardItem, ite
   // A started replacement loses only the waits still open: one already Done holds nothing back.
   const lost = open ? [] : gains.filter((entry) => target(entry, removed)?.column !== 'Done')
   return { ref, moved, kept, entries: open && changed ? next : null, gains: open ? gains : [], lost }
+}
+
+/** The chain from the replacement back to itself through the dependency lines the board would read after removal. */
+export function replacementCycle(removed: BoardItem, replacement: BoardItem, items: BoardItem[], moves: ReplacementMoves, renamed: RenameMap = {}): string[] | null {
+  if (replacement.column === 'Done' || !editableBeforeStart(replacement).ok) return null
+
+  const resolve = dependencyResolver(items.filter((item) => item.key !== removed.key), renamed)
+  const movedEntries = new Map(moves.moved.map(({ item, entries }) => [item.key, entries]))
+  movedEntries.set(replacement.key, moves.entries ?? replacement.dependsOn)
+  const pending = [replacement]
+  const previous = new Map<string, BoardItem | null>([[replacement.key, null]])
+  for (let index = 0; index < pending.length; index++) {
+    const item = pending[index]
+    for (const entry of movedEntries.get(item.key) ?? item.dependsOn) {
+      const next = resolve(entry, item)
+      if (!next || next.column === 'Done' || !editableBeforeStart(next).ok) continue
+      if (next.key === replacement.key) {
+        const chain = [replacement.title]
+        for (let step: BoardItem | null = item; step; step = previous.get(step.key) ?? null) chain.push(step.title)
+        return chain.reverse()
+      }
+      if (previous.has(next.key)) continue
+      previous.set(next.key, item)
+      pending.push(next)
+    }
+  }
+  return null
 }
 
 /** History's line on the replacement (`Replaces — <stamp> (<by>). <removed title>`) and on each moved dependent. */
