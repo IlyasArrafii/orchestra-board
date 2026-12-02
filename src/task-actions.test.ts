@@ -21,6 +21,7 @@ import {
   cleanUpTaskResult,
   checksOutsideMerge,
   cleanupLeft,
+  createAnswerSpec,
   createReviewSpec,
   FOREGROUND_RULE,
   createSpec,
@@ -281,6 +282,40 @@ test('only a round reported as failed asks the reviewer to say whether the chang
     assert.ok(context?.includes(`> The docs are ready.\n\n${note}\n`))
     assert.ok(criteria?.split('\n').includes(criterion))
     assert.equal(completedBrief, failedBrief.replace(`${note}\n`, '').replace(`${criterion}\n`, ''))
+  }))
+
+test('a review of a card left under its agent\'s old ID is named from its slug, and links the card\'s spec', () =>
+  withFolder(async (dir) => {
+    const renamed: TeamConfig = { ...config, renamed: { 'writer-old': 'agent-a' } }
+    const target = {
+      name: 'writer-old-add-login',
+      specFile: 'tasks/writer-old-add-login.md',
+      title: 'Add login',
+      priority: 'P1' as const,
+      persona: 'agent-a',
+      taskId: 'task_1',
+      round: 2,
+      reportedFailed: false,
+      report: { subject: 'Login added', body: 'Done.', filesModified: [] }
+    }
+    const spec = await createReviewSpec(dir, renamed, target, 'agent-archive')
+    assert.equal(basename(spec.specPath), 'agent-archive-review-add-login-r2.md')
+    assert.match(readFileSync(spec.specPath, 'utf8'), /^\*\*Reviews:\*\* tasks\/writer-old-add-login\.md \(round 2\)$/m, 'the link names the card\'s spec as it is')
+  }))
+
+test('an answer spec for a card left under its agent\'s old ID is named from its slug, with no old ID', () =>
+  withFolder(async (dir) => {
+    const renamed: TeamConfig = { ...config, renamed: { 'writer-old': 'agent-a' } }
+    const target = { name: 'writer-old-ship-it', specFile: 'tasks/writer-old-ship-it.md', title: 'Ship it', priority: 'P1' as const, worker: 'agent-a' }
+    const spec = await createAnswerSpec(dir, renamed, target, 'agent-archive', {
+      question: { n: 2, text: 'Which port?', thing: 'The API port', recommends: 'PORT', line: '- [ready-for-human] Which port? — PORT' },
+      answer: 'Use PORT.',
+      openCards: [],
+      outOfScope: [],
+      code: { path: null, checkout: false }
+    })
+    assert.equal(basename(spec.specPath), 'agent-archive-answer-ship-it-q2.md')
+    assert.match(readFileSync(spec.specPath, 'utf8'), /^\*\*Answers:\*\* tasks\/writer-old-ship-it\.md \(question 2\)$/m)
   }))
 
 test('launch flags come from team.json, and the lead is never started', () => {

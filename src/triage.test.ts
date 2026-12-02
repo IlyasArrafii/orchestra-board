@@ -90,6 +90,21 @@ test('the triage spec holds the items, the reports and reviews, the open cards, 
     assert.deepEqual(await triageSpecsOf(dir, config, 'tasks/agent-a-ship-it.md', 2), [])
   }))
 
+test('a triage for a card left under its agent\'s old ID is named from its slug, with no old ID', () =>
+  withTeam(async (dir) => {
+    const renamed: TeamConfig = { ...config, renamed: { 'writer-old': 'agent-a' } }
+    const spec = await createTriageSpec(dir, renamed, { ...target, name: 'writer-old-ship-it', specFile: 'tasks/writer-old-ship-it.md', worker: 'agent-a' }, 'agent-c', {
+      items: [],
+      report: null,
+      reviews: [],
+      openCards: [],
+      outOfScope: [],
+      code: { worktree: null, branch: null, base: null }
+    })
+    assert.equal(spec.key, 'spec:agent-c-triage-ship-it-r1')
+    assert.match(readFileSync(spec.specPath, 'utf8'), /^\*\*Triages:\*\* tasks\/writer-old-ship-it\.md \(round 1\)$/m)
+  }))
+
 test('the triage spec names each item with every writer, groups the items before any outcome, and asks for one line per group with its items', () =>
   withTeam(async (dir) => {
     writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), '# Agent A\n\n---\n\n# Task: Ship it\n\nShip it.\n')

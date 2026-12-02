@@ -114,6 +114,19 @@ test('renaming an agent gives it a new ID and moves its prompt, specs, run recor
     assert.ok(same.config.agents.some((entry) => entry.id === 'agent-lead-santoso'), 'a name with the same slug keeps the ID')
   }))
 
+test('a current ID owning a name beats a longer old ID that leads elsewhere', () =>
+  withFolder(async (dir) => {
+    await saveAgent(dir, agent({ id: '', name: 'Ana' }), '# Ana', true)
+    await saveAgent(dir, agent({ id: '', name: 'Ana Archive' }), '# Ana Archive', true)
+    const archive = (await readConfig(dir)).agents.find((entry) => entry.id === 'ana-archive') as Agent
+    await saveAgent(dir, { ...archive, name: 'Bea' }, '# Ana Archive', false)
+    // `<ana>-<archive>-…` starts with both the current `ana` and the old `ana-archive`; the current one wins.
+    writeFileSync(join(dir, 'tasks', 'ana-archive-plan.md'), '# Task: Plan\n')
+    const state = await readTeamState(dir)
+    assert.equal(state.specCounts['ana'], 1, 'the current ID owns it')
+    assert.equal(state.specCounts['bea'] ?? 0, 0, 'the old ID does not take it from a current one')
+  }))
+
 test('an agent with specs cannot be deleted; one without goes, its prompt to .trash', () =>
   withFolder(async (dir) => {
     await assert.rejects(() => deleteAgent(dir, 'agent-a'), /Deactivate the agent/)
@@ -122,6 +135,42 @@ test('an agent with specs cannot be deleted; one without goes, its prompt to .tr
     assert.deepEqual(state.config.agents.map((entry) => entry.id), ['agent-a'])
     assert.ok(!existsSync(join(dir, 'agents', 'dewi.md')))
     assert.equal(readdirSync(join(dir, 'agents', '.trash')).length, 1)
+  }))
+
+test('a spec left under an old ID counts as the renamed agent, counts once in the state and blocks the delete', () =>
+  withFolder(async (dir) => {
+    await saveAgent(dir, agent({ id: '', name: 'Agent Archive' }), '# Agent Archive', true)
+    const archive = (await readConfig(dir)).agents.find((entry) => entry.id === 'agent-archive') as Agent
+    await saveAgent(dir, { ...archive, name: 'Agent B' }, '# Agent Archive', false)
+    // A rename that could not move a file leaves its spec under the old ID.
+    writeFileSync(join(dir, 'tasks', 'agent-archive-plan.md'), '# Task: Plan\n')
+    const state = await readTeamState(dir)
+    assert.equal(state.specCounts['agent-b'], 1, 'the leftover is the renamed agent\'s card')
+    await assert.rejects(() => deleteAgent(dir, 'agent-b'), /agent-b has 1 spec file\(s\) in tasks\/\. Deactivate the agent instead/)
+    const saved = JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8'))
+    assert.ok(saved.agents.some((entry: Agent) => entry.id === 'agent-b'), 'a refused delete keeps the agent')
+    assert.deepEqual(saved.renamed, { 'agent-archive': 'agent-b' }, 'and its renamed entry')
+  }))
+
+test('a spec that starts with both a current ID and a longer old one counts as the current agent', () =>
+  withFolder(async (dir) => {
+    writeFileSync(
+      join(dir, 'team.json'),
+      JSON.stringify({
+        version: 1,
+        roles: [],
+        teams: [],
+        agents: [
+          { id: 'ana', name: 'Ana', role: 'Engineer' },
+          { id: 'bea', name: 'Bea', role: 'Engineer' }
+        ],
+        renamed: { 'ana-archive': 'bea' }
+      })
+    )
+    writeFileSync(join(dir, 'tasks', 'ana-archive-plan.md'), '# Task: Plan\n')
+    const state = await readTeamState(dir)
+    assert.equal(state.specCounts['ana'], 1, 'current IDs come first, also when an old ID is longer')
+    assert.equal(state.specCounts['bea'], undefined)
   }))
 
 test('a team with members cannot be deleted, and an empty team prompt leaves no file', () =>
