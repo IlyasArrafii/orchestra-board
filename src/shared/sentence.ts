@@ -9,3 +9,6 @@
 export function withSentenceStop(text: string): string {
   return text && !/[.!?…]$/.test(text) ? `${text}.` : text
 }
+
+/** Names in a sentence: "a", "a and b", "a, b and c". */
+export const joinAnd = (parts: string[]): string => (parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : (parts[0] ?? ''))

@@ -59,6 +59,7 @@ import { Separator } from '@/components/ui/separator'
 import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { messageOf, request } from '@/lib/orca'
+import { toastCleanupAnswer, type CleanupAnswer } from '@/lib/cleanup-toast'
 import { cn } from '@/lib/utils'
 import { FitPill, NeedsYouBadge, StateBadge, identOf } from './board-card'
 import { CardTabs, Empty, Failed, ReportDialog, ReviewDetail, Time, VerdictBadge, fullTime } from './card-history'
@@ -481,13 +482,17 @@ export function DetailDialog({
   const triageSuggested = item.followUpOf && item.persona === '-' && item.proposedAssignee ? resolveAgentRef(item.proposedAssignee, agents, snapshot.renamed)?.id ?? item.proposedAssignee : null
   const triageCaption = triageSuggested && step?.suggested?.agent !== triageSuggested ? personaName(triageSuggested, agents) : null
 
-  const run = async (label: string, call: () => Promise<{ key?: string } | unknown>, done: string | ((result: { key?: string; message?: string }) => string)) => {
+  const run = async (
+    label: string,
+    call: () => Promise<{ key?: string } | unknown>,
+    done: string | ((result: { key?: string; message?: string }) => string),
+    /** How the message shows: a cleanup's from its result, anything else as a success (the default). */
+    show: (answer: CleanupAnswer) => void = (answer) => toast.success(answer.message)
+  ) => {
     setBusy(label)
     try {
-      const result = (await call()) as { key?: string; message?: string }
-      const message = typeof done === 'string' ? done : done(result)
-      if (label === 'stop-cleanup') toast(message)
-      else toast.success(message)
+      const result = (await call()) as { key?: string; message?: string; notStopped?: string[] }
+      show({ ...result, message: typeof done === 'string' ? done : done(result) })
       onChanged(result?.key)
     } catch (error) {
       toast.error(messageOf(error))
@@ -496,13 +501,14 @@ export function DetailDialog({
     }
   }
 
-  const stopCleanup = cleanupWaiting && (
+  // Stop ends the runs the cleanup waits for; with none left (the cleanup is about to run) there is nothing to stop.
+  const stopCleanup = cleanupWaiting && cleanupWaiting.runs.length > 0 && (
     <CleanupStop
       runs={cleanupWaiting.runs}
       size="sm"
       disabled={busy !== null}
       stopping={busy === 'stop-cleanup'}
-      onStop={() => run('stop-cleanup', () => request('task.cleanup', { key: item.key, stop: true }), (result) => result.message ?? 'Clean up ran.')}
+      onStop={() => run('stop-cleanup', () => request('task.cleanup', { key: item.key, stop: true }), (result) => result.message ?? 'Clean up ran.', toastCleanupAnswer)}
     />
   )
 
@@ -806,10 +812,10 @@ export function DetailDialog({
                 )}
                 {reviewStep && reviewerGroup(step.waiter === 'you')}
                 {/* The step's other actions and Full report share one row; the reviewer picker keeps its own, full width. */}
-                {(otherActions.length > 0 || reportAvailable || waitingInNextStep) && (
+                {(otherActions.length > 0 || reportAvailable || stopCleanup) && (
                   <div className="flex flex-wrap items-center gap-2">
                     {otherActions.length > 0 && <ButtonGroup>{otherActions.map((action, index) => actionButton(action, !reviewStep && index === 0))}</ButtonGroup>}
-                    {waitingInNextStep && stopCleanup}
+                    {stopCleanup}
                     {reportAvailable && (
                       <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setReportOpen(true)}>
                         <FileText /> Full report
@@ -853,17 +859,12 @@ export function DetailDialog({
                   </div>
                 </Row>
               )}
-              {!step && (cleanupWaiting || (cleanup && (cleanup.sessions > 0 || cleanup.worktree || cleanup.branch))) && (
+              {!step && cleanup && (cleanup.sessions > 0 || cleanup.worktree || cleanup.branch) && (
                 <Row label="Left over">
                   <div className="space-y-1">
-                    {cleanupWaiting ? (
-                      <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{cleanupWaiting.message}</p>
-                    ) : cleanup && (
-                      <span className="block truncate text-xs text-muted-foreground" title={cleanupText(cleanup)}>{cleanupText(cleanup)}</span>
-                    )}
+                    <span className="block truncate text-xs text-muted-foreground" title={cleanupText(cleanup)}>{cleanupText(cleanup)}</span>
                     <div className="flex flex-wrap items-center gap-2">
-                      {cleanup && actionButton({ kind: cleanup.inMergeSection ? 'go-to-cleanup' : 'cleanup' }, false)}
-                      {stopCleanup}
+                      {actionButton({ kind: cleanup.inMergeSection ? 'go-to-cleanup' : 'cleanup' }, false)}
                     </div>
                   </div>
                 </Row>

@@ -30,7 +30,7 @@ import { CheckoutWait, CleanupWait, PickWait, ReadySince, ReviewWait, StartQueue
 import { EventLog, type CardsState, type LogLine } from './event-log'
 import { boardCards, cardReviewStatus, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionOpen, questionStatusText, removableFollowUp, triageTaskRows, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
 import { cleanupGroup, cleanupLines, mergeGroups } from './shared/merge-steps'
-import type { CardHistory } from './card-detail'
+import { cleanupAboutToRunText, type CardHistory } from './card-detail'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
 /** A team of Agent A (does the task) and Agent B (reviews it), as the README's example team. */
@@ -12129,7 +12129,7 @@ test("Clean up waits while the lead acts on an answer, and the board closes the 
 type Worker = Ctx['worker']
 const hasBranch = (repo: string, branch: string) => String(git(repo, 'branch', '--list', branch)).trim() !== ''
 const releases = (fake: FakeOrca) => fake.calls.filter((call) => call === 'orchestration worker-release').length
-const STOP_HINT = 'Choose Stop to end this run and clean up now. Anything the lead has not written yet is lost.'
+const STOP_HINT = "Stop in the card's details on the board ends this run and cleans up now. Anything this run has not written yet is lost."
 const TRIAGE_WAITS = `The cleanup waits: Agent C's triage of round 1 is still running. It runs by itself once Agent C reports. ${STOP_HINT}`
 const ANSWER_WAITS = `The cleanup waits: Agent C is still acting on your answer to question 1. It runs by itself once Agent C reports. ${STOP_HINT}`
 const allReleased = (fake: FakeOrca, ids: string[]) => ids.every((id) => workerState(fake)[id] === 'released') || undefined
@@ -12450,7 +12450,7 @@ function mirrorCleanupStops({ bin, fake }: Ctx, ...taskIds: string[]): void {
   }
 }
 
-const stopForCleanup = (worker: Worker) => worker.request('task.cleanup', { key: TASK_A_KEY, stop: true }) as Promise<{ message: string; waits?: boolean }>
+const stopForCleanup = (worker: Worker) => worker.request('task.cleanup', { key: TASK_A_KEY, stop: true }) as Promise<{ message: string; waits?: boolean; notStopped?: string[] }>
 const cleanupDetail = async (worker: Worker) => ((await worker.request('board.item', { key: TASK_A_KEY })) as { item: BoardItem }).item
 
 for (const abandoned of [false, true]) {
@@ -12532,6 +12532,40 @@ test("Stop for cleanup of a Closed card stops the lead's answer run and leaves t
     QUESTIONS_TEAM
   ))
 
+test("between a Stop that ended every run and the cleanup it runs, the card's details say the cleanup is about to run and offer no Stop", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { fake, worker } = ctx
+      await triageAsked(ctx)
+      assert.equal((await sendAnswer(ctx, 'a1.json', { question: 1, answer: 'three times' })).ok, true)
+      const run = await answerRun(ctx, 1)
+      keepSessions(ctx, run.id)
+      mirrorCleanupStops(ctx, run.id)
+      await closeCard(worker)
+      assert.deepEqual((await cleanupDetail(worker)).cleanupWaiting, { message: ANSWER_WAITS, runs: ["Agent C's run on your answer to question 1"] })
+
+      // The cleanup the pass runs once the run is stopped is held at its first session: Stop's own request waits for the
+      // pass, so what the details say between the stop and the cleanup is readable meanwhile.
+      let release = () => {}
+      fake.holds['orchestration worker-release'] = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const stopped = stopForCleanup(worker)
+      const between = await waitFor(async () => {
+        const waiting = (await cleanupDetail(worker)).cleanupWaiting
+        return waiting?.message === cleanupAboutToRunText ? waiting : undefined
+      }, 15_000, "the card's cleanup about to run")
+      assert.deepEqual(between, { message: cleanupAboutToRunText, runs: [] })
+      release()
+      const result = await stopped
+      assert.match(result.message, /^Stopped Agent C's run on your answer to question 1\. The cleanup runs by itself\.$/)
+      await waitFor(() => worker.posts.some((entry) => entry.event === 'cleanup.finished') || undefined)
+      assert.equal((await cleanupDetail(worker)).cleanupWaiting, undefined)
+    },
+    QUESTIONS_TEAM
+  ))
+
 test('Stop for cleanup stops and names both lead runs that hold the wait', () =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
@@ -12553,7 +12587,8 @@ test('Stop for cleanup stops and names both lead runs that hold the wait', () =>
       assert.deepEqual((await cleanupDetail(worker)).cleanupWaiting?.runs, names)
 
       const result = await stopForCleanup(worker)
-      assert.ok(names.every((name) => result.message.includes(name)), result.message)
+      assert.equal(result.message, "Stopped Agent C's triage of round 2 and Agent C's run on your answer to question 1. The cleanup runs by itself.")
+      assert.deepEqual(result.notStopped ?? [], [])
       assert.deepEqual(fake.stops, [`ctx_${triage.id}`, `ctx_${run.id}`])
       await waitFor(() => allReleased(fake, ['task_1', 'task_2', 'task_3', run.id, triage.id]))
     },
@@ -12579,6 +12614,7 @@ test('an unconfirmed stop names the triage and keeps the wait, the worktree, the
 
       const result = await stopForCleanup(worker)
       assert.match(result.message, /^Could not stop Agent C's triage of round 1\./)
+      assert.deepEqual(result.notStopped, ["Agent C's triage of round 1"])
       assert.equal(result.waits, true)
       await settle(worker, 2)
       assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [TASK_A_KEY] })

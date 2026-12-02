@@ -6,6 +6,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { Agent, BoardItem, CardLinkTargets, FollowUpWhy, MergeView, OmittedDoneCard, QuestionRecord, RoundCommit, RoundPick, SavedReportInfo, TaskRound, TriageListed } from './protocol'
 import { briefField, briefSection, cardNamed, countsAsFailed, dependencyResolver, followUpCards, followUps, followUpWhy, indexByTask, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, personaName, triageCounts, triageListOf, triageReportItems, triageRunning, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
 import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
+import { joinAnd } from './shared/sentence'
 import { consultAnswerFile, writeWhole, type CardConsult, type CardReport, type RecordedRun, type RemovedCard } from './task-actions'
 
 export type DetailContext = {
@@ -189,16 +190,24 @@ export function cleanupRunName(hold: CleanupHold, name: (id: string) => string):
   return hold.kind === 'triage' ? `${name(hold.lead)}'s triage of round ${hold.round}` : `${name(hold.lead)}'s run on your answer to question ${hold.question}`
 }
 
-/** What the cleanup says while it waits: the runs it waits for, and that it runs by itself once their leads report. */
+/**
+ * What the cleanup says while it waits: the runs it waits for, that it runs by itself once their leads report, and where
+ * Stop is. The Stop sits only in the card's details on the board, so the sentence names it as a place, which stays true
+ * in the event log, in watch and in a command's answer too.
+ */
 export function cleanupWaitText(holds: CleanupHold[], name: (id: string) => string): string {
   const what = holds.map((hold) => (hold.kind === 'triage' ? `${cleanupRunName(hold, name)} is still running` : `${name(hold.lead)} is still acting on your answer to question ${hold.question}`))
   const leads = [...new Set(holds.map((hold) => name(hold.lead)))]
-  const runs = holds.length === 1 ? 'this run' : 'these runs'
-  return `The cleanup waits: ${joinAnd(what)}. It runs by itself once ${joinAnd(leads)} report${leads.length === 1 ? 's' : ''}. Choose Stop to end ${runs} and clean up now. Anything the lead has not written yet is lost.`
+  const one = holds.length === 1
+  const runs = one ? 'this run' : 'these runs'
+  return `The cleanup waits: ${joinAnd(what)}. It runs by itself once ${joinAnd(leads)} report${leads.length === 1 ? 's' : ''}. Stop in the card's details on the board ends ${runs} and cleans up now. Anything ${runs} ${one ? 'has' : 'have'} not written yet is lost.`
 }
 
-/** "a", "a and b", "a, b and c". */
-const joinAnd = (parts: string[]): string => (parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : (parts[0] ?? ''))
+/**
+ * What a Done card's details say once the runs its cleanup waited for have ended and the board has not reached the
+ * held-back cleanup yet: it is about to run, so there is nothing left to stop.
+ */
+export const cleanupAboutToRunText = 'The runs the cleanup waited for have ended. It runs by itself now.'
 
 /**
  * One Orca task of a card, for Remove card: what it is, the card or linked task it belongs to (`key`), its agent's

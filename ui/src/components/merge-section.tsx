@@ -8,6 +8,7 @@ import { toast } from 'sonner'
 import type { BoardItem, CleanupPart, CleanupWaiting, MergeStep, MergeView } from '@protocol'
 import { cleanupGroup, cleanupLines, mergeGroups, shortCommand, type CleanupGroup } from '@shared/merge-steps'
 import { CleanupStop } from './cleanup-stop'
+import { toastCleanupAnswer, type CleanupAnswer } from '@/lib/cleanup-toast'
 import { failureExcerpt, formatDuration, formatRunDuration, relativeTime, triageWaitText, type TriageVerdict } from '@shared/model'
 import { ConflictDialog } from '@/components/conflicts-view'
 import { CopyButton } from '@/components/copy-button'
@@ -331,6 +332,8 @@ function CleanupStep({
   onCleanUp: (stop?: true) => void
 }) {
   const lines = view.cleanupResult ? cleanupLines(view.cleanupResult) : null
+  // A wait with no run left is the held-back cleanup about to run: it says so and offers no Stop.
+  const stoppable = Boolean(waiting?.runs.length)
   const group = cleanupGroup(view.cleanupResult, { left, waiting: Boolean(waiting) })
   /** The person's click, by the group's outcome: a cleanup that ends another way opens or folds as that outcome says. */
   const [clicked, setClicked] = useState<{ state: CleanupGroup['state']; open: boolean } | null>(null)
@@ -368,14 +371,14 @@ function CleanupStep({
             setPinned(false)
           }}
         />
-        {(left || waiting) && (
+        {(left || stoppable) && (
           <div className="ml-auto flex flex-wrap justify-end gap-1.5">
             {left && (
               <Button variant="outline" size="xs" disabled={busy !== null} title="Closes the open sessions; removes the worktree and its branch once the branch has landed" onClick={() => press()}>
                 {busy === 'cleanup' && <Loader2 className="animate-spin" />} Clean up
               </Button>
             )}
-            {waiting && <CleanupStop runs={waiting.runs} size="xs" disabled={busy !== null} stopping={busy === 'stop-cleanup'} onStop={() => press(true)} />}
+            {stoppable && waiting && <CleanupStop runs={waiting.runs} size="xs" disabled={busy !== null} stopping={busy === 'stop-cleanup'} onStop={() => press(true)} />}
           </div>
         )}
       </div>
@@ -478,15 +481,17 @@ export function MergeSection({
       </div>
     ) : null
   }
-  const act = async (label: string, call: () => Promise<{ view: MergeView; message?: string }>) => {
+  const act = async (
+    label: string,
+    call: () => Promise<{ view: MergeView; message?: string; notStopped?: string[] }>,
+    /** How the answer's message shows: a cleanup's from its result, anything else as a success (the default). */
+    show: (answer: CleanupAnswer) => void = (answer) => toast.success(answer.message)
+  ) => {
     setBusy(label)
     try {
       const answer = await call()
       setView(answer.view)
-      if (answer.message) {
-        if (label === 'stop-cleanup') toast(answer.message)
-        else toast.success(answer.message)
-      }
+      if (answer.message) show({ message: answer.message, notStopped: answer.notStopped })
     } catch (failure) {
       toast.error(messageOf(failure))
     } finally {
@@ -647,14 +652,18 @@ export function MergeSection({
           asked={merge.cleanupAsked}
           onAskedUsed={merge.onCleanupAskedUsed}
           onCleanUp={(stop) =>
-            act(stop ? 'stop-cleanup' : 'cleanup', async () => {
-              const cleaned = await request('task.cleanup', { key: card.key, stop })
-              const next = await request('task.mergeStatus', { key: card.key })
-              merge.onCleaned()
-              // The Cleanup step shows what it did; the sentence, with its dispatch IDs, is in the plugin's log. A cleanup
-              // that waits for the lead's run did nothing yet: its sentence says so.
-              return { view: next.view ?? view, message: cleaned.waits ? cleaned.message : 'Clean up ran: the Cleanup step shows what it did.' }
-            })
+            act(
+              stop ? 'stop-cleanup' : 'cleanup',
+              async () => {
+                const cleaned = await request('task.cleanup', { key: card.key, stop })
+                const next = await request('task.mergeStatus', { key: card.key })
+                merge.onCleaned()
+                // The Cleanup step shows what it did; the sentence, with its dispatch IDs, is in the plugin's log. A cleanup
+                // that waits for the lead's run did nothing yet: its sentence says so.
+                return { view: next.view ?? view, message: cleaned.waits ? cleaned.message : 'Clean up ran: the Cleanup step shows what it did.', notStopped: cleaned.notStopped }
+              },
+              toastCleanupAnswer
+            )
           }
         />
       )}
