@@ -7491,7 +7491,20 @@ test("after the lead is renamed, the fix's review brief names the lead's current
       // Agent C is renamed Agent D between the send-back and the fix's review.
       const team = (await worker.request('team.load')) as TeamState
       const lead = team.config.agents.find((agent) => agent.id === 'agent-c') as Agent
-      const state = (await worker.request('team.saveAgent', { agent: { ...lead, name: 'Agent D' }, prompt: '# Agent D\nYou lead.\n', create: false })) as TeamState
+      // A card job can still hold a card after the start was recorded: the rename is refused while one runs, so try it
+      // again after that refusal, as a person in Settings would, and fail at once on any other error.
+      const state = await waitFor(
+        async () => {
+          try {
+            return (await worker.request('team.saveAgent', { agent: { ...lead, name: 'Agent D' }, prompt: '# Agent D\nYou lead.\n', create: false })) as TeamState
+          } catch (error) {
+            if (/is starting or changing a task/.test(error instanceof Error ? error.message : String(error))) return undefined
+            throw error
+          }
+        },
+        WAIT_MS,
+        "the board to accept the lead's rename to Agent D"
+      )
       assert.deepEqual(state.config.renamed, { 'agent-c': 'agent-d' })
       finish(fake.tasks[3], 'fix: retry on timeout')
       boardSees(bin, fake.tasks)
