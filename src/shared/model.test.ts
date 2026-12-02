@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementCycle, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
+import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, reviewOfRound, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementCycle, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
 import { parseMarkdown } from './markdown'
 import { lightDoneItem } from '../board-source'
 
@@ -1263,6 +1263,53 @@ test("the reviewer of a card's round is its review card's agent id, the one star
   assert.equal(roundReviewerId(card, [started('spec:a-review-x', 'a', '2026-11-09T09:00:00Z'), started('spec:b-review-x', 'b', '2026-11-09T10:00:00Z')], 1), 'b', 'the later start also sorts later')
   assert.equal(roundReviewerId(card, [started('spec:z-review-x', 'z', '2026-11-09T09:00:00Z'), started('spec:a-review-x', 'a', '2026-11-09T10:00:00Z')], 1), 'a', 'the later start sorts earlier')
   assert.equal(roundReviewerId(card, [started('spec:a-review-x', 'a', null), started('spec:b-review-x', 'b', '2026-11-09T10:00:00Z')], 1), 'b', 'an unknown time is a tie: the later spec name')
+})
+
+test("a round's review is found through the old spec file its agent's rename moved, or another letter case", () => {
+  const renamed = { 'agent-old': 'agent-new' }
+  const card = item({ key: 'spec:agent-new-x', specFile: 'tasks/agent-new-x.md', persona: 'agent-new' })
+  const review = (key: string, persona: string, reviews: string) => item({ key, persona, reviews, reviewRound: 1, taskId: 'task_r1' })
+  const old = review('spec:agent-b-review-x', 'agent-b', 'tasks/agent-old-x.md')
+  assert.equal(reviewOfRound(card, [card, old], 1, renamed), old, 'the old ID its agent renamed from')
+  assert.equal(reviewOfRound(card, [card, old], 1), null, 'without renamed the old file reaches no card')
+  assert.equal(roundReviewerId(card, [card, old], 1, renamed), 'agent-b')
+  const upper = review('spec:agent-b-review-x', 'agent-b', 'TASKS/AGENT-NEW-X.MD')
+  assert.equal(reviewOfRound(card, [card, upper], 1), upper, 'the same file in another letter case')
+})
+
+test("a review that reaches another card, also under an old ID, is never this card's review", () => {
+  const renamed = { 'agent-old': 'agent-new' }
+  const card = item({ key: 'spec:agent-new-x', specFile: 'tasks/agent-new-x.md', persona: 'agent-new' })
+  const other = item({ key: 'spec:agent-new-y', specFile: 'tasks/agent-new-y.md', persona: 'agent-new' })
+  const review = item({ key: 'spec:agent-b-review-y', persona: 'agent-b', reviews: 'tasks/agent-old-y.md', reviewRound: 1, taskId: 'task_r1' })
+  assert.equal(reviewOfRound(card, [card, other, review], 1, renamed), null)
+  assert.equal(reviewOfRound(other, [card, other, review], 1, renamed), review)
+})
+
+test("a spec left under an agent's old ID keeps its reviews: the file still there wins over its new-ID form", () => {
+  const renamed = { 'agent-old': 'agent-new' }
+  const leftover = item({ key: 'spec:agent-old-x', specFile: 'tasks/agent-old-x.md', persona: 'agent-old' })
+  const card = item({ key: 'spec:agent-new-x', specFile: 'tasks/agent-new-x.md', persona: 'agent-new' })
+  const leftoverReview = item({ key: 'spec:c-review-old-x', persona: 'c', reviews: 'tasks/agent-old-x.md', reviewRound: 1, taskId: 'task_c' })
+  const cardReview = item({ key: 'spec:b-review-new-x', persona: 'b', reviews: 'tasks/agent-new-x.md', reviewRound: 1, taskId: 'task_b' })
+  const items = [leftover, card, leftoverReview, cardReview]
+  assert.equal(reviewOfRound(card, items, 1, renamed), cardReview, 'the new file is the card the review names')
+  assert.equal(reviewOfRound(leftover, items, 1, renamed), leftoverReview, 'the leftover keeps its own review')
+  assert.equal(roundReviewerId(card, items, 1, renamed), 'b')
+  // The named file gone from the board (or not read with it): the review reaches the card through the rename.
+  assert.equal(reviewOfRound(card, [card, leftoverReview], 1, renamed), leftoverReview)
+})
+
+test("among a round's reviews under the old and the current spec file, the reader's order still picks the started later one", () => {
+  const renamed = { 'agent-old': 'agent-new' }
+  const card = item({ key: 'spec:agent-new-x', specFile: 'tasks/agent-new-x.md', persona: 'agent-new' })
+  const review = (key: string, reviews: string, taskId: string | null, createdAt: string | null) =>
+    item({ key, persona: 'agent-b', reviews, reviewRound: 1, taskId, createdAt })
+  const oldStarted = review('spec:a-review-x', 'tasks/agent-old-x.md', 'task_old', '2026-11-09T09:00:00Z')
+  const currentNotStarted = review('spec:b-review-x', 'tasks/agent-new-x.md', null, null)
+  assert.equal(reviewOfRound(card, [card, oldStarted, currentNotStarted], 1, renamed), oldStarted, 'a started review before one not started')
+  const currentLater = review('spec:b-review-x', 'tasks/agent-new-x.md', 'task_new', '2026-11-09T10:00:00Z')
+  assert.equal(reviewOfRound(card, [card, oldStarted, currentLater], 1, renamed), currentLater, 'the later start')
 })
 
 test('a review goes back by itself only on request changes or approve with changes, while rounds are left', () => {
@@ -2738,6 +2785,27 @@ test("the board starts Jev's reviewer whenever Jev is clear that some agent can 
   assert.deepEqual(boardReviewerPick({ ...card, proposedReviewer: 'b' }, [], auto, LEAD_TEAM, jev(0.49, 0.9)), { agent: 'b', how: { by: 'line', line: 'Reviewer' } }, "the spec's Reviewer line first")
   const sent = reported(2, boardRound(1), { reviewer: null })
   assert.deepEqual(boardReviewerPick(sent, [reviewOf(1, 'Request changes: fix it')], auto, LEAD_TEAM, jev(0.49, 0.9)), { agent: 'b', how: { by: 'fallback', why: 'reviewed the round it sent back' } }, 'the reviewer of the round the board sent back first')
+})
+
+test("after the card's agent gets a new ID, boardReviewerPick picks the reviewer of the round the board sent back", () => {
+  const renamed = { 'agent-a': 'agent-new' }
+  const card = reported(2, boardRound(1), {
+    key: 'spec:agent-new-x',
+    specFile: 'tasks/agent-new-x.md',
+    persona: 'agent-new',
+    reviewer: null
+  })
+  const review = item({
+    key: 'spec:b-review-old-x',
+    persona: 'b',
+    reviews: 'tasks/agent-a-x.md',
+    reviewRound: 1,
+    taskId: 'review_1',
+    status: 'completed',
+    report: { outcome: 'succeeded', subject: 'Request changes: fix it', body: 'The findings.', filesModified: [] }
+  })
+  const auto = { picker: 'me' as const, reviews: 'auto' as const, reviewRounds: 2 }
+  assert.deepEqual(boardReviewerPick(card, [card, review], auto, LEAD_TEAM, undefined, renamed), { agent: 'b', how: { by: 'fallback', why: 'reviewed the round it sent back' } })
 })
 
 test('Worker messages shows a terminal the watch replaced after the last message as news, not as an error', () => {
