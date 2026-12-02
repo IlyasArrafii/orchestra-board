@@ -10,6 +10,7 @@ import {
   roundPersona,
   savedReport,
   type CardHistory,
+  type CardTriage,
   type SavedReport
 } from './card-detail'
 import { cleanupLines } from './shared/merge-steps'
@@ -74,7 +75,7 @@ type Context = {
   rounds: TaskRound[]
   reviews: LinkedTask[]
   consults: LinkedTask[]
-  triages: ReturnType<typeof cardTriagesOf>
+  triages: CardTriage[]
   lines: string[]
   runs: RecordedRun[]
   agents: Agent[]

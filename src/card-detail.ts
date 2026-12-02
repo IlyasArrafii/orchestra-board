@@ -4,7 +4,7 @@
 import { access, open, readFile, rename, rm } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { Agent, BoardItem, CardLinkTargets, FollowUpWhy, MergeView, OmittedDoneCard, QuestionRecord, RoundCommit, RoundPick, SavedReportInfo, TaskRound, TriageListed } from './protocol'
-import { briefField, briefSection, cardNamed, dependencyResolver, followUpCards, followUps, followUpWhy, indexByTask, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, personaName, triageCounts, triageListOf, triageReportItems, triageRunning, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
+import { briefField, briefSection, cardNamed, countsAsFailed, dependencyResolver, followUpCards, followUps, followUpWhy, indexByTask, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, personaName, triageCounts, triageListOf, triageReportItems, triageRunning, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
 import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
 import { consultAnswerFile, writeWhole, type CardConsult, type CardReport, type RecordedRun, type RemovedCard } from './task-actions'
 
@@ -593,16 +593,34 @@ export function withTriageSavedReport(triage: BoardItem, history: CardHistory | 
   return saved ? { ...triage, savedReportText: saved } : triage
 }
 
-type CardTriage = {
+/** One of a card's triages, with the report and the items the board has of it. */
+export type CardTriage = {
+  /** Its round on the card; 1 for a triage that kept none. */
   round: number
+  /** Its Orca task ID; null while Orca has not started it. */
   taskId: string | null
+  /** The lead that triaged, as an agent ID; '' for a triage only the card's history kept without naming it. */
   persona: string
+  /** Orca's latest report of it; null when Orca has none, or when only the history keeps it. */
   report: BoardItem['report']
+  /** The report file the card's history kept for it; null when it kept none. */
   saved: SavedReport | null
+  /** Its Orca status as the board last read it; null when only the history keeps it (the history keeps no status). */
   status: BoardItem['status']
+  /**
+   * Whether Orca shows it blocked with its worker ended and no gate pending, as the board last read it
+   * (BoardItem.workerEnded); countsAsFailed reads it beside the status.
+   */
   workerEnded?: boolean
+  /** What the triage changed in the task's worktree, as the board saw on its completion; null when nothing or not kept. */
   worktreeChanged: string | null
+  /** The item list from its spec, else as the card's history kept it; null when neither holds it. */
   items: TriageListed[] | null
+  /**
+   * The outcomes it reported: Orca's latest report when it lists items in the board's format, else the saved full
+   * report's. Parsed for a failed triage too (its cards keep their Why lines), so a reader checks countsAsFailed
+   * before it counts them.
+   */
   reportItems: TriageItem[]
 }
 
@@ -706,7 +724,9 @@ export async function cardDetail(item: BoardItem, all: BoardItem[], context: Det
   const written = taskCard ? triageWritten(item, all, triaged, context) : { cards: [], removed: [] }
   // The cards a triage wrote, as the board shows them (no brief or report body), for the triage's Start buttons.
   const followUps = written.cards.map(({ brief: _brief, rounds: _rounds, ...card }) => ({ ...card, report: card.report ? { ...card.report, body: '' } : null }))
-  const counts = triages.length ? triageCounts(triaged) : null
+  // The Also line points to History, which shows a failed triage as nothing triaged: its items are not counted.
+  const counted = triages.filter((triage) => !countsAsFailed(triage)).flatMap((triage) => triage.reportItems)
+  const counts = triages.length ? triageCounts(counted) : null
   const why = item.followUpOf ? (await followUpReasons(item, all, context.teamFolder, context.renamed)).why : []
   // Where its own links lead on the full board, so its details can show a link to a card the snapshot leaves out.
   const targets = cardLinkTargets(item, all, context.renamed)
