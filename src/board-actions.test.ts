@@ -4780,6 +4780,62 @@ test('Closed closes the sessions of the card and keeps its worktree and branch',
   ), () => removeTempFolder(wt))
 })
 
+test("Remove card counts a session until Closed records that Orca holds no terminal for it", () => {
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Ship it', created_at: '2026-11-09 08:00:00' }
+  return withBoard(
+    { 'agent-a-ship-it.md': SHIP },
+    async ({ dir, bin, fake, worker }) => {
+      fake.tasks.push(task)
+      boardSees(bin, [task])
+      fake.releases.ctx_task_1 = { state: 'retained', reason: 'no_owned_resource' }
+      await worker.request('board.load', { force: true })
+      const plan = async () => ((await worker.request('task.removePlan', { key: SHIP_KEY })) as { plan: RemovalPlan }).plan
+      const record = join(dir, 'state', 'no-terminal-sessions.json')
+
+      assert.ok(!existsSync(record))
+      const missing = await plan()
+      assert.equal(missing.sessions, 1)
+      assert.deepEqual(missing.unread, [])
+
+      writeFileSync(record, 'invalid JSON')
+      const broken = await plan()
+      assert.equal(broken.sessions, 1)
+      assert.deepEqual(broken.unread, [])
+
+      const closed = (await worker.request('task.move', { key: SHIP_KEY, to: 'Done', verdict: 'Closed' })) as { message: string }
+      assert.match(closed.message, /1 session had no terminal left to close/)
+      assert.deepEqual(workerState(fake), { task_1: 'retained' })
+      assert.deepEqual([...(await readNoTerminalSessions(dir))], ['ctx_task_1'])
+      const detail = (await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }
+      assert.equal(detail.item.cleanup ?? null, null)
+      assert.equal((await plan()).sessions, 0)
+
+      fake.workers[0].terminalState = 'reclaimable'
+      assert.equal((await plan()).sessions, 1)
+    },
+    { git: true, workers: [retained('task_1')] }
+  )
+})
+
+test('Remove card and Left over count retained Dispatches on the same terminal once', () => {
+  const closed = `${SHIP.trimEnd()}\n\n## Review\nClosed — 2026-11-09 10:00 UTC.\n`
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Ship it', created_at: '2026-11-09 08:00:00' }
+  const first = retained(task.id)
+  return withBoard(
+    { 'agent-a-ship-it.md': closed },
+    async ({ bin, fake, worker }) => {
+      fake.tasks.push(task)
+      boardSees(bin, [task])
+      await worker.request('board.load', { force: true })
+      const detail = (await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }
+      const { plan } = (await worker.request('task.removePlan', { key: SHIP_KEY })) as { plan: RemovalPlan }
+      assert.equal(detail.item.cleanup?.sessions, 1)
+      assert.equal(plan.sessions, 1)
+    },
+    { workers: [first, { ...first, dispatchId: 'ctx_later' }] }
+  )
+})
+
 function checkSavedLegacyMergeSteps(status: 'completed' | 'failed') {
   const merged = `${SHIP.trimEnd()}\n\n## Review\nMerged — 2026-11-09 10:00 UTC (merged by Orchestra Board: orchestra/agent-a-ship-it is in main at abc1234).\n`
   const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status, task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }
