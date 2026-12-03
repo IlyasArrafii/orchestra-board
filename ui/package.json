@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "bun run build.ts",
+    "lint": "bun lint.ts",
     "typecheck": "tsc --noEmit -p ."
   },
   "dependencies": {

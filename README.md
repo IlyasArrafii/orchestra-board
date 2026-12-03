@@ -623,7 +623,7 @@ It writes only inside the team folder: specs and review specs in `tasks/`, `team
 ```
 orca-plugin.json   manifest
 src/               the worker (loaded as TypeScript, no build) and logic shared with the UI
-editor/            the built editor page; commit it after a UI change
+editor/            the built editor page; commit it after a UI change or a change to shared code the UI imports
 ui/                the editor's source: React 19, shadcn/ui, Tailwind 4, dnd-kit, sonner
 src/board-read.ts  the column rules, as the board reads them in Node
 scripts/orchestra-board.mjs  the board's command line, on Orca's own Node
@@ -650,6 +650,7 @@ orca plugin dev load .     # Orca asks for approval the first time
 cd ui
 bun run build              # writes ../editor/{index.html, main.js, main.css}
 bun run typecheck
+bun run lint               # builds, then fails when editor/ is not what the build writes
 
 cd ..
 orca plugin test .         # worker and shared-logic tests
@@ -659,6 +660,7 @@ orca plugin logs local.orchestra-board
 
 Notes:
 
+- The editor bundle takes in `src/shared/` and `src/protocol.ts` as well as `ui/src/`, so a change there can need the rebuild and the commit of `editor/` too. `bun run lint` in `ui/` builds the editor and fails, naming each file, when a file of `editor/` differs from git's index; run `bun run build` and commit `editor/` to fix it.
 - `ui/bun.lock` is for a standalone `bun install` inside `ui/`, which works for building but puts `node_modules` in the plugin folder.
 - Type checking `src/` needs Node's typings: extend `.orca/types/tsconfig.json` in a scratch tsconfig and add `node` to `types`.
 - Orca reloads the plugin on every save in a development folder, so it can crash briefly while several files change. `orca plugin list` should show `running` when you are done.

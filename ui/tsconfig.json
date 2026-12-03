@@ -43,6 +43,7 @@
   "include": [
     "src",
     "build.ts",
+    "lint.ts",
     "../src/shared/model.ts",
     "../src/shared/markdown.ts",
     "../src/protocol.ts"
