@@ -8,6 +8,7 @@ import { assert, test } from 'orca/testing'
 import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { testNodeCommand } from './test-node-command'
 import { readCardHistory, saveCardHistory, writeLanding } from './card-detail'
+import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import {
   CHECK_PREFIX,
   checkoutProblem,
@@ -1064,6 +1065,7 @@ test("the resolve brief embeds the procedure, names the conflict and the checks,
   assert.match(brief, /^# Resolve merge conflicts: Ship it$/m)
   assert.ok(!/^# Task:/m.test(brief))
   assert.match(brief, /^\*\*Resolves:\*\* tasks\/agent-a-ship-it\.md$/m)
+  assert.equal(brief.split(STOP_PROCESSES_RULE).length - 1, 1, 'the resolver brief carries the shared rule on stopping processes once')
   for (const part of [
     'git rebase main',
     'primary sources',

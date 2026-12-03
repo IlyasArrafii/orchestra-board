@@ -8,6 +8,7 @@ import { CLI_MODULES, CLI_SCRIPT, cliCommand, ensureCli, REQUEST_WAIT_SECONDS, w
 import { launcherName } from './node-launcher'
 import type { Agent, BoardPolicy, Priority } from './protocol'
 import { DEFAULT_BRIEF } from './shared/brief'
+import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 
 export const INBOX_DIR = 'inbox'
 export const GUIDE_FILE = 'CREATING-TASKS.md'
@@ -203,6 +204,8 @@ Written by the Orchestra Board plugin; it rewrites this file. When the person ty
 Starting agents: ${START_RULE}
 
 Chat sessions: ${CHAT_SESSION_RULE}
+
+Stopping processes: ${STOP_PROCESSES_RULE}
 
 ${TEXT_RULE}
 

@@ -8,6 +8,7 @@ import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { testNodeCommand } from './test-node-command'
 import { BOARD_STATE_FILE, boardText, CLI_MODULES, CLI_SCRIPT, cliCommand, cliScriptText, CONSOLE_INPUT_SCRIPT, ensureCliModules, LEGACY_SCRIPTS, READY_STATE_FILE, readyText, runtimeFolder, STATE_DIR, TASKS_STATE_FILE, tasksText, writeBoardState, writeReadyState } from './board-cli'
 import { archiveInboxFile, ASKING_RULES, CHAT_SESSION_RULE, commandsText, COMMANDS_FILE, DEFAULT_BRIEF, ensureGuide, GUIDE_FILE, guideText, INBOX_DIR, inboxBrief, parseInboxTask, readInbox, REQUESTS_DIR, SESSION_NEW_TAB_RULE, sessionBrief, sessionPrompt, SKILL_MARKER, skillPath, skillText, START_RULE, TEXT_RULE } from './inbox'
+import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { ARGS_FILE_ENV, ensureLauncher, launcherName, launcherText } from './node-launcher'
 import type { Agent, BoardItem, ReadyList } from './protocol'
 
@@ -388,6 +389,8 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     assert.ok(manual.includes(`## tasks\n\nRun this and show its output as it is:\n\n    ${command} tasks\n`), 'tasks prints what the board keeps current')
     assert.ok(!manual.includes('-Json'), 'no command reads the raw board JSON')
     assert.ok(manual.includes(`Chat sessions: ${CHAT_SESSION_RULE}`), 'agent sessions start, assign and review only through these commands')
+    assert.equal(manual.split(STOP_PROCESSES_RULE).length - 1, 1, 'ORCHESTRA.md carries the shared rule on stopping processes once')
+    assert.ok(manual.includes(`Stopping processes: ${STOP_PROCESSES_RULE}`), 'said among the rules the session follows')
     assert.match(manual, /Open with the agent's own work: run this with the agent's ID[^\n]*\n\n {4}[^\n]* tasks --agent <id>\n\n[^\n]*When it prints "No open cards\.", say "No open cards for <name>\."/)
     assert.match(manual, /Before the session ends[^\n]*run the same command again/)
     assert.match(manual, /## remove <task>[\s\S]*cannot be undone[\s\S]*A Merged card cannot be removed\./)

@@ -16,6 +16,7 @@ import { testNodeCommand } from './test-node-command'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, setRenameRunFileForTests, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
+import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca, type OrcaCall } from './board-read'
 import { BOARD_LOAD_BUDGET_BYTES, BOARD_LOAD_BUDGET_OBJECTS, panelCost } from './board-source'
 import { CardQueue, type CardLock, type CardRequest } from './card-queue'
@@ -6343,6 +6344,7 @@ test("with consults inside the session, a work spec's first start gets the consu
         assert.match(text, /When the spec leaves a design decision open, consult before you decide it/)
         assert.equal(rulesOf(text), 1)
         assert.equal(text.split(FOREGROUND_RULE).length - 1, 1, 'the work spec carries the shared rule once')
+        assert.equal(text.split(STOP_PROCESSES_RULE).length - 1, 1, 'the work spec carries the rule on stopping processes once')
         assert.match(text, /Keep this task as one commit on your branch\./)
         assert.match(text, /`git commit --amend`/)
         assert.match(text, /reads the work in progress in this worktree as it is: `git status`, `git diff`, and the new files/)
