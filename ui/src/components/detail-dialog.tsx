@@ -407,7 +407,8 @@ export function DetailDialog({
   // Jev's Noul saying nobody can review leaves the choice to you: nothing is prefilled.
   const nobodyReviews = jevNobodyFits(decision?.reviewer)
   const chosenReviewer = reviewerChoice ?? prefilledBy ?? (nobodyReviews ? undefined : reviewers[0]?.id)
-  const { hold, roundsText, doneNotReviewed, mergeHold, triage: triageNow } = cardReviewStatus({ ...item, review: card.review }, detail?.triageTasks, snapshot)
+  // A card left out of the board load keeps no review cards there: its details' review tasks tell its Reviewer row.
+  const { hold, roundsText, doneNotReviewed, mergeHold, triage: triageNow } = cardReviewStatus({ ...item, review: card.review }, detail?.triageTasks, { ...snapshot, reviewTasks: detail?.reviewTasks })
   const step = nextStep({
     item, board: snapshot.board, agents, decision, renamed: snapshot.renamed, items: snapshot.items, review: reviewCard,
     reviewFailed: snapshot.reviewFailed.includes(item.key), sendBackPending: snapshot.pendingSendBacks.includes(item.key),

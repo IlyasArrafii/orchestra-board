@@ -2587,6 +2587,60 @@ test('a compact Done card restores its history and review status when the full d
   assert.deepEqual(status.roundsText, ['Review rounds: 1 of 2 used'])
 })
 
+test('a Done card reviewed in an earlier round names its round whatever note sent it back', () => {
+  const context = { board: { reviewRounds: 2 }, agents: [], renamed: {} }
+  const status = (card: BoardItem, items: BoardItem[] = [card]) =>
+    cardReviewStatus(card, undefined, { ...context, items }).doneNotReviewed
+  const lines = [...personRound(2), 'Closed — 2026-11-10 10:00 UTC (Reviewer). Verified the recovered state.']
+  const done = (patch: Partial<BoardItem> = {}) =>
+    reported(2, lines, { column: 'Done', state: 'closed', label: 'Closed', review: { verdict: 'Closed', lines }, reviewer: null, ...patch })
+  const review1 = reviewOf(1, 'Approve: clean')
+
+  // No review card on the board and no hand-back in its lines: never reviewed.
+  assert.equal(status(done()), 'Not reviewed')
+  // The person's own note is no hand-back, but the board's review card of round 1 still counts it.
+  assert.equal(status(done(), [done(), review1]), 'Round 2 not reviewed')
+  const other = done({ key: 'spec:o-x', specFile: 'tasks/o-x.md' })
+  assert.equal(status(done(), [done(), other, { ...review1, reviews: 'tasks/o-x.md' }]), 'Not reviewed', 'a review of another card')
+  // A review that failed, or stopped without a report, gave no verdict.
+  assert.equal(status(done(), [done(), { ...review1, status: 'failed' }]), 'Not reviewed')
+  assert.equal(status(done(), [done(), { ...review1, status: 'blocked', workerEnded: true, report: null }]), 'Not reviewed')
+  // A review that completed counts even when Orca's result is not JSON, so its report is missing: the Reviewer tab
+  // shows it as "no verdict", and a review without a verdict is still a review that finished.
+  assert.equal(status(done(), [done(), { ...review1, report: null }]), 'Round 2 not reviewed', 'completed with no report')
+  // A Done card that is not a task card (a review, a consult or a triage of its own) names no round.
+  for (const card of [review1, leadTriage(1)]) assert.equal(status({ ...card, column: 'Done' }), null, 'not a task card')
+  // A card left out of the board load keeps no review cards with it: its details' review tasks tell the row.
+  assert.equal(
+    cardReviewStatus(done(), undefined, { ...context, items: [], reviewTasks: [review1] }).doneNotReviewed,
+    'Round 2 not reviewed',
+    'an omitted Done card'
+  )
+  assert.equal(
+    cardReviewStatus(done(), undefined, { ...context, items: [], reviewTasks: [{ ...review1, reviews: 'tasks/o-x.md' }] }).doneNotReviewed,
+    'Not reviewed',
+    'an omitted Done card with another card\'s review task'
+  )
+  // A review that names the spec by the agent's old ID still belongs to the card, through `renamed`.
+  const renamed = { ...context, renamed: { 'agent-b': 'b' } }
+  assert.equal(
+    cardReviewStatus(done({ specFile: 'tasks/b-x.md' }), undefined, { ...renamed, items: [done({ specFile: 'tasks/b-x.md' }), { ...review1, reviews: 'tasks/agent-b-x.md' }] }).doneNotReviewed,
+    'Round 2 not reviewed'
+  )
+  // The board's own hand-back is enough from the card's lines alone, as today.
+  const held = done({ review: { verdict: null, lines: boardRound(1) } })
+  assert.equal(status(held), 'Round 2 not reviewed')
+  // A review of the current round, and any other column, leave the row to the review.
+  assert.equal(status(done({ reviewer: { key: 'spec:b-review-x-r2', persona: 'b', round: 2, status: 'completed' } })), null)
+  for (const column of ['Backlog', 'In Progress', 'Under Review'] as const) assert.equal(status(done({ column })), null, column)
+  // The row reads the snapshot's review cards: right before the details load, and the same after.
+  const compact = lightDoneItem(done())
+  assert.deepEqual(compact.review?.lines, [])
+  assert.equal(status(compact, [compact, review1]), 'Round 2 not reviewed')
+  const opened = cardWithDetail(compact, done())
+  assert.equal(cardReviewStatus({ ...compact, review: opened.review }, opened.triageTasks, { ...context, items: [compact, review1] }).doneNotReviewed, 'Round 2 not reviewed')
+})
+
 test("Next step says the board starts the worker when a review's send-back is already written", () => {
   const input = { board: { picker: 'me' as const, reviews: 'ask' as const, reviewRounds: 1 }, agents: LEAD_TEAM, decision: undefined }
   const pendingStep = {
