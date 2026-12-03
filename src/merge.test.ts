@@ -31,6 +31,7 @@ import {
   trialMerge,
   worktreeOperation
 } from './merge'
+import type { CheckResult } from './merge'
 import type { BoardItem, MergeView } from './protocol'
 import { approveWithChanges, RESOLVE_NOTE_LIMIT, mergeBlocker, recordedMerge, reportedFailedText, roundsHoldMergeText, roundsUsedHold } from './shared/model'
 import { gitCall, uncommittedEntries } from './task-actions'
@@ -493,6 +494,81 @@ const FAILING_SOURCE = [
   ''
 ].join('\n')
 
+/** Five failing tests, the fourth a failing todo test: node's spec block writes it with a `⚠` line. */
+const FIVE_FAILING_SOURCE = [
+  "import { test } from 'node:test'",
+  "import assert from 'node:assert'",
+  '',
+  "test('first fails', () => { assert.equal(1, 2) })",
+  "test('second fails', () => { throw new Error('second broke') })",
+  "test('third fails', () => { assert.deepEqual([1], [2]) })",
+  "test('fourth is todo and fails', { todo: 'not finished yet' }, () => { assert.equal('a', 'b') })",
+  "test('fifth fails', () => { assert.deepEqual({ a: 1 }, { a: 2 }) })",
+  ''
+].join('\n')
+
+/** A failing test, a failing todo test whose reason passes the line cap, then a failing test after it. */
+const CUT_TODO_SOURCE = [
+  "import { test } from 'node:test'",
+  "import assert from 'node:assert'",
+  '',
+  "test('first fails', () => { assert.equal(1, 2) })",
+  `test('fourth is todo and fails', { todo: ${JSON.stringify('not finished yet '.repeat(1200))} }, () => { assert.equal('a', 'b') })`,
+  "test('fifth fails', () => { assert.equal(3, 4) })",
+  ''
+].join('\n')
+
+/** Two tests whose multi-line errors put the spec block more than 200 KB back from the end of the output. */
+const BIG_BLOCK_SOURCE = [
+  "import { test } from 'node:test'",
+  "const blob = (tag) => Array.from({ length: 3000 }, (_, i) => `${tag} line ${i} ${'x'.repeat(40)}`).join('\\n')",
+  "test('huge error one', () => { throw new Error(blob('one')) })",
+  "test('huge error two', () => { throw new Error(blob('two')) })",
+  ''
+].join('\n')
+
+/** A deepStrictEqual whose diff passes the cap, with the blank line node writes before its stack frame. */
+const DEEP_EQUAL_SOURCE = [
+  "import { test } from 'node:test'",
+  "import assert from 'node:assert'",
+  '',
+  "test('a deep equal', () => {",
+  "  const actual = Array.from({ length: 300 }, (_, i) => ({ id: i, name: `actual ${i}`, tags: ['a', 'b', `t${i}`] }))",
+  "  const expected = Array.from({ length: 300 }, (_, i) => ({ id: i, name: `expected ${i}`, tags: ['a', 'c', `t${i}`] }))",
+  '  assert.deepStrictEqual(actual, expected)',
+  '})',
+  ''
+].join('\n')
+
+/**
+ * Two failures: p's first error line is about 5,867 characters, under the 6,000 line cap, and leaves its test 80
+ * characters or fewer of room, so the block shows none of p's second error line and keeps u's one-line error after it.
+ */
+const EARLY_CUT_SOURCE = [
+  "import { test } from 'node:test'",
+  "test('p', () => { throw new Error('x'.repeat(5860) + '\\n' + 'y'.repeat(200)) })",
+  "test('u', () => { throw new Error('small') })",
+  ''
+].join('\n')
+
+/** EARLY_CUT_SOURCE's p, with u's error as two short lines, so the crossing line meets 80 characters or fewer of room. */
+const BAND_CUT_SOURCE = [
+  "import { test } from 'node:test'",
+  "test('p', () => { throw new Error('x'.repeat(5860) + '\\n' + 'y'.repeat(200)) })",
+  "test('u', () => { throw new Error('a'.repeat(50) + '\\n' + 'b'.repeat(20)) })",
+  ''
+].join('\n')
+
+/** Several hundred failing tests: the spec block passes 200 KB, as when a shared helper breaks. */
+const MANY_FAILING_SOURCE = [
+  "import { test } from 'node:test'",
+  "import assert from 'node:assert'",
+  'for (let index = 1; index <= 400; index += 1) {',
+  '  test(`case number ${index}`, () => { assert.equal(index, -index) })',
+  '}',
+  ''
+].join('\n')
+
 test('a coloured spec failure names the same test and block as the plain one', () => {
   const plain = failingTests(ONE_FAILING_PLAIN)
   const coloured = failingTests(ONE_FAILING_COLOURED)
@@ -679,12 +755,21 @@ test('a backticked TAP error message loses its quotes and escapes', () => {
 })
 
 /** Runs the node test runner on a file, returning its stdout as it was written (the spec reporter, or TAP with `--test-reporter=tap`). */
-function captureRun(dir: string, args: string[]): string {
-  const env: NodeJS.ProcessEnv = { ...process.env }
+function captureRun(dir: string, args: string[], extra: NodeJS.ProcessEnv = {}): string {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...extra }
   delete env.NODE_TEST_CONTEXT
   const run = spawnSync(`${testNodeCommand()} ${args.join(' ')}`, { cwd: dir, env, shell: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
   assert.equal(run.status, 1, String(run.stderr))
   return run.stdout
+}
+
+/** Runs a check that prints a captured spec output and exits 1, as a failing check would, through runCheck. */
+function runCaptured(dir: string, output: string, extra: NodeJS.ProcessEnv = {}): Promise<CheckResult> {
+  writeFileSync(join(dir, 'spec.txt'), output)
+  writeFileSync(join(dir, 'emit.mjs'), "import { readFileSync } from 'node:fs'\nprocess.stdout.write(readFileSync(new URL('./spec.txt', import.meta.url), 'utf8'))\nprocess.exit(1)\n")
+  const env: NodeJS.ProcessEnv = { ...process.env, ...extra }
+  delete env.NODE_TEST_CONTEXT
+  return runCheck(`${testNodeCommand()} emit.mjs`, dir, env, 60_000)
 }
 
 test('TAP with a giant expected/actual field is read without throwing, by the parser and in the board', async () => {
@@ -967,6 +1052,165 @@ test('a failure the runner names without a `test at` line counts, by its name al
   assert.ok(failing)
   assert.equal(failingDetail(failing), '2 failing tests: src/a.test.ts:5 adds one; src/broken.test.ts')
   assert.equal(failing.block, "src/a.test.ts:5 adds one\n  AssertionError: 1 !== 2\n\nsrc/broken.test.ts\n  SyntaxError: Unexpected token '}'")
+})
+
+test('a failing todo test is named with the tests after it, in the spec block and from TAP', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-todo-'))
+  writeFileSync(join(dir, 'five.test.mjs'), FIVE_FAILING_SOURCE)
+  return runWithCleanup(
+    async () => {
+      const captured = captureRun(dir, ['--test', 'five.test.mjs'])
+      const spec = failingTests(captured, dir)
+      const tap = failingTests(captureRun(dir, ['--test', '--test-reporter=tap', 'five.test.mjs']), dir)
+      const expected = [
+        { file: 'five.test.mjs', line: 4, name: 'first fails' },
+        { file: 'five.test.mjs', line: 5, name: 'second fails' },
+        { file: 'five.test.mjs', line: 6, name: 'third fails' },
+        { file: 'five.test.mjs', line: 7, name: 'fourth is todo and fails' },
+        { file: 'five.test.mjs', line: 8, name: 'fifth fails' }
+      ]
+      assert.ok(spec && tap)
+      assert.deepEqual(spec.tests, expected)
+      assert.deepEqual(tap.tests, expected)
+      assert.equal(failingDetail(spec), '5 failing tests: five.test.mjs:4 first fails; five.test.mjs:5 second fails; five.test.mjs:6 third fails and 2 more')
+      assert.ok(spec.block.includes('five.test.mjs:7 fourth is todo and fails\n'), 'the todo test is named without its duration or reason')
+      assert.ok(!spec.block.includes('not finished yet'))
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test('a failing todo test whose line the cap cut is still named, with the tests after it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-todo-cut-'))
+  writeFileSync(join(dir, 'cut.test.mjs'), CUT_TODO_SOURCE)
+  return runWithCleanup(
+    async () => {
+      const captured = captureRun(dir, ['--test', 'cut.test.mjs'])
+      const todoLine = captured.split('\n').find((text) => text.startsWith('⚠ fourth'))
+      assert.ok(todoLine && todoLine.length > 6000, `${todoLine?.length} characters: the todo line passes the cap`)
+      const spec = failingTests(captured, dir)
+      assert.ok(spec)
+      assert.deepEqual(spec.tests, [
+        { file: 'cut.test.mjs', line: 4, name: 'first fails' },
+        { file: 'cut.test.mjs', line: 5, name: 'fourth is todo and fails' },
+        { file: 'cut.test.mjs', line: 6, name: 'fifth fails' }
+      ])
+      assert.equal(failingDetail(spec), '3 failing tests: cut.test.mjs:4 first fails; cut.test.mjs:5 fourth is todo and fails; cut.test.mjs:6 fifth fails')
+      assert.ok(spec.block.includes('cut.test.mjs:5 fourth is todo and fails\n'), 'the cut line still names its test')
+      assert.ok(spec.block.includes('cut.test.mjs:6 fifth fails'), 'the tests after it are named too')
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test('a failing-tests block that starts more than 200 KB back is read whole by runCheck, and capped as before', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-big-block-'))
+  writeFileSync(join(dir, 'big.test.mjs'), BIG_BLOCK_SOURCE)
+  return runWithCleanup(
+    async () => {
+      const spec = captureRun(dir, ['--test', 'big.test.mjs'])
+      assert.ok(spec.lastIndexOf('✖ failing tests:') < spec.length - 200_000, `${spec.length} characters, block at ${spec.lastIndexOf('✖ failing tests:')}`)
+      const result = await runCaptured(dir, spec)
+      assert.equal(result.code, 1)
+      assert.ok(result.failing, 'the block is found without the tail window')
+      assert.deepEqual(result.failing.tests, [
+        { file: 'big.test.mjs', line: 3, name: 'huge error one' },
+        { file: 'big.test.mjs', line: 4, name: 'huge error two' }
+      ])
+      assert.equal(failingDetail(result.failing), '2 failing tests: big.test.mjs:3 huge error one; big.test.mjs:4 huge error two')
+      assert.ok(result.failing.block.length <= 6000, `${result.failing.block.length} characters`)
+      assert.ok(result.failing.block.startsWith('big.test.mjs:3 huge error one\n  Error: one line 0'), result.failing.block.slice(0, 80))
+      assert.match(result.failing.block, /… \d+ more lines\n\nand 1 more$/)
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test('a spec block with several hundred failures names their full count, past the old window', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-many-failures-'))
+  writeFileSync(join(dir, 'many.test.mjs'), MANY_FAILING_SOURCE)
+  return runWithCleanup(
+    async () => {
+      const spec = captureRun(dir, ['--test', 'many.test.mjs'])
+      const start = spec.lastIndexOf('✖ failing tests:')
+      assert.ok(start >= 0 && spec.length - start > 200_000, `${spec.length - start} characters of block`)
+      const result = await runCaptured(dir, spec)
+      assert.equal(result.code, 1)
+      assert.ok(result.failing)
+      assert.equal(result.failing.tests.length, 400)
+      assert.equal(failingDetail(result.failing), '400 failing tests: many.test.mjs:4 case number 1; many.test.mjs:4 case number 2; many.test.mjs:4 case number 3 and 397 more')
+      assert.ok(result.failing.block.length <= 6000, `${result.failing.block.length} characters`)
+      assert.match(result.failing.block, /\n\nand \d+ more$/)
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test("a capped deep-equal diff's blank line before its stack is not one of its more lines", async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-deep-equal-'))
+  writeFileSync(join(dir, 'deep.test.mjs'), DEEP_EQUAL_SOURCE)
+  return runWithCleanup(
+    async () => {
+      const failing = failingTests(captureRun(dir, ['--test', 'deep.test.mjs']), dir)
+      assert.ok(failing)
+      assert.equal(failingDetail(failing), '1 failing test: deep.test.mjs:4 a deep equal')
+      assert.match(failing.block, /\n {2}… 2935 more lines$/)
+      assert.ok(failing.block.length <= 6000, `${failing.block.length} characters`)
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test("a line that passes a test's room leaves the next test in the block: u with a one-line error", async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-early-cut-'))
+  writeFileSync(join(dir, 'p.test.mjs'), EARLY_CUT_SOURCE)
+  return runWithCleanup(
+    async () => {
+      const result = await runCaptured(dir, captureRun(dir, ['--test', 'p.test.mjs']))
+      assert.equal(result.code, 1)
+      assert.ok(result.failing)
+      assert.equal(failingDetail(result.failing), '2 failing tests: p.test.mjs:2 p; p.test.mjs:3 u')
+      assert.match(result.failing.block, /… 1 more line\n\np\.test\.mjs:3 u\n {2}Error: small$/)
+      assert.ok(result.failing.block.length <= 6000, `${result.failing.block.length} characters`)
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test("a crossing line that meets 80 characters or fewer of room keeps the next test in the block: u with a two-line error", async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-band-cut-'))
+  writeFileSync(join(dir, 'p.test.mjs'), BAND_CUT_SOURCE)
+  return runWithCleanup(
+    async () => {
+      const result = await runCaptured(dir, captureRun(dir, ['--test', 'p.test.mjs']))
+      assert.equal(result.code, 1)
+      assert.ok(result.failing)
+      assert.equal(failingDetail(result.failing), '2 failing tests: p.test.mjs:2 p; p.test.mjs:3 u')
+      assert.match(result.failing.block, / {2}… 1 more line\n\np\.test\.mjs:3 u\n {2}Error: a{50}\n {2}b{20}$/)
+      assert.ok(result.failing.block.length <= 6000, `${result.failing.block.length} characters`)
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test("a coloured check's tail keeps the plain 6,000 characters however dense the colour", async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-colour-tail-'))
+  // The dot reporter colours every dot: 20,000 passing tests give about 40,000 escape codes in about 200 KB.
+  writeFileSync(
+    join(dir, 'many.test.mjs'),
+    ["import { test } from 'node:test'", 'for (let index = 1; index <= 20000; index += 1) {', '  test(`passes ${index}`, () => {})', '}', "test('fails', () => { throw new Error('boom') })", ''].join('\n')
+  )
+  return runWithCleanup(
+    async () => {
+      const spec = captureRun(dir, ['--test', '--test-reporter=dot', 'many.test.mjs'], { FORCE_COLOR: '1' })
+      assert.ok(spec.includes('\u001b'), 'the capture is coloured')
+      const result = await runCaptured(dir, spec, { FORCE_COLOR: '1' })
+      assert.equal(result.code, 1)
+      assert.ok(!result.output.includes('\u001b'), 'the tail holds no escape character')
+      assert.equal(result.output.length, 6000, `${result.output.length} characters`)
+    },
+    () => removeTempFolder(dir)
+  )
 })
 
 test('three commits land as one with the latest message and author, and --no-ff keeps one merge commit with the why', async () => {
