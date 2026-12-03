@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { AlertTriangle, Bot, Gauge, Loader2, Minus, Plus, Sparkles, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { NOTIFY_SETTINGS, type Agent, type BoardPolicy, type DetectedAgent, type JevStatus, type MergeCheckConfig, type NotifyKind, type Team, type TeamState, type WatchStatus } from '@protocol'
-import { detectChange, MAX_MAX_WORKERS, MAX_REVIEW_ROUNDS, mergeCheckRowsAfterSave, MIN_MAX_WORKERS, MIN_REVIEW_ROUNDS, nameFromId, relativeTime, renamedFrom, reviewRoundsFlow, sameMergeChecks, triageLeadProblem, watchStatusLine } from '@shared/model'
+import { detectChange, MAX_CHECK_MINUTES, MAX_MAX_WORKERS, MAX_REVIEW_ROUNDS, mergeCheckRowsAfterSave, MIN_CHECK_MINUTES, MIN_MAX_WORKERS, MIN_REVIEW_ROUNDS, nameFromId, relativeTime, renamedFrom, reviewRoundsFlow, sameMergeChecks, triageLeadProblem, watchStatusLine } from '@shared/model'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -123,9 +123,20 @@ const WORKER = '__worker'
 
 /**
  * Approve & merge: the checks a team adds to the ones the board finds (board.checks, run from the repository root in
- * order), and who resolves a conflict (board.resolver: an agent, or each task's own worker).
+ * order), the time limit for each check, and who resolves a conflict.
  */
 function MergeSettings({ state, policy }: { state: TeamState; policy: ReturnType<typeof useBoardPolicy> }) {
+  const savedMinutes = state.config.board.checkMinutes
+  const [minutesDraft, setMinutesDraft] = useState<string | null>(null)
+  const minutes = minutesDraft ?? String(savedMinutes)
+  const checkMinutes = Number(minutes)
+  const canSaveMinutes = Number.isInteger(checkMinutes) && checkMinutes >= MIN_CHECK_MINUTES && checkMinutes <= MAX_CHECK_MINUTES && checkMinutes !== savedMinutes
+  useEffect(() => {
+    setMinutesDraft((draft) => Number(draft) === savedMinutes ? null : draft)
+  }, [savedMinutes])
+  const saveMinutes = async () => {
+    if (canSaveMinutes && await policy.save({ checkMinutes })) setMinutesDraft(null)
+  }
   const saved = state.config.board.checks
   const [rows, setRows] = useState<MergeCheckConfig[]>(saved)
   const previousSaved = useRef(saved)
@@ -185,6 +196,29 @@ function MergeSettings({ state, policy }: { state: TeamState; policy: ReturnType
             </>
           )}
         </div>
+      </div>
+      <div className="grid gap-1.5">
+        <Label htmlFor="check-minutes">Check time limit (minutes)</Label>
+        <div className="flex gap-2">
+          <Input
+            id="check-minutes"
+            type="number"
+            min={MIN_CHECK_MINUTES}
+            max={MAX_CHECK_MINUTES}
+            step={1}
+            value={minutes}
+            onChange={(event) => setMinutesDraft(Number(event.target.value) === savedMinutes ? null : event.target.value)}
+            disabled={policy.busy}
+            aria-describedby="check-minutes-help"
+            className="w-32"
+          />
+          <Button variant="outline" disabled={policy.busy || !canSaveMinutes} onClick={() => void saveMinutes()}>
+            Save
+          </Button>
+        </div>
+        <p id="check-minutes-help" className="text-[11px] text-muted-foreground">
+          Applies to each Approve &amp; merge check the board finds or the team adds. A check still running at the limit is stopped and fails.
+        </p>
       </div>
       <div className="grid gap-1.5">
         <Label id="resolver-label">Merge conflicts are resolved by</Label>

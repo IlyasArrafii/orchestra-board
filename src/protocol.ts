@@ -568,6 +568,8 @@ export type BoardPolicy = {
   leadTriage: boolean
   /** Settings → Board, "Merge checks": commands Approve & merge runs from the repository root, in order, after the ones it finds. */
   checks: MergeCheckConfig[]
+  /** Settings → Board → Check time limit: minutes each Approve & merge check can run (1 to 240, default 20). */
+  checkMinutes: number
   /** Settings → Board, "Merge conflicts are resolved by": an agent ID, or null for the task's worker. */
   resolver: string | null
 }

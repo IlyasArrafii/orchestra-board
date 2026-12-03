@@ -642,6 +642,15 @@ export function maxWorkersOf(value: unknown): number {
   return Number.isInteger(workers) && workers >= MIN_MAX_WORKERS && workers <= MAX_MAX_WORKERS ? workers : DEFAULT_MAX_WORKERS
 }
 
+export const MIN_CHECK_MINUTES = 1
+export const MAX_CHECK_MINUTES = 240
+export const DEFAULT_CHECK_MINUTES = 20
+
+/** A whole number of minutes in range, or the default for a missing or invalid setting. */
+export function checkMinutesOf(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= MIN_CHECK_MINUTES && value <= MAX_CHECK_MINUTES ? value : DEFAULT_CHECK_MINUTES
+}
+
 /** "1st", "2nd", "3rd", "11th": a place in the worker-slot queue. */
 export function ordinal(place: number): string {
   const tens = place % 100

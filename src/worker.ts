@@ -42,7 +42,6 @@ import {
 import { buildCardReport } from './card-report'
 import {
   beforeCheckWorktreeRemoval,
-  CHECK_TIMEOUT_MS,
   checkoutBranch,
   checkoutProblem,
   closeCheckWorktree,
@@ -2703,6 +2702,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       }
       Object.assign(trial, { state: 'passed', detail: `Tried in a temporary worktree of ${base} at ${commit.baseTip.slice(0, 7)}: no conflicts.` })
       const config = await readConfig(folder)
+      const { checkMinutes } = config.board
       const checks = await discoverChecks(gitCall, temp.path, config.board.checks, orcaCandidates()[0])
       const steps = checks.map((check) => mergeStep('check', check.name, check.command, check.worker ?? true))
       view.steps.push(...steps)
@@ -2716,7 +2716,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         entry.state = 'running'
         show()
         const at = Date.now()
-        const result = await runCheck(check.command, join(temp.path, check.cwd), env, CHECK_TIMEOUT_MS, signal)
+        const result = await runCheck(check.command, join(temp.path, check.cwd), env, checkMinutes * 60_000, signal)
         // A result read while the run was not aborted is news, even when the stop comes right after it. A killed
         // check is the stop's doing, not a failure: the stop writes nothing for it.
         if (signal.aborted) return
@@ -2726,7 +2726,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           continue
         }
         const why = result.timedOut
-          ? `Stopped after ${CHECK_TIMEOUT_MS / 60_000} minutes.`
+          ? `Stopped after ${checkMinutes} ${checkMinutes === 1 ? 'minute' : 'minutes'}, the Check time limit in Settings → Board.`
           : result.failing
             ? failingDetail(result.failing)
             : result.code === null

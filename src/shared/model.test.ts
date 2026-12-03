@@ -1,8 +1,13 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, reviewOfRound, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementCycle, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
+import { checkMinutesOf, alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, reviewOfRound, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementCycle, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
 import { parseMarkdown } from './markdown'
 import { lightDoneItem } from '../board-source'
+
+test('Check time limit accepts whole minutes in range and defaults to 20', () => {
+  for (const value of [undefined, 0, 241, 2.5, '30', null, 'text']) assert.equal(checkMinutesOf(value), 20, String(value))
+  for (const value of [1, 20, 30, 240]) assert.equal(checkMinutesOf(value), value)
+})
 
 test('merge check edits survive a save that returns the same saved checks in a new array', () => {
   const previousSaved = [{ name: 'Tests', command: 'bun test' }]
@@ -1590,7 +1595,7 @@ test('a held card waits for you, and is not one that waits for a reviewer', () =
   const held = reported(2, boardRound(1), { proposedReviewer: 'b' })
   const snapshot = (rounds: number) => ({
     items: [held],
-    board: { picker: 'lead' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'board' as const, leadTriage: false, reviewRounds: rounds, maxWorkers: 3, checks: [], resolver: null },
+    board: { picker: 'lead' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'board' as const, leadTriage: false, reviewRounds: rounds, maxWorkers: 3, checks: [], checkMinutes: 20, resolver: null },
     agents: [{ id: 'a', name: 'Agent A' }, { id: 'b', name: 'Agent B' }] as never,
     decisions: {},
     renamed: {},
@@ -1617,7 +1622,7 @@ test('a review that asks for changes with the rounds used waits for you, listed 
   const items = [afterSendBack.card, afterSendBack.review, heldReviewed.card, heldReviewed.review]
   const snapshot = (rounds: number, patch: Record<string, unknown> = {}) => ({
     items,
-    board: { picker: 'lead' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'ask' as const, consults: 'board' as const, leadTriage: false, reviewRounds: rounds, maxWorkers: 3, checks: [], resolver: null, ...patch },
+    board: { picker: 'lead' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'ask' as const, consults: 'board' as const, leadTriage: false, reviewRounds: rounds, maxWorkers: 3, checks: [], checkMinutes: 20, resolver: null, ...patch },
     agents: LEAD_TEAM,
     decisions: {},
     renamed: {},
@@ -1655,7 +1660,7 @@ test("a card with the lead's open questions waits for you, in any column and Don
   const reviewAsk = reported(1, [], { key: 'spec:a-review', specFile: 'tasks/a-review.md', openQuestions: 2 })
   const snapshot = {
     items: [done, answered, asking, reviewAsk],
-    board: { picker: 'lead' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'ask' as const, consults: 'board' as const, leadTriage: false, reviewRounds: 1, maxWorkers: 3, checks: [], resolver: null },
+    board: { picker: 'lead' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'ask' as const, consults: 'board' as const, leadTriage: false, reviewRounds: 1, maxWorkers: 3, checks: [], checkMinutes: 20, resolver: null },
     agents: team,
     decisions: {},
     renamed: {},
@@ -2747,7 +2752,7 @@ test("History marks the lead's hand-back as using no review round", () => {
 /** A snapshot of these items with Start reviews `ask`, these review rounds and these failed board starts. */
 const askSnapshot = (items: BoardItem[], reviewRounds: number, reviewFailed: string[] = []) => ({
   items,
-  board: { picker: 'lead' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'ask' as const, consults: 'board' as const, leadTriage: false, reviewRounds, maxWorkers: 3, checks: [], resolver: null },
+  board: { picker: 'lead' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'ask' as const, consults: 'board' as const, leadTriage: false, reviewRounds, maxWorkers: 3, checks: [], checkMinutes: 20, resolver: null },
   agents: LEAD_TEAM,
   decisions: {},
   renamed: {},

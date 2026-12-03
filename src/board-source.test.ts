@@ -3,7 +3,7 @@ import { assert, test } from 'orca/testing'
 import { BOARD_LOAD_BUDGET_BYTES, BOARD_LOAD_BUDGET_OBJECTS, childEnv, countColumns, emptySnapshot, isTeamFolder, lightItem, limitBoardLoad, panelCost, resolveTeamFolder, statusBarView } from './board-source'
 import type { BoardItem, BoardPolicy, BoardResult } from './protocol'
 
-const BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }
+const BOARD: BoardPolicy = { picker: 'jev', lead: null, branch: 'new', commands: true, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], checkMinutes: 20, resolver: null }
 const PANEL_FIELDS = { omittedDone: 0 }
 
 const items = (columns: BoardItem['column'][]) => columns.map((column, index) => ({ key: `k${index}`, column }) as BoardItem)
