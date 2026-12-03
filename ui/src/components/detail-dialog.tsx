@@ -348,10 +348,10 @@ export function DetailDialog({
   const leftRef = useRef<HTMLDivElement>(null)
   /** Go to merge was asked: scroll once the Report tab shows the Merge section (the details may still be loading). */
   const [mergeScroll, setMergeScroll] = useState(false)
-  /** Go to Cleanup was pressed this many times: the Cleanup group opens on the last one, so its lines show when scrolled to. */
-  const [cleanupAsked, setCleanupAsked] = useState(0)
+  /** A Go to Cleanup press not used yet: the Cleanup group opens on it, so its lines show when scrolled to. */
+  const [cleanupAsked, setCleanupAsked] = useState(false)
   // The press is used up once the Cleanup group opened for it: a later visit to the Report tab leaves the group as it is.
-  const useUpCleanupAsk = useCallback(() => setCleanupAsked(0), [])
+  const useUpCleanupAsk = useCallback(() => setCleanupAsked(false), [])
   const loaded = Boolean(detail)
   useEffect(() => {
     if (!mergeScroll) return
@@ -463,12 +463,12 @@ export function DetailDialog({
     onCleanupAskedUsed: useUpCleanupAsk,
     onCleaned: () => onChanged()
   }
-  // Go to Cleanup, on a card with a Merge section: the Report tab opens and scrolls to its Cleanup step, which holds Clean up.
+  // Go to Cleanup, on a card with a Merge section: the Report tab opens and scrolls to its Cleanup group, which holds Clean up.
   const showCleanup = () => {
     setOpenReviewKey(null)
     setTab('report')
     // The group opens to show what the cleanup did, even one the person folded.
-    setCleanupAsked((count) => count + 1)
+    setCleanupAsked(true)
     // The tab and the section render, and the section reads its view, before the step is there to scroll to.
     let tries = 0
     const scroll = () => {
@@ -691,7 +691,7 @@ export function DetailDialog({
         )
       case 'go-to-cleanup':
         return (
-          <TipButton key="go-to-cleanup" {...common} tip="Open the Report tab at the Merge section's Cleanup step, which has Clean up" onClick={showCleanup}>
+          <TipButton key="go-to-cleanup" {...common} tip="Open the Report tab at the Merge section's Cleanup group, which has Clean up" onClick={showCleanup}>
             Go to Cleanup <ChevronRight />
           </TipButton>
         )

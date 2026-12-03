@@ -56,11 +56,12 @@ export type MergeProps = {
   left: boolean
   waiting?: CleanupWaiting
   /**
-   * How many times the side panel's Go to Cleanup was pressed: it scrolled to the Cleanup group to read what the cleanup
-   * did, so the group opens there, even one the person folded.
+   * A Go to Cleanup press not used yet: the Merge section opens the Cleanup group for it, so what the cleanup did shows
+   * when scrolled to. Any place that scrolls to the Cleanup group sets it, so the group opens there, even one the
+   * person folded.
    */
-  cleanupAsked: number
-  /** The last press is used up: the group opened for it. */
+  cleanupAsked: boolean
+  /** The press is used up: the Cleanup group opened for it. */
   onCleanupAskedUsed: () => void
   /** After Clean up: the card's details are read again, so the side panel's "Left over" follows. */
   onCleaned: () => void
@@ -214,7 +215,7 @@ function GroupRow({
   className?: string
 }) {
   return (
-    <button type="button" className={cn('flex w-full min-w-0 items-baseline gap-1.5 rounded-sm text-left text-xs hover:bg-muted/50', className)} aria-expanded={open} onClick={onToggle}>
+    <button type="button" className={cn('flex min-w-0 items-baseline gap-1.5 rounded-sm text-left text-xs hover:bg-muted/50', className)} aria-expanded={open} onClick={onToggle}>
       <ChevronRight className={cn('size-3 shrink-0 translate-y-0.5 text-muted-foreground transition-transform', open && 'rotate-90')} />
       <Icon className={cn('size-3.5 shrink-0 translate-y-0.5', iconClass)} aria-label={label} />
       <span className="shrink-0 font-medium">{name}</span>
@@ -269,6 +270,7 @@ function Steps({ steps, conflicts, merged, onOpenConflict }: { steps: MergeStep[
               // A running group's total time is not known yet.
               time={group.state === 'running' ? null : group.ms}
               open={open}
+              className="w-full"
               onToggle={() => setToggled((current) => ({ ...current, [id]: !open }))}
             />
             {open && (
@@ -324,8 +326,8 @@ function CleanupStep({
   left: boolean
   waiting?: CleanupWaiting
   busy: string | null
-  /** How many times Go to Cleanup was pressed: a press opens the group, to read what the cleanup did. */
-  asked: number
+  /** A press not used yet: it opens the group, to read what the cleanup did; any place that scrolls here sets it. */
+  asked: boolean
   /** The press is used up: the group opened for it, so a later mount does not open it again. */
   onAskedUsed: () => void
   /** Runs the cleanup, or asks to stop the runs it waits for (`stop`). */
@@ -354,7 +356,7 @@ function CleanupStep({
     onCleanUp(stop)
   }
   return (
-    <div id={id} className="scroll-mt-4 space-y-1" aria-label="Cleanup">
+    <div id={id} className="@container scroll-mt-4 space-y-1" aria-label="Cleanup">
       <div className="flex min-h-6 min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <GroupRow
           name="Cleanup"
@@ -365,14 +367,17 @@ function CleanupStep({
           total={group.total}
           time={null}
           open={open}
-          className="flex-1"
+          // Basis auto, not 0: the row wraps, so Clean up and Stop go to a line of their own when they no longer fit
+          // beside the name and count, rather than shrinking the name under them.
+          className="flex-auto"
           onToggle={() => {
             setClicked({ state: group.state, open: !open })
             setPinned(false)
           }}
         />
         {(left || stoppable) && (
-          <div className="ml-auto flex flex-wrap justify-end gap-1.5">
+          <div className="ml-auto flex flex-wrap justify-end gap-1.5 @max-[300px]:basis-full">
+            {/* Under 300px, the card details' narrowest, the buttons take a line of their own rather than squeeze the name and count. */}
             {left && (
               <Button variant="outline" size="xs" disabled={busy !== null} title="Closes the open sessions; removes the worktree and its branch once the branch has landed" onClick={() => press()}>
                 {busy === 'cleanup' && <Loader2 className="animate-spin" />} Clean up
@@ -512,6 +517,35 @@ export function MergeSection({
   const mergeDetail = merged && view ? (mergeGroups(view.steps).find((group) => group.id === 'merge')?.steps[0]?.detail ?? null) : null
   // The round block above shows the same commit and the same files: a merged section does not say it again.
   const repeatsRound = Boolean(merged && commitsListed)
+  // Nothing of the section shows between the step groups and the Cleanup group: the two share the groups' 6px gap.
+  // Anything shown between them keeps its place and its own 10px gap. The Cleanup group stays in the same container
+  // either way, so a message that comes and goes does not remount it and lose the person's fold.
+  const cleanupFollowsSteps = Boolean(merged && view && !view.message)
+  const cleanupStep = merged && view ? (
+    <CleanupStep
+      id={cleanupStepId(card.key)}
+      view={view}
+      left={view.cleanupLeft || merge.left}
+      waiting={merge.waiting}
+      busy={busy}
+      asked={merge.cleanupAsked}
+      onAskedUsed={merge.onCleanupAskedUsed}
+      onCleanUp={(stop) =>
+        act(
+          stop ? 'stop-cleanup' : 'cleanup',
+          async () => {
+            const cleaned = await request('task.cleanup', { key: card.key, stop })
+            const next = await request('task.mergeStatus', { key: card.key })
+            merge.onCleaned()
+            // The Cleanup group shows what it did; the sentence, with its dispatch IDs, is in the plugin's log. A cleanup
+            // that waits for the lead's run did nothing yet: its sentence says so.
+            return { view: next.view ?? view, message: cleaned.waits ? cleaned.message : 'Clean up ran: the Cleanup group shows what it did.', notStopped: cleaned.notStopped }
+          },
+          toastCleanupAnswer
+        )
+      }
+    />
+  ) : null
 
   return (
     <section className="mt-1 space-y-2.5 border-t pt-3" aria-label="Merge">
@@ -618,54 +652,35 @@ export function MergeSection({
           {merge.triage.lead}'s triage changed the task's worktree ({merge.triage.changed}). The review did not see this change: check it before you merge.
         </p>
       )}
-      {view && <Steps steps={view.steps} conflicts={view.conflicts} merged={Boolean(merged)} onOpenConflict={hasConflicts ? (path) => setConflictsAt({ path }) : undefined} />}
-      {view?.message && <p className={cn('text-xs [overflow-wrap:anywhere]', phase === 'failed' || phase === 'conflict' ? 'text-destructive' : 'text-muted-foreground')}>{view.message}</p>}
-      {resolver?.restored && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{resolver.restored}</p>}
-      {resolver && pausedSince && (
-        <p className="flex items-center gap-1.5 text-xs text-status-review [overflow-wrap:anywhere]">
-          <Pause className="size-3.5 shrink-0" />
-          <span>
-            {resolver.resetAt
-              ? `${resolver.name} paused: usage limit, resets ${resolver.resets ?? 'soon'}`
-              : <>{resolver.name} paused without reporting (since <time dateTime={pausedSince} title={fullTime.format(Date.parse(pausedSince))}>{clockTime.format(Date.parse(pausedSince))}</time>).</>}
-            {resolver.waiting ? ' It has shown no activity since, and waits for you.' : ''}
-          </span>
-        </p>
-      )}
-      {resolver && !pausedSince && (
-        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <Loader2 className="size-3.5 animate-spin" /> {resolver.name} is resolving the conflicts in the task's worktree (started {formatDuration(Math.max(0, now - Date.parse(resolver.startedAt)))} ago).
-        </p>
-      )}
-      {view?.resolver?.report && phase === 'resolved' && (
-        <p className="text-xs [overflow-wrap:anywhere]">
-          <span className="text-status-done">{view.resolver.name} resolved the conflicts:</span> {view.resolver.report}
-        </p>
-      )}
-      {merged && view && (
-        <CleanupStep
-          id={cleanupStepId(card.key)}
-          view={view}
-          left={view.cleanupLeft || merge.left}
-          waiting={merge.waiting}
-          busy={busy}
-          asked={merge.cleanupAsked}
-          onAskedUsed={merge.onCleanupAskedUsed}
-          onCleanUp={(stop) =>
-            act(
-              stop ? 'stop-cleanup' : 'cleanup',
-              async () => {
-                const cleaned = await request('task.cleanup', { key: card.key, stop })
-                const next = await request('task.mergeStatus', { key: card.key })
-                merge.onCleaned()
-                // The Cleanup step shows what it did; the sentence, with its dispatch IDs, is in the plugin's log. A cleanup
-                // that waits for the lead's run did nothing yet: its sentence says so.
-                return { view: next.view ?? view, message: cleaned.waits ? cleaned.message : 'Clean up ran: the Cleanup step shows what it did.', notStopped: cleaned.notStopped }
-              },
-              toastCleanupAnswer
-            )
-          }
-        />
+      {view && (
+        <div className="space-y-2.5">
+          <Steps steps={view.steps} conflicts={view.conflicts} merged={Boolean(merged)} onOpenConflict={hasConflicts ? (path) => setConflictsAt({ path }) : undefined} />
+          {view.message && <p className={cn('text-xs [overflow-wrap:anywhere]', phase === 'failed' || phase === 'conflict' ? 'text-destructive' : 'text-muted-foreground')}>{view.message}</p>}
+          {resolver?.restored && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{resolver.restored}</p>}
+          {resolver && pausedSince && (
+            <p className="flex items-center gap-1.5 text-xs text-status-review [overflow-wrap:anywhere]">
+              <Pause className="size-3.5 shrink-0" />
+              <span>
+                {resolver.resetAt
+                  ? `${resolver.name} paused: usage limit, resets ${resolver.resets ?? 'soon'}`
+                  : <>{resolver.name} paused without reporting (since <time dateTime={pausedSince} title={fullTime.format(Date.parse(pausedSince))}>{clockTime.format(Date.parse(pausedSince))}</time>).</>}
+                {resolver.waiting ? ' It has shown no activity since, and waits for you.' : ''}
+              </span>
+            </p>
+          )}
+          {resolver && !pausedSince && (
+            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Loader2 className="size-3.5 animate-spin" /> {resolver.name} is resolving the conflicts in the task's worktree (started {formatDuration(Math.max(0, now - Date.parse(resolver.startedAt)))} ago).
+            </p>
+          )}
+          {view?.resolver?.report && phase === 'resolved' && (
+            <p className="text-xs [overflow-wrap:anywhere]">
+              <span className="text-status-done">{view.resolver.name} resolved the conflicts:</span> {view.resolver.report}
+            </p>
+          )}
+          {/* The group keeps this place whatever shows between it and the step groups: -4px makes the container's 10px gap the groups' 6px. */}
+          {cleanupStep && <div className={cleanupFollowsSteps ? '-mt-1' : undefined}>{cleanupStep}</div>}
+        </div>
       )}
       {!merged && (
         <div className="flex flex-wrap items-center justify-end gap-2">
