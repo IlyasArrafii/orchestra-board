@@ -350,7 +350,7 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     await ensureGuide(team, on)
     const manual = readFileSync(join(team, COMMANDS_FILE), 'utf8')
     const command = cliCommand(team)
-    assert.equal(command, process.platform === 'win32' ? `"${join(team, 'orchestra-board.cmd')}"` : `sh "${join(team, 'orchestra-board.sh')}"`)
+    assert.equal(command, process.platform === 'win32' ? `"${join(team, 'orchestra-board.cmd')}"` : `sh '${join(team, 'orchestra-board.sh')}'`)
     assert.ok(manual.includes(`- The board's command line: \`${command}\`. It runs ${join(team, CLI_SCRIPT)} on the Node inside Orca`), 'ORCHESTRA.md names the launcher')
     assert.ok(!/\.ps1|pwsh -NoLogo|-File /.test(manual), 'no command runs PowerShell')
     const setup = manual.slice(manual.indexOf('## setup'), manual.indexOf('## agents'))

@@ -7,7 +7,7 @@ import { assert, test } from 'orca/testing'
 import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup } from './test-temp-folder'
 import { BOARD_TERMINAL_SCRIPT, BOARD_TERMINAL_TITLE, boardTerminalCreateArgs, ensureBoardTerminal } from './board-terminal'
 import { CONSOLE_INPUT_SCRIPT } from './board-cli'
-import { launcherName, launcherText } from './node-launcher'
+import { ensureLauncher, launcherCommand, launcherName, launcherText } from './node-launcher'
 
 const NOTE = 'Orchestra Board: agents it starts report here; the board answers them, nothing to do in this tab.'
 
@@ -156,7 +156,7 @@ test("the command the board passes to terminal create runs the Node launcher, an
     const posix = await ensureBoardTerminal(dir, '/Applications/Orca.app/Contents/MacOS/Orca', 'posix')
     assert.equal(readFileSync(input, 'utf8'), inputSource, 'writing the terminal program refreshes the console input module')
     assert.deepEqual(boardTerminalCreateArgs('/code/app', posix, 'posix'), [
-      'terminal', 'create', '--worktree', 'path:/code/app', '--title', BOARD_TERMINAL_TITLE, '--command', `sh "${join(dir, 'board-terminal.sh')}"`
+      'terminal', 'create', '--worktree', 'path:/code/app', '--title', BOARD_TERMINAL_TITLE, '--command', `sh '${join(dir, 'board-terminal.sh')}'`
     ], 'macOS and Linux: the .sh through sh, in the login shell')
     const sh = readFileSync(join(dir, 'board-terminal.sh'), 'utf8')
     assert.ok(sh.includes(`ELECTRON_RUN_AS_NODE=1 exec '/Applications/Orca.app/Contents/MacOS/Orca' "$(dirname "$0")/board-terminal.mjs"`), 'the .sh runs Orca as Node on the program')
@@ -164,5 +164,41 @@ test("the command the board passes to terminal create runs the Node launcher, an
       assert.ok(!args.some((arg) => /pwsh|powershell|\.ps1/i.test(arg)), `no PowerShell: ${args.join(' ')}`)
     }
     assert.equal(readFileSync(join(dir, BOARD_TERMINAL_SCRIPT), 'utf8'), readFileSync(new URL('../scripts/board-terminal.mjs', import.meta.url), 'utf8'), "the team folder holds the plugin's program")
+  }, () => removeTempFolder(dir))
+})
+
+test('on macOS and Linux the launcher command single-quotes the path, a quote in it closed, escaped and reopened', () => {
+  assert.equal(launcherCommand('/code/app/board-terminal.sh', 'posix'), "sh '/code/app/board-terminal.sh'")
+  assert.equal(launcherCommand("/code/it's/board-terminal.sh", 'posix'), `sh '/code/it'\\''s/board-terminal.sh'`)
+  assert.equal(launcherCommand('C:\\Program Files\\Orca\\board-terminal.cmd', 'windows'), '"C:\\Program Files\\Orca\\board-terminal.cmd"', 'Windows: unchanged')
+})
+
+/** Whether `sh` runs here: the shell the board's command for macOS and Linux runs the launcher in. */
+const shRuns = (() => {
+  const ran = spawnSync('sh', ['-c', 'true'], { windowsHide: true })
+  return ran.error === undefined && ran.status === 0
+})()
+
+nodeTest('through sh, the launcher command runs the launcher in a team folder whose name holds $HOME, a backtick, a quote and a space', { skip: !shRuns && 'sh is not on PATH: skipped' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-shell-'))
+  return runWithCleanup(async () => {
+    const team = join(dir, "team $HOME `echo ran` it's")
+    mkdirSync(team)
+    const script = 'launcher-ran.mjs'
+    writeFileSync(join(team, script), [
+      "import { writeFileSync } from 'node:fs'",
+      "import { fileURLToPath } from 'node:url'",
+      "import { dirname, join } from 'node:path'",
+      "writeFileSync(join(dirname(fileURLToPath(import.meta.url)), 'ran.txt'), '')",
+      ''
+    ].join('\n'))
+    const launcher = await ensureLauncher(team, script, process.execPath, 'posix')
+    const command = launcherCommand(launcher, 'posix')
+    assert.equal(command, `sh '${launcher.replace(/'/g, `'\\''`)}'`, 'the launcher path as a single-quoted literal')
+    // As Orca types the command into the login shell, from outside the team folder.
+    const ran = spawnSync('sh', ['-c', command], { cwd: dir, encoding: 'utf8', windowsHide: true })
+    assert.equal(ran.status, 0, `the command runs: ${ran.stderr}`)
+    assert.equal(ran.stdout, '', 'nothing in the path ran as a command')
+    assert.ok(existsSync(join(team, 'ran.txt')), 'the program in the team folder ran')
   }, () => removeTempFolder(dir))
 })
