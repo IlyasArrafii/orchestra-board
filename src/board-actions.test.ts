@@ -12070,6 +12070,84 @@ const SHIPPED_A = `${TASK_A.trimEnd()}\n\n## Review\nMerged — 2026-11-09 10:00
 const questionSteps = (item: BoardItem | null) =>
   historySteps(item as BoardItem, [AGENT_A, AGENT_B, AGENT_C].map((agent) => ({ ...agent, team: null, model: null, effort: null, color: '', note: '' }))).filter((step) => /^Question \d+ for you$/.test(step.title))
 
+nodeTest('a board read overlapped by an agent rename leaves questions under the new card key', { timeout: 12 * WAIT_MS }, (t) =>
+  withBoard({ 'agent-a-ship-it.md': SHIPPED_A }, async ({ dir, worker }) => {
+    await waitForBoardWork()
+    holdQuestions(dir,
+      { ...answeredQuestion(SHIP_IT), status: 'open', answer: null },
+      { ...answeredQuestion(SHIP_IT, 2), status: 'dismissed', answer: null, closed: { by: 'dismissed', relayedBy: null, at: ACTED_AT } }
+    )
+    await loadBoard(worker)
+    await waitForBoardWork()
+
+    const oldKey = SHIP_IT.key
+    const newKey = 'spec:renamed-agent-ship-it'
+    const newSpec = 'tasks/renamed-agent-ship-it.md'
+    const pass = queueGate('the pass to reach the log with the old card key')
+    const resume = queueGate('permission for the pass to process questions')
+    const checkedQuestions = queueGate('the pass to finish processing questions')
+    let heldRead = false
+    const observe = EventLog.prototype.observe
+    t.mock.method(EventLog.prototype, 'observe', async function (this: EventLog, ...args: Parameters<typeof observe>) {
+      if (!heldRead && args[1].some((item) => item.key === oldKey)) {
+        heldRead = true
+        pass.open()
+        await resume.wait()
+      }
+      return observe.apply(this, args)
+    })
+    const writeCards = EventLog.prototype.writeCards
+    t.mock.method(EventLog.prototype, 'writeCards', function (this: EventLog, ...args: Parameters<typeof writeCards>) {
+      if (heldRead) checkedQuestions.open()
+      return writeCards.apply(this, args)
+    })
+    const { held, release } = holdWaitingRecordMove(t, StartQueue.prototype, oldKey)
+    const expected = [[1, newKey, newSpec, 'open'], [2, newKey, newSpec, 'dismissed']]
+    const locations = () => storedQuestions(dir).map((question) => [question.n, question.card, question.spec, question.status])
+    let saving: Promise<TeamState> | undefined
+    try {
+      const before = await loadBoard(worker)
+      assert.ok(before.items.some((item) => item.key === oldKey))
+      await pass.wait()
+      saving = renameAgent(worker, 'agent-a', 'Renamed Agent')
+      await Promise.race([held.wait(), saving.then(() => assert.fail('the rename finished before the record move was held'))])
+      assert.ok(existsSync(join(dir, newSpec)))
+      assert.deepEqual(locations(), expected, 'the rename moved both questions')
+
+      resume.open()
+      await checkedQuestions.wait()
+      assert.deepEqual(locations(), expected, 'the stale read left both questions under the new key')
+    } finally {
+      resume.open()
+      release.open()
+      await saving
+    }
+
+    const after = await loadBoard(worker)
+    await waitForBoardWork()
+    assert.equal(after.items.find((item) => item.key === newKey)?.openQuestions, 1)
+    const { item } = (await worker.request('board.item', { key: newKey })) as { item: BoardItem }
+    assert.deepEqual(questionSteps(item).map((step) => [step.title, step.aside]), [
+      ['Question 1 for you', 'open'],
+      ['Question 2 for you', 'dismissed by you']
+    ])
+  }, QUESTIONS_TEAM))
+
+nodeTest('the board read after an agent rename follows a spec renamed by hand', { timeout: 4 * WAIT_MS }, () =>
+  withBoard({ 'agent-a-ship-it.md': SHIPPED_A }, async ({ dir, worker }) => {
+    await waitForBoardWork()
+    holdQuestions(dir, { ...answeredQuestion(SHIP_IT), status: 'open', answer: null })
+    const newSpec = 'tasks/agent-a-ship-it-now.md'
+    renameSync(join(dir, 'tasks/agent-a-ship-it.md'), join(dir, newSpec))
+
+    await renameAgent(worker, 'agent-b', 'Renamed Agent')
+    await waitForBoardWork()
+
+    assert.deepEqual(storedQuestions(dir).map((question) => [question.n, question.card, question.spec, question.status]), [
+      [1, 'spec:agent-a-ship-it-now', newSpec, 'open']
+    ])
+  }, QUESTIONS_TEAM))
+
 test("an agent rename moves a Done card's acted-on and dismissed questions with its spec, so its History shows them under the new name", () =>
   withBoard(
     { 'agent-a-ship-it.md': SHIPPED_A },
