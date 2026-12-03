@@ -8425,6 +8425,8 @@ const shipASpecs = () => ({ 'agent-a-ship-it.md': SHIP_A_REWORKED, 'agent-b-revi
 const SHIP_A_FILES = ['tasks/agent-b-review-ship-it.md', 'tasks/agent-b-consult-ship-it.md', 'tasks/agent-b-triage-ship-it.md', 'state/consult-answers/agent-b-consult-ship-it.md', 'state/history/agent-a-ship-it.json', 'tasks/agent-a-ship-it.md']
 const shipAWorkers = (...extra: string[]) => ['task_1', 'task_2', 'task_3', 'task_4', ...extra].map(retained)
 const REMOVE_TEAM = { git: true, agents: [AGENT_A, AGENT_B] }
+/** A lead of the team, who has no agent CLI (an empty one): it may still sign a request. */
+const LEAD_NO_CLI = { id: 'agent-lead', name: 'Agent Lead', role: 'Lead', agent: '', active: true }
 const hasShipABranch = (repo: string) => String(git(repo, 'branch', '--list', SHIP_A_BRANCH)).trim() !== ''
 
 /**
@@ -9037,6 +9039,54 @@ test('orchestra-board remove --replaced-by prints the cycle through an inherited
   }, REMOVE_AGENTS)
 })
 
+test('orchestra-board remove with an agent signs the replacement\'s and each moved dependent\'s History lines as that agent, as a steer is signed', () =>
+  withBoard(apiSpecs(), async ({ dir, worker }) => {
+    await loadBoard(worker)
+    writeRequest(dir, 'replace-agent.json', { action: 'remove', task: 'tasks/agent-a-old-api.md', replacedBy: 'New API', agent: 'Agent B' })
+    // API notes has not started here, so it moves too.
+    const message = 'Removed "Old API". "API docs" waits for "New API" now. "API notes" waits for "New API" now. "New API" waits for Design the schema too. Deleted tasks/agent-a-old-api.md.'
+    assert.deepEqual(await requestOutcome(worker, dir, 'replace-agent.json'), { ok: true, message })
+    assert.match(specText(dir, 'agent-a-new-api.md'), /\n## Review\nReplaces — \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \(agent-b via Orchestra Board\)\. Old API\n$/, "the replacement's line is signed by the agent")
+    assert.match(specText(dir, 'agent-a-api-docs.md'), /\nNow waits for — \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \(agent-b via Orchestra Board\)\. New API \(replaced Old API\)\n$/, "the moved dependent's line is signed by the agent")
+    assert.match(specText(dir, 'agent-a-api-notes.md'), /\nNow waits for — \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \(agent-b via Orchestra Board\)\. New API \(replaced Old API\)\n$/, 'each moved dependent is signed')
+    const docs = (await boardItems(worker)).find((item) => item.title === 'API docs') as BoardItem
+    assert.equal(historySteps(docs).find((step) => step.title === 'Now waits for New API (replaced Old API)')?.by, 'agent-b via Orchestra Board')
+  }, REMOVE_AGENTS))
+
+test('a lead, an agent with no CLI, may sign a removal with the agent it names', () =>
+  withBoard(apiSpecs(), async ({ dir, worker }) => {
+    await loadBoard(worker)
+    writeRequest(dir, 'replace-lead.json', { action: 'remove', task: 'Old API', replacedBy: 'New API', agent: 'Agent Lead' })
+    const outcome = await requestOutcome(worker, dir, 'replace-lead.json')
+    assert.equal(outcome.ok, true, outcome.message)
+    assert.match(specText(dir, 'agent-a-new-api.md'), /\n## Review\nReplaces — \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \(agent-lead via Orchestra Board\)\. Old API\n$/, 'a lead signs as itself')
+  }, { agents: [AGENT_A, AGENT_B, LEAD_NO_CLI] }))
+
+test('a removal that names no agent of the team is refused with the team\'s agents, and every spec, card, worktree and branch stays as it was', () => {
+  const branch = 'orchestra/agent-a-old-api'
+  const specs = { ...apiSpecs(), 'agent-a-old-api.md': OLD_API.replace('**Priority:** P1', `**Priority:** P1\n**Branch:** ${branch}`) }
+  return withBoard(specs, async ({ dir, fake, worker }) => {
+    const repo = dirname(dir)
+    const wt = join(repo, 'old-worktree')
+    git(repo, 'worktree', 'add', '-q', '-b', branch, wt)
+    writeFileSync(join(wt, 'draft.txt'), 'draft\n')
+    fake.worktrees.push({ id: `repo1::${wt}`, repoId: 'repo1', path: wt, branch: `refs/heads/${branch}`, baseRef: 'main' })
+    const head = String(git(wt, 'rev-parse', 'HEAD'))
+    await loadBoard(worker)
+
+    writeRequest(dir, 'replace-nobody.json', { action: 'remove', task: 'Old API', replacedBy: 'New API', agent: 'nobody' })
+    assert.deepEqual(await requestOutcome(worker, dir, 'replace-nobody.json'), {
+      ok: false,
+      message: '"nobody" is no agent of the team. The agents are: Agent A (agent-a), Agent B (agent-b).'
+    })
+    for (const [name, value] of Object.entries(specs)) assert.equal(specText(dir, name), value, `${name} is unchanged`)
+    assert.ok(!existsSync(join(dir, 'state', 'removed-tasks.json')), 'nothing is removed')
+    assert.ok((await loadBoard(worker)).items.some((item) => item.key === OLD_API_KEY), 'the card stays')
+    assert.equal(readFileSync(join(wt, 'draft.txt'), 'utf8'), 'draft\n')
+    assert.equal(String(git(repo, 'rev-parse', branch)), head)
+  }, { ...REMOVE_AGENTS, git: true })
+})
+
 test('when a link cannot move, nothing is removed, the specs already written get their text back, and the board says which spec failed', () =>
   withBoard(apiSpecs(), async ({ dir, worker }) => {
     await loadBoard(worker)
@@ -9066,6 +9116,13 @@ test('orchestra-board remove --replaced-by does what Remove card with Replaced b
     assert.equal(dependsLine(specText(dir, 'agent-a-api-docs.md')), '**Depends on:** New API; Design the schema')
     assert.ok(notices(worker).includes(`orchestra-board remove "tasks/agent-a-old-api.md" --replaced-by "New API": ${message}`))
     assert.equal(specText(dir, 'agent-a-new-api.md').split('\nReplaces — ').length, 2, 'one Replaces line')
+    // No agent named: the lines the removal writes are the person's, as Remove card's are.
+    assert.match(specText(dir, 'agent-a-new-api.md'), /\nReplaces — \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \(user via Orchestra Board\)\. Old API\n$/, "the replacement's line is the person's without an agent")
+    const after = await boardItems(worker)
+    for (const title of ['API docs', 'API notes']) {
+      const item = after.find((card) => card.title === title) as BoardItem
+      assert.equal(historySteps(item).find((step) => step.title === 'Now waits for New API (replaced Old API)')?.by, PERSON_AUTHOR, `"${title}" waits for the replacement with the person's line without an agent`)
+    }
   }, REMOVE_AGENTS))
 
 /** An unassigned card to remove with a replacement: an assign renames it while Remove card reads the board. */
