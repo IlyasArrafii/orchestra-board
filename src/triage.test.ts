@@ -93,6 +93,17 @@ test('the triage spec holds the items, the reports and reviews, the open cards, 
     assert.deepEqual(await triageSpecsOf(dir, config, 'tasks/agent-a-ship-it.md', 2), [])
   }))
 
+test('a triage spec under both a current ID and a longer old one belongs to the current agent, as on the board', () =>
+  withTeam(async (dir) => {
+    // `agent-a-archive` leads to agent-b, yet `agent-a-archive-…` starts with the current `agent-a` too, which wins.
+    const renamed: TeamConfig = { ...config, renamed: { 'agent-a-archive': 'agent-b' } }
+    writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), '# Agent A\n\n---\n\n# Task: Ship it\n\nShip it.\n')
+    writeFileSync(join(dir, 'tasks', 'agent-a-archive-triage-ship-it-r1.md'), '# Agent A\n\n---\n\n# Task: Triage — Ship it (round 1)\n\n**Triages:** tasks/agent-a-ship-it.md (round 1)\n')
+    assert.deepEqual((await triageSpecsOf(dir, renamed, 'tasks/agent-a-ship-it.md', 1)).map((entry) => [entry.key, entry.lead, entry.round]), [
+      ['spec:agent-a-archive-triage-ship-it-r1', 'agent-a', 1]
+    ])
+  }))
+
 test('a triage for a card left under its agent\'s old ID is named from its slug, with no old ID', () =>
   withTeam(async (dir) => {
     const renamed: TeamConfig = { ...config, renamed: { 'writer-old': 'agent-a' } }

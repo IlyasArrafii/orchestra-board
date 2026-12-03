@@ -13,7 +13,7 @@ import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { withSentenceStop } from './shared/sentence'
 import type { WorkspaceEntry } from './setup'
-import { briefSection, whyText, currentAgentId, isTaskCard, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwner, type ConsultLink, type LeftOver, type LeftOverSource, type TriageEntry, type RenameMap, type ReviewVerdict } from './shared/model'
+import { briefSection, whyText, isTaskCard, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwnerOf, type ConsultLink, type LeftOver, type LeftOverSource, type TriageEntry, type RenameMap, type ReviewVerdict } from './shared/model'
 import { GUIDE_FILE, INBOX_DIR } from './inbox'
 import { BOARD_TERMINAL_TITLE, boardTerminalCreateArgs, ensureBoardTerminal } from './board-terminal'
 import type { LauncherPlatform } from './node-launcher'
@@ -98,13 +98,13 @@ export async function assignSpec(teamFolder: string, config: TeamConfig, key: st
   if (!existsSync(file)) fail(`Spec not found: tasks/${name}.md`)
   const agent = agentId ? findAgent(agentId, config.agents, config.renamed) : null
   if (agentId && !agent) fail(`There is no agent "${agentId}".`)
-  // A failed agent rename can leave the spec under an old ID. Prefer current IDs when prefixes overlap.
-  const owner = specOwner(name, [...config.agents.map((entry) => entry.id), UNASSIGNED])
-    ?? specOwner(name, Object.keys(config.renamed))
-  const rest = owner ? name.slice(owner.length + 1) : name
+  // A failed agent rename can leave the spec under an old ID. The owner is read as the board reads it.
+  const owner = specOwnerOf(name, [...config.agents.map((entry) => entry.id), UNASSIGNED], config.renamed)
+  const rest = owner ? name.slice(owner.prefix.length + 1) : name
+  const prefix = owner?.prefix ?? null
   const { body } = splitSpec(await readFile(file, 'utf8'))
   const head = agent ? await promptHead(teamFolder, agent) : ''
-  const nextName = agent?.id === owner || (!agent && owner === UNASSIGNED) ? name : uniqueName(teamFolder, agent ? agent.id : UNASSIGNED, rest)
+  const nextName = agent?.id === prefix || (!agent && prefix === UNASSIGNED) ? name : uniqueName(teamFolder, agent ? agent.id : UNASSIGNED, rest)
   const nextFile = join(teamFolder, 'tasks', `${nextName}.md`)
   await writeSpecWhole(file, joinSpec(head, body))
   if (nextFile !== file) await rename(file, nextFile)
@@ -1238,15 +1238,14 @@ export type ReviewSpec = { key: string; text: string; reviewer: string | null }
 export async function roundReviewSpecs(teamFolder: string, config: TeamConfig, specFile: string, round: number): Promise<ReviewSpec[]> {
   const dir = join(teamFolder, 'tasks')
   const names = existsSync(dir) ? (await readdir(dir)).filter((name) => name.endsWith('.md')) : []
-  const ids = [...config.agents.map((agent) => agent.id), ...Object.keys(config.renamed)]
   const linked = reviewLink(teamFolder, config.renamed)
   const found: ReviewSpec[] = []
   for (const file of names.sort()) {
     const text = await readFile(join(dir, file), 'utf8').catch(() => '')
     if (!reviewsRound(text, specFile, round, linked)) continue
     const name = file.slice(0, -3)
-    const owner = specOwner(name, ids)
-    found.push({ key: `spec:${name}`, text, reviewer: owner ? currentAgentId(owner, config.agents, config.renamed) : null })
+    const owner = specOwnerOf(name, config.agents.map((agent) => agent.id), config.renamed)
+    found.push({ key: `spec:${name}`, text, reviewer: owner?.agent ?? null })
   }
   return found
 }
@@ -1352,8 +1351,8 @@ function steerItem(steer: NonNullable<ReviewTarget['steers']>[number]): string[]
  */
 function cardSlug(name: string, config: TeamConfig): string {
   // The prefix that matched, not the ID `renamed` leads to: they differ in length, and only the prefix is in the name.
-  const owner = specOwner(name, config.agents.map((agent) => agent.id)) ?? specOwner(name, Object.keys(config.renamed))
-  return owner ? name.slice(owner.length + 1) : name
+  const owner = specOwnerOf(name, config.agents.map((agent) => agent.id), config.renamed)
+  return owner ? name.slice(owner.prefix.length + 1) : name
 }
 
 /**
@@ -1635,7 +1634,6 @@ export type ConsultSpec = { key: string; text: string; consultant: string | null
 export async function consultSpecsOf(teamFolder: string, config: TeamConfig, specFile: string, round?: number): Promise<ConsultSpec[]> {
   const dir = join(teamFolder, 'tasks')
   const names = existsSync(dir) ? (await readdir(dir)).filter((name) => name.endsWith('.md')) : []
-  const ids = [...config.agents.map((agent) => agent.id), ...Object.keys(config.renamed)]
   const linked = reviewLink(teamFolder, config.renamed)
   const found: ConsultSpec[] = []
   for (const file of names.sort()) {
@@ -1645,8 +1643,8 @@ export async function consultSpecsOf(teamFolder: string, config: TeamConfig, spe
     const asked = Number(match[2] ?? 1)
     if (round !== undefined && asked !== round) continue
     const name = file.slice(0, -3)
-    const owner = specOwner(name, ids)
-    found.push({ key: `spec:${name}`, text, consultant: owner ? currentAgentId(owner, config.agents, config.renamed) : null, round: asked })
+    const owner = specOwnerOf(name, config.agents.map((agent) => agent.id), config.renamed)
+    found.push({ key: `spec:${name}`, text, consultant: owner?.agent ?? null, round: asked })
   }
   return found
 }
@@ -1862,7 +1860,6 @@ export type TriageSpec = { key: string; text: string; lead: string | null; round
 export async function triageSpecsOf(teamFolder: string, config: TeamConfig, specFile: string, round?: number): Promise<TriageSpec[]> {
   const dir = join(teamFolder, 'tasks')
   const names = existsSync(dir) ? (await readdir(dir)).filter((name) => name.endsWith('.md')) : []
-  const ids = [...config.agents.map((agent) => agent.id), ...Object.keys(config.renamed)]
   const linked = reviewLink(teamFolder, config.renamed)
   const found: TriageSpec[] = []
   for (const file of names.sort()) {
@@ -1872,8 +1869,8 @@ export async function triageSpecsOf(teamFolder: string, config: TeamConfig, spec
     const triaged = Number(match[2] ?? 1)
     if (round !== undefined && triaged !== round) continue
     const name = file.slice(0, -3)
-    const owner = specOwner(name, ids)
-    found.push({ key: `spec:${name}`, text, lead: owner ? currentAgentId(owner, config.agents, config.renamed) : null, round: triaged })
+    const owner = specOwnerOf(name, config.agents.map((agent) => agent.id), config.renamed)
+    found.push({ key: `spec:${name}`, text, lead: owner?.agent ?? null, round: triaged })
   }
   return found
 }
