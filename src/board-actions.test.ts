@@ -13224,3 +13224,277 @@ test('a worker that stops while a step runs runs no step after it: no inbox impo
     { ...INACTIVE_LEAD, board: { ...INACTIVE_LEAD.board, reviews: 'auto', maxWorkers: 3 }, agents: [AGENT_B, ...INACTIVE_LEAD.agents], inbox: { 'a.md': reviewedTask('Task 1') } }
   )
 })
+
+// An answer run in the team's checkout is not told of a merge the board made there while it read the worktree.
+const SHIP_HERE_CARD = { key: TASK_A_KEY, title: 'Ship it', spec: 'tasks/agent-a-ship-it.md' }
+const OTHER_OWN = `${HEAD_A}# Task: Other\n\n**Priority:** P3\n**Reviewer:** agent-b\n**Branch:** orchestra/agent-a-other\n\nOther.\n`
+const OTHER_OWN_KEY = 'spec:agent-a-other'
+const OTHER_OWN_REVIEW = '# Agent B\n\n---\n\n# Task: Review — Other\n\n**Priority:** P3\n**Reviews:** tasks/agent-a-other.md (round 1)\n\nReview it.\n'
+
+/** The worktree of orchestra/agent-a-other next to the checkout, with one commit changing README.md. */
+function otherWorktree(repo: string, fake: FakeOrca): string {
+  const wt = `${repo}-other`
+  git(repo, 'worktree', 'add', '-q', '-b', 'orchestra/agent-a-other', wt)
+  writeFileSync(join(wt, 'README.md'), '# Repo, other\n')
+  git(wt, 'commit', '-q', '-am', 'feat: other')
+  fake.worktrees.push({ id: `repo1::${wt}`, repoId: 'repo1', path: wt, branch: 'refs/heads/orchestra/agent-a-other', baseRef: 'main' })
+  return wt
+}
+
+/** Other's round 1 reported and its review approves: Approve & merge is ready. */
+const otherApproved = (): OrcaTaskRow[] => [
+  {
+    id: 'task_other',
+    spec: OTHER_OWN,
+    status: 'completed',
+    task_title: 'Agent A: Other',
+    created_at: '2026-11-09 08:00:00',
+    result: JSON.stringify({ outcome: 'succeeded', subject: 'feat: other', body: 'Other.\n\nFollow-ups: None.', filesModified: ['README.md'] })
+  } as OrcaTaskRow,
+  {
+    id: 'task_other_review',
+    spec: OTHER_OWN_REVIEW,
+    status: 'completed',
+    task_title: 'Agent B: Review — Other',
+    created_at: '2026-11-09 09:00:00',
+    result: JSON.stringify({ outcome: 'succeeded', subject: 'Approve: clean', body: 'Read it all.' })
+  } as OrcaTaskRow
+]
+
+/** Ship it's answer waits for the lead, and its run starts in the team's checkout, never a new worktree. */
+async function answeredRunInCheckout(ctx: Ctx): Promise<OrcaTaskRow> {
+  const { dir, fake } = ctx
+  // The board writes the skill guide under .claude/ on its first pass, which changes git status: wait for it before
+  // the answer run keeps the worktree as it found it.
+  await waitFor(() => (existsSync(join(dirname(dir), '.claude', 'skills', 'orchestra-board', 'SKILL.md')) ? true : undefined))
+  // Let the pass that wrote the guide end before the question is kept: a pass that read questions.json before it could
+  // write it back without the answer.
+  await waitForBoardWork()
+  holdQuestions(dir, answeredQuestion(SHIP_HERE_CARD))
+  const answer = await answerRun(ctx, 1)
+  assert.equal(flagOf(answerStarts(fake)[0], '--worktree'), `path:${dirname(dir).replace(/\\/g, '/')}`, "the team's checkout, never a new worktree")
+  return answer
+}
+
+/** The lead reports on `answer` and the board reads it; the answer's question is recorded as acted on. */
+async function answerReports(ctx: Ctx, answer: OrcaTaskRow, body = NO_FOLLOW_UPS): Promise<void> {
+  const { dir, bin, fake, worker } = ctx
+  Object.assign(finish(answer, 'Answer', body), { completed_at: orcaNow() })
+  boardSees(bin, fake.tasks)
+  await refreshUntil(worker, () => eventLines(dir).find((line) => line.type === 'acted' && line.question === 1))
+  await waitForRecordedAnswer(dir, answer.id)
+  await settle(worker, 2)
+}
+
+test("an answer run in the team's checkout is not told of another card's Approve & merge landing there while it reads", () => {
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': SHIP_HERE, 'agent-a-other.md': OTHER_OWN, 'agent-b-review-other.md': OTHER_OWN_REVIEW },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      wt = otherWorktree(dirname(dir), fake)
+      fake.tasks.push(...otherApproved())
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      const answer = await answeredRunInCheckout(ctx)
+
+      // Another card's Approve & merge lands while the lead's run on the answer reads the team's checkout.
+      await worker.request('task.merge', { key: OTHER_OWN_KEY })
+      const merged = await mergeEnd(worker)
+      assert.equal(merged.phase, 'merged', `${merged.message} ${JSON.stringify(merged.steps)}`)
+      assert.ok(merged.merge?.hash)
+
+      await answerReports(ctx, answer)
+      assert.deepEqual(warningNotices(worker).filter((message) => message.includes('on your answer')), [], 'no warning')
+      assert.equal(storedQuestions(dir)[0].acted?.changed, undefined, 'no change recorded')
+      const step = (await questionHistory(worker)).find((entry) => entry.title === 'Question 1 for you')
+      assert.ok(step && !/changed the worktree/.test(`${step.aside} ${step.detail}`), JSON.stringify(step))
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ), () => removeTempFolder(wt))
+})
+
+test("an answer run in the team's checkout whose end is read while another card's merge lands is compared once it settled", () => {
+  // A pre-merge-commit hook holds the landing inside `git merge`, after its index is staged but before HEAD moves: the
+  // run's end is read there, while a comparison would take the merge's own files for the run's change, and the board
+  // has not saved the merge yet. The hold is before HEAD moves, so no pass finds the card merged outside the board and
+  // waits for the lock landCard holds.
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': SHIP_HERE, 'agent-a-other.md': OTHER_OWN, 'agent-b-review-other.md': OTHER_OWN_REVIEW },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      const repo = dirname(dir)
+      wt = otherWorktree(repo, fake)
+      fake.tasks.push(...otherApproved())
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      const answer = await answeredRunInCheckout(ctx)
+      const answerRow = () => watchCards(dir)?.tasks.find((row) => row.kind === 'answer' && row.card === TASK_A_KEY)
+      // The cards.json row the pass below closes is written before the landing starts, with no pass of the board's own
+      // still running.
+      await worker.request('board.load', { force: true })
+      await waitFor(() => answerRow()?.open || undefined, WAIT_MS, 'cards.json to show the open answer run')
+      await waitForBoardWork()
+
+      const posix = (path: string) => path.replace(/\\/g, '/')
+      const started = join(repo, '.git', 'landing-started')
+      const release = join(repo, '.git', 'landing-release')
+      const hook = join(repo, '.git', 'hooks', 'pre-merge-commit')
+      mkdirSync(join(repo, '.git', 'hooks'), { recursive: true })
+      writeFileSync(hook, `#!/bin/sh\ntouch "${posix(started)}"\nwhile [ ! -f "${posix(release)}" ]; do sleep 0.2; done\n`)
+      chmodSync(hook, 0o755)
+      const shown = mergePosts(worker).length
+      const head = String(git(repo, 'rev-parse', 'HEAD')).trim()
+      await worker.request('task.merge', { key: OTHER_OWN_KEY })
+      try {
+        await waitFor(() => existsSync(started) || undefined, WAIT_MS, "the landing's merge to run")
+        // Held inside git merge: HEAD is still the run's, the merge is staged in the index, and its Merge section is not
+        // saved yet. A comparison now would take the merge's staged files for the run's own change.
+        assert.equal(String(git(repo, 'rev-parse', 'HEAD')).trim(), head, 'the hold is before the merge commit')
+        assert.match(String(git(repo, 'status', '--porcelain')), /^[MARC]  README\.md$/m, 'the merge is staged, not landed')
+        const history = join(dir, 'state', 'history', 'agent-a-other.json')
+        assert.ok(!existsSync(history) || !/"landing"/.test(readFileSync(history, 'utf8')), 'the merge is not in the card history yet')
+        Object.assign(finish(answer, 'Answer', NO_FOLLOW_UPS), { completed_at: orcaNow() })
+        boardSees(bin, fake.tasks)
+        // A pass writes state/cards.json after it compared the runs it read: the row closing below tells one did, while
+        // the landing is still held. A further read retries a pass that failed before it wrote.
+        await refreshUntil(worker, () => answerRow()?.open === false || undefined, 'cards.json to show the answer run ended')
+        assert.equal(eventLines(dir).filter((line) => line.type === 'acted').length, 0, 'the comparison waited for the landing')
+        assert.ok(!storedQuestions(dir)[0].acted, 'the answer waits for the next pass')
+        assert.deepEqual(warningNotices(worker).filter((message) => message.includes('on your answer')), [], 'no warning while the landing runs')
+      } finally {
+        // The landing goes on, then the hook it was held by goes: no later merge in this repository waits for it.
+        writeFileSync(release, '')
+        await mergeEnd(worker, shown).catch(() => undefined)
+        rmSync(hook, { force: true })
+      }
+      assert.equal((await mergeEnd(worker, shown)).phase, 'merged')
+
+      // The pass after the landing settled finds the board's own merge recorded: no warning, and no change in History.
+      await refreshUntil(worker, () => eventLines(dir).find((line) => line.type === 'acted' && line.question === 1))
+      await waitForRecordedAnswer(dir, answer.id)
+      assert.deepEqual(warningNotices(worker).filter((message) => message.includes('on your answer')), [], 'no warning')
+      assert.equal(storedQuestions(dir)[0].acted?.changed, undefined, 'no change recorded')
+      const step = (await questionHistory(worker)).find((entry) => entry.title === 'Question 1 for you')
+      assert.ok(step && !/changed the worktree/.test(`${step.aside} ${step.detail}`), JSON.stringify(step))
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ), () => removeTempFolder(wt))
+})
+
+nodeTest("an answer run in the team's checkout still ignores the board's merge when the landing's Merge section could not be saved", { skip: process.platform !== 'win32' && 'a read-only file blocks its replacement only on Windows' }, () => {
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': SHIP_HERE, 'agent-a-other.md': OTHER_OWN, 'agent-b-review-other.md': OTHER_OWN_REVIEW },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      const repo = dirname(dir)
+      wt = otherWorktree(repo, fake)
+      fake.tasks.push(...otherApproved())
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      const answer = await answeredRunInCheckout(ctx)
+
+      // The landing saves its Merge section in state/history/, and a read-only file blocks that write: the merge's hash
+      // is then only in the board's memory, and the run's end is compared after the landing settled without it.
+      await waitForBoardWork()
+      const history = join(dir, 'state', 'history', 'agent-a-other.json')
+      await waitFor(() => (existsSync(history) ? true : undefined), WAIT_MS, "the other card's history file")
+      chmodSync(history, 0o444)
+      let merged: MergeView | undefined
+      try {
+        await worker.request('task.merge', { key: OTHER_OWN_KEY })
+        merged = await mergeEnd(worker)
+      } finally {
+        chmodSync(history, 0o644)
+      }
+      assert.equal(merged?.phase, 'merged', `${merged?.message} ${JSON.stringify(merged?.steps)}`)
+      assert.ok(merged.merge?.hash)
+      assert.equal(JSON.parse(readFileSync(history, 'utf8')).landing ?? null, null, 'the Merge section was not saved')
+
+      await answerReports(ctx, answer)
+      assert.deepEqual(warningNotices(worker).filter((message) => message.includes('on your answer')), [], 'no warning')
+      assert.equal(storedQuestions(dir)[0].acted?.changed, undefined, 'no change recorded')
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ), () => removeTempFolder(wt))
+})
+
+test("an answer run in the team's checkout that sees a commit that is not a board merge still has HEAD reported", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIP_HERE },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      const repo = dirname(dir)
+      boardSees(bin, fake.tasks)
+      const answer = await answeredRunInCheckout(ctx)
+
+      writeFileSync(join(repo, 'README.md'), '# Repo, written by the run\n')
+      git(repo, 'commit', '-q', '-am', 'the run wrote this')
+      await answerReports(ctx, answer)
+
+      const said = await refreshUntil(worker, () => warningNotices(worker).find((message) => message.includes('on your answer')))
+      assert.match(said, /^Agent C's run on your answer to question 1 of "Ship it" changed the worktree it ran in \(HEAD moved from [0-9a-f]{7} to [0-9a-f]{7}\)\./)
+      assert.match(storedQuestions(dir)[0].acted?.changed ?? '', /^HEAD moved from /)
+      const step = (await questionHistory(worker)).find((entry) => entry.title === 'Question 1 for you')
+      assert.match(`${step?.aside} ${step?.detail}`, /changed the worktree/)
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ))
+
+test("an answer run in the team's checkout that sees a merge made by hand still has HEAD reported", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIP_HERE },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      const repo = dirname(dir)
+      boardSees(bin, fake.tasks)
+      const answer = await answeredRunInCheckout(ctx)
+
+      // A merge someone made by hand during the run: the board recorded no such merge, so HEAD moved.
+      git(repo, 'checkout', '-q', '-b', 'by-hand')
+      writeFileSync(join(repo, 'by-hand.txt'), 'made by hand\n')
+      git(repo, 'add', 'by-hand.txt')
+      git(repo, 'commit', '-q', '-m', 'feat: by hand')
+      git(repo, 'checkout', '-q', 'main')
+      git(repo, 'merge', '-q', '--no-ff', '-m', "Merge branch 'by-hand'", 'by-hand')
+      await answerReports(ctx, answer)
+
+      const said = await refreshUntil(worker, () => warningNotices(worker).find((message) => message.includes('on your answer')))
+      assert.match(said, /^Agent C's run on your answer to question 1 of "Ship it" changed the worktree it ran in \(HEAD moved from [0-9a-f]{7} to [0-9a-f]{7}\)\./)
+      assert.match(storedQuestions(dir)[0].acted?.changed ?? '', /^HEAD moved from /)
+      const step = (await questionHistory(worker)).find((entry) => entry.title === 'Question 1 for you')
+      assert.match(`${step?.aside} ${step?.detail}`, /changed the worktree/)
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ))
+
+test("an answer run in the team's checkout that leaves git status changed is still reported, also when the board merged meanwhile", () => {
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': SHIP_HERE, 'agent-a-other.md': OTHER_OWN, 'agent-b-review-other.md': OTHER_OWN_REVIEW },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      const repo = dirname(dir)
+      wt = otherWorktree(repo, fake)
+      fake.tasks.push(...otherApproved())
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      const answer = await answeredRunInCheckout(ctx)
+
+      // The board lands another card in the checkout, and the run leaves a file uncommitted there.
+      await worker.request('task.merge', { key: OTHER_OWN_KEY })
+      assert.equal((await mergeEnd(worker)).phase, 'merged')
+      writeFileSync(join(repo, 'notes.txt'), 'left by the lead\n')
+      await answerReports(ctx, answer)
+
+      const said = await refreshUntil(worker, () => warningNotices(worker).find((message) => message.includes('on your answer')))
+      assert.match(said, /^Agent C's run on your answer to question 1 of "Ship it" changed the worktree it ran in \(`git status` changed\)\.$/)
+      assert.equal(storedQuestions(dir)[0].acted?.changed, '`git status` changed')
+      const step = (await questionHistory(worker)).find((entry) => entry.title === 'Question 1 for you')
+      assert.match(`${step?.aside} ${step?.detail}`, /changed the worktree/)
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ), () => removeTempFolder(wt))
+})

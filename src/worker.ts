@@ -2,7 +2,7 @@
 // for Settings, runs Jev decisions, and drives the status bar item. It stays running while the plugin
 // is enabled, because the plugin has a status bar item.
 import { existsSync, watch, type FSWatcher } from 'node:fs'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -2437,6 +2437,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
 
   /** The landing running now in each repository: one at a time, so a merge never lands on a base its checks did not see. */
   const landings = new Map<string, Promise<unknown>>()
+  /** The merge commits Approve & merge made in each repository this activation, also before its Merge section is saved. */
+  const landedMerges = new Map<string, Set<string>>()
   function landingIn<T>(repoRoot: string, job: () => Promise<T>): Promise<T> {
     const id = repoRoot.toLowerCase()
     const next = (landings.get(id) ?? Promise.resolve()).catch(() => undefined).then(job)
@@ -2783,7 +2785,14 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const message = mergeMessage(branch, mergeReason(item))
       // Making the branch one commit drops the earlier rounds' commits from it: each round's are saved first.
       if (commit.count > 1) await saveCardHistory(folder, item, { repoRoot, branch })
-      const landed = await landingIn(repoRoot, () => landBranch(slowGit, { repoRoot, scratchDir: join(folder, 'state'), branch, base, commit, message }))
+      const landed = await landingIn(repoRoot, async () => {
+        const landed = await landBranch(slowGit, { repoRoot, scratchDir: join(folder, 'state'), branch, base, commit, message })
+        // The merge commit is made, its Merge section is saved just below: kept here too, so a comparison in this checkout
+        // never reads the board's own merge as the run's move.
+        const key = repoRoot.toLowerCase()
+        landedMerges.set(key, (landedMerges.get(key) ?? new Set()).add(landed.merge))
+        return landed
+      })
       const keep = (next: MergeView) => writeLanding(folder, item, branch, next).catch((error: unknown) => orca.log(`The Merge section of "${item.title}" was not saved with its history: ${errorMessage(error)}`))
       const squashed = landed.landed !== commit.tip ? ` The ${commit.count} commits landed as one, ${landed.landed.slice(0, 7)}.` : ''
       let short = landed.merge.slice(0, 7)
@@ -2796,6 +2805,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         merge: { hash: landed.merge, at: new Date().toISOString() },
         steps: view.steps.map((entry) => ({ ...entry }))
       }
+      // Saved before the merge is marked under ## Review: an answer run that ends here never reads HEAD moved without
+      // the merge that moved it. A write that fails leaves the hash to this activation (landedMerges) either way.
+      await keep(merged)
       // The merge is in the base now: whatever fails after it says so, and never that nothing was merged.
       try {
         short = (await gitCall(['rev-parse', '--short', landed.merge], repoRoot)).trim() || short
@@ -2805,7 +2817,6 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         await keep(failed)
         return { final: failed, title: item.title, short, doneKey: `done:${item.taskId ?? item.key}` }
       }
-      await keep(merged)
       const after = await cleanUpCardResult(folder, item, lock.key, true)
       const runs = await readRuns(folder)
       const left = await cleanupLeft(cleanupDeps(), cleanupLeftInput(folder, item, runs, { branch, merged: true })).catch(() => null)
@@ -4521,16 +4532,94 @@ ${section}` }
     return { head, status }
   }
 
-  /** What a triage changed in the task's worktree, against what the lead found there (`changed` null: nothing); null when it cannot tell. */
-  async function triageWorktree(folder: string, taskId: string): Promise<{ changed: string | null } | null> {
+  /** The worktree a run read, and what it was when the run started; null when the run or its worktree is gone. */
+  type RunWorktreeRead = { path: string; before: { head: string; status: string } }
+  async function runWorktreeRead(folder: string, taskId: string): Promise<RunWorktreeRead | null> {
     const run = (await readRuns(folder)).filter((entry) => entry.taskId === taskId).pop()
     if (!run?.before) return null
     const path = await selectorPath(run.worktree)
-    if (!path) return null
-    const now = await worktreeState(path).catch(() => null)
-    if (!now) return null
-    const changed = [now.head !== run.before.head ? `HEAD moved from ${run.before.head.slice(0, 7)} to ${now.head.slice(0, 7)}` : '', now.status !== run.before.status ? '`git status` changed' : ''].filter(Boolean)
+    return path ? { path, before: run.before } : null
+  }
+
+  /** The worktree a run read, what it was when the run started and now; null when the run, its worktree or the reading is gone. */
+  type RunWorktreeState = RunWorktreeRead & { now: { head: string; status: string } }
+  async function runWorktreeState(folder: string, taskId: string): Promise<RunWorktreeState | null> {
+    const run = await runWorktreeRead(folder, taskId)
+    const now = run ? await worktreeState(run.path).catch(() => null) : null
+    return run && now ? { ...run, now } : null
+  }
+
+  /**
+   * What the run changed in the worktree, against what it found there (`changed` null: nothing), except a HEAD move
+   * `headIgnored` says is not the run's. `git status` is always compared.
+   */
+  function worktreeChange(found: RunWorktreeState, headIgnored: boolean): { changed: string | null } {
+    const moved = found.now.head !== found.before.head ? `HEAD moved from ${found.before.head.slice(0, 7)} to ${found.now.head.slice(0, 7)}` : ''
+    const changed = [moved && !headIgnored ? moved : '', found.now.status !== found.before.status ? '`git status` changed' : ''].filter(Boolean)
     return { changed: changed.length ? changed.join(' and ') : null }
+  }
+
+  /** What a triage changed in the task's worktree, against what the lead found there (`changed` null: nothing); null when it cannot tell. */
+  async function triageWorktree(folder: string, taskId: string): Promise<{ changed: string | null } | null> {
+    // A triage's worktree is its own: no other card's merge moves its HEAD, so no move is left out.
+    const found = await runWorktreeState(folder, taskId)
+    return found ? worktreeChange(found, false) : null
+  }
+
+  /** The merge commits the board's Approve & merge recorded in the cards' saved Merge sections (state/history/). */
+  async function boardMergeCommits(folder: string): Promise<Set<string>> {
+    const names = await readdir(join(folder, 'state', 'history')).catch(() => [] as string[])
+    const merges = new Set<string>()
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue
+      const history = await readCardHistory(folder, `spec:${name.slice(0, -'.json'.length)}`).catch(() => null)
+      const merge = history?.landing?.merge?.hash
+      if (merge) merges.add(merge)
+    }
+    return merges
+  }
+
+  /**
+   * Whether HEAD moved from `before` to `after` only through merge commits the board recorded (`merges`): walking back
+   * from `after` along first parents, each commit is one of them, and the oldest starts at `before`. False for any
+   * other move: a commit, a reset, a checkout or a merge made by hand, and when git cannot tell.
+   */
+  async function onlyBoardMerges(repoRoot: string, before: string, after: string, merges: Set<string>): Promise<boolean> {
+    if (before === after) return true
+    try {
+      const lines = (await runGit(['rev-list', '--first-parent', '--parents', after, `^${before}`, '--'], repoRoot)).split('\n').filter((line) => line.trim())
+      const commits = lines.map((line) => line.trim().split(' '))
+      const oldest = commits.at(-1)
+      if (!oldest?.[1] || oldest[1] !== before) return false
+      return commits.every(([hash]) => merges.has(hash))
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * What the lead's run on an answer changed in the worktree it ran in: as a triage (triageWorktree), except that in
+   * the team's checkout a HEAD move through merge commits the board's own Approve & merge recorded during the run is
+   * no change of the run's. `git status` is compared as before. 'pending': an Approve & merge lands in that checkout
+   * now, so neither can be told apart from the run's own yet, and the next pass compares.
+   */
+  async function answerWorktree(folder: string, taskId: string): Promise<{ changed: string | null } | 'pending' | null> {
+    const run = await runWorktreeRead(folder, taskId)
+    if (!run) return null
+    const repoRoot = dirname(folder)
+    const inCheckout = resolve(run.path) === resolve(repoRoot)
+    const id = repoRoot.toLowerCase()
+    // A landing here makes its merge commit before the board keeps its hash, and its `git merge` writes the working tree
+    // while it runs: the comparison waits for the pass after it settled, before the read as well as after it.
+    if (inCheckout && landings.has(id)) return 'pending'
+    const now = await worktreeState(run.path).catch(() => null)
+    if (!now) return null
+    if (inCheckout && landings.has(id)) return 'pending'
+    const found: RunWorktreeState = { ...run, now }
+    if (!inCheckout || now.head === run.before.head) return worktreeChange(found, false)
+    const merges = await boardMergeCommits(folder)
+    for (const merge of landedMerges.get(id) ?? []) merges.add(merge)
+    return worktreeChange(found, await onlyBoardMerges(repoRoot, run.before.head, now.head, merges))
   }
 
   /** Triage tasks whose worktree the board compared after they ended (checkTriages), or could not compare. */
@@ -4692,8 +4781,11 @@ ${section}` }
         const report = run ? latestReportOf(run) : null
         const acted = run?.status === 'completed' ? actedOf(parseAnswerReport(report?.body), lead, now) : notActed(lead, now, report)
         if (run?.taskId) {
+          // A merge landing in the checkout may have moved HEAD here: the next pass compares the run again (its
+          // `acted` is left unset), so the board's own merge is never taken for the run's change.
+          const found = await answerWorktree(folder, run.taskId).catch(() => null)
+          if (found === 'pending') continue
           question.run.taskId = run.taskId
-          const found = await triageWorktree(folder, run.taskId).catch(() => null)
           if (found?.changed) {
             acted.changed = found.changed
             changedTrees.push(`${lead}'s run on your answer to question ${question.n} of "${question.title}" changed the worktree it ran in (${found.changed}).`)
