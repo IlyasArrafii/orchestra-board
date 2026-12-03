@@ -834,6 +834,26 @@ export async function sendDispatchNote(env: NodeJS.ProcessEnv, home: BoardHome, 
 export const steerFile = (teamFolder: string, key: string, now: Date) =>
   join(teamFolder, 'state', 'steers', `${specPathOf(teamFolder, key).name}-${now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}.md`)
 
+/** List the long updates kept for exactly this card. The UTC stamp distinguishes longer spec names. */
+export async function steerFilesOf(teamFolder: string, key: string): Promise<string[]> {
+  const prefix = `${specPathOf(teamFolder, key).name}-`
+  const files = await readdir(join(teamFolder, 'state', 'steers')).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return []
+    throw error
+  })
+  return files
+    .filter((file) => file.startsWith(prefix) && /^\d{8}T\d{6}Z\.md$/.test(file.slice(prefix.length)))
+    .sort()
+    .map((file) => `state/steers/${file}`)
+}
+
+export async function removeSteerFiles(teamFolder: string, key: string): Promise<void> {
+  const files = await steerFilesOf(teamFolder, key)
+  const results = await Promise.allSettled(files.map((file) => rm(join(teamFolder, file), { force: true })))
+  const failure = results.find((result) => result.status === 'rejected')
+  if (failure) throw failure.reason
+}
+
 /** The first words of every steer note: who sends it and what the worker does with it. */
 export const steerOpening = (who: string) => `An update to your task from ${who}: apply it in this round, keep the task as one commit, and say in your report how you applied it.`
 
