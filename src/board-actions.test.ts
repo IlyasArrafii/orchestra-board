@@ -12723,10 +12723,26 @@ nodeTest("a merge whose Merged mark failed is finished by the next refresh as th
       assert.match(failed?.message ?? '', /could not mark the card Merged/)
       assert.equal(failed?.cleanup ?? null, null, 'the failure skipped the cleanup')
       const merge = String(git(repo, 'rev-parse', '--short', 'HEAD')).trim()
+      const base = String(git(repo, 'branch', '--show-current')).trim()
+      const branch = `orchestra/${basename(spec, '.md')}`
 
       const notice = await refreshUntil(worker, () => notices(worker).find((text) => text.includes('is Done · Merged')))
       assert.match(notice, new RegExp(`^"Ship it" is Done · Merged into main \\(${merge}\\)\\. Closed 2 sessions of the task\\. Removed the worktree and deleted the branch orchestra/agent-a-ship-it`))
       assert.ok(!notice.includes('outside the board'), notice)
+      const specText = readFileSync(spec, 'utf8')
+      const mergedLines = reviewLinesOf(specText).filter((line) => line.startsWith('Merged — '))
+      assert.equal(mergedLines.length, 1)
+      assert.ok(mergedLines[0].endsWith(` UTC (merged by Orchestra Board: ${branch} is in ${base} at ${merge}).`), mergedLines[0])
+      assert.ok(!specText.includes('detected by Orchestra Board'), specText)
+
+      const item = await refreshUntil(worker, async () => {
+        const detail = (await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }
+        return detail.item.column === 'Done' ? detail.item : undefined
+      }, 'the merged card to reach Done')
+      const steps = historySteps(item)
+      assert.equal(steps.find((step) => step.title === 'Merged from the board')?.aside, merge)
+      assert.ok(!steps.some((step) => step.title === 'Merged outside the board'))
+
       const answered = (await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }
       const stored = answered.view
       assert.equal(stored.message, null, 'the failure message is cleared once the refresh finished the card')
