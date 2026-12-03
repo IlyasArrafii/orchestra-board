@@ -179,18 +179,22 @@ test("the runs a card's cleanup waits for: each of its triages that runs and eac
   assert.deepEqual(holds([]), [])
 
   const name = (id: string) => ({ lea: 'Lead', max: 'Other' })[id as 'lea'] ?? id
-  const one = 'Choose Stop to end this run and clean up now. Anything the lead has not written yet is lost.'
-  const several = 'Choose Stop to end these runs and clean up now. Anything the lead has not written yet is lost.'
+  const one = "Stop in the card's details on the board ends this run and cleans up now. Anything this run has not written yet is lost."
+  const several = "Stop in the card's details on the board ends these runs and cleans up now. Anything these runs have not written yet is lost."
   assert.equal(cleanupWaitText(holds([triage({ triageRound: 2 })]), name), `The cleanup waits: Lead's triage of round 2 is still running. It runs by itself once Lead reports. ${one}`)
   assert.equal(cleanupWaitText(holds([], [answering(3)]), name), `The cleanup waits: Lead is still acting on your answer to question 3. It runs by itself once Lead reports. ${one}`)
   assert.equal(
     cleanupWaitText(holds([triage()], [answering(1)]), name),
     `The cleanup waits: Lead's triage of round 1 is still running and Lead is still acting on your answer to question 1. It runs by itself once Lead reports. ${several}`
   )
+  // Runs of two leads: the sentence names both, speaks of the runs, and never of "the lead".
+  const both = cleanupWaitText(holds([triage()], [answering(1, 'max')]), name)
   assert.equal(
-    cleanupWaitText(holds([triage()], [answering(1, 'max')]), name),
+    both,
     `The cleanup waits: Lead's triage of round 1 is still running and Other is still acting on your answer to question 1. It runs by itself once Lead and Other report. ${several}`
   )
+  assert.ok(!both.includes('the lead'), both)
+  assert.equal(both.match(/these runs/g)?.length, 2, both)
 })
 
 function git(cwd: string, args: string[], at?: string): string {

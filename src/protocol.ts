@@ -337,7 +337,7 @@ export type BoardItem = {
    * Clean up (`task.cleanup`) closes and removes. Left out when nothing is left or Orca could not be read.
    */
   cleanup?: CleanupLeft | null
-  /** Only `board.item`, while a Done card's cleanup waits for the lead's runs. */
+  /** Only `board.item`, while a Done card's cleanup is recorded as waiting: the runs holding it, or that it is about to run. */
   cleanupWaiting?: CleanupWaiting
   /**
    * The board's own mark on the card, from its Run's mail and its check for dead workers: a worker that escalated
@@ -446,6 +446,11 @@ export type ItemAttention = {
  * (Approve & merge landed it), whose Cleanup step holds Clean up, so the side panel links there instead.
  */
 export type CleanupLeft = { sessions: number; worktree: string | null; branch: string | null; inMergeSection?: boolean }
+/**
+ * A Done card whose cleanup is held back: `message` says it in the card's words, and `runs` names each run Stop ends.
+ * `runs` is empty once no run holds the cleanup any more and before the board has run it: the message then says it is
+ * about to run, and the board offers no Stop.
+ */
 export type CleanupWaiting = { message: string; runs: string[] }
 
 /**
@@ -943,9 +948,10 @@ declare module 'orca' {
     'task.move': { input: { key: string; to: Column; verdict?: Verdict; note?: string; agent?: string }; output: { message: string; started: boolean } }
     /**
      * Closes a Done card's sessions. For Merged, it also removes the worktree and branch once landed.
-     * With `stop`, ends the lead's runs holding cleanup and lets the board finish it automatically.
+     * With `stop`, ends the lead's runs holding cleanup and lets the board finish it automatically; `notStopped` then
+     * names the runs Orca did not stop, so the caller can say the stop was only partly good.
      */
-    'task.cleanup': { input: { key: string; stop?: true }; output: { message: string; waits?: boolean } }
+    'task.cleanup': { input: { key: string; stop?: true }; output: { message: string; waits?: boolean; notStopped?: string[] } }
     /** What Remove card would stop, close and delete, for its confirmation; it changes nothing. */
     /** `replacedBy`: the key of the card that replaces it, whose links the plan shows (Replaced by). */
     'task.removePlan': { input: { key: string; replacedBy?: string | null }; output: { plan: RemovalPlan } }

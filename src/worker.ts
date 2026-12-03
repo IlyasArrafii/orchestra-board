@@ -16,6 +16,7 @@ import {
   cardTaskIds,
   checkDetailSize,
   cleanupHolds,
+  cleanupAboutToRunText,
   cleanupRunName,
   cleanupWaitText,
   type CleanupHold,
@@ -90,7 +91,7 @@ import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
 import { cardNamed, isAction, latestReportOf, linkedSpecFile, parseUtc, personSendBackPending, questionOpen, reportedFailed, triageReportItems } from './shared/model'
-import { withSentenceStop } from './shared/sentence'
+import { joinAnd, withSentenceStop } from './shared/sentence'
 import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, roundsHoldMergeText, reviewOfRound, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementCycle, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
@@ -857,8 +858,18 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       }
       if ((await cleanupWait.keys(folder)).includes(item.key)) {
         // The same runs Stop acts on, including an answer run whose question still names a renamed agent's old spec.
-        const holds = await runsHoldingCleanup(folder, item).catch((): CleanupHold[] => [])
-        if (holds.length) answer.item.cleanupWaiting = { message: cleanupWaitText(holds, agentNameOf), runs: holds.map((hold) => cleanupRunName(hold, agentNameOf)) }
+        const holds = await runsHoldingCleanup(folder, item).catch((error: unknown) => {
+          // A read that failed says nothing about the runs: the card stays quiet rather than tell the person they ended.
+          orca.log(`The runs "${item.title}" waits for were not read: ${errorMessage(error)}`)
+          return null
+        })
+        if (holds) {
+          // With no run left but the wait still recorded, the board has not reached the held-back cleanup yet: it is about
+          // to run, so its details say that and offer no Stop.
+          answer.item.cleanupWaiting = holds.length
+            ? { message: cleanupWaitText(holds, agentNameOf), runs: holds.map((hold) => cleanupRunName(hold, agentNameOf)) }
+            : { message: cleanupAboutToRunText, runs: [] }
+        }
       }
     }
     try {
@@ -2253,8 +2264,12 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     return cleanupHolds(item, cards, answering, renamed)
   }
 
-  /** Under the card's lock, stop only the dispatches holding cleanup. The refresh after cardCall settles the wait. */
-  async function stopCleanupRuns(folder: string, item: BoardItem, key: string): Promise<string | null> {
+  /**
+   * Under the card's lock, stop only the dispatches holding cleanup. The refresh after cardCall settles the wait. Null when
+   * no run holds the cleanup any more, so Clean up can do its work; otherwise its message and `notStopped`, the runs Orca
+   * did not stop (empty when it stopped every one).
+   */
+  async function stopCleanupRuns(folder: string, item: BoardItem, key: string): Promise<{ message: string; notStopped: string[] } | null> {
     const holds = await runsHoldingCleanup(folder, item)
     const items = [...fullItems.values()]
     const live = holds.filter((hold) => {
@@ -2270,10 +2285,12 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       : []
     const stoppedRuns: string[] = []
     const failures: string[] = []
+    const notStopped: string[] = []
     for (const hold of live) {
       const name = cleanupRunName(hold, agentNameOf)
       const dispatch = hold.taskId && taskDispatch(hold.taskId, runs, workers)
       if (!dispatch) {
+        notStopped.push(name)
         failures.push(`Could not stop ${name}. Orca did not name its dispatch.`)
         continue
       }
@@ -2281,14 +2298,18 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         await stopDispatch(dispatch)
         stoppedRuns.push(name)
       } catch (error) {
+        notStopped.push(name)
         failures.push(`Could not stop ${name}. ${errorMessage(error)}`)
       }
     }
-    return [
-      ...(stoppedRuns.length ? [`Stopped ${stoppedRuns.join(', ')}.`] : []),
-      ...failures,
-      failures.length ? 'The cleanup still waits for those runs. It runs by itself once they end.' : 'The cleanup runs by itself.'
-    ].join(' ')
+    return {
+      message: [
+        ...(stoppedRuns.length ? [`Stopped ${joinAnd(stoppedRuns)}.`] : []),
+        ...failures,
+        failures.length ? 'The cleanup still waits for those runs. It runs by itself once they end.' : 'The cleanup runs by itself.'
+      ].join(' '),
+      notStopped
+    }
   }
 
   /**
@@ -5551,10 +5572,10 @@ ${section}` }
     return cardCall(request, seen, 'cleanup', async (item, lock, folder) => {
       refuse(item)
       if (input.stop === true) {
-        const stoppedRuns = await stopCleanupRuns(folder, item, lock.key)
-        if (stoppedRuns) {
-          orca.log(`Stop for cleanup of "${item.title}": ${stoppedRuns}`)
-          return { message: stoppedRuns, waits: true }
+        const stopped = await stopCleanupRuns(folder, item, lock.key)
+        if (stopped) {
+          orca.log(`Stop for cleanup of "${item.title}": ${stopped.message}`)
+          return { message: stopped.message, waits: true, ...(stopped.notStopped.length ? { notStopped: stopped.notStopped } : {}) }
         }
       }
       const cleaned = await cleanUpCardResult(folder, item, lock.key, item.state === 'merged')

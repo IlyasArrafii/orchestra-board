@@ -12,13 +12,18 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 
+/**
+ * Stop, behind its confirmation: it ends each run the cleanup waits for, and lists them by name.
+ */
 export function CleanupStop({ runs, size, disabled, stopping, onStop }: {
+  /** The runs Stop ends, as the card names them. */
   runs: string[]
   size: 'xs' | 'sm'
   disabled: boolean
   stopping: boolean
   onStop: () => void
 }) {
+  const one = runs.length === 1
   return (
     <AlertDialog>
       <AlertDialogTrigger asChild>
@@ -28,8 +33,10 @@ export function CleanupStop({ runs, size, disabled, stopping, onStop }: {
       </AlertDialogTrigger>
       <AlertDialogContent className="max-h-[85vh] overflow-y-auto">
         <AlertDialogHeader>
-          <AlertDialogTitle>Stop the lead’s {runs.length === 1 ? 'run' : 'runs'}?</AlertDialogTitle>
-          <AlertDialogDescription>Anything the lead has not written yet will be lost. Cleanup runs automatically once the runs have ended.</AlertDialogDescription>
+          <AlertDialogTitle>{one ? 'Stop this run?' : 'Stop these runs?'}</AlertDialogTitle>
+          <AlertDialogDescription>
+            Anything {one ? 'this run has' : 'these runs have'} not written yet is lost. Cleanup runs automatically once {one ? 'the run has' : 'the runs have'} ended.
+          </AlertDialogDescription>
         </AlertDialogHeader>
         <ul className="list-disc pl-5 text-sm [overflow-wrap:anywhere]">
           {runs.map((run, index) => <li key={index}>{run}</li>)}
