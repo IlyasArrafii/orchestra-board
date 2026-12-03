@@ -1412,8 +1412,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     return file ? { named: file, relative: false } : { named, relative: true }
   }
 
-  /** Task ids whose report file the pass after a load found already saved or could not save (logged once each). */
+  /** Task ids whose report the pass after a load saved or found in the card's history. */
   const reportsChecked = new Set<string>()
+  const reportFailuresLogged = new Set<string>()
 
   /**
    * After each load: a report the mail handler did not save (the board read failed, the history write failed, or Orca
@@ -1444,7 +1445,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           triageSavedText.delete(taskId)
           reportsChecked.add(taskId)
         } catch (error) {
-          reportsChecked.add(taskId)
+          if (reportFailuresLogged.has(taskId)) continue
+          reportFailuresLogged.add(taskId)
           orca.log(`The full report of "${target.title}" (${taskId}) was not kept: ${errorMessage(error)}`)
         }
       }
