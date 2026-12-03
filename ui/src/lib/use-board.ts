@@ -104,10 +104,14 @@ export function useCardDetail(key: string | null, version: number | string): Car
     const subscription = orca.plugin.on('cleanup.finished', (event) => {
       if (event.key === key) load()
     })
+    const questionSubscription = orca.plugin.on('question.attentionChanged', (event) => {
+      if (event.key === key) load()
+    })
     load()
     return () => {
       live = false
       subscription.dispose()
+      questionSubscription.dispose()
     }
   }, [key, version])
   return { item, missingKey, error }

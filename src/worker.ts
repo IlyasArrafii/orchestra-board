@@ -79,7 +79,7 @@ import { safeBranch } from './git-history'
 import { runtimeFolder, writeBoardState, writeReadyState } from './board-cli'
 import { archiveInboxFile, ensureGuide, INBOX_DIR, INBOX_QUIET_MS, inboxBrief, parseInboxTask, readInbox, sessionPrompt, startsManually } from './inbox'
 import { claimRequest, finishRequest, findRequestCard, readyRequests, recoverRequests, REQUESTS_DIR, type AnswerRequest, type BoardRequest, type RequestOutcome } from './requests'
-import { actedDraft, actedOf, actionDraft, addQuestions, followCards, answerDue, answeredDraft, answerRefusal, answerRunning, askedDraft, closeForRemoved, moveCardQuestions, noLead, notActed, openCounts, parseAnswerReport, QuestionStore, questionsOf, recordAnswer, type AnswerInput, type FinishedTriage } from './questions'
+import { actedDraft, actedOf, actionDraft, addQuestions, followCards, answerAttentionDraft, answerDue, answeredDraft, answerRefusal, answerRunning, askedDraft, closeForRemoved, moveCardQuestions, noLead, notActed, openCounts, parseAnswerReport, QuestionStore, questionsOf, recordAnswer, type AnswerInput, type FinishedTriage } from './questions'
 import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
 import { AttentionStore, settleFailedStop, dispatchHealth, workerEnded, hiddenMark, readKilledCheck, RunWatcher, terminalClosed, watchTiming, withAttention, type AttentionEntry, type DispatchHealth } from './run-watch'
@@ -1757,7 +1757,12 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     })
     await republish()
     // A worker that waits for the person, or paused, frees its slot.
-    slotFreed()
+    if (answerTask(entry.taskId)) boardPass()
+    else slotFreed()
+  }
+
+  function answerTask(taskId: string): boolean {
+    return [...fullItems.values()].some((item) => item.answers && item.taskId === taskId)
   }
 
   const continueKey = (taskId: string, resetAt: string) => `continue:${taskId}:${resetAt}`
@@ -1776,11 +1781,15 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const folder = await teamFolder()
       if (!folder) return
       let changed = false
+      let answerChanged = false
       for (const entry of Object.values(attention.current(folder))) {
         if (stopped) return
         if (!entry.dispatchId) continue
-        if (entry.kind === 'paused') changed = (entry.reason === 'limit' ? await continueAfterLimit(folder, entry) : await idleCheck(folder, entry)) || changed
-        else if (entry.kind === 'escalation' && entry.idle) changed = (await idleCheck(folder, entry)) || changed
+        const updated = entry.kind === 'paused' && entry.reason === 'limit'
+          ? await continueAfterLimit(folder, entry)
+          : (entry.kind === 'paused' || (entry.kind === 'escalation' && entry.idle === true)) && await idleCheck(folder, entry)
+        changed ||= updated
+        answerChanged ||= updated && answerTask(entry.taskId)
       }
       for (const view of await mergeViews.all(folder)) {
         if (stopped) return
@@ -1788,7 +1797,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       }
       if (changed) {
         await republish()
-        slotFreed()
+        if (answerChanged) boardPass()
+        else slotFreed()
       }
     } catch (error) {
       orca.log(`The board's paused workers were not checked: ${errorMessage(error)}`)
@@ -1930,7 +1940,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         }
         if (health.verdict === 'alive') {
           // It answers again (Orca reconnected it): the "not answering" mark goes.
-          if (marked === 'silent' && (await attention.delete(folder, seen.taskId, 'silent'))) await republish()
+          if (marked === 'silent' && (await attention.delete(folder, seen.taskId, 'silent'))) {
+            await republish()
+            if (seen.answers) boardPass()
+          }
           continue
         }
         // A consultant that does not answer is stopped like one that exited: its asker waits, and Retry cannot start it.
@@ -2057,7 +2070,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     if (!name) return
     await notify(folder, { key: `silent:${taskId}:${run.dispatchId}`, kind: 'problems', title: 'Worker not answering', body: `Worker not answering: ${name} on "${card.title}". Its details have Stop and retry.`, tone: 'warning' })
     await republish()
-    slotFreed()
+    if (seen.answers) boardPass()
+    else slotFreed()
   }
 
   /**
@@ -4675,6 +4689,7 @@ ${section}` }
     const triages = finishedTriages(all, renamed)
     const drafts: LogDraft[] = []
     const changedTrees: string[] = []
+    const changedAttention = new Set<string>()
     await questionsStore.change(folder, async (state) => {
       const now = new Date().toISOString()
       const { added, quiet } = addQuestions(state, triages)
@@ -4688,7 +4703,23 @@ ${section}` }
         const lead = agentNameOf(question.run.lead)
         // A start cut off before Orca named its task (the record has none, and no read shows one) acted on nothing.
         const lost = !question.run.taskId && !run?.taskId && Date.now() - (Date.parse(question.run.at) || 0) > ANSWER_START_LOST_MS && !answersStarting.has(`${question.card}#${question.n}`)
-        if (!lost && (!run?.taskId || (run.status !== 'completed' && !countsAsFailed(run)))) continue
+        if (!lost && (!run?.taskId || (run.status !== 'completed' && !countsAsFailed(run)))) {
+          const mark = run?.attention
+          if (run?.taskId && mark && mark.kind !== 'stopped') {
+            const before = question.run.attention
+            if (before?.kind !== mark.kind || before.at !== mark.at) changedAttention.add(question.card)
+            question.run.attention = mark
+            drafts.push(answerAttentionDraft(question, mark, run.taskId, question.run.lead, lead))
+          } else if (run && question.run.attention) {
+            delete question.run.attention
+            changedAttention.add(question.card)
+          }
+          continue
+        }
+        if (question.run.attention) {
+          delete question.run.attention
+          changedAttention.add(question.card)
+        }
         const report = run ? latestReportOf(run) : null
         const acted = run?.status === 'completed' ? actedOf(parseAnswerReport(report?.body), lead, now) : notActed(lead, now, report)
         if (run?.taskId) {
@@ -4722,6 +4753,7 @@ ${section}` }
       // The lines before the record: a write that fails leaves the record as it was, and the next pass writes both.
       if (drafts.length) await events.write(folder, drafts)
     })
+    for (const key of changedAttention) orca.panels.post('question.attentionChanged', { key })
     for (const text of changedTrees) notice(text, 'warning')
     await refreshQuestionCounts(folder)
   }
@@ -5422,7 +5454,7 @@ ${section}` }
     // A card being removed stays in the log's view: its removal is written by Remove card, with what replaces it.
     await events.observe(folder, observed, drafts, { name, cardOf: owner, agents: config.agents, renamed: config.renamed })
     // The lead's questions after the triage that asked them, and what came of the answers.
-    await questionsPass(folder, read, config.renamed).catch((error) => orca.log(`The lead's questions were not read: ${errorMessage(error)}`))
+    await questionsPass(folder, new Map(observed.map((item) => [item.key, item])), config.renamed).catch((error) => orca.log(`The lead's questions were not read: ${errorMessage(error)}`))
     // A watch can exit as soon as this file says Done. Publish it after the log has written or reported its failure.
     await events.writeCards(folder, watchState).catch((error) => orca.log(`state/cards.json was not written: ${errorMessage(error)}`))
     if (!(await sent.seeded(folder))) {

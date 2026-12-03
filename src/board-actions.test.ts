@@ -11528,6 +11528,65 @@ const questionHistory = async (worker: Ctx['worker']) => {
   return historySteps(detail, [AGENT_A, AGENT_B, AGENT_C].map((agent) => ({ ...agent, team: null, model: null, effort: null, color: '', note: '' })))
 }
 
+test("an answer run's marks reach the question and its card once, until the lead reports", () =>
+  withPauseClock('2026-11-11T10:00:00Z', (clock) =>
+    withBoard(
+      { 'agent-a-ship-it.md': TASK_A },
+      async (ctx) => {
+        const { dir, bin, fake, worker } = ctx
+        await triageAsked(ctx)
+        assert.equal((await sendAnswer(ctx, 'answer.json', { question: 1, answer: 'Three times.' })).ok, true)
+        const run = await answerRun(ctx, 1)
+        const dispatchId = `ctx_${run.id}`
+        const payload = { taskId: run.id, dispatchId }
+        fake.shows[dispatchId] = { runId: 'run_board', taskId: run.id, liveness: 'live', state: 'ready', activity: 'idle' }
+        await refreshUntil(worker, () => watchCards(dir)?.tasks.find((row) => row.kind === 'answer' && row.card === TASK_A_KEY && row.open), 'the open answer run')
+        const marks = () => logLines(dir).filter((line) => line.role === 'answer')
+        const history = async () => (await questionHistory(worker)).find((step) => step.title === 'Question 1 for you')?.aside
+        const prefix = `${AGENT_C.name}'s run on your answer to question 1: `
+        const check = async (count: number, type: LogLine['type'], reason: string, message: string | RegExp) => {
+          const mark = await refreshUntil(worker, () => marks()[count - 1], `answer-run mark ${count} (${type}, ${reason})`)
+          assert.deepEqual([mark.card, mark.title, mark.agents.lead, mark.question, mark.type, mark.reason], [TASK_A_KEY, 'Ship it', AGENT_C.id, 1, type, reason])
+          assert.ok(mark.text.startsWith(prefix))
+          const status = mark.text.slice(prefix.length)
+          if (typeof message === 'string') assert.equal(status, message)
+          else assert.match(status, message)
+          const expected = `answered · ${AGENT_C.name} acts on it · ${status}`
+          await waitFor(async () => (await history()) === expected, WAIT_MS, 'the marked question in History')
+          const cli = await runBoardCli(worker, dir, ['questions'])
+          assert.equal(cli.exitCode, 0, cli.diagnostics)
+          assert.ok(cli.printed.includes('# Answer runs that are paused or need you'), cli.diagnostics)
+          assert.ok(cli.printed.includes(`Status: ${expected}`), cli.diagnostics)
+        }
+
+        const limit = limitHit(LIMIT_BODY)
+        sendMail(bin, { ...limit, payload: { ...limit.payload, ...payload } })
+        await check(1, 'paused', 'limit', 'paused: usage limit, continues after 6:40pm (Asia/Jakarta)')
+
+        clock.set('2026-11-11T10:00:01Z')
+        sendMail(bin, { ...idleTurn, payload: { ...idleTurn.payload, ...payload } })
+        await check(2, 'paused', 'idle', 'paused: ended its turn without reporting')
+        await settle(worker, 2)
+        assert.equal(marks().length, 2)
+
+        clock.set('2026-11-11T10:15:01Z')
+        await check(3, 'needs-you', 'escalation', /needs you: .*no activity for 15 minutes/)
+
+        clock.set('2026-11-11T10:16:00Z')
+        sendMail(bin, { type: 'escalation', subject: 'Confirm the retry budget', payload })
+        await check(4, 'needs-you', 'escalation', 'needs you: Confirm the retry budget')
+        await leadActs(ctx, run, '- [none] Retry policy — already covered', 1)
+        assert.equal(storedQuestions(dir)[0].run?.attention, undefined)
+        assert.match(await history() ?? '', /^acted on · .*already covered$/)
+        const cli = await runBoardCli(worker, dir, ['questions', '--all'])
+        assert.equal(cli.exitCode, 0, cli.diagnostics)
+        assert.match(cli.printed, /Status: acted on · .*already covered/)
+        assert.equal(marks().length, 4)
+      },
+      QUESTIONS_TEAM
+    )
+  ))
+
 /** A spec's verdict line, as a person's verdict outside the board writes it: the card is Done. */
 function decide(dir: string, file: string, verdict: 'Merged' | 'Closed'): void {
   const path = join(dir, 'tasks', file)
@@ -11622,11 +11681,11 @@ nodeTest("a triage's two questions are two needs-you lines; an answer is recorde
     QUESTIONS_TEAM
   ))
 
-test('each refusal of an answer names its reason; --dismiss closes a question with no lead run, and a merged card keeps its open question', () =>
+test('answer refusals give a reason; dismissals skip the lead, and a merged card keeps its question and answer-run events', () =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A, 'agent-a-other.md': OTHER_SPEC },
     async (ctx) => {
-      const { dir, fake, worker } = ctx
+      const { dir, bin, fake, worker } = ctx
       await triageAsked(ctx)
       const refusals: Array<[Record<string, unknown>, string]> = [
         [{ task: 'Ship the moon', question: 1, answer: 'yes' }, 'No card on the board is titled "Ship the moon" or has that spec file. `orchestra-board tasks` lists the cards.'],
@@ -11656,7 +11715,12 @@ test('each refusal of an answer names its reason; --dismiss closes a question wi
       assert.ok(closed.includes('## Ship it · question 2 of 2') && closed.includes('Status: dismissed by you'))
       const answered = await sendAnswer(ctx, 'after-merge.json', { question: 1, answer: 'Never.' })
       assert.equal(answered.ok, true)
-      await answerRun(ctx, 1)
+      const run = await answerRun(ctx, 1)
+      await refreshUntil(worker, () => watchCards(dir)?.tasks.find((row) => row.kind === 'answer' && row.card === TASK_A_KEY && row.open), 'the open answer run on the merged card')
+      const limit = limitHit(LIMIT_BODY)
+      sendMail(bin, { ...limit, payload: { ...limit.payload, taskId: run.id, dispatchId: `ctx_${run.id}` } })
+      const pause = await refreshUntil(worker, () => logLines(dir).find((line) => line.role === 'answer' && line.type === 'paused'), 'the answer-run pause on the merged card')
+      assert.deepEqual([pause.card, pause.title, pause.question, pause.agents.lead, pause.reason], [TASK_A_KEY, 'Ship it', 1, AGENT_C.id, 'limit'])
     },
     QUESTIONS_TEAM
   ))

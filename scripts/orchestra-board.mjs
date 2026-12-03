@@ -40,8 +40,8 @@ const USAGE = `Usage: orchestra-board <command>
                                           rework, a review left with changes, a round reported as failed, a failed
                                           worker, review or merge problem), and the answered and acted lines
       --json                              print the event log's lines (JSON) as they are
-  questions [<task>]                      the lead's open questions and the open actions for you, each with the command
-                                          that answers it; with a task, that card's only
+  questions [<task>]                      open questions and actions, each with the command that answers it,
+                                          and answer runs that are paused or need you. A task limits the list to its card.
       --all                               also the answered, acted-on and dismissed ones
   answer <task> <n> "<answer>" [agent]    answer the lead's question n on a card, in the person's words; the lead acts
                                           on the answer once, read-only. [agent]: the agent whose session relays it
@@ -317,7 +317,7 @@ async function answer(args) {
 /** questions.md: the open questions and actions first, then under "# Answered and closed" the rest (--all). */
 const CLOSED_HEADING = /^# Answered and closed[ \t]*$/m
 
-/** questions [<task>] [--all]: the board's state/questions.md, its open part, or one card's blocks. */
+/** questions [<task>] [--all]: the board's state/questions.md, its open and marked entries, or one card's blocks. */
 function questions(args) {
   const { values, options } = parseOptions(args, [], ['all'])
   if (values.length > 1) throw new UsageError('questions takes one task at most: orchestra-board questions [<task>] [--all].')
@@ -327,7 +327,7 @@ function questions(args) {
   const open = heading ? text.slice(0, heading.index) : text
   if (!values.length) return printState(file, options.all ? text : open)
   const wanted = values[0]
-  const blocks = (options.all ? text : open).split(/^(?=## )/m).filter((part) => part.startsWith('## '))
+  const blocks = (options.all ? text : open).split(/^(?=#{1,2} )/m).filter((part) => part.startsWith('## '))
   const mine = blocks.filter((part) => {
     const card = /^Card: (.*?)(?: \((tasks\/[^)]*\.md)\))?[ \t]*$/m.exec(part)
     return card && (folded(card[1]) === folded(wanted) || (card[2] && specName(card[2]) === specName(wanted)))
@@ -627,7 +627,7 @@ const linkKeys = (entry) => [entry.followUpOf?.key, ...(entry.dependsOn ?? []).m
 
 /** The lines about the lead's questions: they outlive their card, so a card's Done hides none of them. */
 const QUESTION_TYPES = new Set(['answered', 'acted'])
-const aboutQuestions = (event) => QUESTION_TYPES.has(event.type) || (event.type === 'needs-you' && (event.reason === 'question' || event.reason === 'action'))
+const aboutQuestions = (event) => QUESTION_TYPES.has(event.type) || event.role === 'answer' || (event.type === 'needs-you' && (event.reason === 'question' || event.reason === 'action'))
 /** What --needs-you shows: every needs-you line, every line the board marked as waiting for the person, and the
  * answered and acted lines that follow them. */
 const needsYouLine = (event) => event.type === 'needs-you' || QUESTION_TYPES.has(event.type) || event.waitsForYou === true
