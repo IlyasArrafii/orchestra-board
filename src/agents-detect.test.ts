@@ -1,6 +1,7 @@
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
 import { assert, test } from 'orca/testing'
 import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { catalogFromRows, detectAgents, KNOWN_AGENTS, ORCA_AGENTS_TIMEOUT_MS, parseCatalog, readCatalog, userDataCandidates } from './agents-detect'
@@ -130,6 +131,64 @@ test('catalog rows: a higher seq wins a tie on discovered.at, rows that are not 
   assert.equal(catalogFromRows([]).size, 0)
 })
 
+const compressed = (value: string | Buffer) => `z1:${zstdCompressSync(value).toString('base64')}`
+const CLAUDE_ENTRY = entry('claude', 400, [{ id: 'opus', resolvedModel: 'claude-opus-5-5', label: 'Claude Opus 5.5', efforts: EFFORTS }])
+
+async function withCatalogRows(values: string[], run: (dir: string) => Promise<void>): Promise<void> {
+  await withUserData(async (dir) => {
+    const db = await writable(join(dir, 'agent-model-catalog.db'))
+    try {
+      db.exec('CREATE TABLE rows(key TEXT PRIMARY KEY, seq INTEGER NOT NULL, value TEXT NOT NULL)')
+      const add = db.prepare('INSERT INTO rows(key, seq, value) VALUES (?, ?, ?)')
+      values.forEach((value, seq) => add.run(String(seq), seq, value))
+    } finally {
+      db.close()
+    }
+    await run(dir)
+  })
+}
+
+test('a z1 catalog row has the same model ids, labels and efforts as plain JSON', () => {
+  const plain = catalogFromRows([{ seq: 1, value: CLAUDE_ENTRY }])
+  assert.equal(plain.get('claude')?.[0].id, 'claude-opus-5-5')
+  assert.equal(plain.get('claude')?.[0].label, 'Claude Opus 5.5')
+  assert.deepEqual(plain.get('claude')?.[0].efforts, EFFORTS)
+  assert.deepEqual(catalogFromRows([{ seq: 1, value: compressed(CLAUDE_ENTRY) }]), plain)
+})
+
+test('readCatalog reads mixed z1 and plain rows and skips damaged z1 rows', async () => {
+  const codex = entry('codex', 500, [{ id: 'gpt-6.1-sol' }])
+  const badBase64 = compressed(entry('claude', 999, [{ id: 'bad-base64' }])) + '!'
+  const badZstd = `z1:${Buffer.from('not zstd').toString('base64')}`
+  await withCatalogRows([compressed(CLAUDE_ENTRY), codex, badBase64, badZstd, compressed('not JSON')], async (dir) => {
+    const { catalog, error } = await readCatalog(dir)
+    assert.equal(error, null)
+    assert.deepEqual(catalog, catalogFromRows([{ seq: 0, value: CLAUDE_ENTRY }, { seq: 1, value: codex }]))
+  })
+})
+
+test('a z1 row over the 64 MiB output limit is skipped', () => {
+  const oversized = Buffer.alloc(64 * 1024 * 1024 + 1, ' ')
+  oversized.write(CLAUDE_ENTRY)
+  assert.equal(catalogFromRows([{ seq: 1, value: compressed(oversized) }]).size, 0)
+})
+
+test('readCatalog names an unknown catalog row prefix', async () => {
+  await withCatalogRows(['z9:example'], async (dir) => {
+    const { catalog, error } = await readCatalog(dir)
+    assert.equal(catalog.size, 0)
+    assert.match(error ?? '', /none in the format this board knows.*z9:/)
+  })
+})
+
+test("readCatalog identifies an Orca Node without zstd", async () => {
+  await withCatalogRows([compressed(CLAUDE_ENTRY)], async (dir) => {
+    const { catalog, error } = await readCatalog(dir, null)
+    assert.equal(catalog.size, 0)
+    assert.match(error ?? '', /this Orca's Node has no zstd/)
+  })
+})
+
 test('an older Orca: agent-model-catalog.json is read when there is no database', async () => {
   await withUserData(async (dir) => {
     writeFileSync(join(dir, 'agent-model-catalog.json'), JSON.stringify({ version: 3, entries: [{ agent: 'claude', discovered: { at: 1, models: [{ id: 'opus', resolvedModel: 'claude-opus-5-5', efforts: [{ value: 'high' }] }] } }] }))
@@ -164,7 +223,7 @@ test('no readable catalog says why: no file, no user data, bad JSON, an unknown 
     db.exec('CREATE TABLE rows(key TEXT, seq INTEGER, value TEXT)')
     db.exec(`INSERT INTO rows(key, seq, value) VALUES ('x', 1, '{"something":"else"}')`)
     db.close()
-    assert.match((await readCatalog(dir)).error ?? '', /none in the format this board knows/)
+    assert.match((await readCatalog(dir)).error ?? '', /none in the format this board knows.*plain text that is not a catalog entry/)
   })
   await withUserData(async (dir) => {
     writeFileSync(join(dir, 'agent-model-catalog.db'), 'this is not a SQLite file, and it is long enough to have a wrong header')

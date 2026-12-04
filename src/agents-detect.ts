@@ -7,6 +7,7 @@ import { execFile } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import * as zlib from 'node:zlib'
 import type { CatalogModel, DetectedAgent } from './protocol'
 import { OrcaError, runOrca } from './task-actions'
 
@@ -108,18 +109,32 @@ async function openReadOnly(file: string): Promise<ReadOnlyDatabase> {
   return new DatabaseSync(file, { readOnly: true, timeout: 1000 })
 }
 
+type ZstdDecompress = typeof zlib.zstdDecompressSync
+type CatalogRow = { seq?: unknown; value?: unknown }
+
+const ZSTD_PREFIX = 'z1:'
+const MAX_CATALOG_ROW_BYTES = 64 * 1024 * 1024
+
 /**
- * The catalog rows of agent-model-catalog.db: each `value` is one old JSON entry, several per agent.
+ * Each catalog row holds one JSON entry, optionally compressed by Orca.
  * Rows go newest `seq` first so that, at equal `discovered.at`, parseCatalog keeps the later row.
  */
-export function catalogFromRows(rows: unknown[]): Map<string, CatalogModel[]> {
+export function catalogFromRows(rows: unknown[], decompress: ZstdDecompress | null = zlib.zstdDecompressSync ?? null): Map<string, CatalogModel[]> {
   const entries = rows
-    .map((row) => row as { seq?: unknown; value?: unknown })
-    .filter((row) => typeof row.value === 'string')
+    .map((row) => row as CatalogRow)
+    .filter((row): row is CatalogRow & { value: string } => typeof row.value === 'string')
     .sort((a, b) => Number(b.seq ?? 0) - Number(a.seq ?? 0))
-    .map((row) => {
+    .map(({ value }) => {
+      if (value.startsWith(ZSTD_PREFIX) && !decompress) throw new Error("this Orca's Node has no zstd in node:zlib")
       try {
-        return JSON.parse(row.value as string) as unknown
+        if (decompress && value.startsWith(ZSTD_PREFIX)) {
+          const encoded = value.slice(ZSTD_PREFIX.length)
+          const bytes = Buffer.from(encoded, 'base64')
+          // Buffer accepts malformed Base64. Orca writes canonical Base64.
+          if (bytes.toString('base64') !== encoded) return null
+          value = decompress(bytes, { maxOutputLength: MAX_CATALOG_ROW_BYTES }).toString('utf8')
+        }
+        return JSON.parse(value) as unknown
       } catch {
         return null
       }
@@ -130,7 +145,7 @@ export function catalogFromRows(rows: unknown[]): Map<string, CatalogModel[]> {
 
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
-async function readCatalogDatabase(file: string): Promise<Map<string, CatalogModel[]>> {
+async function readCatalogDatabase(file: string, decompress: ZstdDecompress | null): Promise<Map<string, CatalogModel[]>> {
   let db: ReadOnlyDatabase
   try {
     db = await openReadOnly(file)
@@ -153,8 +168,15 @@ async function readCatalogDatabase(file: string): Promise<Map<string, CatalogMod
       })()
       throw new Error(`agent-model-catalog.db has a schema this board does not know (schema_version ${version}): ${reason(error)}`)
     }
-    const catalog = catalogFromRows(rows)
-    if (rows.length && !catalog.size) throw new Error('agent-model-catalog.db has rows, but none in the format this board knows')
+    const catalog = catalogFromRows(rows, decompress)
+    if (rows.length && !catalog.size) {
+      const formats = new Set<string>()
+      for (const { value } of rows as CatalogRow[]) {
+        const prefix = typeof value === 'string' ? /^z\d+:/.exec(value)?.[0] : undefined
+        formats.add(prefix ? `prefix ${prefix}` : 'plain text that is not a catalog entry')
+      }
+      throw new Error(`agent-model-catalog.db has rows, but none in the format this board knows (${[...formats].join(', ')})`)
+    }
     return catalog
   } finally {
     db.close()
@@ -165,12 +187,12 @@ async function readCatalogDatabase(file: string): Promise<Map<string, CatalogMod
  * Orca's model catalog: agent-model-catalog.db (Orca 1.4.255 on), else agent-model-catalog.json.
  * `error` says why neither could be read; the catalog is then empty.
  */
-export async function readCatalog(userData: string | null): Promise<{ catalog: Map<string, CatalogModel[]>; error: string | null }> {
+export async function readCatalog(userData: string | null, decompress: ZstdDecompress | null = zlib.zstdDecompressSync ?? null): Promise<{ catalog: Map<string, CatalogModel[]>; error: string | null }> {
   if (!userData) return { catalog: new Map(), error: "Orca's user-data folder was not found" }
   const database = join(userData, 'agent-model-catalog.db')
   if (existsSync(database)) {
     try {
-      return { catalog: await readCatalogDatabase(database), error: null }
+      return { catalog: await readCatalogDatabase(database, decompress), error: null }
     } catch (error) {
       return { catalog: new Map(), error: reason(error) }
     }
