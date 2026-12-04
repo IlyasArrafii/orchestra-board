@@ -496,6 +496,12 @@ export function roundStarts(lines: string[]): ReviewEntry[] {
 }
 
 /**
+ * Whether the card's `## Review` lines hold a hand-back: a Changes requested line the board, or a lead for its triage,
+ * wrote by itself, not the person's own note. `reviewRoundsText` and the Reviewer row both read it.
+ */
+const hadHandback = (lines: string[]) => roundStarts(lines).some((entry) => handbackOf(entry))
+
+/**
  * How many review rounds the board sent back to the worker by itself, from the card's `## Review` lines (roundStarts):
  * a review's hand-backs only. A lead's triage hand-back is no review round (leadSendBacks counts it).
  */
@@ -556,7 +562,7 @@ export function roundTriageFix(lines: string[], round: number, agents: Agent[], 
 export function reviewRoundsText(item: BoardItem, reviewRounds: number, agents: Agent[] = [], renamed?: RenameMap): string[] {
   if (!isTaskCard(item)) return []
   const lines = item.review?.lines ?? []
-  if (!item.reviewer && !roundStarts(lines).some((entry) => handbackOf(entry))) return []
+  if (!item.reviewer && !hadHandback(lines)) return []
   return [
     `Review rounds: ${automaticRounds(lines)} of ${reviewRoundsOf(reviewRounds)} used`,
     ...leadSendBacks(lines, agents, renamed).map((sent) => `Went back once for ${sent.lead}'s triage of round ${sent.round}, not as a review round`)
@@ -1381,19 +1387,40 @@ export function cardWithDetail(item: BoardItem, detail: BoardItem | null): Board
   }
 }
 
+/**
+ * Whether the board holds a review of the card that finished: a review task whose `**Reviews:**` line names the card's
+ * spec (or that spec after its agent was renamed), completed. The review card is on the board whatever note sent its
+ * round back, so a Done card in a later round still counts an earlier review when its own `## Review` lines hold only
+ * the person's note. A failed review, or one that stopped without a report, gave no verdict: it does not count. A card
+ * left out of the board load keeps no review cards with it, so its details' `reviewTasks` hold them instead.
+ */
+function hasFinishedReview(item: BoardItem, items: BoardItem[] | undefined, renamed?: RenameMap, reviewTasks?: BoardItem[]): boolean {
+  if (!item.specFile) return false
+  const completed = (entry: BoardItem) => Boolean(entry.reviews) && entry.status === 'completed'
+  // The card is on the board only when its own key is: the reviews left out with it come from its details.
+  if (items?.some((entry) => entry.key === item.key)) {
+    const bySpec = tasksBySpec(items)
+    return items.some((entry) => completed(entry) && ownerOf(entry, items, renamed, { bySpec })?.specFile === item.specFile)
+  }
+  const namesSpec = (file: string) => file === item.specFile
+  return (reviewTasks ?? []).some((entry) => completed(entry) && linkedSpecFile(entry.reviews as string, namesSpec, renamed) !== null)
+}
+
 /** The review status shared by the details' Reviewer row, Next step and Merge section. */
 export function cardReviewStatus(
   item: BoardItem,
   triages: BoardItem[] | undefined,
-  { board, agents, renamed }: Pick<BoardSnapshot, 'agents' | 'renamed'> & { board: Pick<BoardPolicy, 'reviewRounds'> }
+  { board, agents, renamed, items, reviewTasks }: Pick<BoardSnapshot, 'agents' | 'renamed'> & { board: Pick<BoardPolicy, 'reviewRounds'>; items?: BoardItem[]; reviewTasks?: BoardItem[] }
 ) {
   const hold = roundsUsedHold(item, board.reviewRounds, agents, renamed)
   const roundsText = reviewRoundsText(item, board.reviewRounds, agents, renamed)
   const triage = currentTriage(item, triages)
   const lead = triage ? personaName(triage.persona, agents) : ''
   const verdict = triage ? triageVerdict(item, triages, lead, agents, renamed) : null
-  const doneNotReviewed = item.column === 'Done' && !item.reviewer
-    ? roundsText.length > 0 ? `Round ${item.olderTaskIds.length + 1} not reviewed` : 'Not reviewed'
+  const doneNotReviewed = item.column === 'Done' && isTaskCard(item) && !item.reviewer
+    ? hadHandback(item.review?.lines ?? []) || hasFinishedReview(item, items, renamed, reviewTasks)
+      ? `Round ${item.olderTaskIds.length + 1} not reviewed`
+      : 'Not reviewed'
     : null
   return {
     hold,
