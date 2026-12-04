@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import type { CheckoutFile, ItemAttention, MergeCheckConfig, MergeCheckout, MergeStep, MergeTotals, MergeView } from './protocol'
+import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { RESOLVE_NOTE_LIMIT } from './shared/model'
 import { porcelainPaths, type GitCall, type UncommittedEntry } from './task-actions'
 
@@ -993,6 +994,8 @@ export function resolveBrief(input: {
     '4. Run the same checks the board runs, and fix anything the rebase broke. If a check runs in the background, wait for it to finish before you go on:',
     ...checks,
     '5. Finish the rebase. The task stays one commit (amend if the rebase left more), with no commit about the conflict.',
+    '',
+    STOP_PROCESSES_RULE,
     '',
     '## Report',
     '- Finish the rebase and report with worker_done before you end a turn: a turn that ends without a report shows as paused on the board.',

@@ -7,6 +7,7 @@ import { assert, test } from 'orca/testing'
 import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import type { TeamConfig } from './protocol'
 import { DEFAULT_BRIEF, templateBody } from './shared/brief'
+import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { cleanupLines } from './shared/merge-steps'
 import { BOARD_TERMINAL_TITLE } from './board-terminal'
 import {
@@ -246,6 +247,7 @@ test('a review spec carries the reviewer prompts, links back to the card and quo
     assert.ok(body.includes('**Read-only:**'))
     assert.ok(body.includes('`apps/api/src/login.ts`'))
     assert.equal(body.split(FOREGROUND_RULE).length - 1, 1, 'the review spec carries the shared rule once')
+    assert.equal(body.split(STOP_PROCESSES_RULE).length - 1, 1, 'the review spec carries the rule on stopping processes once')
     const again = await createReviewSpec(dir, config, target, 'agent-archive')
     assert.notEqual(again.key, spec.key, 'a second review of the same round gets its own file')
     await assert.rejects(() => createReviewSpec(dir, config, target, 'ghost'), /no agent/)
@@ -356,6 +358,7 @@ test('an answer spec for a card left under its agent\'s old ID is named from its
     const body = readFileSync(spec.specPath, 'utf8')
     assert.match(body, /^\*\*Answers:\*\* tasks\/writer-old-ship-it\.md \(question 2\)$/m)
     assert.equal(body.split(FOREGROUND_RULE).length - 1, 1, 'the answer spec carries the shared rule once')
+    assert.equal(body.split(STOP_PROCESSES_RULE).length - 1, 1, 'the answer spec carries the rule on stopping processes once')
   }))
 
 test('launch flags come from team.json, and the lead is never started', () => {

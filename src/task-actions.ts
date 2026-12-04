@@ -10,6 +10,7 @@ import { landingMerge, safeBranch, type GitRunner } from './git-history'
 import { launchFlags, type LaunchSettings } from './launch'
 import type { Agent, BoardItem, CheckoutFile, FollowUpWhy, CleanupLeft, CleanupPart, CleanupResult, Priority, SavedReportInfo, TeamConfig } from './protocol'
 import { DEFAULT_BRIEF, templateBody } from './shared/brief'
+import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { withSentenceStop } from './shared/sentence'
 import type { WorkspaceEntry } from './setup'
 import { briefSection, whyText, currentAgentId, isTaskCard, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwner, type ConsultLink, type LeftOver, type LeftOverSource, type TriageEntry, type RenameMap, type ReviewVerdict } from './shared/model'
@@ -1435,6 +1436,7 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
     '',
     '## Evidence & reporting',
     `- ${FOREGROUND_RULE}`,
+    `- ${STOP_PROCESSES_RULE}`,
     `- ${REVIEW_FOLLOW_UPS_RULE}`,
     `- ${CARRIED_OVER_RULE}`,
     '- Finish with worker_done, outcome succeeded once the review is done, whatever the verdict; put the verdict in the subject.',
@@ -1574,9 +1576,9 @@ export const REVIEW_FOLLOW_UPS_RULE =
 /** Every review spec: a finding of an earlier round that the reviewer still holds is one finding, not a copy per round. */
 export const CARRIED_OVER_RULE = 'A finding from an earlier round that you still hold is listed once among the findings, marked "carried over".'
 
-/** The section the board writes into a work spec at its first start: the consult paragraph, the commit paragraph, the follow-ups rule, then the foreground rule. */
+/** The section the board writes into a work spec at its first start: the consult paragraph, the commit paragraph, the follow-ups rule, the foreground rule, then the stop rule. */
 export function workRulesSection(consult: string): string {
-  return `${WORK_RULES_HEADING}\n\n${consult}\n\n${COMMIT_PARAGRAPH}\n\n${FOLLOW_UPS_RULE}\n\n${FOREGROUND_RULE}\n`
+  return `${WORK_RULES_HEADING}\n\n${consult}\n\n${COMMIT_PARAGRAPH}\n\n${FOLLOW_UPS_RULE}\n\n${FOREGROUND_RULE}\n\n${STOP_PROCESSES_RULE}\n`
 }
 
 /**
@@ -1807,6 +1809,7 @@ export async function createConsultSpec(
     '  - **approve with changes:** the leaning is right with the changes you name; once they are applied, the decision is settled.',
     '  - **request changes:** another way is better: say which and why.',
     `- Then the recommendation, the reasons, the risks, and what ${askerName} should check.`,
+    `- ${STOP_PROCESSES_RULE}`,
     `- Do not edit files. Finish with worker_done, outcome succeeded: the verdict in the subject (for example "Approve: keep the port in config"), the whole answer in \`--body\`. The board passes it to ${askerName}, and the task's reviewer sees it.`,
     ''
   ]
@@ -2070,6 +2073,7 @@ export async function createTriageSpec(teamFolder: string, config: TeamConfig, t
     '',
     '## Evidence & reporting',
     `- ${FOREGROUND_RULE}`,
+    `- ${STOP_PROCESSES_RULE}`,
     '- Finish with worker_done, outcome succeeded, the counts of groups in the subject (for example "Triaged: 1 task, 1 wontfix, 1 question"). In `--body`, one line per group, never per item, in the board\'s format, which the board reads:',
     '',
     '      - [<outcome>] <the thing, in a few words> (items <n>, <n>) — <the reason, the question or the detail>',
@@ -2176,6 +2180,7 @@ export async function createAnswerSpec(teamFolder: string, config: TeamConfig, t
     '',
     '## Evidence & reporting',
     `- ${FOREGROUND_RULE}`,
+    `- ${STOP_PROCESSES_RULE}`,
     '- Finish with worker_done, outcome succeeded, the outcome in the subject (for example "Answer: 1 task"). In `--body`, exactly one line in the board\'s format, which the board reads:',
     '',
     '      - [<outcome>] <the thing, in a few words> — <the detail>',

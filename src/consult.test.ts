@@ -54,6 +54,7 @@ import {
   writeWorkRules,
   type RecordedRun
 } from './task-actions'
+import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { normalizeBoard } from './team-store'
 
 const agent = (id: string, name: string, patch: Partial<Agent> = {}): Agent => ({ id, name, role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000', note: '', ...patch })
@@ -130,8 +131,15 @@ test('the shared rule runs long checks to completion and requires reporting befo
   assert.match(FOREGROUND_RULE, /Do not end your turn before you send worker_done; a turn that ends without it leaves the task paused until someone looks\./)
   // The consult paragraph says to end the turn after asking: the rule makes that its one exception, so they agree.
   assert.match(FOREGROUND_RULE, /The one exception: right after you ask a question or a consult through the board \(`orca orchestration ask`\), end your turn, because that is how the answer arrives\./)
-  assert.ok(workRulesSection('Consult A.').trimEnd().endsWith(FOREGROUND_RULE))
+  assert.ok(workRulesSection('Consult A.').trimEnd().endsWith(STOP_PROCESSES_RULE))
   assert.ok(workRulesSection('No teammate can be consulted on this task: decide from the spec and your prompt.').includes(FOREGROUND_RULE))
+  assert.equal(workRulesSection('Consult A.').split(STOP_PROCESSES_RULE).length - 1, 1, 'the work spec carries the rule on stopping processes once')
+})
+
+test('the shared rule stops only the processes a worker started itself, by the process ID it holds, because the machine is shared', () => {
+  assert.match(STOP_PROCESSES_RULE, /^Stop only processes you started yourself, by the process ID you hold \(the one your command printed or your tool returned\)\./)
+  assert.match(STOP_PROCESSES_RULE, /Never stop processes found by name or by a match on their command line: other agents' work runs on the same machine, and such a stop ends it too\.$/)
+  assert.ok(!/taskkill|pkill|Stop-Process|node\.exe|\.exe/.test(STOP_PROCESSES_RULE), 'it names no tool and no process, so it reads the same for every CLI and team')
 })
 
 test('the commit paragraph keeps a task as one commit, amended in later rounds, and never a commit for a consult', () => {
@@ -319,6 +327,7 @@ test("in a temporary repository, a consult spec holds the worker's text and the 
       assert.match(text, /Read the diff itself there: `git diff main\.\.\.HEAD` for what is committed, `git diff` for what is not, and the new files/)
       assert.ok(!text.includes('Number(process.env.PORT'), 'the diff itself is not copied')
       assert.match(text, /\*\*Read-only:\*\* do not edit files, run commands that change anything, commit or push\./)
+      assert.equal(text.split(STOP_PROCESSES_RULE).length - 1, 1, 'the consult spec carries the shared rule on stopping processes once')
       assert.match(text, /Answer with the verdict first, in the review's words:\n {2}- \*\*approve:\*\*.*\n {2}- \*\*approve with changes:\*\*.*\n {2}- \*\*request changes:\*\*/)
       assert.match(text, /Then the recommendation, the reasons, the risks, and what Agent A should check\./)
       assert.match(text, /Finish with worker_done, outcome succeeded: the verdict in the subject .*, the whole answer in `--body`\./)
