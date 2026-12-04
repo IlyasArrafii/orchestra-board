@@ -1063,12 +1063,12 @@ test("a go test failure excerpt starts at the first failing test and holds every
 test('a go test build failure quotes the compiler errors, not its summary lines', () => {
   const output = ['# example/math', './add.go:5:2: undefined: missing', './sub.go:9:6: not enough arguments in call to add', 'FAIL\texample/math [build failed]', 'FAIL'].join('\n')
   const quoted = failureExcerpt(output)
-  assert.equal(quoted?.found, false, 'a summary is not the failure')
+  assert.equal(quoted?.found, true, 'starts at the package line above its compiler errors')
   assert.equal(quoted?.text, output, 'all of it, being shorter than the last 20 lines')
   assert.ok(quoted?.text.includes('./add.go:5:2: undefined: missing'))
   const several = ['# example/broken', './broken.go:3:2: undefined: missing', 'FAIL\texample/broken [build failed]', 'ok  \texample/good\t0.001s', 'FAIL'].join('\n')
   const fromSeveral = failureExcerpt(several)
-  assert.equal(fromSeveral?.found, false, "a passing package's line is a summary too, not the failure")
+  assert.equal(fromSeveral?.found, true, "a passing package's line follows the failure, which starts at the package line above it")
   assert.equal(fromSeveral?.text, several)
   assert.ok(fromSeveral?.text.includes('./broken.go:3:2: undefined: missing'))
 })
@@ -1110,7 +1110,7 @@ test("a go test -cover run's passing package line is a summary, so the compiler 
     'FAIL'
   ].join('\n')
   const quoted = failureExcerpt(output)
-  assert.equal(quoted?.found, false, 'a passing package with its coverage is a summary, not the failure')
+  assert.equal(quoted?.found, true, 'starts at the package line above the compiler error')
   assert.equal(quoted?.text, output, 'all of it, being shorter than the last 20 lines')
   assert.ok(quoted?.text.includes('broken/x.go:4:9: cannot use "s"'), 'the compiler error')
   const cached = [
@@ -1121,9 +1121,184 @@ test("a go test -cover run's passing package line is a summary, so the compiler 
     'FAIL'
   ].join('\n')
   const fromCached = failureExcerpt(cached)
-  assert.equal(fromCached?.found, false, 'as is the same package line when the run was cached')
+  assert.equal(fromCached?.found, true, 'the same, when the run was cached')
   assert.equal(fromCached?.text, cached)
   assert.ok(fromCached?.text.includes('broken/x.go:4:9: cannot use "s"'))
+})
+
+test('a go test -v build failure quotes from the package line above its compiler errors', () => {
+  const output = [
+    '# example/fix/pkg/broken [example/fix/pkg/broken.test]',
+    'pkg\\broken\\broken.go:3:23: cannot use "s" (untyped string constant) as int value in return statement',
+    'FAIL\texample/fix/pkg/broken [build failed]',
+    '=== RUN   TestZ',
+    '    z_test.go:5: fine',
+    '--- PASS: TestZ (0.00s)',
+    'PASS',
+    'ok  \texample/fix/pkg/z\t0.939s',
+    'FAIL'
+  ].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('# example/fix/pkg/broken [example/fix/pkg/broken.test]'), 'from the package line, above the compiler error')
+  assert.ok(quoted?.text.includes('broken.go:3:23: cannot use "s"'), 'the compiler error')
+  assert.equal(quoted?.text, output)
+})
+
+test("a go test -cover build failure quotes from the package line, past a test-free package's coverage line", () => {
+  const output = [
+    '# example/fix/pkg/broken [example/fix/pkg/broken.test]',
+    'pkg\\broken\\broken.go:3:174: cannot use "s" (untyped string constant) as int value in return statement',
+    'FAIL\texample/fix/pkg/broken [build failed]',
+    '\texample/fix/pkg/notests\t\tcoverage: 0.0% of statements',
+    'FAIL'
+  ].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('# example/fix/pkg/broken'), 'from the package line')
+  assert.ok(quoted?.text.includes('broken.go:3:174: cannot use "s"'), 'the compiler error')
+})
+
+test('a go test build failure is found when at least 25 passing packages follow it', () => {
+  const output = [
+    '# example/fix/pkg/broken [example/fix/pkg/broken.test]',
+    'pkg\\broken\\broken.go:3:23: cannot use "s" (untyped string constant) as int value in return statement',
+    'FAIL\texample/fix/pkg/broken [build failed]',
+    ...Array.from({ length: 25 }, (_, index) => `ok  \texample/fix/pkg/ok${index + 1}\t0.${String(index + 1).padStart(3, '0')}s`),
+    'FAIL'
+  ].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('# example/fix/pkg/broken'), 'from the package line, not the passing packages')
+  assert.ok(quoted?.text.includes('broken.go:3:23: cannot use "s"'), 'the compiler error')
+})
+
+test("a go test -v build failure starts at the imported package's line above its compiler errors", () => {
+  const output = [
+    '# example/fix/pkg/dep',
+    'pkg\\dep\\dep.go:3:23: cannot use "s" (untyped string constant) as int value in return statement',
+    'FAIL\texample/fix/pkg/use [build failed]',
+    '=== RUN   TestZ',
+    '    z_test.go:5: fine',
+    '--- PASS: TestZ (0.00s)',
+    'PASS',
+    'ok  \texample/fix/pkg/z\t(cached)',
+    'FAIL'
+  ].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('# example/fix/pkg/dep'), "from the imported package's line, though the summary names the package that imports it")
+  assert.ok(quoted?.text.includes('FAIL\texample/fix/pkg/use [build failed]'), 'the summary follows the start')
+})
+
+test('a go test setup failure quotes from the package line, not its [setup failed] summary', () => {
+  const output = [
+    '# example/fix/pkg/missing',
+    'pkg\\missing\\missing_test.go:3:8: package example/fix/nope is not in std (C:\\Program Files\\Go\\src\\example\\fix\\nope)',
+    'FAIL\texample/fix/pkg/missing [setup failed]',
+    '=== RUN   TestZ',
+    '    z_test.go:5: fine',
+    '--- PASS: TestZ (0.00s)',
+    'PASS',
+    'ok  \texample/fix/pkg/z\t(cached)',
+    'FAIL'
+  ].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('# example/fix/pkg/missing'), 'from the package line')
+  assert.ok(quoted?.text.includes('package example/fix/nope is not in std'), 'the compiler error')
+})
+
+test('a go test -v -p 1 failure starts at its test, before a package that does not build', () => {
+  const output = [
+    '=== RUN   TestOne',
+    '    fail_test.go:5: One() = 2, want 1',
+    '--- FAIL: TestOne (0.00s)',
+    'FAIL',
+    'FAIL\texample/fix/pkg/fail\t0.461s',
+    '# example/fix/pkg/broken [example/fix/pkg/broken.test]',
+    'pkg\\broken\\broken.go:3:23: cannot use "s" (untyped string constant) as int value in return statement',
+    'FAIL\texample/fix/pkg/broken [build failed]',
+    'FAIL'
+  ].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('=== RUN   TestOne'), "from the failing test's own run line")
+  assert.ok(quoted?.text.includes('pkg\\broken\\broken.go:3:23: cannot use "s"'), 'the compiler error of the package after it')
+})
+
+test('a go test build failure quotes from the package line even when the streams join after its summary', () => {
+  const output = [
+    'FAIL\texample/fix/pkg/broken [build failed]',
+    '# example/fix/pkg/broken [example/fix/pkg/broken.test]',
+    'pkg\\broken\\broken.go:3:23: cannot use "s" (untyped string constant) as int value in return statement',
+    '=== RUN   TestZ',
+    '    z_test.go:5: fine',
+    '--- PASS: TestZ (0.00s)',
+    'PASS',
+    'ok  \texample/fix/pkg/z\t0.939s',
+    'FAIL'
+  ].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('# example/fix/pkg/broken [example/fix/pkg/broken.test]'), 'from the package line after the summary')
+  assert.ok(quoted?.text.includes('broken.go:3:23: cannot use "s"'), 'the compiler error')
+})
+
+test('a go test build failure with no package line is a summary alone, so the quote is the last 20 lines, found false', () => {
+  const output = [
+    'FAIL\texample/fix/pkg/broken [build failed]',
+    '=== RUN   TestZ',
+    '    z_test.go:5: fine',
+    '--- PASS: TestZ (0.00s)',
+    'PASS',
+    'ok  \texample/fix/pkg/z\t0.939s',
+    'FAIL'
+  ].join('\n')
+  assert.deepEqual(failureExcerpt(output), { text: output, found: false }, 'all of it, being shorter than the last 20 lines')
+})
+
+test('a go test -cover package whose TestMain exits without a --- FAIL: line keeps what it printed in the tail', () => {
+  const output = [
+    'main setup failed',
+    'program not built with -cover',
+    'FAIL\texample/fix/pkg/mainfail\t0.718s',
+    '\texample/fix/pkg/notests\t\tcoverage: 0.0% of statements',
+    'ok  \texample/fix/pkg/fresh\t0.832s\tcoverage: [no statements]',
+    'ok  \texample/fix/pkg/cached\t(cached)\tcoverage: [no statements]',
+    'FAIL'
+  ].join('\n')
+  assert.deepEqual(failureExcerpt(output), { text: output, found: false }, 'the summary lines are not the failure')
+  assert.ok(failureExcerpt(output)?.text.includes('main setup failed'), 'what the failed package printed')
+})
+
+test('a go test -v build failure starts at the package line, not at an indented "# section" a passing test logged', () => {
+  const output = [
+    '=== RUN   TestA',
+    '    log_test.go:5: report',
+    '        # section',
+    '        line',
+    '--- PASS: TestA (0.00s)',
+    'PASS',
+    'ok  \texample/fix/pkg/log\t0.631s',
+    'FAIL\texample/fix/pkg/broken [build failed]',
+    '# example/fix/pkg/broken [example/fix/pkg/broken.test]',
+    'pkg\\broken\\broken.go:3:23: cannot use "s" (untyped string constant) as int value in return statement',
+    'FAIL'
+  ].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('# example/fix/pkg/broken [example/fix/pkg/broken.test]'), 'from the package line at column 0, not the indented log line')
+  assert.ok(!quoted?.text.includes('        # section'), 'the indented log line is before the quote')
+  assert.ok(quoted?.text.includes('broken.go:3:23: cannot use "s"'), 'the compiler error')
+})
+
+test('a TAP comment line that reads like a go package line starts no failure without a build failure', () => {
+  const output = ['TAP version 13', '# pass', 'not ok 1 - adds', '  ---', "  message: 'expected 3 to be 4'", '  ...'].join('\n')
+  const quoted = failureExcerpt(output)
+  assert.equal(quoted?.found, true)
+  assert.ok(quoted?.text.startsWith('not ok 1 - adds'), 'from the failing test, not the comment above it')
+  assert.ok(!quoted?.text.includes('# pass'), 'the comment is before the quote')
 })
 
 test('a jest failure excerpt starts at the first failing file and holds every one; its summary header comes first when present', () => {
