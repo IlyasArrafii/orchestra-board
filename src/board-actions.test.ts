@@ -7596,6 +7596,55 @@ test("a report the mail did not save is saved by the next pass, a later round is
   )
 })
 
+test('the board retries an unsaved full report, logs the failure once, and keeps the first saved copy', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIPPED },
+    async ({ dir, bin, fake, worker }) => {
+      const taskId = 'task_1'
+      const key = 'spec:agent-a-ship-it'
+      const historyDir = join(dir, 'state', 'history')
+      const historyFile = join(historyDir, 'agent-a-ship-it.json')
+      const file = join(dir, 'report.md')
+      const reportText = '# Report\n\nThe full findings.\n'
+      writeFileSync(file, reportText)
+      // A file at the history directory path prevents the history write on Windows as well as on Unix.
+      writeFileSync(historyDir, 'temporarily blocked')
+      fake.tasks.push(Object.assign(shippedTask(taskId, '2026-11-09 08:00:00'), {
+        completed_at: '2026-11-09 09:00:00',
+        result: JSON.stringify({ outcome: 'succeeded', subject: 'Shipped it', body: 'Short.', filesModified: [], reportPath: file })
+      }))
+      boardSees(bin, fake.tasks)
+
+      for (let pass = 0; pass < 3; pass += 1) {
+        await worker.request('board.load', { force: true })
+        await waitForBoardWork()
+        assert.equal(worker.logs.filter((line) => line.includes(`(${taskId}) was not kept:`)).length, 1)
+        assert.equal(existsSync(historyFile), false)
+      }
+
+      rmSync(historyDir)
+      await worker.request('board.load', { force: true })
+      await waitForBoardWork()
+      const saved = historyOf(dir, 'agent-a-ship-it')?.rounds.find((round) => round.taskId === taskId)?.report
+      assert.deepEqual([saved?.text, saved?.missing], [reportText, false])
+
+      // Keep the source available and set a known timestamp so even an identical rewrite would be visible.
+      const old = new Date('2020-01-01T00:00:00Z')
+      utimesSync(historyFile, old, old)
+      const savedMtime = statSync(historyFile).mtimeMs
+      for (let pass = 0; pass < 2; pass += 1) {
+        await worker.request('board.load', { force: true })
+        await waitForBoardWork()
+        assert.equal(statSync(historyFile).mtimeMs, savedMtime)
+      }
+
+      rmSync(file)
+      const full = (await worker.request('task.fullReport', { key, taskId })) as { text: string | null; info: { missing: boolean } }
+      assert.deepEqual([full.text, full.info.missing], [reportText, false])
+    },
+    { board: { reviews: 'ask' } }
+  ))
+
 test("each start keeps how its worker was picked: your assign follows the spec's rename, and the lead's Assignee line", () =>
   withBoard(
     {
