@@ -2378,9 +2378,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   /**
    * After each refresh: an Under Review card whose own branch (orchestra/...) git shows merged into the branch it was
    * made from (outsideMerge) gets the Merged verdict, naming the merge commit, and the Merged cleanup, under its lock.
-   * It only records a merge someone made with git: it never merges or pushes. Other columns are not checked.
-   * A card whose history already holds a landing is the board's own merge whose Merged mark failed: its Merge section
-   * is updated as Clean up after a merge does, and its Done notice reads as Approve & merge's own.
+   * A card whose history already holds a landing is the board's own merge whose Merged mark failed. It gets the
+   * board's Merged line, the updated Merge section and the same Done notice as Approve & merge.
    */
   async function finishOutsideMerges(folder: string): Promise<void> {
     const candidates = [...fullItems.values()].filter(checksOutsideMerge)
@@ -2400,7 +2399,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           if (item.column !== 'Under Review' || item.branch !== seen.branch) return null
           // The landing says the board merged it and could not write the Merged line: the merge is the board's own.
           const landed = Boolean((await readCardHistory(folder, lock.key))?.landing)
-          await recordOutsideMerge(folder, lock.key, found)
+          if (landed) await recordBoardMerge(folder, lock.key, found)
+          else await recordOutsideMerge(folder, lock.key, found)
           const cleaned = await cleanUpCardResult(folder, item, lock.key, true)
           if (landed) {
             const left = await leftAfterCleanup(folder, item, { branch: item.branch, merged: true })
