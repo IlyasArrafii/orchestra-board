@@ -661,6 +661,18 @@ async function waitFor<T>(read: () => T | undefined | Promise<T | undefined>, ms
   }
 }
 
+function waitForAgentRename<T>(rename: () => Promise<T>, what: string): Promise<T> {
+  // A card job can still be running after its start was recorded. The board refuses the rename until the job finishes.
+  return waitFor(async () => {
+    try {
+      return await rename()
+    } catch (error) {
+      if (/is starting or changing a task/.test(error instanceof Error ? error.message : String(error))) return undefined
+      throw error
+    }
+  }, WAIT_MS, what)
+}
+
 /**
  * Refreshes the board until `read` has a value, at most `ms`; the `what` names the condition in a timeout. An inbox
  * card whose pick a pass tried waits for a pass that a later refresh starts (in Orca, the board's timer).
@@ -5469,15 +5481,9 @@ test("after a rename, a review spec the board wrote but never started is started
 
       const team = (await worker.request('team.load')) as TeamState
       const agentA = team.config.agents.find((agent) => agent.id === 'agent-a') as Agent
-      // A pass may be trying the review again just then: the rename is refused while it runs, and goes through after.
-      await waitFor(() =>
-        worker.request('team.saveAgent', { agent: { ...agentA, name: 'Bagus' }, prompt: '# Agent A\nYou build.\n', create: false }).then(
-          () => true,
-          (error: unknown) => {
-            if (/is starting or changing a task/.test(error instanceof Error ? error.message : String(error))) return undefined
-            throw error
-          }
-        )
+      await waitForAgentRename(
+        () => worker.request('team.saveAgent', { agent: { ...agentA, name: 'Bagus' }, prompt: '# Agent A\nYou build.\n', create: false }),
+        'the board to accept the rename before starting the review spec'
       )
       const moved = readFileSync(join(dir, 'tasks', 'agent-b-review-ship-it.md'), 'utf8')
       assert.match(moved, /^\*\*Reviews:\*\* tasks\/bagus-ship-it\.md \(round 1\)$/m, 'a rename rewrites the line of a spec not started')
@@ -7991,18 +7997,8 @@ test("after the lead is renamed, the fix's review brief names the lead's current
       // Agent C is renamed Agent D between the send-back and the fix's review.
       const team = (await worker.request('team.load')) as TeamState
       const lead = team.config.agents.find((agent) => agent.id === 'agent-c') as Agent
-      // A card job can still hold a card after the start was recorded: the rename is refused while one runs, so try it
-      // again after that refusal, as a person in Settings would, and fail at once on any other error.
-      const state = await waitFor(
-        async () => {
-          try {
-            return (await worker.request('team.saveAgent', { agent: { ...lead, name: 'Agent D' }, prompt: '# Agent D\nYou lead.\n', create: false })) as TeamState
-          } catch (error) {
-            if (/is starting or changing a task/.test(error instanceof Error ? error.message : String(error))) return undefined
-            throw error
-          }
-        },
-        WAIT_MS,
+      const state = await waitForAgentRename(
+        () => worker.request('team.saveAgent', { agent: { ...lead, name: 'Agent D' }, prompt: '# Agent D\nYou lead.\n', create: false }) as Promise<TeamState>,
         "the board to accept the lead's rename to Agent D"
       )
       assert.deepEqual(state.config.renamed, { 'agent-c': 'agent-d' })
@@ -12548,15 +12544,10 @@ const cleanupLog = (dir: string) => logLines(dir).filter((line) => line.type ===
 
 const RENAMED_TASK_A_KEY = 'spec:renamed-engineer-ship-it'
 const saveEngineerName = (worker: Worker, name: string) =>
-  // A board pass can hold a card job during the rename, so retry after that refusal.
-  waitFor(async () => {
-    try {
-      return (await worker.request('team.saveAgent', { agent: { ...AGENT_A, name, team: null, model: null, effort: null, color: '#3b82f6', note: '' }, prompt: '# Agent A\nYou build.\n', create: false })) as TeamState
-    } catch (error) {
-      if (/is starting or changing a task/.test(error instanceof Error ? error.message : String(error))) return undefined
-      throw error
-    }
-  }, WAIT_MS, `the engineer rename to "${name}"`)
+  waitForAgentRename(
+    () => worker.request('team.saveAgent', { agent: { ...AGENT_A, name, team: null, model: null, effort: null, color: '#3b82f6', note: '' }, prompt: '# Agent A\nYou build.\n', create: false }) as Promise<TeamState>,
+    `the engineer rename to "${name}"`
+  )
 const mergeStatus = async (worker: Worker, key: string) =>
   ((await worker.request('task.mergeStatus', { key })) as { view: MergeView | null }).view
 
