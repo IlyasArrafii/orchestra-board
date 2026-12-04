@@ -114,19 +114,6 @@ test('renaming an agent gives it a new ID and moves its prompt, specs, run recor
     assert.ok(same.config.agents.some((entry) => entry.id === 'agent-lead-santoso'), 'a name with the same slug keeps the ID')
   }))
 
-test('a current ID owning a name beats a longer old ID that leads elsewhere', () =>
-  withFolder(async (dir) => {
-    await saveAgent(dir, agent({ id: '', name: 'Ana' }), '# Ana', true)
-    await saveAgent(dir, agent({ id: '', name: 'Ana Archive' }), '# Ana Archive', true)
-    const archive = (await readConfig(dir)).agents.find((entry) => entry.id === 'ana-archive') as Agent
-    await saveAgent(dir, { ...archive, name: 'Bea' }, '# Ana Archive', false)
-    // `<ana>-<archive>-…` starts with both the current `ana` and the old `ana-archive`; the current one wins.
-    writeFileSync(join(dir, 'tasks', 'ana-archive-plan.md'), '# Task: Plan\n')
-    const state = await readTeamState(dir)
-    assert.equal(state.specCounts['ana'], 1, 'the current ID owns it')
-    assert.equal(state.specCounts['bea'] ?? 0, 0, 'the old ID does not take it from a current one')
-  }))
-
 test('an agent with specs cannot be deleted; one without goes, its prompt to .trash', () =>
   withFolder(async (dir) => {
     await assert.rejects(() => deleteAgent(dir, 'agent-a'), /Deactivate the agent/)

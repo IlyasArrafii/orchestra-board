@@ -45,6 +45,7 @@ import {
   parseConsult,
   readConsultCode,
   readRuns,
+  roundReviewSpecs,
   recordRun,
   setRunVerdict,
   SETTLED_RULE,
@@ -360,6 +361,21 @@ test('a consult for a card left under its agent\'s old ID is named from its slug
     })
     assert.equal(spec.key, 'spec:agent-b-consult-ship-it-r2-1')
     assert.match(readFileSync(spec.specPath, 'utf8'), /^\*\*Consults:\*\* tasks\/writer-old-ship-it\.md \(2\)$/m)
+  }))
+
+test('a review or consult spec under both a current ID and a longer old one belongs to the current agent, as on the board', () =>
+  withTeam(async (dir) => {
+    // `agent-a-archive` leads to agent-b, yet `agent-a-archive-…` starts with the current `agent-a` too, which wins.
+    const renamed: TeamConfig = { ...config, renamed: { 'agent-a-archive': 'agent-b' } }
+    writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), SPEC)
+    writeFileSync(join(dir, 'tasks', 'agent-a-archive-review-ship-it.md'), '# Agent A\n\n---\n\n# Task: Review — Ship it\n\n**Reviews:** tasks/agent-a-ship-it.md (round 1)\n')
+    writeFileSync(join(dir, 'tasks', 'agent-a-archive-consult-ship-it-r1-1.md'), '# Agent A\n\n---\n\n# Task: Consult — Ship it\n\n**Consults:** tasks/agent-a-ship-it.md (1)\n')
+    assert.deepEqual((await roundReviewSpecs(dir, renamed, 'tasks/agent-a-ship-it.md', 1)).map((spec) => [spec.key, spec.reviewer]), [
+      ['spec:agent-a-archive-review-ship-it', 'agent-a']
+    ])
+    assert.deepEqual((await consultSpecsOf(dir, renamed, 'tasks/agent-a-ship-it.md', 1)).map((spec) => [spec.key, spec.consultant]), [
+      ['spec:agent-a-archive-consult-ship-it-r1-1', 'agent-a']
+    ])
   }))
 
 test("the asker gets the consultant's whole report; one too long for a reply ends with the file that keeps it", () => {
