@@ -13,14 +13,16 @@ import { porcelainPaths, type GitCall, type UncommittedEntry } from './task-acti
 /** The folder name every temporary worktree of the checks starts with: the sweep at start removes only these. */
 export const CHECK_PREFIX = 'orchestra-check-'
 
-/** How long one check command may run before it is stopped and counts as failed. */
-export const CHECK_TIMEOUT_MS = 20 * 60_000
-
-/** How long a retry can wait for the previous run to remove its temporary worktree. */
-export const mergeTiming = { cleanupWaitMs: 60_000 }
+export const mergeTiming = {
+  /** How long a retry can wait for the previous run to remove its temporary worktree. */
+  cleanupWaitMs: 60_000,
+  /** Lets tests shorten the timeout after observing the limit requested by the caller. */
+  adjustCheckTimeout: null as ((timeoutMs: number) => number) | null
+}
 
 export function setMergeTiming(timing: Partial<typeof mergeTiming> | null): void {
   mergeTiming.cleanupWaitMs = timing?.cleanupWaitMs ?? 60_000
+  mergeTiming.adjustCheckTimeout = timing?.adjustCheckTimeout ?? null
 }
 
 export let beforeCheckWorktreeRemoval: ((path: string) => Promise<void>) | null = null
@@ -646,7 +648,7 @@ export const runCheck: CheckRunner = (command, cwd, env, timeoutMs, signal) =>
     const timer = setTimeout(() => {
       timedOut = true
       stop()
-    }, timeoutMs)
+    }, mergeTiming.adjustCheckTimeout?.(timeoutMs) ?? timeoutMs)
     signal?.addEventListener('abort', stop, { once: true })
     child.stdout?.on('data', add)
     child.stderr?.on('data', add)

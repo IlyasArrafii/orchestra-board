@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Agent, BoardPolicy, BranchMode, ConsultMode, MergeCheckConfig, Picker, ReviewMode, Team, TeamConfig, TeamExport, TeamState } from './protocol'
-import { DEFAULT_MAX_WORKERS, idFromName, maxWorkersOf, namesAgent, nextAgentId, renamedFrom, reviewRoundsOf, specOwner, specOwnerWithRenamed } from './shared/model'
+import { checkMinutesOf, DEFAULT_CHECK_MINUTES, DEFAULT_MAX_WORKERS, idFromName, maxWorkersOf, namesAgent, nextAgentId, renamedFrom, reviewRoundsOf, specOwner, specOwnerWithRenamed } from './shared/model'
 import { renameCardHistories } from './card-detail'
 import { readRuns, renameRunRecords, writeSpecWhole } from './task-actions'
 
@@ -151,6 +151,7 @@ export const DEFAULT_BOARD: BoardPolicy = {
   maxWorkers: DEFAULT_MAX_WORKERS,
   leadTriage: true,
   checks: [],
+  checkMinutes: DEFAULT_CHECK_MINUTES,
   resolver: null
 }
 
@@ -193,6 +194,7 @@ export function normalizeBoard(input: unknown): BoardPolicy {
     // On unless switched off: it only acts once the team has a lead.
     leadTriage: value.leadTriage !== false,
     checks: normalizeChecks(value.checks),
+    checkMinutes: checkMinutesOf(value.checkMinutes),
     resolver: nullable(value.resolver, 32)?.toLowerCase() ?? null
   }
 }

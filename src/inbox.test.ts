@@ -39,7 +39,7 @@ test('the spec brief names who proposed the task', () => {
 })
 
 const agentA: Agent = { ...ana, id: 'agent-a', name: 'Agent A', role: 'Senior Software Engineer' }
-const jevTeam = { board: { picker: 'jev' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'board' as const, reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [ana, agentA] }
+const jevTeam = { board: { picker: 'jev' as const, lead: null, branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'board' as const, reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], checkMinutes: 20, resolver: null }, agents: [ana, agentA] }
 
 test('the guide names the inbox folder and is rewritten only when it changes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-inbox-'))
@@ -68,12 +68,12 @@ test("the guide uses the team's brief template, and says who picks the worker", 
     assert.match(guide, /Jev, the board's judge, picks/)
     assert.match(guide, /- \*\*Depends on:\*\* [^\n]*When a task named there is removed with a replacement \(`orchestra-board remove <old> --replaced-by <new>`\), the board rewrites the line of a card that has not started to name the replacement; a started card keeps its line\./)
     assert.ok(!guide.includes('## The team'), 'only a lead picker needs the roster')
-    const byLead = guideText(dir, { board: { picker: 'lead', lead: 'ana', branch: 'current', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [ana, agentA], template: null })
+    const byLead = guideText(dir, { board: { picker: 'lead', lead: 'ana', branch: 'current', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], checkMinutes: 20, resolver: null }, agents: [ana, agentA], template: null })
     assert.match(byLead, /as the lead \(Ana\) picked/)
     assert.ok(byLead.includes('| agent-a | Agent A | Senior Software Engineer |'))
     assert.match(byLead, /\*\*Assignee:\*\* <agent id>   \(required: who does it\)/)
     assert.match(byLead, /leave it out and the task runs in the current checkout/)
-    assert.match(guideText(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [ana], template: null }), /a person picks who does it/)
+    assert.match(guideText(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], checkMinutes: 20, resolver: null }, agents: [ana], template: null }), /a person picks who does it/)
   }, () => removeTempFolder(dir))
 })
 
@@ -198,7 +198,7 @@ test("sessions/<id>.md and the CLI's session start the same session in any termi
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-session-'))
   return runWithCleanup(async () => {
     const lead: Agent = { ...ana, id: 'lena', name: 'Lena', role: 'Lead', agent: null, team: null }
-    const team = { board: { picker: 'lead' as const, lead: 'ana', branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'board' as const, reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [{ ...ana, model: 'claude-opus-5-5', effort: 'high' }, agentA, lead] }
+    const team = { board: { picker: 'lead' as const, lead: 'ana', branch: 'new' as const, commands: false, reviews: 'auto' as const, consults: 'board' as const, reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], checkMinutes: 20, resolver: null }, agents: [{ ...ana, model: 'claude-opus-5-5', effort: 'high' }, agentA, lead] }
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ version: 1, roles: [], teams: [], agents: team.agents, board: team.board }))
     mkdirSync(join(dir, 'sessions'))
     writeFileSync(join(dir, 'sessions', 'gone.md'), 'old agent')
@@ -347,7 +347,7 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
   return runWithCleanup(async () => {
     const team = join(repo, '.orca-team')
     mkdirSync(team)
-    const on = { board: { picker: 'jev' as const, lead: null, branch: 'new' as const, commands: true, reviews: 'auto' as const, consults: 'board' as const, reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [ana] }
+    const on = { board: { picker: 'jev' as const, lead: null, branch: 'new' as const, commands: true, reviews: 'auto' as const, consults: 'board' as const, reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], checkMinutes: 20, resolver: null }, agents: [ana] }
     await ensureGuide(team, on)
     const manual = readFileSync(join(team, COMMANDS_FILE), 'utf8')
     const command = cliCommand(team)
@@ -615,7 +615,7 @@ const runRequest = (dir: string, args: string[], outcome: { ok: boolean; message
 test('assign, start, review and steer write one JSON request, print the outcome, remove it, and exit 0, 1 or 2', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-request-'))
   return runWithCleanup(async () => {
-    await ensureGuide(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], resolver: null }, agents: [ana] })
+    await ensureGuide(dir, { board: { picker: 'me', lead: null, branch: 'new', commands: false, reviews: 'auto', consults: 'board', reviewRounds: 0, maxWorkers: 3, leadTriage: false, checks: [], checkMinutes: 20, resolver: null }, agents: [ana] })
     writeFileSync(join(dir, 'team.json'), JSON.stringify({ agents: [ana] }))
     const title = 'Fix "quotes" and \'apostrophes\' in $HOME'
     const done = await runRequest(dir, ['start', title], { ok: true, message: 'Ana started on it (Orca task task_1).' })

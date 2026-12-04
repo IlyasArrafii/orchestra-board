@@ -423,6 +423,19 @@ test('max concurrent workers is a whole number from 1 to 10, 3 by default; anyth
     assert.equal(JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8')).board.maxWorkers, 5, 'saved as board.maxWorkers')
   }))
 
+test('a team without a Check time limit defaults to 20 and can save just that setting', () =>
+  withFolder(async (dir) => {
+    assert.equal(normalizeBoard({}).checkMinutes, 20)
+    const file = join(dir, 'team.json')
+    const checks = [{ name: 'Typecheck', command: 'bun run typecheck' }]
+    const resolver = 'agent-a'
+    writeFileSync(file, JSON.stringify({ version: 1, agents: [agent({ id: resolver, name: 'Agent A' })], board: { checks, resolver } }))
+    assert.equal((await readConfig(dir)).board.checkMinutes, 20)
+    const state = await saveBoard(dir, { checkMinutes: 30 })
+    assert.equal(state.config.board.checkMinutes, 30)
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).board, { ...DEFAULT_BOARD, checks, resolver, checkMinutes: 30 })
+  }))
+
 test('a board save of one setting keeps the merge checks, the resolver and every other board setting team.json holds', () =>
   withFolder(async (dir) => {
     const checks = [{ name: 'Worker typecheck', command: 'bun run typecheck' }]

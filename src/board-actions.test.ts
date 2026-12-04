@@ -3801,6 +3801,45 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
   ), () => removeTempFolder(wt))
 })
 
+for (const [board, expectedMinutes, detail] of [
+  [{ checkMinutes: 30 }, 30, 'Stopped after 30 minutes, the Check time limit in Settings → Board.'],
+  [{ checkMinutes: 1 }, 1, 'Stopped after 1 minute, the Check time limit in Settings → Board.'],
+  [{}, 20, 'Stopped after 20 minutes, the Check time limit in Settings → Board.']
+] as const) {
+  test(`Approve & merge stops a check at the Check time limit of ${expectedMinutes} minutes`, () => {
+    const command = `${testNodeCommand()} -e "setTimeout(() => process.exit(2), 5000)"`
+    let wt = ''
+    return runWithCleanup(() => withBoard(
+      { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
+      async ({ dir, bin, fake, worker }) => {
+        const repo = dirname(dir)
+        wt = shipCommits(repo, fake, 1)
+        const base = git(repo, 'rev-parse', 'main')
+        const tasks = approvedShip()
+        fake.tasks.push(...tasks)
+        boardSees(bin, tasks)
+        await worker.request('board.load', { force: true })
+        const timeouts: number[] = []
+        setMergeTiming({ adjustCheckTimeout: (ms) => {
+          timeouts.push(ms)
+          return 250
+        } })
+
+        await worker.request('task.merge', { key: SHIP_KEY })
+        const failed = await mergeEnd(worker)
+        await checksCleanedUp(repo)
+        assert.deepEqual(timeouts, [expectedMinutes * 60_000])
+        assert.equal(failed.phase, 'failed')
+        const step = failed.steps.find((entry) => entry.name === 'Slow check')
+        assert.equal(step?.state, 'failed')
+        assert.equal(step?.detail, detail)
+        assert.deepEqual(git(repo, 'rev-parse', 'main'), base, 'nothing was merged')
+      },
+      { git: true, agents: [AGENT_B], workers: [retained('task_1')], board: { ...board, checks: [{ name: 'Slow check', command }] } }
+    ), () => removeTempFolder(wt))
+  })
+}
+
 test('a file that appears while the checks run stops the merge with the same list, and the next click lands once it is gone', () => {
   let wt = ''
   const scripts = mkdtempSync(join(tmpdir(), 'orchestra-stray-'))
