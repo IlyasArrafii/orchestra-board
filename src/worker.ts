@@ -266,6 +266,19 @@ function codedError(code: string, message: string): Error {
   return Object.assign(new Error(message), { code })
 }
 
+/** Why a name a request gives is no agent of the team, with the team's agents: one wording for every signed request. */
+function noSuchAgent(ref: string, config: TeamConfig): string {
+  return `"${ref}" is no agent of the team. The agents are: ${config.agents.map((entry) => `${entry.name} (${entry.id})`).join(', ') || 'none'}.`
+}
+
+/** The agent who signs a removal's History lines, by the name the request gives; null when it names none. */
+async function removalSigner(folder: string, ref: string | null): Promise<{ signer: Agent | null } | { error: string }> {
+  if (!ref) return { signer: null }
+  const config = await readConfig(folder)
+  const signer = namedAgent(ref, config.agents, config.renamed)
+  return signer ? { signer } : { error: noSuchAgent(ref, config) }
+}
+
 /** Team-store and validation errors reach the editor as `invalid_params` with their message. */
 function asHostError(error: unknown): Error {
   const code = (error as { code?: unknown }).code
@@ -4945,7 +4958,7 @@ ${section}` }
   async function answerQuestionRequest(folder: string, request: AnswerRequest, card: BoardItem): Promise<RequestOutcome> {
     const config = await readConfig(folder)
     const relay = request.agent ? namedAgent(request.agent, config.agents, config.renamed) : null
-    if (request.agent && !relay) return { ok: false, message: `"${request.agent}" is no agent of the team. The agents are: ${config.agents.map((entry) => `${entry.name} (${entry.id})`).join(', ') || 'none'}.` }
+    if (request.agent && !relay) return { ok: false, message: noSuchAgent(request.agent, config) }
     const input: AnswerInput = { kind: request.kind, text: request.answer, relayedBy: relay?.id ?? null }
     const lead = answerLead(config)
     const at = new Date().toISOString()
@@ -5767,12 +5780,14 @@ ${section}` }
    * `**Depends on:**` line and its History line, and the replacement's line when it has not started, with its History
    * line in any case. A started card's spec gets only the History line, below its `## Review` heading.
    */
-  function relinkEdits(removed: BoardItem, replacement: BoardItem, moves: ReplacementMoves): SpecEdit[] {
+  function relinkEdits(removed: BoardItem, replacement: BoardItem, moves: ReplacementMoves, signer: Agent | null): SpecEdit[] {
     const now = new Date()
+    // The agent who asked signs the lines, as for a steer; without one, the removal is the person's.
+    const by = signer ? boardAuthor({ id: signer.id, name: signer.id }) : PERSON_AUTHOR
     const edits: SpecEdit[] = moves.moved.map(({ item, entries }) => ({
       key: item.key,
       title: item.title,
-      change: (text) => withReviewLine(withDependsOn(text, entries), NOW_WAITS_HEAD, nowWaitsNote(replacement.title, removed.title), now).text,
+      change: (text) => withReviewLine(withDependsOn(text, entries), NOW_WAITS_HEAD, nowWaitsNote(replacement.title, removed.title), now, by).text,
       done: `"${item.title}" waits for "${replacement.title}" now.`
     }))
     const { entries, gains, lost } = moves
@@ -5783,7 +5798,7 @@ ${section}` }
       change: (text) => {
         const linked = entries ? withDependsOn(text, entries) : text
         // A removal tried again after a later step failed: the replacement says once that it replaces the card.
-        return replacesLine(linked, removed.title) ? linked : withReviewLine(linked, REPLACES_HEAD, removed.title, now).text
+        return replacesLine(linked, removed.title) ? linked : withReviewLine(linked, REPLACES_HEAD, removed.title, now, by).text
       },
       done: told
     })
@@ -5804,7 +5819,7 @@ ${section}` }
    * runs (stop, close, remove the worktree and branch, record, delete). A step that fails throws its message, which
    * says what was done; the card stays until every step passed.
    */
-  async function removeAction(input: { key: string; replacedBy?: string | null; outOfScope?: boolean }, target?: CardRequest, replacementTarget?: CardRequest): Promise<{ message: string }> {
+  async function removeAction(input: { key: string; replacedBy?: string | null; outOfScope?: boolean }, target?: CardRequest, replacementTarget?: CardRequest, signer: Agent | null = null): Promise<{ message: string }> {
     const key = String(input.key)
     const replacedBy = replacementKey(input.replacedBy)
     const notNeeded = input.outOfScope === true
@@ -5813,7 +5828,7 @@ ${section}` }
       const refused = removalBlocked(seen)
       if (refused) throw codedError('invalid_params', refused)
       if (notNeeded && !seen.followUpOf) throw codedError('invalid_params', `"${seen.title}" is not a follow-up (it has no Follow-up of line), so it is not recorded in out-of-scope/.`)
-      return cardCall(request, seen, 'remove', (item, lock, folder) => removeLocked(folder, item, lock, null, notNeeded))
+      return cardCall(request, seen, 'remove', (item, lock, folder) => removeLocked(folder, item, lock, null, notNeeded, signer))
     })
     // A removal with a replacement names both cards: track them as the request arrives, before its first read, so an
     // assign that renames either one while it waits moves the request to the new name.
@@ -5856,7 +5871,7 @@ ${section}` }
         if (!fresh || now.length !== moved.length || now.some((movedKey) => !moved.includes(movedKey))) {
           throw changedError(codedError('invalid_params', `The cards linked to "${item.title}" changed while the removal waited: open Remove card again to see what moves.`))
         }
-        return removeLocked(await requireFolder(), item, removed, replacementLock.key)
+        return removeLocked(await requireFolder(), item, removed, replacementLock.key, false, signer)
       })
       await load(true)
       return value
@@ -5919,11 +5934,11 @@ ${section}` }
   }
 
   /** The removal under the card's lock (and its replacement's links', when `replacedBy` names one). */
-  async function removeLocked(folder: string, item: BoardItem, lock: CardLock, replacedBy: string | null, notNeeded = false): Promise<{ message: string }> {
+  async function removeLocked(folder: string, item: BoardItem, lock: CardLock, replacedBy: string | null, notNeeded = false, signer: Agent | null = null): Promise<{ message: string }> {
     const { plan, moves, running, taskIds, keys, files, fileTasks, branch } = await removalPlan(folder, item, replacedBy)
     if (plan.refused) throw codedError('invalid_params', plan.refused)
     const replacement = replacedBy ? fullItems.get(replacedBy) : undefined
-    const relink = replacement && moves ? { to: replacement.title, edits: relinkEdits(item, replacement, moves) } : undefined
+    const relink = replacement && moves ? { to: replacement.title, edits: relinkEdits(item, replacement, moves, signer) } : undefined
     const outOfScope = notNeeded && item.followUpOf ? await outOfScopeNote(folder, item) : undefined
     for (const key of keys) removing.keys.add(key)
     for (const taskId of taskIds) removing.taskIds.add(taskId)
@@ -6376,6 +6391,10 @@ ${section}` }
           ? fullItems.get(target.key) ?? await currentItem(target)
           : findRequestCard(request.task, [...fullItems.values()], request.action === 'remove')
         if ('error' in card) return { ok: false, message: card.error }
+        // A removal's signer is resolved before its card's queue, its links' locks and its turn, as a steer's is:
+        // any agent of the team may sign, a lead too, and an unknown name is refused before anything changes.
+        const signed = request.action === 'remove' ? await removalSigner(folder, request.agent) : { signer: null }
+        if ('error' in signed) return { ok: false, message: signed.error }
         if (replacementRef) {
           const replacement = replacementTarget && knownReplacementKey
             ? await requestedItem(replacementTarget)
@@ -6385,9 +6404,9 @@ ${section}` }
           // A request whose card the read found under another name follows it; one the read resolved elsewhere acts on
           // the card the read found, as it did before the request tracked a card.
           const followed = target && (target.key !== knownKey || target.key === card.key) ? target : undefined
-          return { ok: true, message: (await removeAction({ key: card.key, replacedBy: replacement.key }, followed, replacementTarget ?? undefined)).message }
+          return { ok: true, message: (await removeAction({ key: card.key, replacedBy: replacement.key }, followed, replacementTarget ?? undefined, signed.signer)).message }
         }
-        return withCardRequest(target?.key === card.key ? target : card.key, (current) => runSelectedRequest(folder, request, card, current))
+        return withCardRequest(target?.key === card.key ? target : card.key, (current) => runSelectedRequest(folder, request, card, current, signed.signer))
       }
       try {
         return await read(knownKey ? tracked.get(knownKey)?.request : undefined, knownReplacementKey ? tracked.get(knownReplacementKey)?.request : undefined)
@@ -6405,16 +6424,17 @@ ${section}` }
     folder: string,
     request: Exclude<BoardRequest, { action: 'session' | 'next' | 'answer' }>,
     card: BoardItem,
-    target: CardRequest
+    target: CardRequest,
+    removal: Agent | null = null
   ): Promise<RequestOutcome> {
     if (request.action === 'remove') {
-      return { ok: true, message: (await removeAction({ key: card.key }, target)).message }
+      return { ok: true, message: (await removeAction({ key: card.key }, target, undefined, removal)).message }
     }
     const config = await readConfig(folder)
     if (request.action === 'steer') {
       // The agent who asks signs the line: any agent of the team, a lead too, whether or not it has a CLI.
       const signer = request.agent ? namedAgent(request.agent, config.agents, config.renamed) : null
-      if (request.agent && !signer) return { ok: false, message: `"${request.agent}" is no agent of the team. The agents are: ${config.agents.map((entry) => `${entry.name} (${entry.id})`).join(', ') || 'none'}.` }
+      if (request.agent && !signer) return { ok: false, message: noSuchAgent(request.agent, config) }
       const { message, unconfirmed } = await cardCall(target, card, 'steer', (item, lock, folder) => steerCard(folder, lock, item, request.update ?? '', signer))
       // An update Orca did not confirm is never reported as delivered: the agent reads that the board cannot tell.
       return unconfirmed ? { ok: false, message } : { ok: true, message: `"${card.title}": ${message}` }

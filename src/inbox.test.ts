@@ -372,7 +372,7 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     for (const line of ['orchestra-board tasks ', 'orchestra-board assign <task> <agent> ', 'orchestra-board start <task> [agent] ', 'orchestra-board review <task> <agent> ', 'orchestra-board steer <task> "<update>" ', 'orchestra-board remove <task> ']) {
       assert.ok(manual.includes(`    ${line}`), `help lists ${line.trim()}`)
     }
-    for (const action of ['assign "<task>" "<agent>"', 'start "<task>" "<agent>"', 'review "<task>" "<agent>"', 'steer "<task>" --text-file "<file>" "<your id>"', 'remove "<task>"']) {
+    for (const action of ['assign "<task>" "<agent>"', 'start "<task>" "<agent>"', 'review "<task>" "<agent>"', 'steer "<task>" --text-file "<file>" "<your id>"', 'remove "<task>" "<your id>"']) {
       assert.ok(manual.includes(`    ${command} ${action}\n`), `${action.split(' ')[0]} runs the CLI`)
     }
     assert.ok(manual.includes(TEXT_RULE), 'text with shell characters goes through --text-file')
@@ -393,10 +393,10 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     assert.ok(manual.includes(`Stopping processes: ${STOP_PROCESSES_RULE}`), 'said among the rules the session follows')
     assert.match(manual, /Open with the agent's own work: run this with the agent's ID[^\n]*\n\n {4}[^\n]* tasks --agent <id>\n\n[^\n]*When it prints "No open cards\.", say "No open cards for <name>\."/)
     assert.match(manual, /Before the session ends[^\n]*run the same command again/)
-    assert.match(manual, /## remove <task>[\s\S]*cannot be undone[\s\S]*A Merged card cannot be removed\./)
+    assert.match(manual, /## remove <task> \[agent\][\s\S]*cannot be undone[\s\S]*A Merged card cannot be removed\./)
     // Replacing a task it wrote: the new task first, then the removal naming it, so the links follow it.
-    assert.match(manual, /### Replacing a task\n\nAn agent that replaces a task it wrote \(a rewritten brief[^)]*\) writes the new task first, then removes the old card naming the new one:\n\n {4}\S+ remove "<old task>" --replaced-by "<new task>"\n/)
-    assert.match(manual, /each moved card's says "Now waits for <new title> \(replaced <old title>\)"/)
+    assert.match(manual, /### Replacing a task\n\nAn agent that replaces a task it wrote \(a rewritten brief[^)]*\) writes the new task first, then removes the old card naming the new one\. When this session is an agent of the team, put that agent's ID last, so the History lines the removal writes name it:\n\n {4}\S+ remove "<old task>" --replaced-by "<new task>" "<your id>"\n/)
+    assert.match(manual, /each moved card's says "Now waits for <new title> \(replaced <old title>\)": signed by the agent that removed it, when it named itself, else the person's\./)
     assert.ok(manual.includes('        --replaced-by <task>                     the card that replaces it: its links move to that card\n'), 'help lists --replaced-by')
     assert.ok(manual.includes('`--replaced-by` adds `"replacedBy": "<title or spec file>"`'), 'the request file names the replacement')
     assert.ok(existsSync(join(team, REQUESTS_DIR)), 'requests/ is there to watch')
@@ -638,14 +638,20 @@ test('assign, start, review and steer write one JSON request, print the outcome,
     const removed = await runRequest(dir, ['remove', 'tasks/ana-x.md'], { ok: true, message: 'Removed "X".' })
     assert.deepEqual(removed.request, { action: 'remove', task: 'tasks/ana-x.md', agent: null }, 'remove needs no agent')
     assert.deepEqual([removed.code, removed.stdout], [0, 'Removed "X".'])
-    const removeExtra = await runRequest(dir, ['remove', 'x', 'Ana'], null)
-    assert.deepEqual([removeExtra.code, removeExtra.stderr, removeExtra.request], [1, 'remove takes a task, nothing after it: orchestra-board remove <task> [--replaced-by <task>].', null], 'remove names no agent')
+    const removeExtra = await runRequest(dir, ['remove', 'x', 'Ana', 'more'], null)
+    assert.deepEqual([removeExtra.code, removeExtra.stderr, removeExtra.request], [1, 'remove takes a task and the agent who signs it, nothing after them: orchestra-board remove <task> [agent] [--replaced-by <task>].', null], 'two words after the task are refused')
     const moved = 'Removed "X". "Y" waits for "New X" now. Deleted tasks/ana-x.md.'
     const replaced = await runRequest(dir, ['remove', 'tasks/ana-x.md', '--replaced-by', 'New X'], { ok: true, message: moved })
     assert.deepEqual(replaced.request, { action: 'remove', task: 'tasks/ana-x.md', agent: null, replacedBy: 'New X' }, 'remove names its replacement')
     assert.deepEqual([replaced.code, replaced.stdout], [0, moved], 'it prints what moved')
+    const signed = await runRequest(dir, ['remove', 'tasks/ana-x.md', 'agent-c'], { ok: true, message: 'Removed "X".' })
+    assert.deepEqual(signed.request, { action: 'remove', task: 'tasks/ana-x.md', agent: 'agent-c' }, 'an agent of the team names itself last, and signs the removal')
+    const signedMoved = await runRequest(dir, ['remove', 'tasks/ana-x.md', 'agent-c', '--replaced-by', 'New X'], { ok: true, message: moved })
+    assert.deepEqual(signedMoved.request, { action: 'remove', task: 'tasks/ana-x.md', agent: 'agent-c', replacedBy: 'New X' }, 'the agent goes before the replacement')
+    const movedSigned = await runRequest(dir, ['remove', 'tasks/ana-x.md', '--replaced-by', 'New X', 'agent-c'], { ok: true, message: moved })
+    assert.deepEqual(movedSigned.request, { action: 'remove', task: 'tasks/ana-x.md', agent: 'agent-c', replacedBy: 'New X' }, 'the agent goes after the replacement')
     const noReplacement = await runRequest(dir, ['remove', 'x', '--replaced-by', ' '], null)
-    assert.deepEqual([noReplacement.code, noReplacement.stderr, noReplacement.request], [1, '--replaced-by needs a task: orchestra-board remove <task> --replaced-by <task>.', null])
+    assert.deepEqual([noReplacement.code, noReplacement.stderr, noReplacement.request], [1, '--replaced-by needs a task: orchestra-board remove <task> [agent] --replaced-by <task>.', null])
     const notForAssign = await runRequest(dir, ['assign', 'x', 'Ana', '--replaced-by', 'y'], null)
     assert.deepEqual([notForAssign.code, notForAssign.stderr], [1, 'There is no option --replaced-by.'], 'only remove takes a replacement')
     const noAgent = await runRequest(dir, ['assign', 'x'], null)

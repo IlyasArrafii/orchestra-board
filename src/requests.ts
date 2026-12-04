@@ -16,7 +16,8 @@ export const REQUEST_ACTIONS = ['assign', 'start', 'review', 'steer', 'remove', 
 export type RequestAction = (typeof REQUEST_ACTIONS)[number]
 /**
  * A request on a card. `update`: a steer's update to the task; its `agent`, when given, signs the Steer line.
- * `replacedBy`: a removal's replacement (a card's title or spec file), whose links follow it.
+ * A removal's `agent`, when given, signs its History lines, as a steer's does; `replacedBy`: its replacement (a
+ * card's title or spec file), whose links follow it.
  */
 export type CardRequest = { action: Exclude<RequestAction, 'session' | 'next' | 'answer'>; task: string; agent: string | null; update?: string; replacedBy?: string; question?: never }
 /** Start session for an agent, in a new Orca tab, with an optional topic. */
@@ -39,8 +40,8 @@ export const STEER_INTERRUPTED_MESSAGE =
 
 /**
  * One request file: `{ "action": "assign" | "start" | "review" | "steer" | "remove", "task": "<title or spec file>", "agent": "<name or id>" }`,
- * and for steer `"update": "<the update>"` (its agent is optional: who signs the line); remove names no agent, and may
- * name `"replacedBy": "<title or spec file>"`, the card that replaces it; or
+ * and for steer `"update": "<the update>"` (its agent is optional: who signs the line); remove may name the agent
+ * who signs its History lines, and may name `"replacedBy": "<title or spec file>"`, the card that replaces it; or
  * `{ "action": "session", "agent": "<name or id>", "topic": "<topic>" }` (the topic is optional); or
  * `{ "action": "next", "count": <n> | null }` (`start --next [n]`); or
  * `{ "action": "answer", "task": "<title or spec file>", "question": <n>, "answer": "<text>" }`, with `"dismiss": true` or
@@ -80,7 +81,7 @@ export function parseRequest(text: string): BoardRequest | { error: string } {
   if (action === 'remove') {
     const { replacedBy } = value as Record<string, unknown>
     if (replacedBy === undefined || replacedBy === null) return { action, task: task.trim(), agent: named }
-    if (typeof replacedBy !== 'string' || !replacedBy.trim()) return { error: '"replacedBy" must name a card by its title or spec file: orchestra-board remove <task> --replaced-by <task>.' }
+    if (typeof replacedBy !== 'string' || !replacedBy.trim()) return { error: '"replacedBy" must name a card by its title or spec file: orchestra-board remove <task> [agent] --replaced-by <task>.' }
     return { action, task: task.trim(), agent: named, replacedBy: replacedBy.trim() }
   }
   // Start may name an agent, remove never needs one.
