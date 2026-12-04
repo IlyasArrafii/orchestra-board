@@ -255,11 +255,18 @@ export type FailingTest = { file: string; line: number; name: string }
 /** The failing-tests block of a check's output: its tests, and the block cut down to what the Merge section shows. */
 export type FailingTests = { tests: FailingTest[]; block: string }
 
-/** How much of the output runCheck keeps for the spec reporter's block, which it prints at the end; TAP is read as it streams. */
-const PARSE_WINDOW = 200_000
-
 /** The longest failing-tests block kept: it is saved with the step on every publish and in the card's history. */
 const FAILING_LIMIT = OUTPUT_TAIL
+
+/**
+ * How much raw output runCheck keeps while it streams. A dot reporter colours every dot (about one escape code in
+ * every five characters), so a window a few times the tail strips to less than the 6,000 plain characters the Merge
+ * section shows; 200,000 leaves the whole tail, while the block itself is read from the stream, not this window.
+ */
+const TAIL_WINDOW = 200_000
+
+/** How much of one line the spec reader keeps: enough for the room a capped failure's line can show. */
+const SPEC_LINE_LIMIT = FAILING_LIMIT
 
 /** How much of one TAP block the reader keeps while it streams: enough for the block the Merge section shows, not its megabytes. */
 const TAP_BLOCK_LIMIT = FAILING_LIMIT * 2
@@ -270,6 +277,10 @@ const TAP_FIELD_LIMIT = FAILING_LIMIT * 1.5
 const FAILING_HEADER = /^\s*✖ failing tests:\s*$/
 const TEST_AT = /^test at (?:file:\/\/\/?)?(.+?):(\d+)(?::\d+)?\s*$/
 const TEST_NAME = /^✖ (.+?)(?: \([\d.]+m?s\))?\s*$/
+/** A failing todo test: the spec reporter writes `⚠ <name> (<duration>) # <reason>` after its `test at` line. */
+const TODO_NAME = /^⚠ (.+?)(?: \([\d.]+m?s\)(?: # .*)?)?\s*$/
+/** A failing todo test whose line the cap cut: the name ends at its duration, and the reason past it may be cut off. */
+const TODO_NAME_CUT = /^⚠ (.+?)(?= \([\d.]+m?s\)(?: #|$))/
 const STACK_FRAME = /^\s+at /
 const TAP_NOT_OK = /^(\s*)not ok(?:\s+\d+)?\s+-\s+(.*?)\s*$/
 const TAP_BLOCK_START = /^\s*---\s*$/
@@ -289,55 +300,197 @@ function stripAnsi(output: string): string {
   return output.replace(ANSI_SEQUENCE, '').replace(/\u001b/g, '')
 }
 
-/** One failure the output names, with the error lines the block shows below its label. */
-type Failure = FailingTest & { lines: string[] }
+/** One error line a failure's block can show: its text (cut to the cap) and its whole length, for the line count. */
+type ErrorLine = { text: string; length: number }
+
+/** One failure the output names, with the error lines the block shows below its label, and the lines it leaves out. */
+type Failure = FailingTest & { lines: ErrorLine[]; more: number; dropped: boolean }
+
+/** One failure as the streaming spec reader keeps it: its error lines up to the cap, and the blank lines held back. */
+type SpecFailure = Failure & { size: number; full: boolean; inStack: boolean; blanks: number }
+
+/** A kept string's own copy: a slice of a chunk would keep the whole 64 KB chunk alive for every test that names it. */
+const copy = (text: string) => Buffer.from(text).toString('utf8')
 
 /**
- * The node test runner's "failing tests" block (its spec reporter, which prints it last), read from output without
- * escape codes. Each test keeps its `test at` line (the path with forward slashes, no column), its name and its error
- * lines up to the first stack frame. The block ends at the first line with no indent that is no `test at` or `✖ <name>`
- * line (Orca's "Plugin tests failed" line). Empty when the output has no block.
+ * Splits a check's output into lines as it streams, keeping only the start of each line up to `limit` characters and
+ * its whole length, so a block or a line of megabytes does not grow memory. The reader sees each line as its newline
+ * arrives, and the last one once the output ends.
  */
-function specFailures(text: string): Failure[] {
-  const lines = text.replace(/\r\n?/g, '\n').split('\n')
-  let start = -1
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    if (FAILING_HEADER.test(lines[index])) {
-      start = index
-      break
-    }
+class LineSplitter {
+  private readonly limit: number
+  private pending = ''
+  private length = 0
+  private truncated = false
+
+  constructor(limit: number) {
+    this.limit = limit
   }
-  if (start < 0) return []
-  const entries: Failure[] = []
-  let current: (Failure & { inStack: boolean }) | null = null
-  for (const line of lines.slice(start + 1)) {
+
+  push(chunk: string, line: (raw: string, length: number, truncated: boolean) => void): void {
+    // Only the new chunk is scanned: an unbroken line of many chunks must not be re-read and re-sliced each time.
+    let start = 0
+    for (;;) {
+      const end = chunk.indexOf('\n', start)
+      if (end < 0) break
+      this.append(chunk.slice(start, end))
+      line(this.pending, this.length, this.truncated)
+      this.pending = ''
+      this.length = 0
+      this.truncated = false
+      start = end + 1
+    }
+    this.append(chunk.slice(start))
+  }
+
+  end(line: (raw: string, length: number, truncated: boolean) => void): void {
+    if (this.length) line(this.pending, this.length, this.truncated)
+    this.pending = ''
+    this.length = 0
+    this.truncated = false
+  }
+
+  /** Keeps the start of a line and its length: past the cap only the line count needs the rest. */
+  private append(text: string): void {
+    this.length += text.length
+    const room = this.limit - this.pending.length
+    if (room > 0) this.pending += text.length > room ? text.slice(0, room) : text
+    if (this.length > this.limit) this.truncated = true
+  }
+}
+
+/**
+ * Reads the node test runner's "failing tests" block (its spec reporter, which prints it last) as the output streams,
+ * so a block that starts far back is read whole while memory stays bounded. Each test keeps its `test at` line (the
+ * path with forward slashes, no column), its name and its error lines up to the first stack frame, and only the error
+ * lines the capped block can show: a line longer than the cap keeps its start and its length, the lines after the cap
+ * are counted, and no test's lines are kept once the block's own room is used up. Blank lines are held back until a
+ * non-blank line follows, since the blank before a stack frame is not an error line. The block ends at the first line
+ * with no indent that is no `test at` or `✖ <name>` line (Orca's "Plugin tests failed" line); the next `failing tests`
+ * header starts it again.
+ */
+class SpecReader {
+  private readonly entries: Failure[] = []
+  private readonly lines = new LineSplitter(SPEC_LINE_LIMIT)
+  /** One copy per distinct file path: a slice of a chunk would keep its 64 KB alive for every test that names it. */
+  private readonly files = new Map<string, string>()
+  private current: SpecFailure | null = null
+  private started = false
+  private ended = false
+  /** The error-line characters kept across the block: past FAILING_LIMIT no test's part can reach the block. */
+  private kept = 0
+  private room = true
+
+  push(chunk: string): void {
+    this.lines.push(chunk, (raw, length, truncated) => this.line(raw, length, truncated))
+  }
+
+  /** The failures read so far, once the output ended. */
+  end(): Failure[] {
+    this.lines.end((raw, length, truncated) => this.line(raw, length, truncated))
+    return this.entries
+  }
+
+  private line(raw: string, length: number, truncated: boolean): void {
+    // Colour is stripped per line: an escape sequence never spans one, so a coloured reporter parses the same.
+    const line = stripAnsi(raw.replace(/\r$/, ''))
+    if (FAILING_HEADER.test(line)) {
+      this.entries.length = 0
+      this.current = null
+      this.started = true
+      this.ended = false
+      this.kept = 0
+      this.room = true
+      return
+    }
+    if (!this.started || this.ended) return
     const at = TEST_AT.exec(line)
     if (at) {
-      current = { file: at[1].replace(/\\/g, '/'), line: Number(at[2]), name: '', lines: [], inStack: false }
-      entries.push(current)
-      continue
+      this.current = { file: this.file(at[1].replace(/\\/g, '/')), line: Number(at[2]), name: '', lines: [], more: 0, dropped: false, size: 0, full: true, inStack: false, blanks: 0 }
+      this.entries.push(this.current)
+      return
     }
-    const named = TEST_NAME.exec(line)
+    // A todo test's line can pass the cap, its long reason cut off: the name ends at its duration, which is kept.
+    const named = TEST_NAME.exec(line) ?? (truncated ? TODO_NAME_CUT.exec(line) : TODO_NAME.exec(line))
     if (named) {
-      if (current && !current.name) current.name = named[1]
+      if (this.current && !this.current.name) this.current.name = copy(named[1])
       else {
         // A failure the runner names without a `test at` line before it: it counts all the same.
-        current = { file: '', line: 0, name: named[1], lines: [], inStack: false }
-        entries.push(current)
+        this.current = { file: '', line: 0, name: copy(named[1]), lines: [], more: 0, dropped: false, size: 0, full: true, inStack: false, blanks: 0 }
+        this.entries.push(this.current)
       }
-      continue
+      return
     }
-    // A blank line inside an error keeps its place (the assertion diff has one under "+ actual - expected").
+    // A blank line inside an error keeps its place (the assertion diff has one under "+ actual - expected"), but the
+    // blank before a stack frame ends the error: hold blanks back until a non-blank line follows.
     if (!line.trim()) {
-      if (current?.name && !current.inStack && current.lines.length) current.lines.push('')
-      continue
+      if (this.current?.name && !this.current.inStack && (this.current.lines.length || this.current.more)) this.current.blanks += 1
+      return
     }
-    if (!/^\s/.test(line)) break
-    if (!current || current.inStack) continue
-    if (STACK_FRAME.test(line)) current.inStack = true
-    else current.lines.push(line.replace(/^ {2}/, ''))
+    if (!/^\s/.test(line)) {
+      this.ended = true
+      return
+    }
+    const current = this.current
+    if (!current || current.inStack) return
+    if (STACK_FRAME.test(line)) {
+      current.inStack = true
+      // The blanks held back sit between error lines, not after the last one: the stack frame drops them instead.
+      current.blanks = 0
+      return
+    }
+    const text = line.replace(/^ {2}/, '')
+    // Colour is stripped before the length is taken; a line cut at the cap already passes any room the block has.
+    const indent = line.length - text.length
+    const visible = (truncated ? Math.max(length, line.length) : line.length) - indent
+    const blanks = current.blanks
+    current.blanks = 0
+    for (let held = 0; held < blanks; held += 1) this.keep(current, '', 0)
+    this.keep(current, text, visible)
   }
-  return entries
+
+  /** The one copy a distinct file path keeps: the map's key is the copy, so the slice goes once it is looked up. */
+  private file(raw: string): string {
+    const path = this.files.get(raw)
+    if (path !== undefined) return path
+    const kept = copy(raw)
+    this.files.set(kept, kept)
+    return kept
+  }
+
+  /**
+   * Keeps an error line while the capped block can show it, then counts the rest. Once the block's own room is used up
+   * no test's lines are kept: failingFrom cuts the block at the first test whose lines were dropped, as its part would
+   * have passed FAILING_LIMIT.
+   */
+  private keep(current: SpecFailure, text: string, length: number): void {
+    if (!current.full || !this.room) {
+      current.more += 1
+      if (!this.room) current.dropped = true
+      return
+    }
+    // The line keeps its start (the pending cap bounded it) and its whole length, which says how many it leaves out.
+    current.lines.push({ text: copy(text), length })
+    // The line's whole length, not the start kept past the cap, says whether it fits.
+    const part = text ? length + 3 : 1
+    // cappedPart's room for a line is this room less 2, the "…" and the newline after the start it shows (the line's
+    // 2-character indent is inside that room). It shows the start of a crossing line only when that room is more than
+    // 80 characters, and none with 80 or fewer; kept counts only what it shows.
+    const room = FAILING_LIMIT - 40 - testLabel(current).length - current.size
+    this.kept += part <= room ? part : room - 2 > 80 ? room - 2 : 0
+    current.size += part
+    // Once the test's lines alone pass cappedPart's limit, cappedPart (whose size starts with the label) has already
+    // stopped: the rest only count.
+    if (current.size > FAILING_LIMIT - 40) current.full = false
+    if (this.kept > FAILING_LIMIT) this.room = false
+  }
+}
+
+/** The node test runner's "failing tests" block in `text`, read from output without escape codes. */
+function specFailures(text: string): Failure[] {
+  const reader = new SpecReader()
+  reader.push(text)
+  return reader.end()
 }
 
 /** An escape the line cap cut in half: nothing of it can be undone, so the kept start of it is dropped. */
@@ -443,7 +596,7 @@ function tapLocation(location: string, cwd?: string): Pick<FailingTest, 'file' |
 class TapReader {
   private readonly cwd: string | undefined
   private readonly failures: Failure[] = []
-  private pending = ''
+  private readonly lines = new LineSplitter(TAP_BLOCK_LIMIT)
   private header: { line: string; name: string; indent: number } | null = null
   private block: string[] = []
   private blockIndent = 0
@@ -454,29 +607,12 @@ class TapReader {
   }
 
   push(chunk: string): void {
-    // Only the new chunk is scanned: an unbroken line of many chunks must not be re-read and re-sliced each time.
-    let start = 0
-    for (;;) {
-      const end = chunk.indexOf('\n', start)
-      if (end < 0) break
-      this.append(chunk.slice(start, end))
-      this.line(this.pending)
-      this.pending = ''
-      start = end + 1
-    }
-    this.append(chunk.slice(start))
-  }
-
-  /** Keeps the start of a line: past the block cap the reader keeps nothing more of it, and never more than the cap. */
-  private append(text: string): void {
-    const room = TAP_BLOCK_LIMIT - this.pending.length
-    if (room > 0) this.pending += text.length > room ? text.slice(0, room) : text
+    this.lines.push(chunk, (raw) => this.line(raw))
   }
 
   /** The failures read so far, once the output ended: an unclosed block is dropped, as the reporter always closes one. */
   end(): Failure[] {
-    if (this.pending) this.line(this.pending)
-    this.pending = ''
+    this.lines.end((raw) => this.line(raw))
     this.header = null
     this.block = []
     this.blockSize = 0
@@ -533,7 +669,7 @@ class TapReader {
     const at = tapLocation(fields.location, this.cwd)
     if (!at) return
     const error = fields.error ?? ''
-    this.failures.push({ ...at, name, lines: error ? error.split('\n') : [] })
+    this.failures.push({ ...at, name, lines: error ? error.split('\n').map((text) => ({ text, length: text.length })) : [], more: 0, dropped: false })
   }
 }
 
@@ -552,12 +688,12 @@ function tapFailures(text: string, cwd?: string): Failure[] {
  */
 export function failingTests(output: string, cwd?: string): FailingTests | null {
   const text = stripAnsi(output)
-  return failingIn(text, tapFailures(text, cwd))
+  return failingOf(specFailures(text), tapFailures(text, cwd))
 }
 
-/** The one choice of format: the spec reporter's block first, last in the output, else the TAP reader's failures. */
-function failingIn(text: string, tap: Failure[]): FailingTests | null {
-  return failingFrom(specFailures(text)) ?? failingFrom(tap)
+/** The spec reporter's failures when any is named, else the TAP reader's: the one choice of format. */
+function failingOf(spec: Failure[], tap: Failure[]): FailingTests | null {
+  return failingFrom(spec) ?? failingFrom(tap)
 }
 
 /** The capped block of the named failures, or null when none has a name. */
@@ -567,10 +703,10 @@ function failingFrom(failures: Failure[]): FailingTests | null {
   const parts: string[] = []
   let size = 0
   for (const [index, entry] of tests.entries()) {
-    const lines = [...entry.lines]
-    while (lines.at(-1) === '') lines.pop()
-    const part = cappedPart(testLabel(entry), lines)
-    if (parts.length && size + part.length > FAILING_LIMIT) {
+    const part = cappedPart(testLabel(entry), entry.lines, entry.more)
+    // No test's lines are kept once the block's room is used up: the block cuts at the first such test instead of
+    // naming it with a part the reader dropped, since its part would have passed the block's cap.
+    if (parts.length && (entry.dropped || size + part.length > FAILING_LIMIT)) {
       parts.push(`and ${tests.length - index} more`)
       break
     }
@@ -584,23 +720,30 @@ function failingFrom(failures: Failure[]): FailingTests | null {
 const testLabel = (entry: FailingTest) => (entry.file ? `${entry.file}:${entry.line} ${entry.name}` : entry.name)
 
 /** One test's part of the block: its label and error lines up to FAILING_LIMIT, then how many lines are left out. */
-function cappedPart(label: string, lines: string[]): string {
+function cappedPart(label: string, lines: ErrorLine[], more = 0): string {
   const kept = [label.slice(0, FAILING_LIMIT / 2)]
   let size = kept[0].length
   // Room kept for the closing "… N more lines".
   const limit = FAILING_LIMIT - 40
+  const total = lines.length + more
+  let cut = false
   for (const [index, line] of lines.entries()) {
-    const text = line ? `  ${line}` : ''
-    if (size + text.length + 1 > limit) {
+    const text = line.text ? `  ${line.text}` : ''
+    // The line's whole length, not the start kept past the cap, says whether it fits.
+    const length = line.text ? line.length + 2 : 0
+    if (size + length + 1 > limit) {
       // One line longer than the room left (a long assertion message) keeps its start.
       const room = limit - size - 2
       if (room > 80) kept.push(`${text.slice(0, room)}…`)
-      kept.push(`  … ${lines.length - index} more line${lines.length - index === 1 ? '' : 's'}`)
+      kept.push(`  … ${total - index} more line${total - index === 1 ? '' : 's'}`)
+      cut = true
       break
     }
     kept.push(text)
-    size += text.length + 1
+    size += length + 1
   }
+  // The reader dropped this test's lines once the block's room was used up: they are still counted here.
+  if (!cut && more) kept.push(`  … ${more} more line${more === 1 ? '' : 's'}`)
   return kept.join('\n')
 }
 
@@ -628,17 +771,19 @@ function stopTree(pid: number | undefined, kill: () => void): void {
 /** Runs a check command through the system shell (cmd.exe on Windows), keeping the end of its output. */
 export const runCheck: CheckRunner = (command, cwd, env, timeoutMs, signal) =>
   new Promise((resolve) => {
-    // A window larger than the tail, so a failing-tests block that starts before the tail is read whole.
+    // Only the end of the output is kept, for the tail: the failing tests are read as the output streams.
     let output = ''
     let timedOut = false
-    // TAP prints a failure where it happens, so its blocks are kept as they close; only the spec block, printed last,
-    // is read from the end of the output.
+    // TAP prints a failure where it happens, and the spec reporter prints its block last, however far back it starts:
+    // both keep what they need as the output streams, not what a window of the end holds.
     const tap = new TapReader(cwd)
+    const spec = new SpecReader()
     const add = (chunk: unknown) => {
       const text = String(chunk)
       output += text
-      if (output.length > PARSE_WINDOW * 2) output = output.slice(-PARSE_WINDOW)
+      if (output.length > TAIL_WINDOW * 2) output = output.slice(-TAIL_WINDOW)
       tap.push(text)
+      spec.push(text)
     }
     const child = spawn(command, { cwd, env, shell: true, windowsHide: true })
     // Decoded as a stream: a chunk can end inside a multi-byte character such as the runner's ✖.
@@ -655,10 +800,9 @@ export const runCheck: CheckRunner = (command, cwd, env, timeoutMs, signal) =>
     const done = (code: number | null, extra = '') => {
       clearTimeout(timer)
       signal?.removeEventListener('abort', stop)
-      // Colour is stripped here, before the tail is kept and before the failing tests are read: the Merge section
-      // shows plain text, and the parser must see the lines it matches.
+      // Colour is stripped here, before the tail is kept: the Merge section shows plain text.
       const all = stripAnsi(output + extra)
-      const failing = code === 0 ? null : failingIn(all.slice(-PARSE_WINDOW), tap.end())
+      const failing = code === 0 ? null : failingOf(spec.end(), tap.end())
       resolve({ code, output: all.slice(-OUTPUT_TAIL), timedOut, failing })
     }
     child.on('error', (error) => done(null, `\n${error.message}`))
