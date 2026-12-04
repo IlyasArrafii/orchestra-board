@@ -140,8 +140,9 @@ export async function ensureLauncher(
 
 /**
  * The command line that runs a launcher: the .cmd by its quoted path, which runs in cmd (PowerShell only prints a
- * quoted path), and the .sh through sh, in any POSIX shell.
+ * quoted path), and the .sh through sh, in any POSIX shell. The .sh path is a single-quoted literal: inside double
+ * quotes a POSIX shell would expand $, backticks and backslashes and a " would end the string.
  */
 export function launcherCommand(file: string, platform: LauncherPlatform = launcherPlatform()): string {
-  return platform === 'windows' ? `"${file}"` : `sh "${file}"`
+  return platform === 'windows' ? `"${file}"` : `sh ${shString(file)}`
 }

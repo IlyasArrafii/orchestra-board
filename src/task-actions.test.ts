@@ -947,7 +947,7 @@ test('on macOS and Linux the board opens its terminal on board-terminal.sh, in t
     await ensureBoardHome({}, { ...homeInput(dir), executable: '/opt/Orca/orca', platform: 'posix' })
     const create = state.calls.find((args) => args[1] === 'create') ?? []
     assert.ok(!create.includes('--shell'), 'Orca starts the login shell there')
-    assert.equal(create[create.indexOf('--command') + 1], `sh "${join(dir, 'board-terminal.sh')}"`)
+    assert.equal(create[create.indexOf('--command') + 1], `sh '${join(dir, 'board-terminal.sh')}'`)
     assert.ok(!create.some((arg) => /pwsh|powershell|\.ps1/i.test(arg)), 'no PowerShell')
   }))
 

@@ -29,7 +29,7 @@ export async function ensureBoardTerminal(teamFolder: string, executable: string
 /**
  * The `orca terminal create` arguments that open the board's tab on `command`. Orca types --command into the shell the
  * terminal runs, so on Windows the terminal runs cmd, where a quoted path runs the .cmd whatever the default shell is
- * (PowerShell would only print it); macOS and Linux run the login shell, where `sh "<path>"` runs the .sh. Without
+ * (PowerShell would only print it); macOS and Linux run the login shell, where `sh '<path>'` runs the .sh. Without
  * --focus: Orca opens the tab without switching to it. The host API's terminal.create opens a tab as well (and drops
  * its title), so it would not keep the terminal out of the tab bar either.
  */
