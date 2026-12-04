@@ -1053,6 +1053,8 @@ declare module 'orca' {
     'merge.changed': MergeView
     /** A held-back cleanup ran. The open card's details can read what's left again. */
     'cleanup.finished': { key: string }
+    /** A lead's answer run gained, changed, or cleared a pause or needs-you mark. */
+    'question.attentionChanged': { key: string }
   }
 }
 
@@ -1102,7 +1104,7 @@ export type QuestionRecord = {
   /** The person's latest answer; `relayedBy`: the agent whose session passed it on (null: the person's own). */
   answer: { text: string; relayedBy: string | null; at: string } | null
   /** The lead's run on the answer: its spec key and Orca task (null while it starts). */
-  run: { key: string; taskId: string | null; lead: string; at: string } | null
+  run: { key: string; taskId: string | null; lead: string; at: string; attention?: ItemAttention } | null
   acted: QuestionActed | null
   /** Closed: dismissed by the person, an action marked done, or its card removed. */
   closed: { by: 'dismissed' | 'done' | 'card-removed'; relayedBy: string | null; at: string } | null

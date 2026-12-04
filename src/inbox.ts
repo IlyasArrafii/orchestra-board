@@ -224,7 +224,7 @@ Show this list, as it is:
         --agent <name or id>, --links            an agent's events; also the cards that follow up or depend on <task>
         --until done, --since <minutes>, --json  end when the cards are Done; earlier events first; JSON lines
         --needs-you                              only what waits for the person: questions, actions, and every marked wait (see below)
-    orchestra-board questions [<task>]           the lead's open questions and the actions for the person (--all: every one)
+    orchestra-board questions [<task>]           the lead's open questions, open actions, and answer runs that are paused or need you (--all: every one)
     orchestra-board answer <task> <n> "<answer>" send the person's answer to the lead's question n (--dismiss, --done)
 ${runtime ? "    orchestra-board dev                          move the board's runtime folder to each merge, in the background\n" : ''}    orchestra-board task <title>                 write a task for the board, as CREATING-TASKS.md says
     orchestra-board assign <task> <agent>        put an agent on a card that has not started
@@ -337,7 +337,7 @@ Run this and show its output as it is:
 
     ${cli} questions
 
-It prints the lead's open questions and the open actions for the person, as the board wrote them after its last read: one block per question, with its card, its number of how many the card has, where it stands, the question, the lead's recommendation when there is one, and the command that answers it. A question stays open until the person answers or dismisses it, also after its card is merged. \`<task>\` keeps one card's; \`--all\` also lists the answered, acted-on and dismissed ones.
+It prints the lead's open questions and the open actions for the person, as the board wrote them after its last read. Each block has the card, the question's number, its status, the question, the lead's recommendation when there is one, and the command that answers it. The **Answer runs that are paused or need you** section shows questions the person already answered and what is holding each lead's run. A question stays open until the person answers or dismisses it, also after its card is merged. \`<task>\` keeps one card's entries. \`--all\` also lists the other answered, acted-on and dismissed questions.
 
 ## answer <task> <n> "<answer>"
 

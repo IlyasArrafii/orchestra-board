@@ -1,7 +1,7 @@
 // Pure logic for the board editor: filtering, column order, the Flow layout, the activity timeline and
 // time labels. No DOM and no Orca calls, so model.test.ts runs it in Node.
 import type { Agent, BoardItem, FollowUpWhy, QuestionRecord, TriageCounts, BoardPolicy, BoardReport, BoardSnapshot, CardIssue, CleanupLeft, CatalogModel, CardProblem, DetectedAgent, Column, DiffFile, Decision, FitLevel, FitScore, ItemState, JevPick, PickHow, ReadyCard, RoundPick, TaskRound, TriageListed, Verdict, WorkerSlot, WatchStatus } from '../protocol'
-import type { MergeCheckConfig, OmittedDoneCard, OmittedDoneLinks } from '../protocol'
+import type { ItemAttention, MergeCheckConfig, OmittedDoneCard, OmittedDoneLinks } from '../protocol'
 import { withSentenceStop } from './sentence'
 
 export function sameMergeChecks(left: MergeCheckConfig[], right: MergeCheckConfig[]): boolean {
@@ -2052,10 +2052,21 @@ export function questionTime(at: string): string {
 
 const relayed = (by: string | null | undefined, name: (id: string) => string) => (by ? `, relayed by ${name(by)}` : '')
 
+/** What holds an answer run, as written in the event log and beside its question's status. */
+export function answerAttentionText(mark: ItemAttention): string {
+  if (mark.kind === 'paused') {
+    if (mark.reason !== 'limit') return 'paused: ended its turn without reporting'
+    return `paused: usage limit${mark.resets ? `, continues after ${mark.resets}` : ''}`
+  }
+  if (mark.kind === 'silent') return 'needs you: no sign of work'
+  const text = mark.text.replace(/\s+/g, ' ').trim()
+  return text ? `needs you: ${text}` : 'needs you'
+}
+
 /**
- * Where a question stands, in the board's words: "open", "answered · <lead> acts on it", "waits for the lead",
- * "answered · no lead to act on it: act on it yourself", "acted on · <what the lead did>", "action for you · open",
- * "dismissed by you", and so on. `name` gives an agent's name from its ID.
+ * Where a question stands in the board's words: "open", "answered · <lead> acts on it" (with " · <hold>" when marked),
+ * "waits for the lead", "answered · no lead to act on it: act on it yourself", "acted on · <what the lead did>",
+ * "action for you · open", "dismissed by you", and so on. `name` gives an agent's name from its ID.
  */
 export function questionStatusText(question: QuestionRecord, name: (id: string) => string = (id) => id): string {
   const lead = question.run ? name(question.run.lead) : question.lead ? name(question.lead) : 'the lead'
@@ -2070,7 +2081,7 @@ export function questionStatusText(question: QuestionRecord, name: (id: string) 
     case 'answered':
       if (question.acted?.outcome === 'no-lead') return 'answered · no lead to act on it: act on it yourself'
       if (question.acted?.outcome === 'not-acted') return `answered · ${lead} did not act on it`
-      return `answered · ${lead} acts on it`
+      return `answered · ${lead} acts on it${question.run?.attention ? ` · ${answerAttentionText(question.run.attention)}` : ''}`
     case 'acted':
       if (isAction(question)) return `action for you · open${question.acted?.after ? ` · after ${question.acted.after}` : ''}`
       return `acted on · ${question.acted?.text ?? ''}`.trim()

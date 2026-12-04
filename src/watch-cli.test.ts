@@ -107,6 +107,30 @@ async function withTeam(run: (t: Team, started: Watch[]) => Promise<void>): Prom
   }, () => removeTempFolderWithRetry(t.dir))
 }
 
+test('watch prints answer-run marks on Done cards and --needs-you keeps the escalation between the answer and outcome', () =>
+  withTeam(async (t, started) => {
+    const card = CARDS.cards[1]
+    const answer = 'you answered question 1: three times'
+    const prefix = "Lead's run on your answer to question 1: "
+    const pause = `${prefix}paused: usage limit, continues after 6:40pm`
+    const escalation = `${prefix}needs you: Confirm the retry budget`
+    const acted = 'Lead found nothing to do with your answer'
+    t.append(
+      event(card.key, card.title, answer, { type: 'answered', question: 1 }),
+      event(card.key, card.title, pause, { type: 'paused', question: 1, role: 'answer', reason: 'limit' }),
+      event(card.key, card.title, escalation, { type: 'needs-you', question: 1, role: 'answer', reason: 'escalation' }),
+      event(card.key, card.title, acted, { type: 'acted', question: 1 })
+    )
+    const all = watch(t.dir, ['--since', '1'])
+    const needs = watch(t.dir, ['--since', '1', '--needs-you'])
+    started.push(all, needs)
+    await waitFor(() => has(all, `${card.title} · ${acted}`) && has(needs, `${card.title} · ${acted}`), 'the answer outcome in both watches')
+    const expected = (texts: string[]) => texts.map((text) => `${card.title} · ${text}`)
+    assert.deepEqual(shown(all).filter((line) => line.startsWith(`${card.title} · `)), expected([answer, pause, escalation, acted]))
+    assert.deepEqual(shown(needs).filter((line) => line.startsWith(`${card.title} · `)), expected([answer, escalation, acted]))
+    assert.match(all.lines.find((line) => line.endsWith(pause)) ?? '', /^\[\d{2}:\d{2}:\d{2}\] .+ · /)
+  }))
+
 test("watch shows the events of cards not Done and leaves out a Done card's later lines; watch <task> shows that card only; --agent the events naming the agent", () =>
   withTeam(async (t, started) => {
     t.append(event('spec:ship', 'Ship it', 'before the watch'))

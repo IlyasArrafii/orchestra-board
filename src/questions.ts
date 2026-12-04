@@ -7,11 +7,11 @@
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { BoardReport, QuestionActed, QuestionRecord } from './protocol'
+import type { BoardReport, ItemAttention, QuestionActed, QuestionRecord } from './protocol'
 import { clipLine, type LogDraft } from './event-log'
 import { STATE_DIR } from './board-cli'
 import { writeWhole } from './task-actions'
-import { answerCommand, answeredText, bracketedLine, commandCardName, DETAIL_SEPARATOR, folded, isAction, isQuestionOutcome, questionOpen, questionStatusText, questionTime, reportedFailureText, unquoteTitle, type TriageItem } from './shared/model'
+import { answerAttentionText, answerCommand, answeredText, bracketedLine, commandCardName, DETAIL_SEPARATOR, folded, isAction, isQuestionOutcome, questionOpen, questionStatusText, questionTime, reportedFailureText, unquoteTitle, type TriageItem } from './shared/model'
 
 export const QUESTIONS_FILE = 'questions.json'
 /** What `orchestra-board questions` prints: the CLI's contract. */
@@ -388,6 +388,13 @@ export function actionDraft(question: QuestionRecord, due: boolean): LogDraft {
 
 const oneLine = (text: string) => clipLine(text, 500)
 
+/** One line per mark of an answer task, including when the question's card is Done. */
+export function answerAttentionDraft(question: QuestionRecord, mark: ItemAttention, taskId: string, lead: string, name: string): LogDraft {
+  return draft(question, mark.kind === 'paused' ? 'paused' : 'needs-you', `answer-attention:${taskId}:${mark.kind}:${mark.at}`,
+    `${name}'s run on your answer to question ${question.n}: ${answerAttentionText(mark)}`,
+    { agents: { lead }, role: 'answer', reason: mark.reason ?? mark.kind })
+}
+
 // ---- state/questions.md ----
 
 /** The open questions and actions first, then (under their own heading, for `--all`) the answered and closed ones. */
@@ -416,7 +423,8 @@ export function questionsMarkdown(state: QuestionsState, name: (id: string) => s
   for (const question of state.questions) count.set(question.card, (count.get(question.card) ?? 0) + 1)
   const byCard = (a: QuestionRecord, b: QuestionRecord) => a.askedAt.localeCompare(b.askedAt) || a.card.localeCompare(b.card) || a.n - b.n
   const open = state.questions.filter(questionOpen).sort(byCard)
-  const rest = state.questions.filter((question) => !questionOpen(question)).sort(byCard)
+  const marked = state.questions.filter((question) => answerRunning(question) && question.run?.attention).sort(byCard)
+  const rest = state.questions.filter((question) => !questionOpen(question) && !marked.includes(question)).sort(byCard)
   const lines = [
     '# Questions for you',
     '',
@@ -426,6 +434,10 @@ export function questionsMarkdown(state: QuestionsState, name: (id: string) => s
     ''
   ]
   for (const question of open) lines.push(...block(question, count.get(question.card) ?? 1, name))
+  if (marked.length) {
+    lines.push('# Answer runs that are paused or need you', '')
+    for (const question of marked) lines.push(...block(question, count.get(question.card) ?? 1, name))
+  }
   lines.push(CLOSED_HEADING, '')
   if (!rest.length) lines.push('None.', '')
   for (const question of rest) lines.push(...block(question, count.get(question.card) ?? 1, name))
