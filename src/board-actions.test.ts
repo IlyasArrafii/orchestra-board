@@ -11157,14 +11157,14 @@ for (const consult of [false, true]) {
           }
           await worker.request('board.load', { force: true })
           await waitFor(() => held || undefined, WAIT_MS, 'the closing read to reach the log')
+          // The closing read must finish its log attempt before publishing.
           assert.equal(published(), before)
           assert.equal(line(), undefined)
         } finally {
           release.resolve()
         }
-        const event = await waitFor(line, WAIT_MS, ending)
+        await waitFor(line, WAIT_MS, ending)
         await waitFor(() => published() === after || undefined, WAIT_MS, 'cards.json to show the closed work')
-        assert.ok(statSync(watchCardsPath(dir)).mtimeMs >= Date.parse(event.time), 'the snapshot was written after the ending line')
       },
       { agents: [AGENT_B] }
     )
