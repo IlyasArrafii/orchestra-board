@@ -108,6 +108,7 @@ import {
   consultAnswerFile,
   consultLinks,
   removeConsultAnswers,
+  removeSteerFiles,
   CONSULTS_LINE,
   setRunVerdict,
   splitSpec,
@@ -162,6 +163,7 @@ import {
   reviewsRound,
   sendDispatchNote,
   steerFile,
+  steerFilesOf,
   steerNote,
   STEER_NOTE_LIMIT,
   roundReviewSpecs,
@@ -2277,6 +2279,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         await (async () => removeConsultAnswers(folder, await readConfig(folder), specFile))().catch((error: unknown) => {
           orca.log(`The consult answers of "${item.title}" were not removed: ${errorMessage(error)}`)
         })
+        await cleanUpSteerFiles(folder, key, item.title)
       }
       return await cleanUpTaskResult(cleanupDeps(), { repoRoot, teamFolder: folder, taskIds, branch: await readSpecBranch(folder, key), merged, saveHistory })
     } catch (error) {
@@ -2285,6 +2288,12 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       // The cleanup ran (or failed, and Clean up is the person's retry): nothing is held back any more.
       if (!waits) await cleanupWait.delete(folder, key)
     }
+  }
+
+  async function cleanUpSteerFiles(folder: string, key: string, title: string): Promise<void> {
+    await removeSteerFiles(folder, key).catch((error: unknown) => {
+      orca.log(`The steer files of "${title}" could not all be removed: ${errorMessage(error)}`)
+    })
   }
 
   /** The runs of the card's leads that the cleanup waits for now: its running triages and its runs on answers (cleanupHolds). */
@@ -5735,6 +5744,12 @@ ${section}` }
     const cycle = replacement && moves ? replacementCycle(item, replacement, items, moves, config?.renamed) : null
     const cycleRefusal = cycle ? `"${cycle[0]}" would wait for itself: ${cycle.map((title) => `"${title}"`).join(' → ')}. Edit the **Depends on:** line of one of these cards, then remove again.` : null
     const refused = removalBlocked(item) ?? replacementRefusal ?? cycleRefusal ?? (refusals.length ? `"${item.title}" cannot be removed now: ${refusals.join('; ')}.` : null)
+    const steerFiles = item.specFile
+      ? await steerFilesOf(folder, item.key).catch((error: unknown) => {
+          unread.push(`its files in state/steers/ (${errorMessage(error)})`)
+          return []
+        })
+      : []
     const plan: RemovalPlan = {
       key: item.key,
       title: item.title,
@@ -5742,7 +5757,7 @@ ${section}` }
       running: work,
       sessions: workers ? await countOpenSessions(workers, taskIds, folder) : 0,
       worktree,
-      files: parts.files.filter((file) => existsSync(join(folder, file))),
+      files: [...parts.files.filter((file) => existsSync(join(folder, file))), ...steerFiles],
       dependents,
       unread,
       replacement:
@@ -5948,6 +5963,7 @@ ${section}` }
         { repoRoot: dirname(folder), teamFolder: folder, card: { key: lock.key, title: item.title, specFile: item.specFile }, taskIds, running, branch, files, fileTasks, keys, relink, outOfScope }
       )
       if (!outcome.ok) throw codedError('action_failed', outcome.message)
+      if (item.specFile) await cleanUpSteerFiles(folder, lock.key, item.title)
       await forgetRemoved(folder, keys, taskIds)
       const text = `removed from the board${replacement ? `; ${replacement.title} replaces it` : ''}`
       await events.write(folder, [cardDraft({ ...item, key: lock.key }, 'removed', `removed:${lock.key}`, text, { column: null, label: null, replacedBy: replacement?.title ?? null })])

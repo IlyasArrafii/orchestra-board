@@ -15,7 +15,7 @@ import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup, trackBoard
 import { testNodeCommand } from './test-node-command'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
-import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, setRenameRunFileForTests, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
+import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerFile, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, setRenameRunFileForTests, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
 import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca, type OrcaCall } from './board-read'
 import { BOARD_LOAD_BUDGET_BYTES, BOARD_LOAD_BUDGET_OBJECTS, panelCost } from './board-source'
@@ -2743,7 +2743,14 @@ test("Merged closes every session of the card (each round, the lead's session, t
       assert.deepEqual(before.map(([taskId]) => taskId), ['task_1', 'task_2'])
       assert.deepEqual(before.flatMap(([, commits]) => commits), ['ship it: README.md +1 -1'], 'the Report tab reads the commits from the branch')
 
+      const kept = [
+        keepSteerUpdate(dir, 'spec:agent-a-ship-it'),
+        keepSteerUpdate(dir, 'spec:agent-a-ship-it', '2026-11-09T10:05:01Z')
+      ]
+      const other = keepSteerUpdate(dir, 'spec:agent-a-ship-it-again')
       const merged = (await worker.request('task.move', { key: 'spec:agent-a-ship-it', to: 'Done', verdict: 'Merged' })) as { message: string }
+      for (const file of kept) assert.ok(!existsSync(file), 'the merged card’s steer file is removed')
+      assert.ok(existsSync(other), 'the card with a longer spec name keeps its steer file')
       assert.match(merged.message, /^Wrote "Merged — .*" in tasks\/agent-a-ship-it\.md\. Closed 3 sessions of the task\. Removed the worktree and deleted the branch orchestra\/agent-a-ship-it, was [0-9a-f]{7,} \(merged into main\)\.$/)
       assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released', task_3: 'released', task_4: 'retained', task_other: 'retained' })
       assert.ok(!hasShipBranch(repo), 'the branch is deleted')
@@ -6769,6 +6776,13 @@ test("Jev picks a consult's teammate among the active agents other than the aske
   }
 })
 
+function keepSteerUpdate(dir: string, key: string, when = '2026-11-09T10:05:00Z'): string {
+  const file = steerFile(dir, key, new Date(when))
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, 'Long update.\n')
+  return file
+}
+
 test("Closed closes a brokered consultant's session with the card's others", () =>
   withBoard(
     {
@@ -6789,13 +6803,39 @@ test("Closed closes a brokered consultant's session with the card's others", () 
       mkdirSync(dirname(kept), { recursive: true })
       writeFileSync(kept, '# Approve\n\nLong.\n')
       writeFileSync(other, '# Approve\n\nAnother card.\n')
+      const steer = keepSteerUpdate(dir, 'spec:agent-a-ship-it')
       const closed = (await worker.request('task.move', { key: 'spec:agent-a-ship-it', to: 'Done', verdict: 'Closed' })) as { message: string }
       assert.match(closed.message, /Closed 2 sessions of the task\./)
       assert.ok(!existsSync(kept), "the card's kept consult answers go with the cleanup")
       assert.ok(existsSync(other), "another card's stay")
+      assert.ok(!existsSync(steer), 'the closed card’s steer file is removed')
       assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released', task_9: 'retained' })
     },
     { agents: [AGENT_B], workers: [retained('task_1'), retained('task_2'), retained('task_9')] }
+  ))
+
+test('a failed steer file deletion is logged and the Done cleanup still finishes', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIPPED },
+    async ({ dir, bin, fake, worker }) => {
+      const tasks = [shippedTask('task_1', '2026-11-09 08:00:00')]
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      await loadBoard(worker)
+      const blocked = steerFile(dir, 'spec:agent-a-ship-it', new Date('2026-11-09T10:05:00Z'))
+      // A directory at the file path makes nonrecursive deletion fail on every platform.
+      mkdirSync(blocked, { recursive: true })
+      const steer = keepSteerUpdate(dir, 'spec:agent-a-ship-it', '2026-11-09T10:05:01Z')
+
+      const closed = (await worker.request('task.move', { key: 'spec:agent-a-ship-it', to: 'Done', verdict: 'Closed' })) as { message: string }
+
+      assert.match(closed.message, /Closed 1 session of the task\./)
+      assert.equal((await shipItCard(worker))?.column, 'Done')
+      assert.ok(existsSync(blocked))
+      assert.ok(!existsSync(steer))
+      assert.ok(worker.logs.some((line) => line.startsWith('The steer files of "Ship it" could not all be removed:') && line.includes(basename(blocked))))
+    },
+    { workers: [retained('task_1')] }
   ))
 
 /** A request as the orchestra-board CLI writes it (`orchestra-board assign|start|review`). */
@@ -8623,6 +8663,7 @@ test('Remove card stops the running work, closes the sessions, deletes the workt
       assert.equal(card?.column, 'In Progress')
       assert.deepEqual([card?.taskId, card?.olderTaskIds], ['task_2', ['task_1']])
 
+      const steer = keepSteerUpdate(dir, SHIP_A_KEY)
       const { plan } = (await worker.request('task.removePlan', { key: SHIP_A_KEY })) as { plan: RemovalPlan }
       assert.equal(plan.refused, null)
       assert.deepEqual(plan.running, [
@@ -8631,7 +8672,7 @@ test('Remove card stops the running work, closes the sessions, deletes the workt
       ])
       assert.equal(plan.sessions, 4, 'both rounds, the review and the consult')
       assert.deepEqual(plan.worktree, { path: wt, branch: SHIP_A_BRANCH, base: 'main', commits: 1, uncommitted: ['notes.txt'], activeShells: [] })
-      assert.deepEqual(plan.files, SHIP_A_FILES)
+      assert.deepEqual(plan.files, [...SHIP_A_FILES, `state/steers/${basename(steer)}`])
       assert.deepEqual(plan.dependents, ['Follow it'])
       assert.deepEqual(plan.unread, [])
       assert.deepEqual(fake.stops, [], 'reading the plan changes nothing')
@@ -8646,6 +8687,7 @@ test('Remove card stops the running work, closes the sessions, deletes the workt
       assert.ok(!existsSync(wt), 'the worktree is removed, its uncommitted file with it')
       assert.ok(!hasShipABranch(repo), 'the branch is deleted although it never landed')
       for (const file of SHIP_A_FILES) assert.ok(!existsSync(join(dir, file)), `${file} is deleted`)
+      assert.ok(!existsSync(steer), 'the removed card’s steer file is deleted')
       assert.ok(existsSync(join(dir, 'tasks', 'agent-a-follow-it.md')), 'a card that depends on it stays')
       assert.deepEqual(removedRecord(dir), [{ key: SHIP_A_KEY, title: 'Ship it', taskIds: ['task_1', 'task_2', 'task_3', 'task_4'] }])
       assert.deepEqual((await readRuns(dir)).map((run) => run.taskId), ['task_other'], "the card's run records are left out")
