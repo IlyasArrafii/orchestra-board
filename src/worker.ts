@@ -308,6 +308,8 @@ export default function activate(orca: OrcaWorkerApi): void {
    */
   let cacheFolder: string | null = null
   let fullItems = new Map<string, BoardItem>()
+  /** The rename version when fullItems was read. Null means the read began during a rename, or there is no read yet. */
+  let fullItemsRenameVersion: number | null = null
   /**
    * The saved full-report text of each finished triage whose Orca report lists no items in the board's format, by task
    * id (null: the card's history keeps none). Read once per task and applied to every rebuild of fullItems (refresh),
@@ -605,6 +607,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   async function refresh(): Promise<BoardResult> {
+    const readRenameVersion = activeRenames ? null : renameVersion
     await ready
     await attention.ready()
     const folder = await teamFolder()
@@ -618,6 +621,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const [script, state] = folder ? await Promise.all([reader.read(folder), readTeamState(folder)]) : [emptySnapshot(null), NO_TEAM]
       for (const item of script.items) cardReads.set(item, stamp)
       fullItems = new Map(script.items.map((item) => [item.key, item]))
+      fullItemsRenameVersion = readRenameVersion
       // A triage's saved report the board read before: every version of fullItems carries it for its readers.
       withTriageSavedTexts()
       // A rename the read shows is over; one it does not show yet (the read raced the assign) stays.
@@ -1109,12 +1113,19 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       // It never rejects: the rename's error is this request's, and a waiting job just goes on.
       if (renames) {
         // A later rename may have replaced this one's promise; only this one's is cleared.
+        renameVersion++
+        activeRenames++
         const done: Promise<unknown> = saving.then(() => undefined, () => undefined).finally(() => {
           if (renaming === done) renaming = null
         })
         renaming = done
       }
-      const state = await saving
+      let state: TeamState
+      try {
+        state = await saving
+      } finally {
+        if (renames) activeRenames--
+      }
       leadSaved = (!create && configuredLead(config)?.id === before) || configuredLead(state.config)?.id === after
       if (renames) {
         // The cards under their new names, so the team check and the counts Settings shows read them.
@@ -3293,6 +3304,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
   /** An agent rename while it moves specs and their records. Card jobs and wait pruning wait for it. */
   let renaming: Promise<unknown> | null = null
+  /** Incremented when a rename starts so a read can detect a rename that ran after it began. */
+  let renameVersion = 0
+  /** Renames still moving specs or records. The count drops before each rename's final read starts. */
+  let activeRenames = 0
   /** The label of the board's own jobs on a card (inbox import, a card whose dependencies are Done) until they start it. */
   const AUTOMATIC = 'auto'
 
@@ -4686,7 +4701,7 @@ ${section}` }
    * needs-you line each; the first read adds the ones the board holds already, silently), the lead's runs on answers
    * that ended (what it did, compared with the worktree as it found it), and the actions whose `after` card is Done.
    */
-  async function questionsPass(folder: string, read: Map<string, BoardItem>, renamed: TeamConfig['renamed']): Promise<void> {
+  async function questionsPass(folder: string, read: Map<string, BoardItem>, renamed: TeamConfig['renamed'], readRenameVersion: number | null): Promise<void> {
     const all = [...read.values()]
     const triages = finishedTriages(all, renamed)
     const drafts: LogDraft[] = []
@@ -4696,9 +4711,12 @@ ${section}` }
       const now = new Date().toISOString()
       const { added, quiet } = addQuestions(state, triages)
       if (!quiet) for (const question of added) drafts.push(askedDraft(question, questionsOf(state, question.card).length, agentNameOf(question.lead ?? '')))
-      // A card renamed or gone without Remove card (its spec moved or deleted by hand); a removal running now closes its own.
-      const cards = all.filter((item) => isTaskCard(item) || removing.keys.has(item.key))
-      if (cards.length) followCards(state, cards, now)
+      // A read overlapped by an agent rename can still show old spec names; following it could undo the rename's question moves or close those questions.
+      if (readRenameVersion === renameVersion) {
+        // A card renamed or gone without Remove card (its spec moved or deleted by hand); a removal running now closes its own.
+        const cards = all.filter((item) => isTaskCard(item) || removing.keys.has(item.key))
+        if (cards.length) followCards(state, cards, now)
+      }
       for (const question of state.questions) {
         if (!answerRunning(question) || !question.run) continue
         const run = read.get(question.run.key) ?? (question.run.taskId ? all.find((item) => item.taskId === question.run?.taskId) : undefined)
@@ -5415,6 +5433,7 @@ ${section}` }
     // A refresh can replace fullItems while the pass waits for the log.
     const config = teamState.config
     const read = fullItems
+    const readRenameVersion = fullItemsRenameVersion
     const all = [...read.values()]
     const owner = (item: BoardItem) => cardOf(item, read, config.renamed)
     // A card being removed is not news: its stopped worker would read as a failed task.
@@ -5456,7 +5475,7 @@ ${section}` }
     // A card being removed stays in the log's view: its removal is written by Remove card, with what replaces it.
     await events.observe(folder, observed, drafts, { name, cardOf: owner, agents: config.agents, renamed: config.renamed })
     // The lead's questions after the triage that asked them, and what came of the answers.
-    await questionsPass(folder, new Map(observed.map((item) => [item.key, item])), config.renamed).catch((error) => orca.log(`The lead's questions were not read: ${errorMessage(error)}`))
+    await questionsPass(folder, new Map(observed.map((item) => [item.key, item])), config.renamed, readRenameVersion).catch((error) => orca.log(`The lead's questions were not read: ${errorMessage(error)}`))
     // A watch can exit as soon as this file says Done. Publish it after the log has written or reported its failure.
     await events.writeCards(folder, watchState).catch((error) => orca.log(`state/cards.json was not written: ${errorMessage(error)}`))
     if (!(await sent.seeded(folder))) {
