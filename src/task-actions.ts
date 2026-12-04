@@ -2490,6 +2490,13 @@ export async function readNoTerminalSessions(teamFolder: string): Promise<Set<st
   }
 }
 
+/** Counts open sessions once per terminal, omitting retained Dispatches Orca holds no terminal for. */
+export async function countOpenSessions(rows: WorkerRow[], taskIds: Iterable<string>, teamFolder?: string): Promise<number> {
+  const noTerminal = teamFolder ? await readNoTerminalSessions(teamFolder) : new Set<string>()
+  const open = openSessions(rows, taskIds).filter((row) => !(row.terminalState === 'retained' && noTerminal.has(row.dispatchId as string)))
+  return new Set(open.map((row) => row.terminal)).size
+}
+
 /**
  * Records the Dispatches a cleanup found with no terminal left, keeping the last NO_TERMINAL_MAX: their rows stay in
  * Orca's worker list as `retained`, so Left over would count them again on the next refresh.
@@ -2846,12 +2853,7 @@ export type CleanupLeftInput = Omit<CleanupInput, 'saveHistory' | 'teamFolder'> 
  * is left out as the cleanup closed it. Null when nothing is left. Reads only.
  */
 export async function cleanupLeft(deps: CleanupDeps, input: CleanupLeftInput): Promise<CleanupLeft | null> {
-  const noTerminal = input.teamFolder ? await readNoTerminalSessions(input.teamFolder) : new Set<string>()
-  const open = input.taskIds.length
-    ? openSessions(await listAllWorkers(deps.orca), input.taskIds).filter((row) => !(row.terminalState === 'retained' && noTerminal.has(row.dispatchId as string)))
-    : []
-  // One per terminal: Dispatches that all read `retained` on one terminal are one session.
-  const sessions = new Set(open.map((row) => row.terminal)).size
+  const sessions = input.taskIds.length ? await countOpenSessions(await listAllWorkers(deps.orca), input.taskIds, input.teamFolder) : 0
   const branch = safeBranch(input.branch)
   let worktree: string | null = null
   let left: string | null = null
