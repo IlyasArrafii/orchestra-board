@@ -21,7 +21,8 @@ import {
   saveCardHistory,
   reportFilePath,
   savedReport,
-  saveFullReport
+  saveFullReport,
+  setReadHistoryFileForTests
 } from './card-detail'
 import { alsoLine, historySteps } from './shared/model'
 import type { GitRunner } from './git-history'
@@ -311,6 +312,122 @@ test("an assign's pick waits in the history until the start, follows the spec's 
     await recordAssignment(team, 'spec:agent-a-x', null)
     assert.equal((await readCardHistory(team, 'spec:agent-a-x'))?.assigned, undefined)
     await assert.rejects(() => recordAssignment(team, 'inline:x', picked), /not a spec card/)
+  }, () => removeTempFolder(team))
+})
+
+// A card's history with a pick, a round's commits, a saved full report, a Merge section and a triage's items.
+const seedCardHistory = (team: string) => {
+  const key = 'spec:agent-a-x'
+  const file = join(team, 'state', 'history', 'agent-a-x.json')
+  const picked = { agent: 'agent-a', how: { by: 'jev', probability: 0.91, anyFits: 0.95 }, at: '2026-11-09T08:00:00Z' }
+  const text = `${JSON.stringify({
+    version: 1,
+    savedAt: '2026-11-09T09:00:00.000Z',
+    branch: 'orchestra/agent-a-x',
+    rounds: [{
+      round: 1,
+      taskId: 't1',
+      commits: [{ hash: 'abc1234', subject: 'feat: x', committedAt: '2026-11-09T08:30:00Z', files: [] }],
+      picked,
+      report: { path: '/reports/x.md', savedAt: '2026-11-09T08:40:00.000Z', missing: false, cut: false, text: '# Done\n' }
+    }],
+    linked: [{ kind: 'triage', key: 'spec:lead-triage-x', round: 1, taskId: 'tt', items: [{ n: 1, names: ['agent-a'] }] }],
+    landing: {
+      key, phase: 'merged', base: 'main', branch: 'orchestra/agent-a-x',
+      commit: { hash: 'abc1234', subject: 'feat: x', body: '', count: 1 }, totals: null, steps: [], conflicts: [], message: null,
+      merge: { hash: 'def5678', at: '2026-11-09T09:00:00Z' }, cleanup: null, cleanupLeft: false, resolver: null, updatedAt: '2026-11-09T09:00:00Z'
+    }
+  }, null, 2)}\n`
+  mkdirSync(join(team, 'state', 'history'), { recursive: true })
+  writeFileSync(file, text)
+  return { key, file, text }
+}
+
+const failure = (code: string) => Object.assign(new Error(`${code}: refused for a moment`), { code })
+const pickOf = (agent: string) => ({ agent, how: { by: 'person' as const }, at: '2026-11-10T08:00:00Z' })
+
+test("a history write whose read fails throws with the history file and the read's error, and keeps the whole history", async () => {
+  const team = mkdtempSync(join(tmpdir(), 'orchestra-history-eio-'))
+  return runWithCleanup(async () => {
+    const { key, file, text } = seedCardHistory(team)
+    let calls = 0
+    setReadHistoryFileForTests(async () => {
+      calls += 1
+      throw failure('EIO')
+    })
+    try {
+      await assert.rejects(() => recordPick(team, key, { kind: 'work', round: 2, taskId: 't2' }, pickOf('agent-a')), (error: unknown) => error instanceof Error && error.message.includes(file) && error.message.includes('EIO'))
+    } finally {
+      setReadHistoryFileForTests()
+    }
+    assert.equal(calls, 1, 'a read that fails with EIO is not tried again')
+    assert.equal(readFileSync(file, 'utf8'), text, 'the file is the one it was')
+  }, () => removeTempFolder(team))
+})
+
+test("a history write whose read Windows refuses once reads again and applies the change to the whole history", async () => {
+  const team = mkdtempSync(join(tmpdir(), 'orchestra-history-busy-once-'))
+  return runWithCleanup(async () => {
+    const { key, file } = seedCardHistory(team)
+    let calls = 0
+    setReadHistoryFileForTests(async (path) => {
+      calls += 1
+      if (calls === 1) throw failure('EBUSY')
+      return readFileSync(path, 'utf8')
+    })
+    try {
+      await recordPick(team, key, { kind: 'work', round: 2, taskId: 't2' }, pickOf('dewi-lestari'))
+    } finally {
+      setReadHistoryFileForTests()
+    }
+    assert.equal(calls, 2)
+    const saved = await readCardHistory(team, key)
+    assert.deepEqual(saved?.rounds.map((entry) => [entry.round, entry.taskId, entry.picked?.agent]), [[1, 't1', 'agent-a'], [2, 't2', 'dewi-lestari']])
+    assert.deepEqual([saved?.rounds[0].commits.map((commit) => commit.subject), saved?.rounds[0].report?.text], [['feat: x'], '# Done\n'])
+    assert.deepEqual([saved?.linked?.[0].kind, saved?.linked?.[0].items], ['triage', [{ n: 1, names: ['agent-a'] }]])
+    assert.deepEqual([saved?.landing?.phase, saved?.landing?.merge?.hash], ['merged', 'def5678'])
+  }, () => removeTempFolder(team))
+})
+
+test("a history write whose read Windows refuses every try throws after the shared waits, and the file stays as it was", async () => {
+  const team = mkdtempSync(join(tmpdir(), 'orchestra-history-busy-always-'))
+  return runWithCleanup(async () => {
+    const { key, file, text } = seedCardHistory(team)
+    let calls = 0
+    setReadHistoryFileForTests(async () => {
+      calls += 1
+      throw failure('EBUSY')
+    })
+    try {
+      await assert.rejects(() => recordPick(team, key, { kind: 'work', round: 2, taskId: 't2' }, pickOf('agent-a')), (error: unknown) => error instanceof Error && error.message.includes(file) && error.message.includes('EBUSY'))
+    } finally {
+      setReadHistoryFileForTests()
+    }
+    assert.equal(calls, 6, 'five waits and a last try, as writeWhole\'s rename')
+    assert.equal(readFileSync(file, 'utf8'), text)
+  }, () => removeTempFolder(team))
+})
+
+test('a reader still takes a failed read as no history', async () => {
+  const team = mkdtempSync(join(tmpdir(), 'orchestra-history-reader-'))
+  return runWithCleanup(async () => {
+    assert.equal(await readCardHistory(team, 'spec:agent-a-x'), null, 'no file')
+    const { key, file } = seedCardHistory(team)
+    writeFileSync(file, 'not json')
+    assert.equal(await readCardHistory(team, key), null, 'not JSON')
+    writeFileSync(file, JSON.stringify({ version: 2, rounds: [] }))
+    assert.equal(await readCardHistory(team, key), null, 'not a version 1 history')
+  }, () => removeTempFolder(team))
+})
+
+test('a read that fails other than ENOENT is no history to a reader, and a write throws with the file and the error', async () => {
+  const team = mkdtempSync(join(tmpdir(), 'orchestra-history-eisdir-'))
+  return runWithCleanup(async () => {
+    const key = 'spec:agent-a-x'
+    const file = join(team, 'state', 'history', 'agent-a-x.json')
+    mkdirSync(file, { recursive: true })
+    assert.equal(await readCardHistory(team, key), null, 'EISDIR')
+    await assert.rejects(() => recordPick(team, key, { kind: 'work', round: 1, taskId: 't1' }, pickOf('agent-a')), (error: unknown) => error instanceof Error && error.message.includes(file) && error.message.includes('EISDIR'))
   }, () => removeTempFolder(team))
 })
 

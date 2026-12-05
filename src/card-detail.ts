@@ -7,7 +7,7 @@ import type { Agent, BoardItem, CardLinkTargets, FollowUpWhy, MergeView, Omitted
 import { briefField, briefSection, cardNamed, countsAsFailed, dependencyResolver, followUpCards, followUps, followUpWhy, indexByTask, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, personaName, triageCounts, triageListOf, triageReportItems, triageRunning, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
 import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
 import { joinAnd } from './shared/sentence'
-import { consultAnswerFile, writeWhole, type CardConsult, type CardReport, type RecordedRun, type RemovedCard } from './task-actions'
+import { consultAnswerFile, retryRefused, writeWhole, type CardConsult, type CardReport, type RecordedRun, type RemovedCard } from './task-actions'
 
 export type DetailContext = {
   /** The repository the team folder sits in; null leaves the commits out. */
@@ -361,9 +361,53 @@ export async function saveCardHistory(teamFolder: string, item: BoardItem, input
 /** Writes to one history file wait for the one before: a pick, a report and a commit save never overwrite each other. */
 const historyWrites = new Map<string, Promise<unknown>>()
 
+/** Reads a history file as UTF-8; a test makes the read fail through setReadHistoryFileForTests. */
+type ReadHistoryFile = (file: string) => Promise<string>
+
+let readHistoryFileForTests: ReadHistoryFile | undefined
+
+/**
+ * Makes the read that starts a history write fail as a test needs, with the code the real read would answer; pass
+ * nothing to restore the real read. The board's own code never sets it.
+ */
+export function setReadHistoryFileForTests(readFileOf?: ReadHistoryFile): void {
+  readHistoryFileForTests = readFileOf
+}
+
+/** A card's history from its file's text: null when the text is not JSON or not a version 1 history with a rounds list. */
+function parseCardHistory(text: string, key: string): CardHistory | null {
+  const history = JSON.parse(text.replace(/^﻿/, '')) as Partial<CardHistory> | null
+  if (history?.version !== 1 || !Array.isArray(history.rounds)) return null
+  // A renamed history file still holds the Merge section saved under the card's former key.
+  if (history.landing && history.landing.key !== key) history.landing = { ...history.landing, key }
+  return history as CardHistory
+}
+
+/**
+ * The history a write starts from: an empty one (null) only when the file is not there. A read Windows refuses for a
+ * moment is tried again as writeWhole's rename is; any other failed read throws with the file and its error, without
+ * writing, so a write never replaces a history it could not read.
+ */
+async function readHistoryForWrite(file: string, key: string): Promise<CardHistory | null> {
+  let text: string
+  try {
+    text = await retryRefused(() => (readHistoryFileForTests ? readHistoryFileForTests(file) : readFile(file, 'utf8')))
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return null
+    const reason = error instanceof Error ? error.message : String(error)
+    throw new Error(`could not read the card's history at ${file}: ${reason}`, { cause: error })
+  }
+  try {
+    return parseCardHistory(text, key)
+  } catch {
+    return null
+  }
+}
+
 /**
  * Reads a card's history (an empty one when there is none), applies `change`, and writes it whole, one write at a
- * time per file. Returns the file. Throws when the card is not a spec or the file was not written.
+ * time per file. Returns the file. Throws when the card is not a spec, the file could not be read, or it was not
+ * written.
  */
 export async function updateCardHistory(teamFolder: string, key: string, change: (history: CardHistory) => CardHistory): Promise<string> {
   const file = historyFile(teamFolder, key)
@@ -372,7 +416,7 @@ export async function updateCardHistory(teamFolder: string, key: string, change:
   const write = before
     .catch(() => undefined)
     .then(async () => {
-      const history = (await readCardHistory(teamFolder, key)) ?? { version: 1 as const, savedAt: '', rounds: [] }
+      const history = (await readHistoryForWrite(file, key)) ?? { version: 1 as const, savedAt: '', rounds: [] }
       const next: CardHistory = { ...change(history), version: 1, savedAt: new Date().toISOString() }
       await writeWhole(file, `${JSON.stringify(next, null, 2)}\n`)
       return file
@@ -510,11 +554,7 @@ export async function readCardHistory(teamFolder: string, key: string): Promise<
   const file = historyFile(teamFolder, key)
   if (!file) return null
   try {
-    const history = JSON.parse((await readFile(file, 'utf8')).replace(/^﻿/, '')) as Partial<CardHistory> | null
-    if (history?.version !== 1 || !Array.isArray(history.rounds)) return null
-    // A renamed history file still holds the Merge section saved under the card's former key.
-    if (history.landing && history.landing.key !== key) history.landing = { ...history.landing, key }
-    return history as CardHistory
+    return parseCardHistory(await readFile(file, 'utf8'), key)
   } catch {
     return null
   }

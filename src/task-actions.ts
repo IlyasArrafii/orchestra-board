@@ -1016,29 +1016,34 @@ export function dropRunRecords(teamFolder: string, keys: ReadonlySet<string>, ta
   })
 }
 
-/** What Windows answers a rename onto a file that is being read at that moment; a moment later it goes through. */
-const RENAME_REFUSED = new Set(['EPERM', 'EACCES', 'EBUSY'])
+/** What Windows answers a file operation on a file another program holds open at that moment; a moment later it goes through. */
+const REFUSAL_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
 
-/** The waits (ms) between the tries of a refused rename: six tries within about a second. */
-const RENAME_WAITS = [25, 50, 100, 200, 400]
+/** The waits (ms) between the tries of a refused file operation: six tries within about a second. */
+const REFUSAL_WAITS = [25, 50, 100, 200, 400]
 
 type RenameFile = (from: string, to: string) => Promise<void>
 
 /** Whether a filesystem error is Windows answering a refusal for a moment: one of the codes above. */
 function refused(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string' && RENAME_REFUSED.has(error.code)
+  return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string' && REFUSAL_CODES.has(error.code)
 }
 
-async function renameRetrying(from: string, to: string, renameFile: RenameFile): Promise<void> {
-  for (const wait of RENAME_WAITS) {
+/**
+ * Runs `attempt`, trying it again after each of the waits while Windows refuses it for a moment; any other error
+ * throws at once, and the last try's error is the one that throws. Shared by writeWhole's rename and the read that
+ * starts a history write, so the two cannot drift apart.
+ */
+export async function retryRefused<T>(attempt: () => Promise<T>): Promise<T> {
+  for (const wait of REFUSAL_WAITS) {
     try {
-      return await renameFile(from, to)
+      return await attempt()
     } catch (error) {
       if (!refused(error)) throw error
     }
     await new Promise((resolve) => setTimeout(resolve, wait))
   }
-  return renameFile(from, to)
+  return attempt()
 }
 
 /**
@@ -1089,7 +1094,7 @@ export async function writeWhole(file: string, text: string, renameFile: RenameF
   const temp = tempFileOf(file)
   try {
     await writeFile(temp, text, 'utf8')
-    await renameRetrying(temp, file, renameFile)
+    await retryRefused(() => renameFile(temp, file))
   } catch (error) {
     await rm(temp, { force: true }).catch(() => undefined)
     throw error
