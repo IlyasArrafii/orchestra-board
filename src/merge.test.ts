@@ -18,6 +18,7 @@ import {
   failingDetail,
   failingTests,
   interrupted,
+  killCheckTree,
   landBranch,
   mergeMessage,
   numstatTotals,
@@ -27,6 +28,7 @@ import {
   resolveNote,
   restoreTaskWorktree,
   runCheck,
+  setCheckTreeKill,
   shapeSteps,
   sweepCheckWorktrees,
   trialMerge,
@@ -320,6 +322,72 @@ test('a check runs through the shell: its exit code and the end of its output', 
   const slow = await runCheck(`${testNodeCommand()} -e "setTimeout(() => {}, 20000)"`, cwd, process.env, 300)
   assert.ok(slow.timedOut)
   assert.notEqual(slow.code, 0)
+})
+
+test('a check whose shell still runs at its time limit is stopped by that shell’s process ID', async () => {
+  const stops: Array<{ pid: number | undefined; exitCode: number | null }> = []
+  setCheckTreeKill((child) => {
+    stops.push({ pid: child.pid, exitCode: child.exitCode })
+    killCheckTree(child)
+  })
+  return runWithCleanup(
+    async () => {
+      const result = await runCheck(`${testNodeCommand()} -e "setTimeout(() => {}, 20000)"`, tmpdir(), process.env, 300)
+      assert.equal(stops.length, 1, 'the stop ran once, by the shell’s process ID')
+      assert.ok(Number.isInteger(stops[0].pid) && (stops[0].pid as number) > 0, `the shell's process ID: ${stops[0].pid}`)
+      assert.equal(stops[0].exitCode, null, 'the shell was still running when the stop ran')
+      assert.equal(result.timedOut, true)
+      assert.notEqual(result.code, 0, 'the stop ended the check')
+    },
+    () => setCheckTreeKill(null)
+  )
+})
+
+test('a check whose shell has exited is not stopped at its time limit, though a process it started holds the output open', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-check-exited-'))
+  return runWithCleanup(
+    async () => {
+      // Started by the shell and outliving it: it keeps the shell's stdout and stderr open, so the check stays
+      // unsettled after the shell has exited (the time limit passes in that window). The shell's process ID is the
+      // one passed on the shell line ($$), or on Windows its PID as this process's parent; once that process is gone,
+      // the holder says so and goes on holding the output open.
+      writeFileSync(
+        join(dir, 'hold.mjs'),
+        [
+          "import { writeFileSync } from 'node:fs'",
+          'const shellPid = Number(process.argv[2]) || process.ppid',
+          'const alive = () => { try { process.kill(shellPid, 0); return true } catch { return false } }',
+          'const until = Date.now() + 20_000',
+          'while (alive() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20))',
+          "writeFileSync(new URL('./shell-gone.txt', import.meta.url), String(shellPid))",
+          'const hold = Date.now() + 4_500',
+          'while (Date.now() < hold) await new Promise((resolve) => setTimeout(resolve, 25))',
+          ''
+        ].join('\n')
+      )
+      const node = `"${process.execPath}"`
+      // The shell starts the holder and exits at once; the holder inherits the shell's output and holds it open.
+      const command = process.platform === 'win32' ? `start "" /b ${node} hold.mjs` : `${node} hold.mjs $$ &`
+      const stops: number[] = []
+      setCheckTreeKill((child) => {
+        stops.push(child.pid ?? -1)
+      })
+      const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+      delete env.NODE_TEST_CONTEXT
+      const started = Date.now()
+      const result = await runCheck(command, dir, env, 3_000)
+      const elapsed = Date.now() - started
+      assert.ok(existsSync(join(dir, 'shell-gone.txt')), 'the holder saw the shell exit before it let the output go')
+      assert.ok(elapsed > 3_000, `the check settled at ${elapsed} ms, after the time limit, since its output stayed open`)
+      assert.deepEqual(stops, [], 'no stop ran by the shell’s process ID')
+      assert.equal(result.timedOut, true, 'the time limit still reports timedOut')
+      assert.equal(result.code, 0, "the shell's own exit code, reported as before")
+    },
+    () => {
+      setCheckTreeKill(null)
+      removeTempFolder(dir)
+    }
+  )
 })
 
 /** `orca plugin test .` with one failing test, as the node test runner prints it piped on Windows (Node 24). */

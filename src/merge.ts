@@ -1,7 +1,7 @@
 // Approve & merge: the landing-shape checks, the project's checks on the merged result in a temporary worktree of
 // the base, the --no-ff merge into the team's checkout, and the brief of the agent that resolves a conflict. The
 // worker (src/worker.ts) runs these under the card's lock and keeps what the Merge section shows. Node only.
-import { execFile, spawn } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
@@ -762,10 +762,20 @@ export function failingDetail(failing: FailingTests): string {
 export type CheckResult = { code: number | null; output: string; timedOut: boolean; failing: FailingTests | null }
 export type CheckRunner = (command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, signal?: AbortSignal) => Promise<CheckResult>
 
-/** Stops a check and everything it started: on Windows the shell's children outlive a plain kill. */
-function stopTree(pid: number | undefined, kill: () => void): void {
-  if (process.platform === 'win32' && pid) execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => undefined)
-  else kill()
+/**
+ * Ends a check's tree: on Windows `taskkill` on the shell's process ID and every process listed under it, since the
+ * shell's children outlive a plain kill; elsewhere the child's own `SIGKILL`.
+ */
+export function killCheckTree(child: ChildProcess): void {
+  if (process.platform === 'win32' && child.pid) execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => undefined)
+  else child.kill('SIGKILL')
+}
+
+let treeKill = killCheckTree
+
+/** Tests replace the tree kill to see whether a stop ran by the shell's process ID; null goes back to `killCheckTree`. */
+export function setCheckTreeKill(kill: typeof killCheckTree | null): void {
+  treeKill = kill ?? killCheckTree
 }
 
 /** Runs a check command through the system shell (cmd.exe on Windows), keeping the end of its output. */
@@ -789,7 +799,12 @@ export const runCheck: CheckRunner = (command, cwd, env, timeoutMs, signal) =>
     // Decoded as a stream: a chunk can end inside a multi-byte character such as the runner's ✖.
     child.stdout?.setEncoding('utf8')
     child.stderr?.setEncoding('utf8')
-    const stop = () => stopTree(child.pid, () => child.kill('SIGKILL'))
+    const stop = () => {
+      // A shell that has exited is left alone: Windows may have given its process ID to another process by now, and
+      // `taskkill /T` would end that one with everything listed under it (src/run-watch.ts's killTree guards alike).
+      if (child.exitCode !== null || child.signalCode !== null) return
+      treeKill(child)
+    }
     const timer = setTimeout(() => {
       timedOut = true
       stop()
