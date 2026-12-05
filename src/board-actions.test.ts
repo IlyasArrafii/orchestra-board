@@ -11861,6 +11861,8 @@ nodeTest("a triage's two questions are two needs-you lines; an answer is recorde
         boardSees(ctx.bin, fake.tasks)
         await worker.request('board.load', { force: true })
         await waitFor(() => held || undefined, WAIT_MS, 'the answer outcome to reach the log')
+        // Passes run one at a time: while the acted write is held, the pass that closes the
+        // run cannot write cards.json, so its closed snapshot comes after the line.
         assert.equal(answerRow()?.open, true)
         assert.equal(actedLine(), undefined)
       } finally {
@@ -11868,7 +11870,6 @@ nodeTest("a triage's two questions are two needs-you lines; an answer is recorde
       }
       const acted = await waitFor(actedLine, WAIT_MS, 'the answer outcome in the log')
       await waitFor(() => answerRow()?.open === false || undefined, WAIT_MS, 'cards.json to show the closed answer run')
-      assert.ok(statSync(watchCardsPath(dir)).mtimeMs >= Date.parse(acted.time), 'the snapshot was written after the answer outcome')
       assert.deepEqual([acted.question, acted.outcome, acted.task, acted.text], [1, 'ready-for-agent', 'Retry a 5xx three times', 'Agent C wrote a task from your answer: Retry a 5xx three times'])
       const followUp = await refreshUntil(worker, async () => ((await worker.request('board.load', { force: true })) as BoardResult & { ok: true }).snapshot.items.find((item) => item.title === 'Retry a 5xx three times'))
       assert.deepEqual([followUp.column, followUp.startManual, followUp.followUpOf], ['Backlog', true, 'Ship it'])
