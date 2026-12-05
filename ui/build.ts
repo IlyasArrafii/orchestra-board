@@ -1,10 +1,11 @@
 // Builds the Orchestra Board editor into the plugin: ../editor/{index.html, main.js, main.css}.
 // The plugin loads no packages at runtime, so React, Radix, cmdk and dnd-kit are bundled in.
 import { $ } from 'bun'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 const out = join(import.meta.dir, '..', 'editor')
+await rm(out, { recursive: true, force: true })
 await mkdir(out, { recursive: true })
 
 const result = await Bun.build({
