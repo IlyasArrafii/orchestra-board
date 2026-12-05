@@ -79,6 +79,10 @@ type FakeOrca = {
   terminalErrors: Record<string, string>
   /** Every dispatch `worker-stop` stopped: as in Orca, its worker is stopped and its task blocked. */
   stops: string[]
+  /** Every `orchestration task-update` (Remove card's cancels), as its arguments. */
+  taskUpdates: string[][]
+  /** Task IDs whose `task-update` fails with this message, as when Orca refuses the cancel. */
+  updateFailures: Record<string, string>
   /**
    * Dispatches whose `worker-stop` answers stop_unknown, as Orca does for a gone terminal: the worker is left in
    * stop_unknown and its task blocked, and Orca does not retry from it.
@@ -162,6 +166,16 @@ function fakeOrca(fake: FakeOrca): OrcaRunner {
       fake.abandons.push(dispatchId)
       settle(dispatchId, 'abandoned')
       return { state: 'abandoned' }
+    }
+    if (command === 'orchestration task-update') {
+      const taskId = flag('--id')
+      const refusal = fake.updateFailures[taskId]
+      if (refusal) throw Object.assign(new Error(refusal), { code: 'task_not_cancellable' })
+      const task = fake.tasks.find((entry) => entry.id === taskId)
+      if (!task) throw new Error(`No task ${taskId}`)
+      fake.taskUpdates.push(args)
+      Object.assign(task, { status: flag('--status'), result: flag('--result') })
+      return { task: { ...task } }
     }
     if (command === 'worktree list') return { worktrees: fake.worktrees.map((row) => ({ ...row })) }
     if (command === 'worktree create') {
@@ -559,6 +573,8 @@ async function withBoard(
     shows: {},
     terminalErrors: {},
     stops: [],
+    taskUpdates: [],
+    updateFailures: {},
     stopFailures: {},
     abandons: [],
     abandonFailures: [],
@@ -8676,9 +8692,19 @@ test('Remove card stops the running work, closes the sessions, deletes the workt
       const removed = (await worker.request('task.remove', { key: SHIP_A_KEY })) as { message: string }
       assert.match(
         removed.message,
-        /^Removed "Ship it"\. Stopped Agent A's work\. Stopped Agent B's consult\. Closed 4 sessions of the task\. Removed the worktree .+\. Deleted the branch orchestra\/agent-a-ship-it, was [0-9a-f]{7,}\. Recorded its 4 Orca tasks as removed \(task_1, task_2, task_3, task_4\)\. Deleted tasks\/agent-b-review-ship-it\.md, .*tasks\/agent-a-ship-it\.md\.$/
+        /^Removed "Ship it"\. Stopped Agent A's work\. Stopped Agent B's consult\. Cancelled 2 Orca tasks \(task_2, task_4\)\. Closed 4 sessions of the task\. Removed the worktree .+\. Deleted the branch orchestra\/agent-a-ship-it, was [0-9a-f]{7,}\. Recorded its 4 Orca tasks as removed \(task_1, task_2, task_3, task_4\)\. Deleted tasks\/agent-b-review-ship-it\.md, .*tasks\/agent-a-ship-it\.md\.$/
       )
       assert.deepEqual(fake.stops, ['ctx_task_2', 'ctx_task_4'])
+      assert.deepEqual(
+        fake.taskUpdates.map((args) => [flagOf(args, '--id'), flagOf(args, '--status'), flagOf(args, '--result'), flagOf(args, '--run'), flagOf(args, '--from')]),
+        [
+          ['task_2', 'failed', 'cancelled', 'run_board', 'term_board'],
+          ['task_4', 'failed', 'cancelled', 'run_board', 'term_board']
+        ],
+        'both running tasks are cancelled after their stops'
+      )
+      assert.ok(fake.calls.lastIndexOf('orchestration worker-stop') < fake.calls.indexOf('orchestration task-update'), 'the stops land before the cancels')
+      assert.ok(!fake.taskUpdates.some((args) => ['task_1', 'task_3'].includes(flagOf(args, '--id') ?? '')), 'completed tasks are left as they are')
       assert.deepEqual(workerState(fake), { task_1: 'released', task_2: 'released', task_3: 'released', task_4: 'released', task_other: 'retained' })
       assert.ok(!existsSync(wt), 'the worktree is removed, its uncommitted file with it')
       assert.ok(!hasShipABranch(repo), 'the branch is deleted although it never landed')
@@ -8706,6 +8732,179 @@ test('Remove card stops the running work, closes the sessions, deletes the workt
     { ...REMOVE_TEAM, runs: shipARuns(), workers: shipAWorkers('task_other') }
   ), () => removeTempFolder(wt))
 })
+
+test('a ready Orca task with no dispatch is cancelled without a stop', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIP_A },
+    async ({ dir, bin, fake, worker }) => {
+      fake.tasks.push({ id: 'task_ready', spec: SHIP_A, status: 'ready', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' })
+      boardSees(bin, fake.tasks)
+      await loadBoard(worker)
+
+      const removed = (await worker.request('task.remove', { key: SHIP_A_KEY })) as { message: string }
+      assert.equal(removed.message, 'Removed "Ship it". Cancelled 1 Orca task (task_ready). Recorded its Orca task as removed (task_ready). Deleted tasks/agent-a-ship-it.md.')
+      assert.deepEqual(fake.stops, [], 'a task with no worker has nothing to stop')
+      assert.deepEqual(
+        fake.taskUpdates.map((args) => [flagOf(args, '--id'), flagOf(args, '--status'), flagOf(args, '--result'), flagOf(args, '--run'), flagOf(args, '--from')]),
+        [['task_ready', 'failed', 'cancelled', 'run_board', 'term_board']]
+      )
+      assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-ship-it.md')))
+    },
+    REMOVE_TEAM
+  ))
+
+test('completed and failed Orca tasks are left as they are by a removal', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIP_A },
+    async ({ dir, bin, fake, worker }) => {
+      fake.tasks.push(
+        { id: 'task_done', spec: SHIP_A, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_broke', spec: SHIP_A, status: 'failed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 09:00:00' }
+      )
+      boardSees(bin, fake.tasks)
+      await loadBoard(worker)
+
+      const removed = (await worker.request('task.remove', { key: SHIP_A_KEY })) as { message: string }
+      assert.match(removed.message, /^Removed "Ship it"\. Recorded its 2 Orca tasks as removed \(task_done, task_broke\)\. Deleted tasks\/agent-a-ship-it\.md\.$/)
+      assert.deepEqual(fake.taskUpdates, [], 'a completed or failed task gets no task-update')
+      assert.deepEqual(fake.stops, [])
+      assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-ship-it.md')))
+    },
+    REMOVE_TEAM
+  ))
+
+test('a cancel Orca refuses fails the stop step, names the task and what was done, and the card stays', () =>
+  withBoard(
+    shipASpecs(),
+    async ({ dir, bin, fake, worker }) => {
+      const tasks = shipATasks()
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      await loadBoard(worker)
+      fake.updateFailures.task_4 = 'Orca refused the cancel.'
+
+      assert.match(
+        (await removeError(worker, SHIP_A_KEY)) ?? '',
+        /"Ship it" was not removed: stopping its running work failed: Agent B's consult \(Orca task task_4\) was not cancelled: Orca refused the cancel\. Done: Stopped Agent A's work\. Stopped Agent B's consult\. Cancelled 1 Orca task \(task_2\)\. Not done: close its sessions; remove its worktree and branch; record its Orca tasks as removed; delete its files\. The card stays on the board; Remove card tries again\.$/
+      )
+      assert.deepEqual(fake.stops, ['ctx_task_2', 'ctx_task_4'])
+      assert.deepEqual(
+        fake.taskUpdates.map((args) => [flagOf(args, '--id'), flagOf(args, '--result')]),
+        [['task_2', 'cancelled']],
+        'the cancels before the refusal are reported'
+      )
+      assert.ok(!existsSync(join(dir, 'state', 'removed-tasks.json')))
+      assert.ok((await loadBoard(worker)).items.some((item) => item.key === SHIP_A_KEY), 'the card is still on the board')
+    },
+    { ...REMOVE_TEAM, runs: shipARuns(), workers: shipAWorkers() }
+  ))
+
+const ANSWER_SHIP_A = `${HEAD_A}# Task: Answer — Ship it (question 1)\n\n**Priority:** P2\n**Answers:** tasks/agent-a-ship-it.md (question 1)\n\nAct on the answer.\n`
+
+test("a still-dispatched run on the lead's answer is stopped and cancelled with the card's other tasks", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIP_A, 'agent-a-answer-ship-it-q1.md': ANSWER_SHIP_A },
+    async ({ dir, bin, fake, worker }) => {
+      fake.tasks.push(
+        { id: 'task_work', spec: SHIP_A, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' },
+        { id: 'task_answer', spec: ANSWER_SHIP_A, status: 'dispatched', task_title: 'Agent A: Answer — Ship it (question 1)', created_at: '2026-11-09 09:00:00' }
+      )
+      boardSees(bin, fake.tasks)
+      await loadBoard(worker)
+
+      const removed = (await worker.request('task.remove', { key: SHIP_A_KEY })) as { message: string }
+      assert.equal(
+        removed.message,
+        'Removed "Ship it". Stopped Agent A\'s run on an answer. Cancelled 1 Orca task (task_answer). Recorded its 2 Orca tasks as removed (task_work, task_answer). Deleted tasks/agent-a-answer-ship-it-q1.md, tasks/agent-a-ship-it.md.'
+      )
+      assert.deepEqual(fake.stops, ['ctx_task_answer'])
+      assert.deepEqual(
+        fake.taskUpdates.map((args) => [flagOf(args, '--id'), flagOf(args, '--status'), flagOf(args, '--result')]),
+        [['task_answer', 'failed', 'cancelled']]
+      )
+    },
+    { ...REMOVE_TEAM, runs: [shipARun('task_answer', 'spec:agent-a-answer-ship-it-q1', 'agent-a', 'answer')] }
+  ))
+
+test('a replaced card whose links moved first gets the same cancels after its stops', () =>
+  withBoard(
+    {
+      'agent-a-old.md': `${HEAD_A}# Task: Old\n\n**Priority:** P1\n\nOld.\n`,
+      'agent-a-new.md': `${HEAD_A}# Task: New\n\n**Priority:** P1\n\nNew.\n`,
+      'agent-a-docs.md': `${HEAD_A}# Task: Docs\n\n**Priority:** P2\n**Depends on:** Old\n\nDocs.\n`
+    },
+    async ({ dir, bin, fake, worker }) => {
+      const old = { id: 'task_old', spec: `${HEAD_A}# Task: Old\n\n**Priority:** P1\n\nOld.\n`, status: 'dispatched' as const, task_title: 'Agent A: Old', created_at: '2026-11-09 08:00:00' }
+      fake.tasks.push(old)
+      boardSees(bin, fake.tasks)
+      await loadBoard(worker)
+
+      const removed = (await worker.request('task.remove', { key: 'spec:agent-a-old', replacedBy: 'spec:agent-a-new' })) as { message: string }
+      assert.equal(
+        removed.message,
+        'Removed "Old". "Docs" waits for "New" now. "New" replaces it. Stopped Agent A\'s work. Cancelled 1 Orca task (task_old). Recorded its Orca task as removed (task_old). Deleted tasks/agent-a-old.md.'
+      )
+      assert.equal(/^\*\*Depends on:\*\*.*$/m.exec(readFileSync(join(dir, 'tasks', 'agent-a-docs.md'), 'utf8'))?.[0], '**Depends on:** New', 'the links moved before the stops')
+      assert.deepEqual(fake.stops, ['ctx_task_old'])
+      assert.deepEqual(
+        fake.taskUpdates.map((args) => [flagOf(args, '--id'), flagOf(args, '--status'), flagOf(args, '--result')]),
+        [['task_old', 'failed', 'cancelled']]
+      )
+      assert.ok(fake.calls.lastIndexOf('orchestration worker-stop') < fake.calls.indexOf('orchestration task-update'), 'the cancels follow the stops')
+    },
+    { ...REMOVE_TEAM, runs: [shipARun('task_old', 'spec:agent-a-old', 'agent-a', 'work')] }
+  ))
+
+test('an unfinished older round in another Run, with no run record, is left as it is', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIP_A },
+    async ({ dir, fake, worker }) => {
+      const round1 = { id: 'task_round_1', spec: SHIP_A, status: 'blocked', task_title: 'Agent A: Ship it', created_at: '2026-11-08 08:00:00' }
+      const round2 = { id: 'task_round_2', spec: SHIP_A, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }
+      // Orca's board Run holds only round 2: round 1 lives in an older Run and has no record in state/orchestra-runs.json.
+      fake.tasks.push(round2)
+      setBoardOrca(async (args) => {
+        const command = args.slice(0, 2).join(' ')
+        const runId = args[args.indexOf('--run') + 1]
+        if (command === 'orchestration run-list') return { runs: [{ id: 'run_board', objective: 'Orchestra Board' }, { id: 'run_old', objective: 'Orchestra Board' }] }
+        if (command === 'orchestration task-list') return { tasks: runId === 'run_old' ? [{ run_id: 'run_old', ...round1 }] : [{ run_id: 'run_board', ...round2 }] }
+        if (command === 'orchestration gate-list') return { gates: [] }
+        if (command === 'orchestration worker-list') return { workers: runId === 'run_old' ? [{ dispatchId: 'ctx_round_1', taskId: 'task_round_1', state: 'stopped', liveness: 'exited' }] : [] }
+        return { runs: [] }
+      })
+      await loadBoard(worker)
+
+      const removed = (await worker.request('task.remove', { key: SHIP_A_KEY })) as { message: string }
+      assert.equal(removed.message, 'Removed "Ship it". Left 1 Orca task of an older Run as it is (task_round_1). Recorded its 2 Orca tasks as removed (task_round_1, task_round_2). Deleted tasks/agent-a-ship-it.md.')
+      assert.deepEqual(fake.stops, [], 'the older round has no worker the board can stop')
+      assert.deepEqual(fake.taskUpdates, [], 'Orca would refuse a status update outside the board Run')
+      assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-ship-it.md')))
+    },
+    REMOVE_TEAM
+  ))
+
+test("a task the board shows on no card is cancelled from Orca's own status", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIP_A },
+    async ({ dir, bin, fake, worker }) => {
+      const work = { id: 'task_work', spec: SHIP_A, status: 'completed' as const, task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }
+      const resolver = { id: 'task_resolve', spec: '# Task: Resolve conflicts — Ship it\n\n**Resolves:** tasks/agent-a-ship-it.md\n', status: 'blocked' as const, task_title: 'Agent A: Resolve conflicts — Ship it', created_at: '2026-11-09 09:00:00' }
+      fake.tasks.push(work, resolver)
+      // The board's read shows only the card's work; the resolver task is known from the card's runs.
+      boardSees(bin, [work])
+      await loadBoard(worker)
+
+      const removed = (await worker.request('task.remove', { key: SHIP_A_KEY })) as { message: string }
+      assert.equal(removed.message, 'Removed "Ship it". Cancelled 1 Orca task (task_resolve). Recorded its 2 Orca tasks as removed (task_work, task_resolve). Deleted tasks/agent-a-ship-it.md.')
+      assert.deepEqual(fake.stops, [], 'a blocked task whose worker ended has nothing to stop')
+      assert.deepEqual(
+        fake.taskUpdates.map((args) => [flagOf(args, '--id'), flagOf(args, '--status'), flagOf(args, '--result')]),
+        [['task_resolve', 'failed', 'cancelled']]
+      )
+      assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-ship-it.md')))
+    },
+    { ...REMOVE_TEAM, runs: [shipARun('task_resolve', SHIP_A_KEY, 'agent-a', 'resolve')] }
+  ))
 
 test('a removal whose step fails says which step and what was done, and the card stays on the board', () => {
   let wt = ''
@@ -8831,13 +9030,15 @@ test('a card with no Orca task whose spec cannot be deleted reports the history 
       throw new Error('a card with no Orca task and no branch calls neither Orca nor git')
     }
     const outcome = await removeCardSteps(
-      { orca: untouched, git: untouched, stop: untouched },
+      { orca: untouched, git: untouched, stop: untouched, cancel: untouched },
       {
         repoRoot: dir,
         teamFolder: dir,
         card: { key: 'agent-a-ship-it', title: 'Ship it', specFile: 'tasks/agent-a-ship-it.md' },
         taskIds: [],
         running: [],
+        cancel: [],
+        otherRun: [],
         branch: null,
         files: ['state/history/agent-a-ship-it.json', 'tasks/agent-a-ship-it.md'],
         fileTasks: {},
@@ -8876,6 +9077,8 @@ test("Remove card goes past a session Orca holds no terminal for, stops at one O
       card: { key: 'agent-a-ship-it', title: 'Ship it', specFile: null },
       taskIds: ['task_1'],
       running: [],
+      cancel: [],
+      otherRun: [],
       branch: null,
       files: [],
       fileTasks: {},
@@ -8884,7 +9087,7 @@ test("Remove card goes past a session Orca holds no terminal for, stops at one O
 
     // Orca holds no terminal for the Dispatch: the step passes and the removal goes on.
     const noTerminal = team()
-    const removed = await removeCardSteps({ orca: orcaOf({ state: 'retained', reason: 'no_owned_resource' }), git: untouched, stop: async () => undefined }, input(noTerminal))
+    const removed = await removeCardSteps({ orca: orcaOf({ state: 'retained', reason: 'no_owned_resource' }), git: untouched, stop: async () => undefined, cancel: untouched }, input(noTerminal))
     assert.equal(removed.ok, true, removed.message)
     assert.match(removed.message, /^Removed "Ship it"\. 1 session had no terminal left to close\. Recorded its Orca task as removed \(task_1\)\.$/)
     assert.ok(!removed.message.includes('kept open'), removed.message)
@@ -8892,7 +9095,7 @@ test("Remove card goes past a session Orca holds no terminal for, stops at one O
 
     // A session Orca keeps still stops the removal there.
     const kept = team()
-    const stopped = await removeCardSteps({ orca: orcaOf({ state: 'retained', reason: 'user_kept' }), git: untouched, stop: async () => undefined }, input(kept))
+    const stopped = await removeCardSteps({ orca: orcaOf({ state: 'retained', reason: 'user_kept' }), git: untouched, stop: async () => undefined, cancel: untouched }, input(kept))
     assert.equal(stopped.ok, false)
     assert.match(stopped.message, /^"Ship it" was not removed: closing its sessions failed: Orca kept open: ctx_task_1 \(retained, user_kept\)\. Nothing was changed\. Not done: remove its worktree and branch; record its Orca tasks as removed; delete its files\./)
     assert.deepEqual([...(await readNoTerminalSessions(kept))], [])
@@ -8902,7 +9105,7 @@ test("Remove card goes past a session Orca holds no terminal for, stops at one O
     mkdirSync(join(later, 'notes', 'no-terminal.md'), { recursive: true })
     writeFileSync(join(later, 'notes', 'no-terminal.md', 'note.txt'), 'nothing to see')
     const failed = await removeCardSteps(
-      { orca: orcaOf({ state: 'retained', reason: 'no_owned_resource' }), git: untouched, stop: async () => undefined },
+      { orca: orcaOf({ state: 'retained', reason: 'no_owned_resource' }), git: untouched, stop: async () => undefined, cancel: untouched },
       { ...input(later), files: ['notes/no-terminal.md'] }
     )
     assert.equal(failed.ok, false)
@@ -11632,19 +11835,21 @@ test('a removal that fails after the out-of-scope file was written deletes that 
       card: { key: 'spec:agent-a-drop-it', title: 'Drop it', specFile: 'tasks/agent-a-drop-it.md' },
       taskIds: [],
       running: [],
+      cancel: [],
+      otherRun: [],
       branch: null,
       files: ['tasks/agent-a-drop-it.md'],
       fileTasks: {},
       keys: ['spec:agent-a-drop-it']
     }
-    const failed = await removeCardSteps({ orca: untouched, git: untouched, stop: untouched }, { ...input, outOfScope: { title: 'Drop it', why: [], parent: 'Ship it', lead: 'the lead' } })
+    const failed = await removeCardSteps({ orca: untouched, git: untouched, stop: untouched, cancel: untouched }, { ...input, outOfScope: { title: 'Drop it', why: [], parent: 'Ship it', lead: 'the lead' } })
     assert.equal(failed.ok, false)
     assert.deepEqual(readdirSync(join(dir, 'out-of-scope')), [], 'the card stays, so its out-of-scope record goes')
     assert.ok(!/out-of-scope\/drop-it\.md/.test(failed.message), 'the message does not claim the record')
     removeTempFolder(join(dir, 'tasks'))
     mkdirSync(join(dir, 'tasks'), { recursive: true })
     writeFileSync(join(dir, 'tasks', 'agent-a-drop-it.md'), 'Drop it.\n')
-    const done = await removeCardSteps({ orca: untouched, git: untouched, stop: untouched }, input)
+    const done = await removeCardSteps({ orca: untouched, git: untouched, stop: untouched, cancel: untouched }, input)
     assert.equal(done.ok, true)
     assert.deepEqual(readdirSync(join(dir, 'out-of-scope')), [], 'unticked: nothing in out-of-scope/')
   }, () => removeTempFolder(dir))

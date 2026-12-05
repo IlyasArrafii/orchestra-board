@@ -136,6 +136,7 @@ import {
   removalWorktree,
   removeCardSteps,
   readRemovedCards,
+  type RemovalTask,
   type OutOfScopeNote,
   removedTaskIds,
   withDependsOn,
@@ -221,6 +222,8 @@ const WATCHED = ['tasks', 'agents', 'teams', INBOX_DIR, REQUESTS_DIR]
 const DETECT_CACHE_MS = 10 * 60_000
 /** Orca worker states after which a dispatch no longer works (the board reader's ENDED_WORKER_STATES). */
 const ENDED_WORKERS: ReadonlySet<string> = new Set(['stopped', 'failed', 'abandoned'])
+/** Orca task statuses a removal cancels: an unfinished task becomes failed with the result cancelled. */
+const UNFINISHED_TASK_STATUS: ReadonlySet<string> = new Set(['pending', 'ready', 'dispatched', 'blocked'])
 /** How long the picker waits for Jev: a person's Start may be queued behind the pick. */
 const JEV_PICK_TIMEOUT_MS = 30_000
 /** After automatic starts refused for uncommitted work in the team's checkout (see startReady). */
@@ -5779,13 +5782,14 @@ ${section}` }
 
   /**
    * What Remove card would do to the card, read from the board, Orca and git; nothing changes. `running` carries the
-   * dispatch to stop for each running task; `refused` says why the card cannot be removed now.
+   * dispatch to stop for each running task, and `cancel` each unfinished task to cancel after the stops; `refused`
+   * says why the card cannot be removed now.
    */
   async function removalPlan(
     folder: string,
     item: BoardItem,
     replacedBy: string | null = null
-  ): Promise<{ plan: RemovalPlan; moves: ReplacementMoves | null; running: Array<{ dispatchId: string; what: string }>; taskIds: string[]; keys: string[]; files: string[]; fileTasks: Record<string, string[]>; branch: string | null }> {
+  ): Promise<{ plan: RemovalPlan; moves: ReplacementMoves | null; running: Array<{ dispatchId: string; what: string }>; cancel: RemovalTask[]; otherRun: RemovalTask[]; taskIds: string[]; keys: string[]; files: string[]; fileTasks: Record<string, string[]>; branch: string | null }> {
     const repoRoot = dirname(folder)
     const deps = cleanupDeps()
     const items = [...fullItems.values()]
@@ -5799,15 +5803,51 @@ ${section}` }
       return null
     })
     const name = (id: string) => (config ? findAgent(id, config.agents, config.renamed)?.name : undefined) ?? id
+    // The board's Run says which of the card's tasks Orca lets the board update, and the status of a task the board
+    // shows on no card. Read once when the card has a task it may have to cancel.
+    const boardRun = (await readBoardHome(folder)).runId
+    const orcaStatus = new Map<string, string>()
+    let boardTasksRead = false
+    const needsOrca = parts.tasks.some((task) => task.status === null || UNFINISHED_TASK_STATUS.has((task.status ?? '').toLowerCase()))
+    if (boardRun && needsOrca) {
+      try {
+        const rows = await listRunTasks(childEnv(process.env), boardRun)
+        boardTasksRead = true
+        for (const row of rows) if (typeof row.status === 'string') orcaStatus.set(row.id, row.status.toLowerCase())
+      } catch (error) {
+        unread.push(`its Orca tasks' statuses (${errorMessage(error)})`)
+      }
+    }
     const refusals: string[] = []
     const work: RemovalWork[] = []
     const running: Array<{ dispatchId: string; what: string }> = []
+    const cancel: RemovalTask[] = []
+    const otherRun: RemovalTask[] = []
     for (const task of parts.tasks) {
       const rows = (workers ?? []).filter((row) => row.taskId === task.taskId)
       // The board's read of a card's task decides; a task it shows on no card runs while Orca keeps its worker open.
       const live = task.status === null ? rows.some((row) => row.terminalState !== 'released' && !ENDED_WORKERS.has(row.state ?? '')) : task.status === 'dispatched' || (task.status === 'blocked' && !task.workerEnded)
-      if (!live) continue
       const what = `${name(task.agent)}'s ${REMOVAL_WORK_LABEL[task.kind]}`
+      const status = (task.status ?? orcaStatus.get(task.taskId) ?? '').toLowerCase()
+      // A task with no status anywhere is cancelled when its worker still runs: a live worker means it has not finished.
+      if (status ? UNFINISHED_TASK_STATUS.has(status) : live) {
+        // Orca refuses a status update for a task outside the Run the board is bound to: cancel only a task in that Run.
+        if (boardTasksRead) {
+          const orca = orcaStatus.get(task.taskId)
+          if (orca) {
+            if (UNFINISHED_TASK_STATUS.has(orca)) cancel.push({ taskId: task.taskId, what })
+          } else otherRun.push({ taskId: task.taskId, what })
+        } else {
+          // The Run list could not be read: the task's recorded start, else its card's row, tells its Run.
+          const card = fullItems.get(task.key)
+          const runId =
+            runs.filter((run) => run.taskId === task.taskId && run.runId).at(-1)?.runId ??
+            (card?.taskId === task.taskId ? card.runId ?? undefined : undefined)
+          if (runId && runId !== boardRun) otherRun.push({ taskId: task.taskId, what })
+          else cancel.push({ taskId: task.taskId, what })
+        }
+      }
+      if (!live) continue
       work.push({ kind: task.kind, agent: name(task.agent), taskId: task.taskId })
       const dispatchId = taskDispatch(task.taskId, runs, rows)
       if (dispatchId) running.push({ dispatchId, what })
@@ -5865,7 +5905,7 @@ ${section}` }
             }
           : null
     }
-    return { plan, moves, running, taskIds, keys: parts.keys, files: parts.files, fileTasks: parts.fileTasks, branch }
+    return { plan, moves, running, cancel, otherRun, taskIds, keys: parts.keys, files: parts.files, fileTasks: parts.fileTasks, branch }
   }
 
   /** The key of a removal's replacement from the request, or null for none. */
@@ -6042,17 +6082,24 @@ ${section}` }
 
   /** The removal under the card's lock (and its replacement's links', when `replacedBy` names one). */
   async function removeLocked(folder: string, item: BoardItem, lock: CardLock, replacedBy: string | null, notNeeded = false, signer: Agent | null = null): Promise<{ message: string }> {
-    const { plan, moves, running, taskIds, keys, files, fileTasks, branch } = await removalPlan(folder, item, replacedBy)
+    const { plan, moves, running, cancel, otherRun, taskIds, keys, files, fileTasks, branch } = await removalPlan(folder, item, replacedBy)
     if (plan.refused) throw codedError('invalid_params', plan.refused)
     const replacement = replacedBy ? fullItems.get(replacedBy) : undefined
     const relink = replacement && moves ? { to: replacement.title, edits: relinkEdits(item, replacement, moves, signer) } : undefined
     const outOfScope = notNeeded && item.followUpOf ? await outOfScopeNote(folder, item) : undefined
+    // The cancel goes with the board's Run and terminal, as its other orchestration calls do.
+    let cancelHome: Promise<BoardHome> | undefined
+    const cancelTask = async (taskId: string): Promise<void> => {
+      cancelHome ??= boardHome(folder)
+      const home = await cancelHome
+      await cleanupDeps().orca(['orchestration', 'task-update', '--id', taskId, '--status', 'failed', '--result', 'cancelled', '--run', home.runId, '--from', home.terminal])
+    }
     for (const key of keys) removing.keys.add(key)
     for (const taskId of taskIds) removing.taskIds.add(taskId)
     try {
       const outcome = await removeCardSteps(
-        { ...cleanupDeps(), stop: stopDispatch },
-        { repoRoot: dirname(folder), teamFolder: folder, card: { key: lock.key, title: item.title, specFile: item.specFile }, taskIds, running, branch, files, fileTasks, keys, relink, outOfScope }
+        { ...cleanupDeps(), stop: stopDispatch, cancel: cancelTask },
+        { repoRoot: dirname(folder), teamFolder: folder, card: { key: lock.key, title: item.title, specFile: item.specFile }, taskIds, running, cancel, otherRun, branch, files, fileTasks, keys, relink, outOfScope }
       )
       if (!outcome.ok) throw codedError('action_failed', outcome.message)
       if (item.specFile) await cleanUpSteerFiles(folder, lock.key, item.title)
