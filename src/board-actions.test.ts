@@ -15,7 +15,7 @@ import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup, trackBoard
 import { testNodeCommand } from './test-node-command'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
-import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerFile, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, setRenameRunFileForTests, withReviewLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
+import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerFile, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, setRenameRunFileForTests, withReviewLine, withReviewPair, reworkLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
 import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca, type OrcaCall } from './board-read'
 import { BOARD_LOAD_BUDGET_BYTES, BOARD_LOAD_BUDGET_OBJECTS, panelCost } from './board-source'
@@ -29,9 +29,9 @@ import { CLI_MODULES, CLI_SCRIPT, cliScriptText, ensureCli, readyText } from './
 import { answerRunning, QuestionStore } from './questions'
 import { CheckoutWait, CleanupWait, PickWait, ReadySince, ReviewWait, StartQueue } from './card-wait'
 import { EventLog, type CardsState, type LogLine } from './event-log'
-import { boardCards, cardReviewStatus, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionOpen, questionStatusText, removableFollowUp, triageTaskRows, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote } from './shared/model'
+import { boardCards, cardReviewStatus, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionOpen, questionStatusText, removableFollowUp, triageTaskRows, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote, boardAuthor } from './shared/model'
 import { cleanupGroup, cleanupLines, mergeGroups } from './shared/merge-steps'
-import { cleanupAboutToRunText, type CardHistory } from './card-detail'
+import { cleanupAboutToRunText, recordTriageWorktree, type CardHistory } from './card-detail'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
 /** A team of Agent A (does the task) and Agent B (reviews it), as the README's example team. */
@@ -1531,6 +1531,28 @@ const taskACard = async (worker: MountedWorker) => {
   assert.ok(result.ok)
   return result.snapshot.items.find((item) => item.key === TASK_A_KEY)
 }
+/**
+ * The card's Next step as the details build it: the snapshot's pending hand-backs, the round's review card and the
+ * details' lead's triage (detail-dialog.tsx).
+ */
+async function cardStep(worker: MountedWorker, key = TASK_A_KEY) {
+  const result = (await worker.request('board.load', { force: true })) as BoardResult
+  assert.ok(result.ok)
+  const item = result.snapshot.items.find((entry) => entry.key === key)
+  assert.ok(item)
+  // board.item's answer as the panel types it (board.load sends the same item type).
+  const opened = await worker.request('board.item', { key })
+  const detail = (opened as { item: BoardItem }).item
+  const review = item.reviewer ? result.snapshot.items.find((entry) => entry.key === item.reviewer?.key) ?? detail.reviewTasks?.find((entry) => entry.key === item.reviewer?.key) ?? null : null
+  const { triage } = cardReviewStatus({ ...item, review: detail.review ?? item.review }, detail.triageTasks, { ...result.snapshot, reviewTasks: detail.reviewTasks })
+  const step = nextStep({
+    item, board: result.snapshot.board, agents: result.snapshot.agents, decision: undefined, renamed: result.snapshot.renamed,
+    items: result.snapshot.items, review, sendBackPending: result.snapshot.pendingSendBacks.includes(key), triage
+  })
+  return { snapshot: result.snapshot, item, detail, step }
+}
+/** The pair's Changes requested and Rework lines the spec holds, in order. */
+const handBackPairs = (text: string) => text.split('\n').filter((line) => /^(Changes requested|Rework) — /.test(line))
 const sendBackNotices = (worker: { posts: readonly { event: string; payload?: unknown }[] }) => notices(worker).filter((message) => message.startsWith('Review sent back by itself'))
 
 test("with the worker's terminal open, Changes requested starts the rework in that terminal, and the card shows the next round", () =>
@@ -8028,6 +8050,152 @@ test("a triage send-back planned from an older read credits the person when thei
       await startsPersonsSendBackFromOlderRead(ctx, triage.id, note, "Sent back for what the lead's triage says blocks the merge")
     },
     { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+  ))
+
+// The lead's triage hand-back whose start failed: the pair is written, and the card is in the snapshot's
+// pendingSendBacks as a review's hand-back is, so Next step says the board starts the worker.
+
+const BLOCKS_BODY = '- [blocks] Retry on timeout — bug: the upload hangs, AC 3 fails'
+const BLOCKS = parseTriage(BLOCKS_BODY).items
+const TRIAGE_BOARD = { picker: 'me' as const, lead: 'agent-c', reviews: 'ask' as const, reviewRounds: 1 }
+/** A review or triage spec of Agent B or Agent C, linked to Ship it's spec at `round`. */
+const handBackSpec = (field: 'Reviews' | 'Triages', round: number) =>
+  `# Agent ${field === 'Reviews' ? 'B' : 'C'}\n\n---\n\n# Task: ${field === 'Reviews' ? 'Review' : 'Triage'} — Ship it\n\n**Priority:** P1\n**${field}:** tasks/agent-a-ship-it.md (round ${round})\n\nRead it.\n`
+/** The review and triage spec files of round `n` of Ship it, which the reader links to the card by name. */
+const roundSpecs = (n: number): Record<string, string> => ({
+  [`agent-b-review-ship-it-r${n}.md`]: handBackSpec('Reviews', n),
+  [`agent-c-triage-ship-it-r${n}.md`]: handBackSpec('Triages', n)
+})
+/** Agent B's approving review and Agent C's blocking triage of round `n` of Ship it. */
+const roundTasks = (n: number): OrcaTaskRow[] => [
+  finish({ id: `review_${n}`, spec: handBackSpec('Reviews', n), status: 'completed', task_title: 'Agent B: Review — Ship it', created_at: `2026-11-09 1${n}:00:00` }, 'Approve: clean', NO_FOLLOW_UPS),
+  finish({ id: `triage_${n}`, spec: handBackSpec('Triages', n), status: 'completed', task_title: 'Agent C: Triage — Ship it', created_at: `2026-11-09 1${n}:30:00` }, 'Triaged: 1 blocker', BLOCKS_BODY)
+]
+/** The spec's text with a hand-back pair appended, as the board writes one. */
+const withPair = (spec: string, round: number, minute: string, by: string) =>
+  withReviewPair(spec, triageHandbackNote({ lead: AGENT_C.name, round, blocks: BLOCKS }), reworkLine(AGENT_A.name), new Date(`2026-11-09T${minute}:00Z`), by).text
+
+test("the board's send-back for a blocking triage item whose start failed is a pending hand-back: Next step says it is written", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+      await approvedRound(ctx, TWO_FOLLOW_UPS)
+      await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+      await startRecorded(dir, fake.tasks[2].id)
+      // Orca refuses the start of the send-back: its pair is written, and only the start is left.
+      fake.failStart = 'Orca is not reachable.'
+      finish(fake.tasks[2], 'Triaged: 1 blocker', BLOCKS_BODY)
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => (handBackPairs(spec()).length >= 2 ? true : undefined), "the board's hand-back pair")
+      const { snapshot, step } = await cardStep(worker)
+      assert.deepEqual(snapshot.pendingSendBacks, [TASK_A_KEY], 'the snapshot names the pending triage hand-back')
+      assert.equal(step?.case, 'sends-back')
+      assert.equal(step?.waiter, 'board')
+      assert.equal(step?.text, 'The send-back to Agent A is written; the board starts Agent A on it by itself.')
+      assert.equal(snapshot.items.find((item) => item.key === TASK_A_KEY)?.column, 'Under Review')
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: TRIAGE_BOARD, runs: [ROUND_1_RUN] }
+  ))
+
+test("once the retried start of the board's triage send-back succeeds, the card leaves pendingSendBacks and its Review holds one pair", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      const spec = () => readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+      await approvedRound(ctx, TWO_FOLLOW_UPS)
+      await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+      await startRecorded(dir, fake.tasks[2].id)
+      fake.failStart = 'Orca is not reachable.'
+      finish(fake.tasks[2], 'Triaged: 1 blocker', BLOCKS_BODY)
+      boardSees(bin, fake.tasks)
+      await refreshUntil(worker, () => (handBackPairs(spec()).length >= 2 ? true : undefined), "the board's hand-back pair")
+      assert.deepEqual((await cardStep(worker)).snapshot.pendingSendBacks, [TASK_A_KEY])
+      // Orca answers again: a later refresh starts Agent A on the pair as it is.
+      fake.failStart = undefined
+      const started = await refreshUntil(worker, () => (fake.tasks.length === 4 ? fake.tasks[3] : undefined), 'the retried start')
+      await startRecorded(dir, started.id)
+      boardSees(bin, fake.tasks)
+      assert.equal(specArg(fake.starts.at(-1) as string[]), 'agent-a-ship-it.md')
+      const { snapshot, step } = await cardStep(worker)
+      assert.deepEqual(snapshot.pendingSendBacks, [], 'the start happened: nothing is pending')
+      assert.equal(step?.case, 'working')
+      assert.deepEqual(handBackPairs(spec()).map((line) => line.split(' — ')[0]), ['Changes requested', 'Rework'], 'one pair for the triage send-back')
+      assert.match(spec(), /\(Agent C via Orchestra Board\)\. Agent C's triage of round 1: these items block the merge\./)
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: TRIAGE_BOARD, runs: [ROUND_1_RUN] }
+  ))
+
+test("after the board's one send-back for an earlier triage, the person's Send back with the lead's reasons whose start failed is pending, not a wait for you", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A, ...roundSpecs(1), ...roundSpecs(2) },
+    async ({ dir, bin, fake, worker }) => {
+      // Round 1's pair is the board's send-back for triage 1; round 2's is the person's, for triage 2, written and not started.
+      const roundOne = withPair(TASK_A, 1, '10:00', boardAuthor(AGENT_C))
+      const spec = withPair(roundOne, 2, '11:00', PERSON_AUTHOR)
+      writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), spec)
+      fake.tasks.push(
+        finish({ id: 'task_1', spec: TASK_A, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }, 'feat: ship it'),
+        finish({ id: 'task_2', spec: roundOne, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 10:00:00' }, 'fix: ship it'),
+        ...roundTasks(1),
+        ...roundTasks(2)
+      )
+      boardSees(bin, fake.tasks)
+      const { snapshot, item, step } = await cardStep(worker)
+      assert.equal(item.column, 'Under Review')
+      assert.equal(item.olderTaskIds.length, 1, 'the card is at round 2')
+      assert.deepEqual(snapshot.pendingSendBacks, [TASK_A_KEY], "the person's triage hand-back is pending")
+      assert.equal(step?.case, 'sends-back')
+      assert.equal(step?.text, 'The send-back to Agent A is written; the board starts Agent A on it by itself.')
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: TRIAGE_BOARD, failStart: 'Orca is not reachable.' }
+  ))
+
+test("the person's Send back with the lead's reasons on a triage that changed the worktree is pending too: Next step says the board starts Agent A", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A, ...roundSpecs(1) },
+    async ({ dir, bin, fake, worker }) => {
+      const spec = withPair(TASK_A, 1, '10:00', PERSON_AUTHOR)
+      writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), spec)
+      fake.tasks.push(
+        finish({ id: 'task_1', spec: TASK_A, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }, 'feat: ship it'),
+        ...roundTasks(1)
+      )
+      boardSees(bin, fake.tasks)
+      // The lead tidied the commit: the triage changed the task's worktree, and the person sent it back anyway.
+      mkdirSync(join(dir, 'state', 'history'), { recursive: true })
+      await recordTriageWorktree(dir, TASK_A_KEY, { key: 'spec:agent-c-triage-ship-it-r1', round: 1, taskId: 'triage_1' }, 'HEAD moved from aaaaaaa to bbbbbbb')
+      const { snapshot, step } = await cardStep(worker)
+      assert.deepEqual(snapshot.pendingSendBacks, [TASK_A_KEY], "the person's hand-back is pending")
+      assert.equal(step?.case, 'sends-back')
+      assert.equal(step?.text, 'The send-back to Agent A is written; the board starts Agent A on it by itself.')
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: TRIAGE_BOARD, failStart: 'Orca is not reachable.' }
+  ))
+
+test('a blocking triage with no send-back written is not pending: Next step still waits for you when it does', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A, ...roundSpecs(1) },
+    async ({ dir, bin, fake, worker }) => {
+      writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), TASK_A)
+      fake.tasks.push(
+        finish({ id: 'task_1', spec: TASK_A, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }, 'feat: ship it'),
+        ...roundTasks(1)
+      )
+      boardSees(bin, fake.tasks)
+      // The triage changed the task's worktree: the board sends nothing back by itself, so no pair is written.
+      mkdirSync(join(dir, 'state', 'history'), { recursive: true })
+      await recordTriageWorktree(dir, TASK_A_KEY, { key: 'spec:agent-c-triage-ship-it-r1', round: 1, taskId: 'triage_1' }, 'HEAD moved from aaaaaaa to bbbbbbb')
+      const { snapshot, step } = await cardStep(worker)
+      assert.deepEqual(snapshot.pendingSendBacks, [], 'nothing is written: no hand-back waits for its start')
+      assert.equal(step?.case, 'triage-blocks')
+      assert.equal(step?.waiter, 'you')
+      assert.match(step?.text ?? '', /the triage changed the task's worktree/)
+      assert.equal(handBackPairs(readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')).length, 0)
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: TRIAGE_BOARD }
   ))
 
 test('a follow-up from the inbox (Start: manual) stays in Backlog even when Jev is sure, assigned as its Assignee line says; only Start starts it', async () => {

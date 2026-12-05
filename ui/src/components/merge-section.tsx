@@ -9,7 +9,7 @@ import type { BoardItem, CleanupPart, CleanupWaiting, MergeStep, MergeView } fro
 import { cleanupGroup, cleanupLines, mergeGroups, shortCommand, type CleanupGroup } from '@shared/merge-steps'
 import { CleanupStop } from './cleanup-stop'
 import { toastCleanupAnswer, type CleanupAnswer } from '@/lib/cleanup-toast'
-import { failureExcerpt, formatDuration, formatRunDuration, relativeTime, triageWaitText, type TriageVerdict } from '@shared/model'
+import { failureExcerpt, formatDuration, formatRunDuration, relativeTime, sendBackWrittenText, triageWaitText, type TriageVerdict } from '@shared/model'
 import { ConflictDialog } from '@/components/conflicts-view'
 import { CopyButton } from '@/components/copy-button'
 import { Button } from '@/components/ui/button'
@@ -52,6 +52,12 @@ export type MergeProps = {
    * with the lead's reasons writes (null when nothing blocks: the card is ready to merge), and what it changed in the worktree. Null without a triage.
    */
   triage: (TriageVerdict & { lead: string }) | null
+  /**
+   * The card's hand-back is written and only its worker's start is left (the snapshot's pendingSendBacks): the
+   * section shows Next step's sentence instead of the triage's "It waits for you" line, while the blocking items and
+   * the Send back button stay.
+   */
+  sendBackPending: boolean
   /** The card still holds something to clean up (its details' "Left over"): the Cleanup step offers Clean up. */
   left: boolean
   waiting?: CleanupWaiting
@@ -635,7 +641,9 @@ export function MergeSection({
                 </li>
               ))}
             </ul>
-            {merge.triage.sentBefore && <p className="mt-1 text-[11px] text-status-review [overflow-wrap:anywhere]">{triageWaitText(merge.triage.sentBefore)}</p>}
+            {merge.sendBackPending
+              ? <p className="mt-1 text-[11px] text-muted-foreground [overflow-wrap:anywhere]">{sendBackWrittenText(merge.workerName)}</p>
+              : merge.triage.sentBefore && <p className="mt-1 text-[11px] text-status-review [overflow-wrap:anywhere]">{triageWaitText(merge.triage.sentBefore)}</p>}
           </div>
         ) : merge.triage.stopped ? (
           <p className="text-xs text-status-review [overflow-wrap:anywhere]">

@@ -2648,7 +2648,10 @@ export type NextStepInput = {
   review?: BoardItem | null
   /** The board tried to start the review and it failed (the snapshot's reviewFailed): it waits for you. */
   reviewFailed?: boolean
-  /** The review's send-back is written and the board still has to start the worker (the snapshot's pendingSendBacks). */
+  /**
+   * A hand-back is written and the board still has to start the worker (the snapshot's pendingSendBacks): the
+   * review's send-back, or the lead's triage one, the board's or the person's.
+   */
   sendBackPending?: boolean
   /**
    * Jev can answer (a TypeSafe key is set: JevStatus.configured). Without one the board never gets a decision, so a
@@ -2670,6 +2673,9 @@ export function cleanupText(left: CleanupLeft): string {
   const plural = parts.length > 1 || left.sessions > 1
   return `${text.charAt(0).toUpperCase()}${text.slice(1)} ${plural ? 'are' : 'is'} left.`
 }
+
+/** What Next step and the Merge section say while a hand-back is written and only the worker's start is left (the snapshot's pendingSendBacks). */
+export const sendBackWrittenText = (worker: string) => `The send-back to ${worker} is written; the board starts ${worker} on it by itself.`
 
 /**
  * The step a card waits for, by the rules the board itself applies (planMove, needsReviewer, automaticReviewerPick,
@@ -2813,7 +2819,7 @@ export function nextStep(input: NextStepInput): NextStep | null {
   if (current.status !== 'completed') return { case: 'reviewing', waiter: 'agent', agent: current.persona, text: `${reviewer} is reviewing round ${round}.`, actions: [], round }
 
   if (item.column === 'Under Review' && input.sendBackPending) {
-    return { case: 'sends-back', waiter: 'board', text: `The send-back to ${worker} is written; the board starts ${worker} on it by itself.`, actions: [], round }
+    return { case: 'sends-back', waiter: 'board', text: sendBackWrittenText(worker), actions: [], round }
   }
 
   const verdict = reviewVerdict(review?.report?.subject)
