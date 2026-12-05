@@ -318,6 +318,16 @@ export function setBeforeForgetRemovedForTests(gate: typeof beforeForgetRemovedF
   beforeForgetRemovedForTests = gate
 }
 
+let afterCleanupRunForTests: (() => Promise<void>) | null = null
+
+/**
+ * Tests only (see board-actions.test.ts): a held-back cleanup waits here after it ran and before the board reads what it
+ * left, so a test can read the card's details in that window. Null in the board itself, read each time one runs.
+ */
+export function setAfterCleanupRunGateForTests(gate: typeof afterCleanupRunForTests): void {
+  afterCleanupRunForTests = gate
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   const observeWorkForTests = boardWorkObserverForTests
   /**
@@ -384,6 +394,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   const pickWait = new PickWait(orca.storage as never, (message) => orca.log(message))
   /** Done cards whose cleanup waits for a lead's run still working in their worktree (see finishWaitingCleanups), kept across reloads. */
   const cleanupWait = new CleanupWait(orca.storage as never, (message) => orca.log(message))
+  /**
+   * The runs each Done card's cleanup waited for at the board's last reading, by team folder and card key
+   * (announceCleanupHoldChanges): a pass that reads them changed tells the card's open details to read again.
+   */
+  const cleanupHoldSignatures = new Map<string, string>()
   /** Reviews picked whose reviewer has not started yet (see startReview), kept across reloads. */
   const reviewWait = new ReviewWait(orca.storage as never, (message) => orca.log(message))
   /** When each card the board starts by itself became ready: the worker-slot queue's order, kept across reloads. */
@@ -799,6 +814,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         dirtyReads.clear()
         const step = (name: string, run: (folder: string) => Promise<void>) => passStep(name, () => run(folder))
         await step('notifyBoard', notifyBoard)
+        // After notifyBoard: its questions step records what an answer run did, so a wait that run held reads as ended.
+        await step('announceCleanupHoldChanges', announceCleanupHoldChanges)
         await step('settleQueue', settleQueue)
         await step('sweepChecks', sweepChecks)
         await step('finishOutsideMerges', finishOutsideMerges)
@@ -2302,8 +2319,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * cleanUpCard's sentence, with what it did part by part for the Merge section's Cleanup step (null when it failed).
    * `waits`: it did nothing, because a lead's run in the card's worktree still works (runsHoldingCleanup): the wait is
    * kept with the card, and finishWaitingCleanups runs the cleanup once, by itself, when the last such run ended.
+   * `keepWait`: the caller saves the held-back cleanup's outcome itself and drops the wait only after it (finishWaitingCleanups).
    */
-  async function cleanUpCardResult(folder: string, item: BoardItem, key: string, merged: boolean): Promise<{ message: string; result: CleanupResult | null; waits?: boolean }> {
+  async function cleanUpCardResult(folder: string, item: BoardItem, key: string, merged: boolean, options: { keepWait?: boolean } = {}): Promise<{ message: string; result: CleanupResult | null; waits?: boolean }> {
     let waits = false
     try {
       // The lead's triage and its run on an answer read the card's worktree (or the checkout) under one of the card's
@@ -2312,6 +2330,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       if (holds.length) {
         waits = true
         await cleanupWait.add(folder, key)
+        rememberCleanupHolds(folder, key, holds)
         return { message: cleanupWaitText(holds, agentNameOf), result: null, waits }
       }
       const taskIds = cardTaskIds(item, [...fullItems.values()], await readRuns(folder), teamState?.config.renamed)
@@ -2331,8 +2350,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     } catch (error) {
       return { message: `The board could not clean up after the task: ${errorMessage(error)}`, result: null }
     } finally {
-      // The cleanup ran (or failed, and Clean up is the person's retry): nothing is held back any more.
-      if (!waits) await cleanupWait.delete(folder, key)
+      // The cleanup ran (or failed, and Clean up is the person's retry): nothing is held back any more. A held-back
+      // cleanup keeps the wait until its caller has saved what it did (finishWaitingCleanups).
+      if (!waits && !options.keepWait) await cleanupWait.delete(folder, key)
     }
   }
 
@@ -2358,6 +2378,47 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     return cleanupHolds(item, cards, answering, renamed)
   }
 
+  /** The run identities a cleanup wait holds now, for a change between two readings: a lead's triage of a round, its run on an answer. */
+  function cleanupHoldSignature(holds: CleanupHold[]): string {
+    return holds
+      .map((hold) => (hold.kind === 'triage' ? `triage:${hold.lead}:${hold.round}` : `answer:${hold.lead}:${hold.question}`))
+      .sort()
+      .join('|')
+  }
+
+  /** Keeps the runs a card's cleanup waits for now, for a later pass to compare (announceCleanupHoldChanges). */
+  function rememberCleanupHolds(folder: string, key: string, holds: CleanupHold[]): void {
+    cleanupHoldSignatures.set(`${folder}\u0000${key}`, cleanupHoldSignature(holds))
+  }
+
+  /**
+   * After each refresh: when the runs that hold a recorded cleanup wait change (one of several ended, or none is left),
+   * tells the card's open details to read again, before the pass reaches the held-back cleanup. A pass that reads the
+   * same runs posts nothing, and so does a card the wait no longer lists.
+   */
+  async function announceCleanupHoldChanges(folder: string): Promise<void> {
+    const prefix = `${folder}\u0000`
+    const waiting = await cleanupWait.keys(folder)
+    const present = new Set(waiting.map((key) => `${prefix}${key}`))
+    for (const id of [...cleanupHoldSignatures.keys()]) if (id.startsWith(prefix) && !present.has(id)) cleanupHoldSignatures.delete(id)
+    for (const key of waiting) {
+      if (stopped) return
+      const seen = fullItems.get(key)
+      if (!seen || seen.column !== 'Done') continue
+      // A read that failed says nothing about the runs: the details keep what they showed rather than tell the person they ended.
+      const holds = await runsHoldingCleanup(folder, seen).catch((error: unknown) => {
+        orca.log(`The runs "${seen.title}" waits for were not read: ${errorMessage(error)}`)
+        return null
+      })
+      if (!holds) continue
+      const id = `${prefix}${key}`
+      const now = cleanupHoldSignature(holds)
+      const before = cleanupHoldSignatures.get(id)
+      cleanupHoldSignatures.set(id, now)
+      if (before !== undefined && before !== now) orca.panels.post('cleanup.runsChanged', { key })
+    }
+  }
+
   /**
    * Under the card's lock, stop only the dispatches holding cleanup. The refresh after cardCall settles the wait. Null when
    * no run holds the cleanup any more, so Clean up can do its work; otherwise its message and `notStopped`, the runs Orca
@@ -2373,6 +2434,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     })
     if (!live.length) return null
     await cleanupWait.add(folder, key)
+    // The card's details show every run the wait read, so the stopped ones are compared against that same list.
+    rememberCleanupHolds(folder, key, holds)
     const runs = await readRuns(folder)
     const workers = live.some((hold) => hold.taskId && !taskDispatch(hold.taskId, runs, []))
       ? await listAllWorkers(cleanupDeps().orca).catch(() => [])
@@ -2427,12 +2490,29 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         const ran = await onCard(key, 'cleanup', seen, async (item, lock) => {
           if (item.column !== 'Done' || !(await cleanupWait.keys(folder)).includes(lock.key)) return null
           const merged = item.state === 'merged'
-          const cleaned = await cleanUpCardResult(folder, item, lock.key, merged)
+          // The wait stays recorded until what the cleanup did is saved: until then, board.item still says the cleanup is
+          // about to run, and the stored wait sentence never shows again.
+          const cleaned = await cleanUpCardResult(folder, item, lock.key, merged, { keepWait: true })
           if (cleaned.waits) return null
           const message = cleaned.message || 'Nothing was left to clean up.'
-          const left = await leftAfterCleanup(folder, item)
-          await events.write(folder, [cleanupDraft(mergeCard(lock.key, item), message, left, new Date().toISOString())])
-          if (merged) await cleanedAfterMerge(folder, item, message, cleaned.result, { left })
+          let waitDropped = false
+          const dropWait = async () => {
+            if (waitDropped) return
+            waitDropped = true
+            await cleanupWait.delete(folder, lock.key)
+          }
+          try {
+            await afterCleanupRunForTests?.()
+            const left = await leftAfterCleanup(folder, item)
+            await events.write(folder, [cleanupDraft(mergeCard(lock.key, item), message, left, new Date().toISOString())])
+            // A Merged card keeps the wait until its Merge section holds the outcome: cleanedAfterMerge drops it after
+            // writeLanding, before merge.changed, so board.item sends no cleanupWaiting from then on.
+            if (merged) await cleanedAfterMerge(folder, item, message, cleaned.result, { left, afterSave: dropWait })
+          } finally {
+            // The wait goes when there is no Merge section to save the outcome in, and when saving it failed, so Clean
+            // up stays the person's retry.
+            await dropWait()
+          }
           return { key: lock.key, title: item.title, message }
         })
         if (!ran) continue
@@ -5830,24 +5910,31 @@ ${section}` }
   /**
    * A cleanup on a card Approve & merge landed (Clean up, or the cleanup the board ran by itself): its Merge section says
    * what it did, and whether anything is left (`left`, when the caller read it already). The merge's warning said a
-   * refresh would finish the card; once the cleanup ran, it is no longer true and the warning goes.
+   * refresh would finish the card; once the cleanup ran, it is no longer true and the warning goes. `afterSave` runs
+   * after the section holds the outcome and before the event, or before returning when it was not saved.
    */
   async function cleanedAfterMerge(
     folder: string,
     item: BoardItem,
     message: string,
     result: CleanupResult | null,
-    { left, logCleanup }: { left?: boolean; logCleanup?: boolean } = {}
+    { left, logCleanup, afterSave }: { left?: boolean; logCleanup?: boolean; afterSave?: () => Promise<void> } = {}
   ): Promise<void> {
+    let saved = false
     try {
       const history = await readCardHistory(folder, item.key)
       if (!history?.landing) return
       const next: MergeView = { ...history.landing, message: null, cleanup: message, cleanupLeft: left ?? (await leftAfterCleanup(folder, item)), cleanupResult: result, updatedAt: new Date().toISOString() }
       await writeLanding(folder, item, history.branch, next)
+      saved = true
+      // The Merge section holds the outcome: the caller drops the wait it kept before the event goes out.
+      await afterSave?.()
       orca.panels.post('merge.changed', next)
       if (logCleanup) await events.write(folder, mergeDrafts(history.landing, next, mergeCard(item.key, item), next.updatedAt))
     } catch (error) {
       orca.log(`The Merge section of "${item.title}" was not updated after Clean up: ${errorMessage(error)}`)
+    } finally {
+      if (!saved) await afterSave?.()
     }
   }
 

@@ -1054,6 +1054,11 @@ declare module 'orca' {
     'merge.changed': MergeView
     /** A held-back cleanup ran. The open card's details can read what's left again. */
     'cleanup.finished': { key: string }
+    /**
+     * The runs a Done card's cleanup waits for changed: one of several ended, or none is left. The open card's details
+     * read again, so they stop naming a run that ended and offer no Stop for it.
+     */
+    'cleanup.runsChanged': { key: string }
     /** A lead's answer run gained, changed, or cleared a pause or needs-you mark. */
     'question.attentionChanged': { key: string }
   }
