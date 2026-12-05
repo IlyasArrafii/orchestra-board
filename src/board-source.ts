@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import type { BoardCounts, BoardItem, BoardResult, BoardSnapshot, Column, OmittedDoneLinks, TaskRound } from './protocol'
-import { cardsNeedingYou, dependencyResolver, indexByTask, isEmptyTeam, ownerOf, taskItems, tasksBySpec, type RenameMap } from './shared/model'
+import { cardsNeedingYou, dependencyResolver, indexByTask, isEmptyTeam, ownerOf, resolveOwnLinks, taskItems, tasksBySpec, type RenameMap } from './shared/model'
 
 /** What the Node reader (board-read.ts, readBoard) builds; the worker adds agents, teams and decisions to make a BoardSnapshot. */
 export type ScriptSnapshot = Pick<BoardSnapshot, 'generatedAt' | 'teamFolder' | 'columns' | 'items'>
@@ -155,27 +155,18 @@ export function limitBoardLoad(result: BoardResult): BoardResult {
   const byTask = indexByTask(items)
   const resolveDependency = dependencyResolver(items, renamed)
   const linked = new Set<string>()
-  const targets = new Map<string, { refs: Map<string, BoardItem>; deps: Map<string, BoardItem> }>()
+  const targets = new Map<string, ReturnType<typeof resolveOwnLinks>>()
   // Resolve both directions before the cut, including links written by Done cards.
   for (const item of items) {
     if (!item.dependsOn.length && !item.followUpOf && !item.deps.length) continue
-    const refs = new Map<string, BoardItem>()
-    const deps = new Map<string, BoardItem>()
-    const record = (ref: string, target: BoardItem, links: Map<string, BoardItem>) => {
-      if (target.key === item.key) return
-      links.set(ref, target)
-      if (item.column !== 'Done') linked.add(target.key)
-      if (target.column !== 'Done') linked.add(item.key)
+    const links = resolveOwnLinks(item, resolveDependency, byTask)
+    for (const group of [links.refs, links.deps]) {
+      for (const target of group.values()) {
+        if (item.column !== 'Done') linked.add(target.key)
+        if (target.column !== 'Done') linked.add(item.key)
+      }
     }
-    for (const ref of [...item.dependsOn, ...(item.followUpOf ? [item.followUpOf] : [])]) {
-      const target = resolveDependency(ref, item)
-      if (target) record(ref, target, refs)
-    }
-    for (const id of item.deps) {
-      const target = byTask.get(id)
-      if (target) record(id, target, deps)
-    }
-    if (refs.size || deps.size) targets.set(item.key, { refs, deps })
+    if (links.refs.size || links.deps.size) targets.set(item.key, links)
   }
   const done = [...groups]
     .filter(([, members]) => members.every((item) => item.column === 'Done' &&

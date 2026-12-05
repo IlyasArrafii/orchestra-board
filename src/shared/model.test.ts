@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { checkMinutesOf, alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, reviewOfRound, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, specOwnerOf, specOwnerWithRenamed, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementCycle, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
+import { checkMinutesOf, alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, reviewOfRound, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, specOwnerOf, specOwnerWithRenamed, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementCycle, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, indexByTask, resolveOwnLinks, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
 import { parseMarkdown } from './markdown'
 import { lightDoneItem } from '../board-source'
 
@@ -3205,6 +3205,22 @@ test('cached dependency lookups match direct lookups for spec-less rounds and re
       assert.equal(resolve(ref, source), dependencyCard(ref, source, items, renamed), `${source.key}: ${ref}`)
     }
   }
+})
+
+test('own links resolve by reference and task ID, including renamed specs, and skip missing and self links', () => {
+  const dependency = item({ key: 'spec:design', title: 'Design' })
+  const parent = item({ key: 'spec:plan', title: 'Plan' })
+  const queued = item({ key: 'task:queued', taskId: 'queued' })
+  const moved = item({ key: 'spec:agent-b-docs', title: 'Docs', specFile: 'tasks/agent-b-docs.md' })
+  const oldSpec = 'tasks/agent-a-docs.md'
+  const source = item({
+    key: 'task:source', title: 'Implement', taskId: 'source',
+    dependsOn: ['Design', 'Missing', 'Implement', oldSpec], followUpOf: 'Plan', deps: ['queued', 'unknown', 'source']
+  })
+  const items = [source, dependency, parent, queued, moved]
+  const links = resolveOwnLinks(source, dependencyResolver(items, { 'agent-a': 'agent-b' }), indexByTask(items))
+  assert.deepEqual([...links.refs], [['Design', dependency], [oldSpec, moved], ['Plan', parent]])
+  assert.deepEqual([...links.deps], [['queued', queued]])
 })
 
 test("a triage's History entry lists each task once, in any case, in the order of its first line", () => {
