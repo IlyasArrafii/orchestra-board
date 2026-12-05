@@ -494,6 +494,7 @@ async function withBoard(
   setMergeTiming(null)
   setCheckWorktreeRemovalGate(null)
   workerModule.setAfterReviewsReadGateForTests(null)
+  workerModule.setBeforeForgetRemovedForTests(null)
   const watchChildren = trackBoardWork(bin)
   setWaitSpawner((args, env) => {
     const controlled = options.waitChild?.(args)
@@ -594,6 +595,7 @@ async function withBoard(
       setMergeTiming(null)
       setCheckWorktreeRemovalGate(null)
       workerModule.setAfterReviewsReadGateForTests(null)
+      workerModule.setBeforeForgetRemovedForTests(null)
     },
     // The watcher may stop a child before its script logs a PID. Wait for the children this fixture actually spawned.
     () => watchChildren.wait(WAIT_MS),
@@ -12299,6 +12301,128 @@ nodeTest('the board read after an agent rename follows a spec renamed by hand', 
       [1, 'spec:agent-a-ship-it-now', newSpec, 'open']
     ])
   }, QUESTIONS_TEAM))
+
+nodeTest("a refresh while Remove card has deleted the spec but not forgotten the card leaves its questions on it, also when another card has the title", { timeout: 6 * WAIT_MS }, () =>
+  withBoard(
+    {
+      'agent-a-ship-it.md': slotSpec('Ship it', 'P2', '**Start:** manual\n'),
+      'agent-a-ship-it-new.md': slotSpec('Ship it', 'P2', '**Start:** manual\n')
+    },
+    async ({ dir, worker }) => {
+      await waitForBoardWork()
+      holdQuestions(dir, { ...answeredQuestion(SHIP_IT), status: 'open', answer: null })
+      await refreshUntil(worker, () => storedQuestions(dir)[0]?.card === SHIP_IT.key || undefined)
+      await settle(worker, 1)
+      const held = queueGate('Remove card to delete the spec')
+      const release = queueGate('permission for Remove card to forget the card')
+      workerModule.setBeforeForgetRemovedForTests(async () => {
+        held.open()
+        await release.wait()
+      })
+      const removing = worker.request('task.remove', { key: SHIP_IT.key })
+      try {
+        await held.wait()
+        assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-ship-it.md')), 'the spec is deleted')
+        await loadBoard(worker)
+        await waitForBoardWork()
+        assert.deepEqual(storedQuestions(dir).map((question) => [question.card, question.closed]), [[SHIP_IT.key, null]], 'the card is still present, so its question is not moved to the card of the same title')
+      } finally {
+        release.open()
+        await removing
+      }
+      await waitForBoardWork()
+      assert.deepEqual(storedQuestions(dir).map((question) => [question.card, question.status, question.closed?.by ?? null]), [[SHIP_IT.key, 'open', 'card-removed']])
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('a refresh whose tasks folder cannot be listed closes nothing', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, worker }) => {
+      await waitForBoardWork()
+      holdQuestions(
+        dir,
+        { ...answeredQuestion(SHIP_IT), status: 'open', answer: null },
+        { ...answeredQuestion(SHIP_IT, 2), status: 'waits-for-lead' }
+      )
+      await refreshUntil(worker, () => storedQuestions(dir).length === 2 || undefined)
+      await settle(worker, 1)
+      // A tasks/ that cannot be listed (here it is gone for a moment) reads as no card, but no card has left.
+      rmSync(join(dir, 'tasks'), { recursive: true })
+      await loadBoard(worker)
+      await waitForBoardWork()
+      assert.deepEqual(storedQuestions(dir).map((question) => [question.status, question.closed]), [
+        ['open', null],
+        ['waits-for-lead', null]
+      ])
+    },
+    { ...QUESTIONS_TEAM, agents: [AGENT_A, AGENT_B, { ...AGENT_C, active: false }] }
+  ))
+
+test('an answered question whose lead has not run yet moves with a spec renamed by hand, and its run starts on the renamed card', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, fake, worker }) => {
+      await waitForBoardWork()
+      holdQuestions(dir, answeredQuestion(SHIP_IT))
+      await refreshUntil(worker, () => storedQuestions(dir)[0]?.status === 'waits-for-lead' || undefined)
+      assert.equal(answerStarts(fake).length, 0, 'the lead is inactive, so no run starts yet')
+      renameSync(join(dir, 'tasks', 'agent-a-ship-it.md'), join(dir, 'tasks', 'agent-a-ship-it-now.md'))
+      await refreshUntil(worker, () => storedQuestions(dir)[0]?.card === 'spec:agent-a-ship-it-now' || undefined)
+      assert.deepEqual(storedQuestions(dir).map((question) => [question.card, question.spec, question.status]), [['spec:agent-a-ship-it-now', 'tasks/agent-a-ship-it-now.md', 'waits-for-lead']])
+
+      const team = (await worker.request('team.load')) as TeamState
+      const lead = team.config.agents.find((agent) => agent.id === 'agent-c') as Agent
+      await worker.request('team.saveAgent', { agent: { ...lead, active: true }, prompt: `# ${lead.name}`, create: false })
+      const taskId = await waitFor(() => storedQuestions(dir)[0]?.run?.taskId)
+      assert.deepEqual(fake.starts.map(specArg), ['agent-c-answer-ship-it-now-q1.md'])
+      assert.ok(String(answerTasks(fake)[0].spec).includes('**Answers:** tasks/agent-a-ship-it-now.md (question 1)'))
+      assert.deepEqual(storedQuestions(dir).map((question) => [question.card, question.status, question.run?.taskId]), [['spec:agent-a-ship-it-now', 'answered', taskId]])
+    },
+    { ...QUESTIONS_TEAM, agents: [AGENT_A, AGENT_B, { ...AGENT_C, active: false }] }
+  ))
+
+test('a question waiting for an inactive lead closes as card removed when its spec is deleted by hand, and questions --all shows it so', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, worker }) => {
+      await waitForBoardWork()
+      holdQuestions(dir, answeredQuestion(SHIP_IT))
+      await refreshUntil(worker, () => storedQuestions(dir)[0]?.status === 'waits-for-lead' || undefined)
+      await ensureCli(dir)
+      rmSync(join(dir, 'tasks', 'agent-a-ship-it.md'))
+      await refreshUntil(worker, () => storedQuestions(dir)[0]?.closed?.by === 'card-removed' || undefined)
+      const cli = await runBoardCli(worker, dir, ['questions', '--all'])
+      assert.equal(cli.exitCode, 0, cli.diagnostics)
+      assert.match(cli.printed, /Status: closed · card removed/)
+    },
+    { ...QUESTIONS_TEAM, agents: [AGENT_A, AGENT_B, { ...AGENT_C, active: false }] }
+  ))
+
+test('a question the lead acted on, and a dismissed one, stay as they are when their card leaves the board; only the open one closes', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, worker }) => {
+      await waitForBoardWork()
+      holdQuestions(
+        dir,
+        actedQuestion(1),
+        { ...answeredQuestion(SHIP_IT, 2), status: 'dismissed', answer: null, closed: { by: 'dismissed', relayedBy: null, at: ACTED_AT } },
+        { ...answeredQuestion(SHIP_IT, 3), status: 'open', answer: null }
+      )
+      await refreshUntil(worker, () => storedQuestions(dir).length === 3 || undefined)
+      await settle(worker, 1)
+      rmSync(join(dir, 'tasks', 'agent-a-ship-it.md'))
+      await refreshUntil(worker, () => storedQuestions(dir)[2]?.closed?.by === 'card-removed' || undefined)
+      assert.deepEqual(storedQuestions(dir).map((question) => [question.n, question.status, question.acted?.text ?? null, question.closed?.by ?? null]), [
+        [1, 'acted', 'Agent C wrote a task from your answer: Retry the upload', null],
+        [2, 'dismissed', null, 'dismissed'],
+        [3, 'open', null, 'card-removed']
+      ])
+    },
+    QUESTIONS_TEAM
+  ))
 
 test("an agent rename moves a Done card's acted-on and dismissed questions with its spec, so its History shows them under the new name", () =>
   withBoard(
