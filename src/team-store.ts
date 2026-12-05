@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Agent, BoardPolicy, BranchMode, ConsultMode, MergeCheckConfig, Picker, ReviewMode, Team, TeamConfig, TeamExport, TeamState } from './protocol'
-import { checkMinutesOf, DEFAULT_CHECK_MINUTES, DEFAULT_MAX_WORKERS, idFromName, maxWorkersOf, namesAgent, nextAgentId, renamedFrom, reviewRoundsOf, specOwner, specOwnerWithRenamed } from './shared/model'
+import { checkMinutesOf, DEFAULT_CHECK_MINUTES, DEFAULT_MAX_WORKERS, foldOrdinalCase, idFromName, maxWorkersOf, namesAgent, nextAgentId, renamedFrom, reviewRoundsOf, specOwner, specOwnerWithRenamed } from './shared/model'
 import { renameCardHistories } from './card-detail'
 import { readRuns, renameRunRecords, writeSpecWhole } from './task-actions'
 
@@ -300,9 +300,9 @@ export async function specCounts(teamFolder: string, ids: string[], renamed: Rec
   const counts: Record<string, number> = {}
   const tasks = join(teamFolder, 'tasks')
   if (!existsSync(tasks)) return counts
-  for (const name of await readdir(tasks)) {
-    if (!name.endsWith('.md')) continue
-    const owner = specOwnerWithRenamed(name.slice(0, -3), ids, renamed)
+  for (const entry of await readdir(tasks, { withFileTypes: true })) {
+    if (!entry.isFile() || !/\.md$/i.test(entry.name)) continue
+    const owner = specOwnerWithRenamed(entry.name.slice(0, -3), ids, renamed)
     if (owner) counts[owner] = (counts[owner] ?? 0) + 1
   }
   return counts
@@ -433,18 +433,24 @@ async function renameInSpecs(
 
 /**
  * The spec moves of an agent going from `oldId` to `newId` (<old>-<rest> → <new>-<rest>, by spec name). Refused when
- * a target file already exists: a suffixed name would no longer be what the rename map resolves an old link to.
+ * a target already exists or two specs would move to the same target. Old links rely on the original suffix.
  */
 async function planSpecMoves(teamFolder: string, oldId: string, newId: string, ids: string[]): Promise<Map<string, string>> {
   const tasks = join(teamFolder, 'tasks')
   const moves = new Map<string, string>()
   if (!existsSync(tasks)) return moves
-  const files = new Set((await readdir(tasks)).filter((file) => file.endsWith('.md')))
-  for (const file of files) {
+  const entries = await readdir(tasks)
+  for (const file of entries.filter((file) => file.endsWith('.md'))) {
     const name = file.slice(0, -3)
     if (specOwner(name, ids) === oldId) moves.set(name, `${newId}-${name.slice(oldId.length + 1)}`)
   }
-  const clashes = [...moves].filter(([, next]) => files.has(`${next}.md`))
+  const occupied = new Set(entries.map(foldOrdinalCase))
+  const clashes = [...moves].filter(([, next]) => {
+    const target = foldOrdinalCase(`${next}.md`)
+    if (occupied.has(target)) return true
+    occupied.add(target)
+    return false
+  })
   if (clashes.length) {
     const list = clashes.map(([name, next]) => `tasks/${name}.md → tasks/${next}.md`).join(', ')
     fail([`Renaming ${oldId} to ${newId} would move a spec onto a file that already exists (${list}). Rename or remove that file first, or choose another name.`])
