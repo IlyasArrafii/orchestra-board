@@ -271,8 +271,8 @@ type BoardOptions = {
 
 /**
  * The stand-in for `orca orchestration check --wait`, a real process like Orca's CLI. It answers with the files in
- * <bin>/mail (taking them), or with no message once --timeout-ms is over, and writes a keepalive to stderr every
- * 200 ms. <bin>/wait-mode.txt changes that for the processes started after it is written: `fail` answers an error,
+ * <bin>/mail (taking them), or with no message once --timeout-ms is over, and writes a keepalive to stderr as soon
+ * as its script starts, then every 200 ms. <bin>/wait-mode.txt changes that for the processes started after it is written: `fail` answers an error,
  * `crash` exits with no answer, `silent` neither answers nor keeps alive, and `hang-once` (for the next process only)
  * takes the mail, keeps it under its --retry-request as Orca does, then hangs without a keepalive. A check whose
  * --retry-request has a kept batch answers it at once, as Orca replays a request. Each process adds its pid to
@@ -304,7 +304,12 @@ const answer = (result) => {
   process.exit(0)
 }
 let hung = false
-if (mode !== 'silent') setInterval(() => hung || process.stderr.write(JSON.stringify({ _keepalive: true }) + '\\n'), 200)
+// The watch counts the silence from the spawn, before Node starts this script. A first keepalive at the script's
+// start, not 200 ms later, leaves a check killed for a slow process start more room to prove it waits.
+if (mode !== 'silent') {
+  process.stderr.write(JSON.stringify({ _keepalive: true }) + '\\n')
+  setInterval(() => hung || process.stderr.write(JSON.stringify({ _keepalive: true }) + '\\n'), 200)
+}
 const end = Date.now() + Number(args[args.indexOf('--timeout-ms') + 1])
 setInterval(() => {
   if (mode === 'silent' || hung) return
@@ -5714,7 +5719,7 @@ test("a worker's report moves its card and starts its review within seconds, wit
     { board: { picker: 'lead', lead: 'agent-a' }, agents: [AGENT_B] }
   ))
 
-test('the watch starts a new check after a timeout, a failure, an exit and a check gone silent; after deactivate no check is left', () =>
+test('the watch starts a new check after a timeout, a failure and an exit; after deactivate no check is left', () =>
   withBoard(
     {},
     async ({ bin, worker }) => {
@@ -5741,25 +5746,36 @@ test('the watch starts a new check after a timeout, a failure, an exit and a che
       await waitFor(() => (waitPids(bin).length >= count + 2 ? true : undefined))
       assert.ok(worker.logs.some((line) => /not watched.*exited 3/.test(line)))
 
-      // A check that sends no keepalive for keepaliveMs is killed, and a new one starts.
-      writeFileSync(join(bin, 'wait-mode.txt'), 'silent')
-      await sleep(400)
-      count = waitPids(bin).length
-      await waitFor(() => (waitPids(bin).length >= count + 2 ? true : undefined))
-      const silent = waitPids(bin)[count]
-      await waitFor(() => (!alive(silent) ? true : undefined))
-      assert.ok(worker.logs.some((line) => line.includes('no keepalive for 1 s')))
-
-      // Back to normal: watching again.
-      rmSync(join(bin, 'wait-mode.txt'))
-      await watchState(worker, 'watching')
-
       // Deactivate: the check that waits is ended, and none starts after it.
       await worker.deactivate()
       await waitFor(() => (waitPids(bin).every((pid) => !alive(pid)) ? true : undefined))
       const after = waitPids(bin).length
       await sleep(1500)
       assert.equal(waitPids(bin).length, after)
+    },
+    // None of these checks waits on the keepalive: a check killed for a slow process start would leave lastError
+    // set and break the first check. So keepaliveMs is well above any process start (the kill has its own test).
+    { timing: { waitMs: 300, keepaliveMs: 30_000, backoffMs: 100, maxBackoffMs: 200 } }
+  ))
+
+test('the watch kills a check that sends no keepalive for keepaliveMs and starts a new one', () =>
+  withBoard(
+    {},
+    async ({ bin, worker }) => {
+      // Let the watch start, then make every check that starts from now on stay silent.
+      await waitFor(() => (waitPids(bin).length >= 1 ? true : undefined))
+      writeFileSync(join(bin, 'wait-mode.txt'), 'silent')
+      await sleep(400)
+      const count = waitPids(bin).length
+      // A silent check is killed and a new one starts after the short back-off.
+      await waitFor(() => (waitPids(bin).length >= count + 2 ? true : undefined))
+      const silent = waitPids(bin)[count]
+      await waitFor(() => (!alive(silent) ? true : undefined))
+      assert.ok(worker.logs.some((line) => line.includes('no keepalive for 1 s')))
+
+      // Back to normal: the next check sends a keepalive, and the watch reads watching again.
+      rmSync(join(bin, 'wait-mode.txt'))
+      await watchState(worker, 'watching')
     },
     { timing: { waitMs: 300, keepaliveMs: 1000, backoffMs: 100, maxBackoffMs: 200 } }
   ))
