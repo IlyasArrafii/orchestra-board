@@ -2386,7 +2386,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           const message = cleaned.message || 'Nothing was left to clean up.'
           const left = await leftAfterCleanup(folder, item)
           await events.write(folder, [cleanupDraft(mergeCard(lock.key, item), message, left, new Date().toISOString())])
-          if (merged) await cleanedAfterMerge(folder, item, message, cleaned.result, left)
+          if (merged) await cleanedAfterMerge(folder, item, message, cleaned.result, { left })
           return { key: lock.key, title: item.title, message }
         })
         if (!ran) continue
@@ -2453,7 +2453,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           const cleaned = await cleanUpCardResult(folder, item, lock.key, true)
           if (landed) {
             const left = await leftAfterCleanup(folder, item, { branch: item.branch, merged: true })
-            await cleanedAfterMerge(folder, item, cleaned.message, cleaned.result, left)
+            // A cleanup held by a lead's run is logged by finishWaitingCleanups once it runs.
+            await cleanedAfterMerge(folder, item, cleaned.message, cleaned.result, { left, logCleanup: !cleaned.waits })
             return { key: `done:${item.taskId ?? item.key}`, body: mergedDoneBody(item.title, found.base, found.merge, cleaned.message) }
           }
           const after = cleaned.message
@@ -5758,13 +5759,20 @@ ${section}` }
    * what it did, and whether anything is left (`left`, when the caller read it already). The merge's warning said a
    * refresh would finish the card; once the cleanup ran, it is no longer true and the warning goes.
    */
-  async function cleanedAfterMerge(folder: string, item: BoardItem, message: string, result: CleanupResult | null, left?: boolean): Promise<void> {
+  async function cleanedAfterMerge(
+    folder: string,
+    item: BoardItem,
+    message: string,
+    result: CleanupResult | null,
+    { left, logCleanup }: { left?: boolean; logCleanup?: boolean } = {}
+  ): Promise<void> {
     try {
       const history = await readCardHistory(folder, item.key)
       if (!history?.landing) return
       const next: MergeView = { ...history.landing, message: null, cleanup: message, cleanupLeft: left ?? (await leftAfterCleanup(folder, item)), cleanupResult: result, updatedAt: new Date().toISOString() }
       await writeLanding(folder, item, history.branch, next)
       orca.panels.post('merge.changed', next)
+      if (logCleanup) await events.write(folder, mergeDrafts(history.landing, next, mergeCard(item.key, item), next.updatedAt))
     } catch (error) {
       orca.log(`The Merge section of "${item.title}" was not updated after Clean up: ${errorMessage(error)}`)
     }
