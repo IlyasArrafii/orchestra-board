@@ -188,7 +188,7 @@ import {
   worktreeLine,
   worktreeRows,
   findTaskWorktree,
-  FOREGROUND_RULE,
+  LONG_CHECKS_RULE,
   worktreeSelector,
   withWorkRules,
   writeWorkRules,
@@ -3628,8 +3628,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * At a rework, a spec started before the board wrote the "Consults and commits" section gets it, when writing it
    * keeps every round linked to the card: Orca links a round by its copy being the start of the file, and the
    * section goes above `## Review`, so from round 3 on it would cut off round 2's copy. Then the spec stays as it is
-   * and the section goes to the worker as the rework's dispatch note (returned here). A spec that has it gets nothing,
-   * unless its section predates the foreground rule: then the rule alone is the note.
+   * and the section goes to the worker as the rework's dispatch note (returned here). A spec with the section keeps
+   * its text. If it lacks the current long-checks rule, either because it has no check rule or because it has an
+   * earlier wording, the current rule alone is the note.
    */
   async function reworkRules(folder: string, key: string, agentId: string, tasks: OrcaTaskRow[]): Promise<{ subject: string; body: string } | undefined> {
     const config = await readConfig(folder)
@@ -3640,8 +3641,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     const before = await readFile(file, 'utf8')
     const section = workRulesFor(folder, agent, config)
     const after = withWorkRules(before, section, 'missing')
-    // A section written before the foreground rule keeps its text (the spec has started): the rule goes as a note.
-    if (after === null) return before.includes(FOREGROUND_RULE) ? undefined : { subject: 'Checks and reporting', body: FOREGROUND_RULE }
+    // Keep the started spec's section and send the long-checks rule if its current text is missing.
+    if (after === null) return before.includes(LONG_CHECKS_RULE) ? undefined : { subject: 'Checks and reporting', body: LONG_CHECKS_RULE }
     const linked = (text: string) => tasksOfSpec(tasks, text).map((task) => task.id).sort().join(' ')
     if (linked(before) === linked(after)) {
       await writeSpecWhole(file, after)

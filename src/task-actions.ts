@@ -1458,7 +1458,7 @@ export async function createReviewSpec(teamFolder: string, config: TeamConfig, t
     ...(fix ? [`- [ ] Each item under "${TRIAGE_FIX_HEADING.replace(/^## /, '')}" is checked against the change and said fixed or not.`] : []),
     '',
     '## Evidence & reporting',
-    `- ${FOREGROUND_RULE}`,
+    `- ${LONG_CHECKS_RULE}`,
     `- ${STOP_PROCESSES_RULE}`,
     `- ${REVIEW_FOLLOW_UPS_RULE}`,
     `- ${CARRIED_OVER_RULE}`,
@@ -1486,11 +1486,12 @@ export const COMMIT_PARAGRAPH =
   'never add a commit for a round, and never name a round or a review in a message. Never commit to consult anyone.'
 
 /**
- * Every work and review spec gets this, whatever the CLI: a worker that ends its turn while its checks run in the
- * background, or before worker_done, leaves its task paused until someone looks.
+ * The work, review, triage and answer specs all carry the long-checks rule. A worker that ends its turn while a
+ * check runs in the background or before worker_done leaves the task paused until someone looks.
+ * A check cut short by the worker's command time limit has no result because the check itself did not finish.
  */
-export const FOREGROUND_RULE =
-  'Run long checks (tests, builds, type checks) to their end, however long they take. If a check may outlast a single command you can run, run it in the background and wait until it finishes before continuing. ' +
+export const LONG_CHECKS_RULE =
+  'Run long checks (tests, builds, type checks) to their end, however long they take. If a check may run longer than your tool lets one command run, run it in the background and wait until it finishes before continuing. ' +
   'A check stopped at a time limit has no result. Never report it as passed, failed, stalled or hung. Run it again to its end. ' +
   'Never end your turn while a check runs in the background. ' +
   'Do not end your turn before you send worker_done; a turn that ends without it leaves the task paused until someone looks. ' +
@@ -1599,9 +1600,9 @@ export const REVIEW_FOLLOW_UPS_RULE =
 /** Every review spec: a finding of an earlier round that the reviewer still holds is one finding, not a copy per round. */
 export const CARRIED_OVER_RULE = 'A finding from an earlier round that you still hold is listed once among the findings, marked "carried over".'
 
-/** The section the board writes into a work spec at its first start: the consult paragraph, the commit paragraph, the follow-ups rule, the foreground rule, then the stop rule. */
+/** The section the board writes into a work spec at its first start: the consult paragraph, the commit paragraph, the follow-ups rule, the long-checks rule, then the stop rule. */
 export function workRulesSection(consult: string): string {
-  return `${WORK_RULES_HEADING}\n\n${consult}\n\n${COMMIT_PARAGRAPH}\n\n${FOLLOW_UPS_RULE}\n\n${FOREGROUND_RULE}\n\n${STOP_PROCESSES_RULE}\n`
+  return `${WORK_RULES_HEADING}\n\n${consult}\n\n${COMMIT_PARAGRAPH}\n\n${FOLLOW_UPS_RULE}\n\n${LONG_CHECKS_RULE}\n\n${STOP_PROCESSES_RULE}\n`
 }
 
 /**
@@ -2093,7 +2094,7 @@ export async function createTriageSpec(teamFolder: string, config: TeamConfig, t
     '- Do not review the code and do not start or ask teammates. Do not edit the task spec or tasks/.',
     '',
     '## Evidence & reporting',
-    `- ${FOREGROUND_RULE}`,
+    `- ${LONG_CHECKS_RULE}`,
     `- ${STOP_PROCESSES_RULE}`,
     '- Finish with worker_done, outcome succeeded, the counts of groups in the subject (for example "Triaged: 1 task, 1 wontfix, 1 question"). In `--body`, one line per group, never per item, in the board\'s format, which the board reads:',
     '',
@@ -2200,7 +2201,7 @@ export async function createAnswerSpec(teamFolder: string, config: TeamConfig, t
     '- Do not ask the person or teammates, and do not edit the task spec or tasks/.',
     '',
     '## Evidence & reporting',
-    `- ${FOREGROUND_RULE}`,
+    `- ${LONG_CHECKS_RULE}`,
     `- ${STOP_PROCESSES_RULE}`,
     '- Finish with worker_done, outcome succeeded, the outcome in the subject (for example "Answer: 1 task"). In `--body`, exactly one line in the board\'s format, which the board reads:',
     '',
