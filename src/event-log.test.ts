@@ -1,6 +1,6 @@
 // The board's event log: each event written once with its fields, also after a reload, nothing written for what a
 // board shows the first time, a Done card's events never written again, and the log moved aside past its limit.
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
@@ -766,4 +766,85 @@ test('the cleanup the board runs by itself is one cleanup line, the same as the 
   }
   const written = mergeDrafts({ ...view, cleanup: "The cleanup waits: Agent C's triage of round 1 is still running.", cleanupLeft: true }, view, card, '2026-11-19T10:00:00.000Z')
   assert.deepEqual(written, [draft], 'only the cleanup changed: no second merged line')
+})
+
+/** A folder where the log cannot be written: `state/events.ndjson` is a folder. */
+function blockLog(folder: string): void {
+  rmSync(join(folder, 'state', 'events.ndjson'), { force: true })
+  mkdirSync(join(folder, 'state', 'events.ndjson'), { recursive: true })
+}
+function unblockLog(folder: string): void {
+  rmSync(join(folder, 'state', 'events.ndjson'), { recursive: true })
+}
+
+/** One line about Ship it, as `write` takes it. */
+const line = (id: string, text: string): LogDraft => cardDraft(ship({ taskId: 'task_1', column: 'In Progress' }), 'moved', id, text, { column: 'In Progress', label: 'Running' })
+
+test('a line an append did not take goes out with the next write, first, with the time it happened', async () => {
+  const folder = tempFolder()
+  return runWithCleanup(async () => {
+    const logged: string[] = []
+    const log = new EventLog((message) => logged.push(message))
+    await log.write(folder, [line('moved:ship:1', 'moved to In Progress')])
+    blockLog(folder)
+    const failedAt = new Date().toISOString()
+    await log.write(folder, [line('moved:ship:2', 'moved to Under Review')])
+    assert.ok(logged.some((message) => message.startsWith("The board's event log was not written: EISDIR")), logged.join('\n'))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    unblockLog(folder)
+    await log.write(folder, [line('moved:ship:3', 'moved to Done')])
+    const written = lines(folder)
+    assert.deepEqual(written.map((entry) => entry.id), ['moved:ship:2', 'moved:ship:3'], 'the kept line first, each once')
+    assert.equal(written[0].text, 'moved to Under Review', 'with its own text')
+    assert.ok(written[0].time >= failedAt && written[0].time < written[1].time, 'with the time its event happened, not the time it was sent')
+    await log.write(folder, [line('moved:ship:3', 'moved to Done')])
+    assert.equal(lines(folder).length, 2, 'a kept line is not written again')
+  }, () => removeTempFolder(folder))
+})
+
+test('a read with no lines of its own sends the kept ones', async () => {
+  const folder = tempFolder()
+  return runWithCleanup(async () => {
+    const observe = observer(new EventLog(() => undefined), folder)
+    await observe([ship()])
+    blockLog(folder)
+    const log = new EventLog(() => undefined)
+    await log.write(folder, [line('moved:ship:2', 'moved to Under Review')])
+    unblockLog(folder)
+    // The read finds nothing new: it sends what the write could not.
+    await log.observe(folder, [ship()], [], { name, cardOf: () => null, agents })
+    assert.deepEqual(lines(folder).map((entry) => entry.id), ['moved:ship:2'])
+    await log.observe(folder, [ship()], [], { name, cardOf: () => null, agents })
+    assert.equal(lines(folder).length, 1, 'each line once')
+  }, () => removeTempFolder(folder))
+})
+
+test('a kept line whose id is in the log by then is not written again', async () => {
+  const folder = tempFolder()
+  return runWithCleanup(async () => {
+    const log = new EventLog(() => undefined)
+    blockLog(folder)
+    await log.write(folder, [line('moved:ship:2', 'moved to Under Review')])
+    unblockLog(folder)
+    // A read wrote the same line meanwhile (a card's removal, say): its id is in the log.
+    appendFileSync(join(folder, 'state', 'events.ndjson'), `${JSON.stringify({ ...line('moved:ship:2', 'moved to Under Review'), time: new Date().toISOString() })}\n`)
+    await log.write(folder, [line('moved:ship:3', 'moved to Done')])
+    assert.deepEqual(lines(folder).map((entry) => entry.id), ['moved:ship:2', 'moved:ship:3'])
+    assert.equal(lines(folder).filter((entry) => entry.id === 'moved:ship:2').length, 1, 'the kept copy dropped')
+  }, () => removeTempFolder(folder))
+})
+
+test('when the append works and the memory cannot be written, the line is in the log once', async () => {
+  const folder = tempFolder()
+  return runWithCleanup(async () => {
+    const logged: string[] = []
+    const log = new EventLog((message) => logged.push(message))
+    // The memory file cannot be written: its name is a folder.
+    mkdirSync(join(folder, 'state', SEEN_FILE), { recursive: true })
+    await log.write(folder, [line('moved:ship:2', 'moved to Under Review')])
+    assert.ok(logged.length > 0, 'the memory failure is logged')
+    assert.deepEqual(lines(folder).map((entry) => entry.id), ['moved:ship:2'], 'the line is in the log')
+    await log.write(folder, [line('moved:ship:3', 'moved to Done')])
+    assert.deepEqual(lines(folder).map((entry) => entry.id), ['moved:ship:2', 'moved:ship:3'], 'and not kept for the next write')
+  }, () => removeTempFolder(folder))
 })

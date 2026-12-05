@@ -11728,6 +11728,57 @@ const questionHistory = async (worker: Ctx['worker']) => {
   return historySteps(detail, [AGENT_A, AGENT_B, AGENT_C].map((agent) => ({ ...agent, team: null, model: null, effort: null, color: '', note: '' })))
 }
 
+test("a triage's question asked while the log could not be written is on record and on its card, and the next read writes its one needs-you line", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      await approvedRound(ctx, TWO_FOLLOW_UPS)
+      await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+      await startRecorded(dir, fake.tasks[2].id)
+      // The log cannot be written from now on: its file's name is a folder.
+      rmSync(join(dir, 'state', 'events.ndjson'), { force: true })
+      mkdirSync(join(dir, 'state', 'events.ndjson'), { recursive: true })
+      Object.assign(finish(fake.tasks[2], 'Triaged: 1 task, questions', ASKS.join('\n')), { completed_at: orcaNow() })
+      boardSees(bin, fake.tasks)
+      const policy = () => storedQuestions(dir).find((question) => question.text === 'Retry a 5xx three times or never?')
+      await refreshUntil(worker, () => policy() || undefined, 'the question on record')
+      assert.equal(policy()?.status, 'open', 'the question is on record')
+      assert.equal((await taskACard(worker))?.openQuestions, 2, 'and shown on its card')
+      // The log can be written again: the next read sends the kept lines, each once.
+      rmSync(join(dir, 'state', 'events.ndjson'), { recursive: true })
+      const asked = () => questionLines(dir)
+      await refreshUntil(worker, () => (asked().length === 2 ? true : undefined), 'the two needs-you lines')
+      assert.deepEqual(asked().map((line) => line.question), [1, 2], 'one line per question, in order')
+      await settle(worker)
+      assert.equal(asked().length, 2, 'and not again')
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('an answer given while the log could not be written is recorded, and its answered line is in the log once', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, worker } = ctx
+      await triageAsked(ctx)
+      rmSync(join(dir, 'state', 'events.ndjson'), { force: true })
+      mkdirSync(join(dir, 'state', 'events.ndjson'), { recursive: true })
+      const outcome = await sendAnswer(ctx, 'answer.json', { question: 1, answer: 'Three times, with backoff.' })
+      assert.equal(outcome.ok, true)
+      const stored = storedQuestions(dir).find((question) => question.n === 1)
+      assert.equal(stored?.status, 'answered', 'the answer is on record')
+      assert.equal(stored?.answer?.text, 'Three times, with backoff.')
+      rmSync(join(dir, 'state', 'events.ndjson'), { recursive: true })
+      await settle(worker)
+      const answered = eventLines(dir).filter((line) => line.type === 'answered')
+      assert.deepEqual(answered.map((line) => [line.question, line.text]), [[1, 'you answered question 1: Three times, with backoff.']])
+      await settle(worker)
+      assert.equal(eventLines(dir).filter((line) => line.type === 'answered').length, 1, 'and not again')
+    },
+    QUESTIONS_TEAM
+  ))
+
 test("an answer run's marks reach the question and its card once, until the lead reports", () =>
   withPauseClock('2026-11-11T10:00:00Z', (clock) =>
     withBoard(
