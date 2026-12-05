@@ -551,6 +551,49 @@ test('the Merge section: a resolver at a usage limit with a reset is one paused 
   assert.deepEqual(mergeDrafts(resolving, view({ phase: 'resolving', resolver: { ...resolver, pausedAt: '2026-11-16T13:00:00Z', waiting: true } }), SHIP_CARD, 's4'), [])
 })
 
+test("the event log names the checkout, its files with kinds, and its branch", () => {
+  const name = "Team's checkout is clean and on main"
+  const clean = { root: '/work/checkout', base: 'main', branch: 'main', files: [], more: 0 }
+  const files = [
+    { path: 'Board', kind: 'untracked', empty: true },
+    { path: 'README.md', kind: 'modified', empty: false },
+    { path: 'added.txt', kind: 'added', empty: false },
+    { path: 'old.txt', kind: 'deleted', empty: false },
+    { path: 'new.txt', kind: 'renamed', empty: false },
+    { path: 'hidden.txt', kind: 'conflicted', empty: false }
+  ] as const
+  const cases = [
+    {
+      checkout: { ...clean, files: files.slice(0, 2) },
+      detail: '2 uncommitted files.',
+      expected: '/work/checkout: 2 uncommitted files: Board (untracked, empty file), README.md (modified)'
+    },
+    {
+      checkout: { ...clean, files: [...files], more: 3 },
+      detail: '9 uncommitted files.',
+      expected: '/work/checkout: 9 uncommitted files: Board (untracked, empty file), README.md (modified), added.txt (added), old.txt (deleted), new.txt (renamed) and 4 more'
+    },
+    {
+      checkout: { ...clean, branch: 'other' },
+      detail: 'it is on other, not main.',
+      expected: '/work/checkout: it is on other, not main'
+    },
+    {
+      checkout: { ...clean, branch: 'other', files: [files[1]] },
+      detail: '1 uncommitted file; it is on other, not main.',
+      expected: '/work/checkout: it is on other, not main, with 1 uncommitted file: README.md (modified)'
+    },
+    { detail: '1 uncommitted file.', expected: '1 uncommitted file.' }
+  ]
+  const checking = view({ phase: 'checking' })
+  for (const { checkout, detail, expected } of cases) {
+    const failed = view({ phase: 'failed', steps: [{ ...step(name, 'failed', detail), ...(checkout && { checkout }) }] })
+    assert.deepEqual(mergeDrafts(checking, failed, SHIP_CARD, 's').map((draft) => draft.text), [
+      `${name}: failed (${expected})`
+    ])
+  }
+})
+
 test('the Merge section: a failed step, a refusal with no step and a resolver gone are each told once', () => {
   const checking = view({ phase: 'checking', steps: [step('The tests', 'running')] })
   const failed = view({ phase: 'failed', steps: [step('The tests', 'failed', 'exit 1')] })

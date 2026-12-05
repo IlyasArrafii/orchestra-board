@@ -2,6 +2,7 @@
 // the notes that sent a round back, the consults, the lead's triage, and Approve & merge's landing. Nothing runs and
 // nothing is read from an agent, so the same text builds today and after the task's worktree and branch are gone.
 import type { Agent, BoardItem, BoardReport, RoundCommit, TaskRound, TriageListed } from './protocol'
+import { mergeCheckoutInLine } from './checkout-files'
 import {
   cardTriagesOf,
   consultTasksOf,
@@ -460,7 +461,10 @@ function mergeSection(context: Context): string[] {
     out.push(`**Landing:** ${parts.join(' · ')}`, '')
   }
   if (landing.steps.length) {
-    for (const step of landing.steps) out.push(`- **${step.name}** — ${step.state}${step.detail ? `: ${step.detail}` : ''}`)
+    for (const step of landing.steps) {
+      const detail = step.state === 'failed' && step.checkout ? mergeCheckoutInLine(step.checkout) : step.detail
+      out.push(`- **${step.name}** — ${step.state}${detail ? `: ${detail}` : ''}`)
+    }
     out.push('')
   } else out.push(`**Steps:** ${NOT_KEPT}`, '')
   if (landing.merge) out.push(`**Merge commit:** \`${shortHash(landing.merge.hash)}\` on ${stamp(landing.merge.at) ?? NOT_KEPT}`, '')

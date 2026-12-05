@@ -84,6 +84,7 @@ import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
 import { AttentionStore, settleFailedStop, dispatchHealth, workerEnded, hiddenMark, readKilledCheck, RunWatcher, terminalClosed, watchTiming, withAttention, type AttentionEntry, type DispatchHealth } from './run-watch'
 import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeCard, mergeDrafts, resolverAsks, stoppedCheckDraft, type LogDraft } from './event-log'
+import { CHECKOUT_FILES_IN_LINE, checkoutFiles, checkoutFilesInLine, checkoutPathInLine } from './checkout-files'
 import { actionForYouEvent, answerOutcomeEvent, boardEvents, classifyEscalation, clock, CONTINUE_NOTE, notifyKinds, pauseTiming, reviewerWaits, roundNumber, SentLog, showsNotification, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
@@ -2743,9 +2744,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     show()
     const worktree = findTaskWorktree(rows, repoRoot, branch)?.path ?? null
     view.steps = await shapeSteps(gitCall, { commit, base, worktree, checkout: { root: repoRoot, uncommitted: () => uncommittedEntries(repoRoot, folder) } })
-    show()
     const failed = view.steps.filter((entry) => entry.state === 'failed')
     if (failed.length) return refuse(`Nothing was merged: ${failed.map((entry) => `${entry.name.toLowerCase()} failed (${entry.detail.replace(/\.$/, '')})`).join('; ')}.`)
+    show()
 
     const trial = mergeStep('trial', `Merges cleanly with ${base}`)
     view.steps.push(trial)
@@ -6394,10 +6395,12 @@ ${section}` }
     const quoted = (titles: string[]) => titles.map((title) => `"${title}"`).join(', ')
     let checkout = ''
     if (result.checkout.length) {
-      const files = await uncommittedFiles(dirname(folder), folder).catch(() => [] as string[])
-      const named = files.length ? ` (uncommitted: ${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''})` : ''
+      const root = dirname(folder)
+      const entries = await uncommittedEntries(root, folder).catch(() => [])
+      const files = await checkoutFiles(root, entries, CHECKOUT_FILES_IN_LINE)
+      const named = files.length ? `, uncommitted: ${checkoutFilesInLine(files, entries.length - files.length)}` : ''
       const them = result.checkout.length === 1 ? 'it' : 'them'
-      checkout = `Waits for a clean checkout: ${quoted(result.checkout)}${named}. Commit them, or run ${them} in the current checkout. ${startsOnceClean(result.checkout.length)}`
+      checkout = `Waits for a clean checkout: ${quoted(result.checkout)} (${checkoutPathInLine(root)}${named}). Commit them, or run ${them} in the current checkout. ${startsOnceClean(result.checkout.length)}`
     }
     const parts = [
       result.started.length ? `Started ${result.started.map((card) => `"${card.title}" by ${card.agent}`).join(', ')}.` : '',

@@ -5,7 +5,8 @@ import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
-import type { CheckoutFile, ItemAttention, MergeCheckConfig, MergeCheckout, MergeStep, MergeTotals, MergeView } from './protocol'
+import type { ItemAttention, MergeCheckConfig, MergeCheckout, MergeStep, MergeTotals, MergeView } from './protocol'
+import { checkoutFiles } from './checkout-files'
 import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { RESOLVE_NOTE_LIMIT } from './shared/model'
 import { porcelainPaths, type GitCall, type UncommittedEntry } from './task-actions'
@@ -112,18 +113,8 @@ export async function checkoutBranch(git: GitCall, root: string): Promise<string
 /** How many files a failed checkout step names; the rest are counted as "and N more". */
 const CHECKOUT_FILES_SHOWN = 10
 
-/** A failed team's-checkout check: one sentence for the logs and the message, and the block the Merge section shows. */
+/** A failed team's-checkout check: the short detail and the structured checkout information. */
 export type CheckoutProblem = { detail: string; checkout: MergeCheckout }
-
-/** Whether the file is there and empty; one git removed between status and this read counts as not empty. */
-async function isEmptyFile(path: string): Promise<boolean> {
-  try {
-    const info = await lstat(path)
-    return info.isFile() && info.size === 0
-  } catch {
-    return false
-  }
-}
 
 /**
  * What a team's-checkout check says when it fails: the files in the way with their kinds (up to ten, the rest
@@ -131,17 +122,13 @@ async function isEmptyFile(path: string): Promise<boolean> {
  * checkout is on `base` and clean. `branch` is null for a detached HEAD. Only the files kept are read from disk.
  */
 export async function checkoutProblem(root: string, base: string, branch: string | null, entries: UncommittedEntry[]): Promise<CheckoutProblem | null> {
-  const shown = entries.slice(0, CHECKOUT_FILES_SHOWN)
-  const files: CheckoutFile[] = []
-  for (const entry of shown) {
-    files.push({ path: entry.path, kind: entry.kind, empty: entry.kind === 'untracked' && (await isEmptyFile(join(root, entry.path))) })
-  }
+  const files = await checkoutFiles(root, entries, CHECKOUT_FILES_SHOWN)
   const problems = [
     entries.length ? `${entries.length} uncommitted ${entries.length === 1 ? 'file' : 'files'}` : '',
     branch === base ? '' : `it is on ${branch ?? 'a detached HEAD'}, not ${base}`
   ].filter(Boolean)
   if (!problems.length) return null
-  return { detail: `${problems.join('; ')}.`, checkout: { root, base, branch, files, more: entries.length - shown.length } }
+  return { detail: `${problems.join('; ')}.`, checkout: { root, base, branch, files, more: entries.length - files.length } }
 }
 
 /**

@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
+import { CHECKOUT_FILES_IN_LINE, checkoutFiles, checkoutFilesInLine, checkoutPathInLine } from './checkout-files'
 import { landingMerge, safeBranch, type GitRunner } from './git-history'
 import { launchFlags, type LaunchSettings } from './launch'
 import type { Agent, BoardItem, CheckoutFile, FollowUpWhy, CleanupLeft, CleanupPart, CleanupResult, Priority, SavedReportInfo, TeamConfig } from './protocol'
@@ -604,7 +605,11 @@ function checkoutStatus(repoRoot: string, teamFolder: string, timeoutMs: number)
  * optional locks, so the check never holds index.lock while the person commits in the checkout.
  */
 export function uncommittedFiles(repoRoot: string, teamFolder: string, timeoutMs = 30_000): Promise<string[]> {
-  return checkoutStatus(repoRoot, teamFolder, timeoutMs).then(porcelainPaths, (error: Error) => {
+  return startCheckoutEntries(repoRoot, teamFolder, timeoutMs).then((entries) => entries.map((entry) => entry.path))
+}
+
+function startCheckoutEntries(repoRoot: string, teamFolder: string, timeoutMs = 30_000): Promise<UncommittedEntry[]> {
+  return checkoutStatus(repoRoot, teamFolder, timeoutMs).then(porcelainEntries, (error: Error) => {
     throw new Error(`The board could not check the team's checkout (${repoRoot}) with git, so it made no branch for this task: ${error.message}`)
   })
 }
@@ -624,16 +629,15 @@ export class UncommittedError extends TaskError {
   readonly uncommitted = true
 }
 
-const NAMED_FILES = 5
-
 /** Refuses a start in a new worktree while the team's checkout holds work that the new branch would not have. */
 export async function refuseUncommitted(repoRoot: string, teamFolder: string): Promise<void> {
-  const files = await uncommittedFiles(repoRoot, teamFolder)
-  if (!files.length) return
-  const count = files.length
-  const more = count > NAMED_FILES ? ` and ${count - NAMED_FILES} more` : ''
+  const entries = await startCheckoutEntries(repoRoot, teamFolder)
+  const count = entries.length
+  if (!count) return
+  const files = await checkoutFiles(repoRoot, entries, CHECKOUT_FILES_IN_LINE)
+  const named = checkoutFilesInLine(files, count - files.length)
   throw new UncommittedError(
-    `The team's checkout (${repoRoot}) has uncommitted changes in ${count} ${count === 1 ? 'file' : 'files'} (${files.slice(0, NAMED_FILES).join(', ')}${more}), ` +
+    `The team's checkout (${checkoutPathInLine(repoRoot)}) has uncommitted changes in ${count} ${count === 1 ? 'file' : 'files'} (${named}), ` +
       'and a new branch for this task would start without them, so nothing was created. ' +
       'Commit them, or run the task in the current checkout (Settings → Board → Where tasks run, or a **Branch:** current line in the spec), then start it again.'
   )
@@ -2412,10 +2416,11 @@ export function otherSessionsIn(
   return { sessions: [...new Set([...others, ...agents])], activeShells }
 }
 
-/** Up to NAMED_FILES files by name, then how many more. */
+/** Up to five cleanup paths by name, then how many more. */
 function namedFiles(files: string[]): string {
-  const more = files.length > NAMED_FILES ? ` and ${files.length - NAMED_FILES} more` : ''
-  return `${files.slice(0, NAMED_FILES).join(', ')}${more}`
+  const limit = 5
+  const more = files.length > limit ? ` and ${files.length - limit} more` : ''
+  return `${files.slice(0, limit).join(', ')}${more}`
 }
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))

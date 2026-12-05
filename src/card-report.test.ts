@@ -208,6 +208,48 @@ test("a round its worker reported as failed is reported as it was, and still sho
   assert.match(text, /- \*\*typecheck\*\* — failed: The typecheck fails/)
 })
 
+test("the Full report names the checkout and falls back to a saved step's detail", () => {
+  const name = "Team's checkout is clean and on main"
+  const clean = { root: '/work/checkout', base: 'main', branch: 'main', files: [], more: 0 }
+  const files = [
+    { path: 'Board', kind: 'untracked', empty: true },
+    { path: 'README.md', kind: 'modified', empty: false },
+    { path: 'added.txt', kind: 'added', empty: false },
+    { path: 'old.txt', kind: 'deleted', empty: false },
+    { path: 'new.txt', kind: 'renamed', empty: false },
+    { path: 'hidden.txt', kind: 'conflicted', empty: false }
+  ] as const
+  const cases = [
+    {
+      checkout: { ...clean, files: files.slice(0, 2) },
+      detail: '2 uncommitted files.',
+      expected: '/work/checkout: 2 uncommitted files: Board (untracked, empty file), README.md (modified)'
+    },
+    {
+      checkout: { ...clean, files: [...files], more: 3 },
+      detail: '9 uncommitted files.',
+      expected: '/work/checkout: 9 uncommitted files: Board (untracked, empty file), README.md (modified), added.txt (added), old.txt (deleted), new.txt (renamed) and 4 more'
+    },
+    {
+      checkout: { ...clean, branch: 'other' },
+      detail: 'it is on other, not main.',
+      expected: '/work/checkout: it is on other, not main'
+    },
+    {
+      checkout: { ...clean, branch: 'other', files: [files[1]] },
+      detail: '1 uncommitted file; it is on other, not main.',
+      expected: '/work/checkout: it is on other, not main, with 1 uncommitted file: README.md (modified)'
+    },
+    { detail: '1 uncommitted file.', expected: '1 uncommitted file.' }
+  ]
+  const card = item({ key: 'spec:ship' })
+  for (const { checkout, detail, expected } of cases) {
+    const failed = history({ landing: landing({ phase: 'failed', steps: [{ ...step('shape', name, 'failed', detail), ...(checkout && { checkout }) }] }) })
+    const text = report({ item: card, all: [card], history: failed })
+    assert.ok(text.split('\n').includes(`- **${name}** — failed: ${expected}`), text)
+  }
+})
+
 test('a card Done · Closed without a merge says so, and has no merge steps', () => {
   const card = item({ key: 'spec:ana-x', column: 'Done', state: 'closed', rounds: [round(1, 't1', { subject: 'Stopped here' })], status: 'completed' })
   assert.equal(cardReportAvailable(card, null), true)
