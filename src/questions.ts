@@ -19,7 +19,8 @@ export const QUESTIONS_MD = 'questions.md'
 
 /**
  * `seeded`: the board has read its triages once, so a question it adds now is news (the first read adds the questions
- * of the triages it already holds, and writes no event for them). `triages`: the Orca tasks of the triages read.
+ * of the triages it already holds, and writes no event for them). `triages`: the Orca tasks of the triages read,
+ * including those with no question on record that can still add questions from a later report read.
  */
 export type QuestionsState = { version: 1; seeded: boolean; triages: string[]; questions: QuestionRecord[] }
 
@@ -101,23 +102,27 @@ function reportLine(item: TriageItem): string {
 }
 
 /**
- * Adds the questions of the triages not read before (by their Orca task), numbered after the card's last, in the order
- * each triage asked them. A question word for word the same as an open one of the same card adds nothing. Returns the
- * new questions, and `quiet` on the first read, whose questions are not news.
+ * Adds questions numbered after the card's last, in the order each triage asked them. A new triage's question adds
+ * nothing if an open question of the card has the same words. A triage read before can add questions only if it has
+ * none on record, and then checks for repeats in every status. Returns the additions and `quiet` on the first read.
  */
 export function addQuestions(state: QuestionsState, triages: FinishedTriage[]): { added: QuestionRecord[]; quiet: boolean } {
   const quiet = !state.seeded
   const added: QuestionRecord[] = []
   const read = new Set(state.triages)
+  const recorded = new Set(state.questions.map((question) => question.triageTask))
   for (const triage of [...triages].sort((a, b) => a.at.localeCompare(b.at))) {
-    if (read.has(triage.taskId)) continue
-    read.add(triage.taskId)
-    state.triages.push(triage.taskId)
+    if (recorded.has(triage.taskId)) continue
+    const readBefore = read.has(triage.taskId)
+    if (!readBefore) {
+      read.add(triage.taskId)
+      state.triages.push(triage.taskId)
+    }
     for (const item of triage.items) {
       if (!isQuestionOutcome(item.outcome)) continue
       const text = item.detail || item.text
       const mine = questionsOf(state, triage.card)
-      if (mine.some((question) => question.status === 'open' && !question.closed && folded(question.text) === folded(text))) continue
+      if (mine.some((question) => (readBefore || (question.status === 'open' && !question.closed)) && folded(question.text) === folded(text))) continue
       const question: QuestionRecord = {
         card: triage.card,
         title: triage.title,
@@ -141,6 +146,7 @@ export function addQuestions(state: QuestionsState, triages: FinishedTriage[]): 
       }
       state.questions.push(question)
       added.push(question)
+      recorded.add(triage.taskId)
     }
   }
   state.seeded = true

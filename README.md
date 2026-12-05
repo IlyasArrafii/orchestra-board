@@ -448,6 +448,8 @@ The confirmation lists these moves before anything is done: each dependent that 
 
 A question of the lead's triage (step 8) is one the lead could not settle without you. The board keeps every one in `state/questions.json`, numbered per card, with the card, the text, the lead's recommendation, the triage it came from, its status (open, answered, waits for the lead, acted on, dismissed) and what happened to it: your answer, who relayed it, when, and what the lead did. The same record shows in the card's History. Questions the board's triage reports held before this record existed are read on its first read, as open, with no event: they are not news.
 
+If a triage has no question on record, the board adds and logs any new question it finds when it reads the triage's full report later.
+
 ```sh
 orchestra-board questions                          # open questions and actions, and answer runs that are paused or need you
 orchestra-board questions "Add the login endpoint" --all   # one card's, the answered and closed ones too

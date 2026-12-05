@@ -20,6 +20,7 @@ import {
   CLOSED_HEADING,
   emptyQuestions,
   followCards,
+  moveCardQuestions,
   noLead,
   notActed,
   openCounts,
@@ -101,6 +102,39 @@ test('questions are numbered per card in the order the triages asked them; a lat
   // Once answered, the same question asked again is a new one.
   recordAnswer(questionsOf(state, 'spec:<worker>-ship-it')[1], { kind: 'answer', text: '600', relayedBy: null }, '2026-11-18T13:00:00.000Z')
   assert.deepEqual(addQuestions(state, [triage('task_11', '- [needs-info] Quota (item 1) — What is the provider quota per minute?', { at: '2026-11-18T14:00:00.000Z' })]).added.map((question) => question.n), [4])
+})
+
+test('a listed triage with no questions on record adds both newly read questions as news', () => {
+  const state = seeded()
+  const late = triage('task_5', '- [ready-for-human] Logs — Keep the logs a week?\n- [needs-info] Region — Which region?')
+  state.triages.push(late.taskId)
+  const { added, quiet } = addQuestions(state, [late])
+  assert.equal(quiet, false)
+  assert.deepEqual(added.map((question) => [question.n, question.text, question.triageTask]), [[3, 'Keep the logs a week?', late.taskId], [4, 'Which region?', late.taskId]])
+  assert.deepEqual(addQuestions(state, [late]).added, [])
+  assert.deepEqual(state.triages, ['task_3', late.taskId])
+})
+
+test('a listed triage with no questions on record skips repeats in every status', () => {
+  for (const status of ['open', 'answered', 'acted', 'dismissed', 'closed'] as const) {
+    const state = seeded()
+    const late = triage('task_5', TWO_QUESTIONS)
+    state.triages.push(late.taskId)
+    for (const question of state.questions) {
+      if (status === 'closed') question.closed = { by: 'card-removed', relayedBy: null, at: late.at }
+      else question.status = status
+    }
+    assert.deepEqual(addQuestions(state, [late]).added, [], status)
+  }
+})
+
+test('a listed triage with a question on record adds none even when the question has moved to another card key', () => {
+  const state = emptyQuestions()
+  const both = triage('task_3', TWO_QUESTIONS)
+  addQuestions(state, [{ ...both, items: both.items.slice(1, 2) }])
+  assert.deepEqual(addQuestions(state, [both]).added, [])
+  assert.equal(moveCardQuestions(state, both.card, 'spec:renamed-ship-it', 'tasks/renamed-ship-it.md').moved, 1)
+  assert.deepEqual(addQuestions(state, [both]).added, [])
 })
 
 test('each refusal of an answer names its reason', () => {
