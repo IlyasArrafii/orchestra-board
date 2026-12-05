@@ -12165,6 +12165,148 @@ test('the lead acts on answers one at a time per card: wontfix, an action for th
     QUESTIONS_TEAM
   ))
 
+const ANSWER_RESULT_TITLES = ['Task from your answer', 'Answer recorded as a wontfix', 'Nothing to do with your answer', 'Answer not acted on']
+
+test('a lead run that writes a task from an answer tells it once by desktop notification, naming the card, the question and the task; a refresh or a reload tells it no more', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker, host } = ctx
+      await triageAsked(ctx)
+      await seeded(host, dir)
+      assert.equal((await sendAnswer(ctx, 'a1.json', { question: 1, answer: 'Three times.' })).ok, true)
+      const run = await answerRun(ctx, 1)
+      await leadActs(ctx, run, '- [ready-for-agent] Retry policy — retry a 5xx three times — task: Retry the upload on a timeout', 1)
+      const said = 'Ship it: Agent C wrote a task from your answer to question 1: Retry the upload on a timeout'
+      const told = await waitFor(() => shown(host).find((entry) => entry.body === said))
+      assert.equal(told.title, 'Task from your answer')
+      assert.ok(notices(worker).includes(said), 'the toast says it too')
+      assert.ok(!warningNotices(worker).includes(said), 'the lead acted: no warning')
+
+      // A refresh and a reload tell it no more: the record has the outcome and the sent key is in the storage.
+      await settle(worker, 2)
+      await worker.deactivate()
+      const reloaded = await mountCheckedWorker(workerModule, { host })
+      try {
+        await reloaded.request('board.load', { force: true })
+        await waitForBoardWork()
+        await reloaded.request('board.load', { force: true })
+        await waitForBoardWork()
+      } finally {
+        await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
+      assert.equal(shown(host).filter((entry) => entry.body === said).length, 1)
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('a wontfix, a nothing-to-do and a run that stopped without a report each tell their own result, the last in the warning tone', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker, host } = ctx
+      await triageAsked(ctx, [...ASKS, THIRD_ASK])
+      await seeded(host, dir)
+      for (const n of [1, 2, 3]) assert.equal((await sendAnswer(ctx, `a${n}.json`, { question: n, answer: `answer ${n}` })).ok, true)
+
+      const first = await answerRun(ctx, 1)
+      await leadActs(ctx, first, '- [wontfix] Retry policy — the person says never — record: out-of-scope/retry-policy.md', 1)
+      const wontfix = 'Ship it: Agent C recorded your answer to question 1 as a wontfix: Retry policy (out-of-scope/retry-policy.md)'
+      assert.equal((await waitFor(() => shown(host).find((entry) => entry.body === wontfix))).title, 'Answer recorded as a wontfix')
+      assert.ok(!warningNotices(worker).includes(wontfix))
+
+      const second = await answerRun(ctx, 2)
+      await leadActs(ctx, second, '- [none] Quota — the quota is in the provider console (docs/quotas.md)', 2)
+      const none = 'Ship it: Agent C found nothing to do with your answer to question 2: the quota is in the provider console (docs/quotas.md)'
+      assert.equal((await waitFor(() => shown(host).find((entry) => entry.body === none))).title, 'Nothing to do with your answer')
+      assert.ok(!warningNotices(worker).includes(none))
+
+      // A run that stops without a report did not act on the answer: its own result, in the warning tone.
+      const third = await answerRun(ctx, 3)
+      Object.assign(third, { status: 'failed', completed_at: orcaNow() })
+      boardSees(bin, fake.tasks)
+      const stopped = 'Ship it: Agent C did not act on your answer to question 3'
+      assert.equal((await refreshUntil(worker, () => shown(host).find((entry) => entry.body === stopped))).title, 'Answer not acted on')
+      assert.ok(warningNotices(worker).includes(stopped))
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('a for-you answer tells one wait for the action and no result, and the same wait again in its due words once its after task is Done', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A, 'agent-a-other.md': OTHER_SPEC },
+    async (ctx) => {
+      const { dir, fake, worker, host } = ctx
+      await triageAsked(ctx)
+      await seeded(host, dir)
+      assert.equal((await sendAnswer(ctx, 'a1.json', { question: 2, answer: '600 a minute.' })).ok, true)
+      const run = await answerRun(ctx, 1)
+      await leadActs(ctx, run, '- [for-you] Provider access — grant the team read access to the provider console — after: Other', 1)
+      const opened = 'Ship it: an action for you (question 2): grant the team read access to the provider console (after Other)'
+      assert.equal((await waitFor(() => shown(host).find((entry) => entry.body === opened))).title, 'Action for you')
+      assert.deepEqual(shown(host).filter((entry) => ANSWER_RESULT_TITLES.includes(entry.title)), [], 'the action is the only notice for that answer')
+
+      // Other is Done: the same action, in its due words, once.
+      decide(dir, 'agent-a-other.md', 'Closed')
+      const due = 'Ship it: the action for you from question 2 is due: Other is Done. grant the team read access to the provider console'
+      const reminder = await refreshUntil(worker, () => shown(host).find((entry) => entry.body === due))
+      assert.equal(reminder.title, 'Action due')
+      await settle(worker, 1)
+      assert.equal(shown(host).filter((entry) => entry.body === due).length, 1)
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('with Finished work and reviews off, what the lead did with an answer is written to the log and shown as its toast but no desktop notification; the action for the person still is', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker, host } = ctx
+      await triageAsked(ctx, [...ASKS, THIRD_ASK])
+      await seeded(host, dir)
+      for (const n of [1, 2]) assert.equal((await sendAnswer(ctx, `a${n}.json`, { question: n, answer: `answer ${n}` })).ok, true)
+      const first = await answerRun(ctx, 1)
+      await leadActs(ctx, first, '- [none] Retry policy — the retry budget is enough (docs/retries.md)', 1)
+      const said = 'Ship it: Agent C found nothing to do with your answer to question 1: the retry budget is enough (docs/retries.md)'
+      await waitFor(() => notices(worker).find((message) => message === said))
+      assert.deepEqual(shownBodies(host).filter((body) => body === said), [], 'no desktop notification under the switch')
+      // The log is unchanged by the switch: the outcome line is there with its own words.
+      const acted = eventLines(dir).filter((line) => line.type === 'acted')
+      assert.deepEqual([acted.length, acted[0].outcome, acted[0].text], [1, 'none', 'Agent C found nothing to do with your answer: the retry budget is enough (docs/retries.md)'])
+
+      const second = await answerRun(ctx, 2)
+      await leadActs(ctx, second, '- [for-you] Provider access — grant the team read access to the provider console — after: Other', 2)
+      const action = 'Ship it: an action for you (question 2): grant the team read access to the provider console (after Other)'
+      await waitFor(() => shown(host).find((entry) => entry.body === action))
+      assert.equal(eventLines(dir).filter((line) => line.type === 'needs-you' && line.reason === 'action').length, 1)
+    },
+    { ...QUESTIONS_TEAM, settings: { notifyResults: false } }
+  ))
+
+test('with Waits for you off, the action for the person is written to the log but not shown, and the result of the lead\'s run still is', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker, host } = ctx
+      await triageAsked(ctx)
+      await seeded(host, dir)
+      for (const n of [1, 2]) assert.equal((await sendAnswer(ctx, `a${n}.json`, { question: n, answer: `answer ${n}` })).ok, true)
+      const first = await answerRun(ctx, 1)
+      await leadActs(ctx, first, '- [none] Retry policy — the retry budget is enough (docs/retries.md)', 1)
+      const said = 'Ship it: Agent C found nothing to do with your answer to question 1: the retry budget is enough (docs/retries.md)'
+      await waitFor(() => shown(host).find((entry) => entry.body === said))
+
+      const second = await answerRun(ctx, 2)
+      await leadActs(ctx, second, '- [for-you] Provider access — grant the team read access to the provider console — after: Other', 2)
+      const action = 'Ship it: an action for you (question 2): grant the team read access to the provider console (after Other)'
+      await waitFor(() => notices(worker).find((message) => message === action))
+      assert.deepEqual(shownBodies(host).filter((body) => body === action), [], 'no desktop notification under the switch')
+      assert.equal(eventLines(dir).filter((line) => line.type === 'needs-you' && line.reason === 'action').length, 1)
+    },
+    { ...QUESTIONS_TEAM, settings: { notifyWaits: false } }
+  ))
+
 test('with the lead inactive an answer waits for the lead and runs once it is active again; with no lead it is kept for the person to act on', () =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
@@ -12435,19 +12577,28 @@ test('a rename that changes only the agent name leaves state/questions.json as i
     QUESTIONS_TEAM
   ))
 
-test('on the first read after the change, the questions of the triages the board holds show as open, and no line is written for them', () => {
+test('on the first read after the change, the questions of the triages the board holds show as open, with no line and no notification for them', () => {
   const triageSpec = `# Agent C\n\n---\n\n# Task: Triage — Ship it (round 1)\n\n**Priority:** P1\n**Triages:** tasks/agent-a-ship-it.md (round 1)\n\nTriage it.\n`
   const shipped = Object.assign(finish(taskA('task_1'), 'feat: ship it', TWO_FOLLOW_UPS), { completed_at: '2026-11-09 08:30:00' })
   const triaged = Object.assign(finish({ id: 'task_3', spec: triageSpec, status: 'completed', task_title: 'Agent C: Triage — Ship it (round 1)', created_at: '2026-11-09 09:00:00' }, 'Triaged', ASKS.join('\n')), { completed_at: '2026-11-09 09:10:00' })
   return withBoard(
     { 'agent-a-ship-it.md': TASK_A, 'agent-c-triage-ship-it-r1.md': triageSpec },
-    async ({ dir, bin, worker }) => {
+    async ({ dir, bin, worker, host }) => {
       boardSees(bin, [shipped, triaged])
       await refreshUntil(worker, () => existsSync(join(dir, 'state', 'questions.json')) && storedQuestions(dir).length === 2 || undefined)
       await settle(worker, 2)
       assert.deepEqual(storedQuestions(dir).map((question) => [question.n, question.status]), [[1, 'open'], [2, 'open']])
       assert.deepEqual(questionLines(dir), [], 'not news')
+      assert.deepEqual(shownBodies(host), [], 'the questions of the first read are not news either')
       assert.equal((await taskACard(worker))?.openQuestions, 2)
+
+      // The record is gone (a team folder the board read before it kept one): the triage's questions are added
+      // again on the next read, and still nothing is told: the board's own events were told on the first read.
+      rmSync(join(dir, 'state', 'questions.json'))
+      await refreshUntil(worker, () => existsSync(join(dir, 'state', 'questions.json')) && storedQuestions(dir).length === 2 || undefined)
+      await settle(worker, 2)
+      assert.deepEqual(questionLines(dir), [], 'the questions of the first read are not news, on a board read before')
+      assert.deepEqual(shownBodies(host), [], 'no desktop notification either')
     },
     { ...QUESTIONS_TEAM, tasks: [shipped, triaged] }
   )
@@ -13700,7 +13851,7 @@ test("an answer run in the team's checkout is not told of another card's Approve
       assert.ok(merged.merge?.hash)
 
       await answerReports(ctx, answer)
-      assert.deepEqual(warningNotices(worker).filter((message) => message.includes('on your answer')), [], 'no warning')
+      assert.deepEqual(warningNotices(worker).filter((message) => message.includes('changed the worktree')), [], 'no warning')
       assert.equal(storedQuestions(dir)[0].acted?.changed, undefined, 'no change recorded')
       const step = (await questionHistory(worker)).find((entry) => entry.title === 'Question 1 for you')
       assert.ok(step && !/changed the worktree/.test(`${step.aside} ${step.detail}`), JSON.stringify(step))
@@ -13757,7 +13908,7 @@ test("an answer run in the team's checkout whose end is read while another card'
         await refreshUntil(worker, () => answerRow()?.open === false || undefined, 'cards.json to show the answer run ended')
         assert.equal(eventLines(dir).filter((line) => line.type === 'acted').length, 0, 'the comparison waited for the landing')
         assert.ok(!storedQuestions(dir)[0].acted, 'the answer waits for the next pass')
-        assert.deepEqual(warningNotices(worker).filter((message) => message.includes('on your answer')), [], 'no warning while the landing runs')
+        assert.deepEqual(warningNotices(worker).filter((message) => message.includes('changed the worktree')), [], 'no warning while the landing runs')
       } finally {
         // The landing goes on, then the hook it was held by goes: no later merge in this repository waits for it.
         writeFileSync(release, '')
@@ -13769,7 +13920,7 @@ test("an answer run in the team's checkout whose end is read while another card'
       // The pass after the landing settled finds the board's own merge recorded: no warning, and no change in History.
       await refreshUntil(worker, () => eventLines(dir).find((line) => line.type === 'acted' && line.question === 1))
       await waitForRecordedAnswer(dir, answer.id)
-      assert.deepEqual(warningNotices(worker).filter((message) => message.includes('on your answer')), [], 'no warning')
+      assert.deepEqual(warningNotices(worker).filter((message) => message.includes('changed the worktree')), [], 'no warning')
       assert.equal(storedQuestions(dir)[0].acted?.changed, undefined, 'no change recorded')
       const step = (await questionHistory(worker)).find((entry) => entry.title === 'Question 1 for you')
       assert.ok(step && !/changed the worktree/.test(`${step.aside} ${step.detail}`), JSON.stringify(step))
@@ -13809,7 +13960,7 @@ nodeTest("an answer run in the team's checkout still ignores the board's merge w
       assert.equal(JSON.parse(readFileSync(history, 'utf8')).landing ?? null, null, 'the Merge section was not saved')
 
       await answerReports(ctx, answer)
-      assert.deepEqual(warningNotices(worker).filter((message) => message.includes('on your answer')), [], 'no warning')
+      assert.deepEqual(warningNotices(worker).filter((message) => message.includes('changed the worktree')), [], 'no warning')
       assert.equal(storedQuestions(dir)[0].acted?.changed, undefined, 'no change recorded')
     },
     { ...QUESTIONS_TEAM, git: true }

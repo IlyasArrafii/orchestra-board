@@ -84,7 +84,7 @@ import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
 import { AttentionStore, settleFailedStop, dispatchHealth, workerEnded, hiddenMark, readKilledCheck, RunWatcher, terminalClosed, watchTiming, withAttention, type AttentionEntry, type DispatchHealth } from './run-watch'
 import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeCard, mergeDrafts, resolverAsks, stoppedCheckDraft, type LogDraft } from './event-log'
-import { boardEvents, classifyEscalation, clock, CONTINUE_NOTE, notifyKinds, pauseTiming, reviewerWaits, roundNumber, SentLog, showsNotification, waitKey, type BoardEvent } from './notify'
+import { actionForYouEvent, answerOutcomeEvent, boardEvents, classifyEscalation, clock, CONTINUE_NOTE, notifyKinds, pauseTiming, reviewerWaits, roundNumber, SentLog, showsNotification, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
@@ -4816,8 +4816,12 @@ ${section}` }
     const all = [...read.values()]
     const triages = finishedTriages(all, renamed)
     const drafts: LogDraft[] = []
+    const notices: BoardEvent[] = []
     const changedTrees: string[] = []
     const changedAttention = new Set<string>()
+    // The first read of a team folder is not news, as for the board's own events. The questions it adds (the ones
+    // asked before the record existed) are added silently, and ask for no notification either.
+    const firstRead = !(await sent.seeded(folder))
     await questionsStore.change(folder, async (state) => {
       const now = new Date().toISOString()
       const { added, quiet } = addQuestions(state, triages)
@@ -4867,8 +4871,11 @@ ${section}` }
         question.acted = acted
         question.status = acted.outcome === 'not-acted' ? 'answered' : 'acted'
         drafts.push(actedDraft(question, acted))
+        const outcome = answerOutcomeEvent(question, acted, lead)
+        if (outcome) notices.push(outcome)
         if (acted.outcome !== 'for-you') continue
         drafts.push(actionDraft(question, false))
+        notices.push(actionForYouEvent(question, false))
         // An action whose task is Done already is due at once: it needs no second line.
         const after = acted.after ? cardNamed(acted.after, all, { renamed }) : null
         if (after) question.afterKey = after.key
@@ -4883,12 +4890,15 @@ ${section}` }
         if (!done) continue
         question.afterDue = true
         drafts.push(actionDraft(question, true))
+        notices.push(actionForYouEvent(question, true, !after))
       }
       // The lines before the record: a write that fails leaves the record as it was, and the next pass writes both.
       if (drafts.length) await events.write(folder, drafts)
     })
     for (const key of changedAttention) orca.panels.post('question.attentionChanged', { key })
     for (const text of changedTrees) notice(text, 'warning')
+    // After the record and the log: a write that failed told nothing, and the next pass writes and tells both.
+    if (!firstRead) for (const event of notices) await notify(folder, event)
     await refreshQuestionCounts(folder)
   }
 
