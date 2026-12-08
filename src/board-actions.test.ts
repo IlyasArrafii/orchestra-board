@@ -13364,7 +13364,11 @@ test("an agent rename moves a question whose lead run is acting; when the run re
 
       Object.assign(finish(answerTask, 'Answer', 'Done.\n\n- [wontfix] Retry policy — never — record: out-of-scope/retry-policy.md'), { completed_at: orcaNow() })
       boardSees(bin, fake.tasks)
-      const recorded = await waitForRecordedAnswer(dir, answerTask.id)
+      const recorded = await refreshUntil(
+        worker,
+        () => storedQuestions(dir).find((question) => question.run?.taskId === answerTask.id && question.acted),
+        'the saved answer outcome'
+      )
       assert.deepEqual([recorded.card, recorded.status, recorded.acted?.outcome, recorded.run?.taskId], ['spec:bagus-ship-it', 'acted', 'wontfix', answerTask.id])
       const { item } = (await worker.request('board.item', { key: 'spec:bagus-ship-it' })) as { item: BoardItem }
       assert.deepEqual(questionSteps(item).map((step) => [step.title, step.aside]), [['Question 1 for you', 'acted on · Agent C recorded your answer as a wontfix: Retry policy (out-of-scope/retry-policy.md)']])
