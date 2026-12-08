@@ -530,7 +530,7 @@ export async function createTaskWorktree(env: NodeJS.ProcessEnv, input: { repoRo
 }
 
 /** The board's own files in the checkout, which it keeps changing itself: the team folder and the skill it writes. */
-function boardPathspecs(repoRoot: string, teamFolder: string): string[] {
+export function boardPathspecs(repoRoot: string, teamFolder: string): string[] {
   const team = relative(repoRoot, teamFolder).replace(/\\/g, '/')
   const inside = team !== '' && !team.startsWith('..') && !isAbsolute(team)
   return [...(inside ? [`:(exclude,literal)${team}`] : []), ':(exclude,literal).claude/skills/orchestra-board']
