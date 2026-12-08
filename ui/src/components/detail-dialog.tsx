@@ -409,9 +409,11 @@ export function DetailDialog({
   const chosenReviewer = reviewerChoice ?? prefilledBy ?? (nobodyReviews ? undefined : reviewers[0]?.id)
   // A card left out of the board load keeps no review cards there: its details' review tasks tell its Reviewer row.
   const { hold, roundsText, doneNotReviewed, mergeHold, triage: triageNow } = cardReviewStatus({ ...item, review: card.review }, detail?.triageTasks, { ...snapshot, reviewTasks: detail?.reviewTasks })
+  // The card's hand-back is written and only its worker's start is left (the snapshot's pendingSendBacks): the board retries it.
+  const sendBackPending = snapshot.pendingSendBacks.includes(item.key)
   const step = nextStep({
     item, board: snapshot.board, agents, decision, renamed: snapshot.renamed, items: snapshot.items, review: reviewCard,
-    reviewFailed: snapshot.reviewFailed.includes(item.key), sendBackPending: snapshot.pendingSendBacks.includes(item.key),
+    reviewFailed: snapshot.reviewFailed.includes(item.key), sendBackPending,
     jevConfigured, cleanup, triage: triageNow
   })
   const waitingInNextStep = step && cleanupWaiting
@@ -457,6 +459,7 @@ export function DetailDialog({
       return shown && reviewCard ? { reviewer: personaName(reviewCard.persona, agents), ...shown, note: reviewNote, noteMissing: reviewNoteMissing } : null
     })(),
     triage: triageNow,
+    sendBackPending,
     left: Boolean(cleanup),
     waiting: cleanupWaiting,
     cleanupAsked,

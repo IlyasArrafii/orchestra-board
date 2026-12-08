@@ -538,16 +538,35 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /**
+   * A card's hand-back for its current triage, as `sendBackTriages` plans it: the lead's reasons, the author, and
+   * whether its lines are written already and only the worker's start is left. The current triage is read from the
+   * card's linked triages, as that pass reads it.
+   */
+  function triageHandBack(item: BoardItem, all: BoardItem[], config: TeamConfig): { note: string; by: string; pending: boolean; triage: BoardItem } | null {
+    const triage = currentTriage(item, triageTasksOf(item, all, config.renamed))
+    if (!triage) return null
+    const lead = { id: triage.persona, name: config.agents.find((agent) => agent.id === triage.persona)?.name ?? triage.persona }
+    const sendBack = triageSendBack(item, triage, lead)
+    return sendBack ? { ...sendBack, triage } : null
+  }
+
+  /**
    * The team check runs here, so on each refresh and after each team change (republish): cards that name an agent
    * the board cannot start, a dependency not on the board, or an agent with no prompt. It only reads.
    */
   function snapshotFrom(base: Pick<BoardSnapshot, 'generatedAt' | 'teamFolder' | 'columns'>, state: TeamState, folder: string | null): BoardSnapshot {
     const items = [...fullItems.values()]
-    // A hand-back its worker's start could not make is retried by the board: the card is not a review left with changes.
+    // A hand-back its worker's start could not make is retried by the board: the card is not a review left with
+    // changes. A review's hand-back (automaticSendBack) and the lead's triage one (triageSendBack, the board's or the
+    // person's) both count, so every reader of the list treats them the same.
     const pendingSendBacks = items
       .filter((item) => {
         const review = item.reviewer ? fullItems.get(item.reviewer.key) : null
-        return Boolean(review && automaticSendBack(item, review, state.config.board.reviewRounds, reviewAuthor(item, state.config.agents))?.pending)
+        if (review && automaticSendBack(item, review, state.config.board.reviewRounds, reviewAuthor(item, state.config.agents))?.pending) return true
+        // Only a card in Under Review with a hand-back written can be here: triageSendBack checks both, and its
+        // linked triages are read for those cards alone.
+        if (item.column !== 'Under Review' || !item.review?.lines.length) return false
+        return Boolean(triageHandBack(item, items, state.config)?.pending)
       })
       .map((item) => item.key)
     return {
@@ -4739,13 +4758,7 @@ ${section}` }
   async function sendBackTriages(folder: string): Promise<void> {
     const config = await readConfig(folder)
     const all = () => [...fullItems.values()]
-    const plan = (item: BoardItem) => {
-      const triage = currentTriage(item, triageTasksOf(item, all(), config.renamed))
-      if (!triage) return null
-      const lead = { id: triage.persona, name: config.agents.find((agent) => agent.id === triage.persona)?.name ?? triage.persona }
-      const sendBack = triageSendBack(item, triage, lead)
-      return sendBack ? { ...sendBack, triage } : null
-    }
+    const plan = (item: BoardItem) => triageHandBack(item, all(), config)
     const sent: string[] = []
     const finished: string[] = []
     for (const seen of all()) {
