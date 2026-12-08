@@ -2765,6 +2765,31 @@ function shipWorktree(repo: string, fake: FakeOrca): string {
 
 const hasShipBranch = (repo: string) => String(git(repo, 'branch', '--list', 'orchestra/agent-a-ship-it')).trim() !== ''
 
+test("an agent rename moves a card's long steer updates to its new name, so the Done cleanup after the rename still removes them", () => {
+  const task: OrcaTaskRow = { id: 'task_1', spec: SHIPPED, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }
+  return withBoard(
+    { 'agent-a-ship-it.md': SHIPPED },
+    async ({ dir, bin, fake, worker }) => {
+      fake.tasks.push(task)
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      const kept = keepSteerUpdate(dir, 'spec:agent-a-ship-it')
+      const team = (await worker.request('team.load')) as TeamState
+      const agentA = team.config.agents.find((agent) => agent.id === 'agent-a') as Agent
+      await worker.request('team.saveAgent', { agent: { ...agentA, name: 'Agent Z' }, prompt: '# Agent Z', create: false })
+      const moved = join(dir, 'state', 'steers', `${basename(kept).replace('agent-a', 'agent-z')}`)
+      assert.ok(!existsSync(kept), 'the steer file is gone from the old spec name')
+      assert.ok(existsSync(moved), 'the steer file moves with its card to the new spec name')
+      // The card is Done · Merged after the rename: its long steer update goes with the cleanup.
+      const closed = (await worker.request('task.move', { key: 'spec:agent-z-ship-it', to: 'Done', verdict: 'Merged' })) as { message: string }
+      assert.match(closed.message, /^Wrote "Merged — /)
+      assert.ok(!existsSync(moved), 'the steer file is removed by the Done cleanup')
+      assert.ok(!existsSync(kept), 'no steer file stays under the old spec name')
+    },
+    { agents: [AGENT_B] }
+  )
+})
+
 test("Merged closes every session of the card (each round, the lead's session, the review) and removes the worktree of its merged branch; Approved and a refresh change nothing", () => {
   const tasks: OrcaTaskRow[] = [
     // Round 1 was started by a lead agent from its own session, in another Run: the board has no record of it.

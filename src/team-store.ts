@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import type { Agent, BoardPolicy, BranchMode, ConsultMode, MergeCheckConfig, Picker, ReviewMode, Team, TeamConfig, TeamExport, TeamState } from './protocol'
 import { checkMinutesOf, DEFAULT_CHECK_MINUTES, DEFAULT_MAX_WORKERS, foldOrdinalCase, idFromName, maxWorkersOf, namesAgent, nextAgentId, renamedFrom, reviewRoundsOf, specOwner, specOwnerWithRenamed } from './shared/model'
 import { renameCardHistories } from './card-detail'
-import { readRuns, renameRunRecords, writeSpecWhole } from './task-actions'
+import { readRuns, renameRunRecords, renameSteerFiles, writeSpecWhole } from './task-actions'
 
 export { idFromName }
 
@@ -510,6 +510,7 @@ async function moveAgentSpecs(
   }
   await renameRunRecords(teamFolder, new Map(moves), oldId, newId)
   await renameCardHistories(teamFolder, moves, log)
+  await renameSteerFiles(teamFolder, moves, log)
 }
 
 /**
