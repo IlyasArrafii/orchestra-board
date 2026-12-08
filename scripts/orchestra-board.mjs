@@ -457,8 +457,6 @@ const OLD_EVENTS = join(TEAM_FOLDER, 'state', 'events.1.ndjson')
 const CARDS = join(TEAM_FOLDER, 'state', 'cards.json')
 const ALIVE = join(TEAM_FOLDER, 'state', 'alive')
 const OPEN_COLUMNS = ['In Progress', 'Under Review']
-/** A read logs its events before cards.json. Allow for events outside a read and clock skew (see columnOf). */
-const CARDS_SKEW_MS = 2000
 
 const folded = (text) => String(text ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
 const specName = (ref) => folded(ref).replace(/\\/g, '/').replace(/^(?:.*\/)?tasks\//, '').replace(/\.md$/, '')
@@ -490,6 +488,12 @@ function stampOf(file) {
   } catch {
     return null
   }
+}
+
+/** When the read that wrote cards.json began (ms): its `readAt`, or the file's modification time for one an older board wrote. */
+function readAtOf(state, stamp) {
+  const at = Date.parse(state?.readAt ?? '')
+  return Number.isNaN(at) ? stamp.at : at
 }
 
 /** A card with no spec file: its title without the `<Agent>: ` its Orca task title starts with, when that names an agent; else null. */
@@ -685,6 +689,7 @@ async function watch(args) {
   let state = readCards()
   if (!state) throw new UsageError('The board has not written state/cards.json yet: open it in Orca (the palette command "Orchestra Board: Open board"), and it writes the file after its next read.')
   let cardsStamp = stampOf(CARDS) ?? { at: 0, key: '' }
+  let cardsReadAt = readAtOf(state, cardsStamp)
 
   // The cards it follows, by key and by title (an assign renames a card's spec, and so its key, not its title).
   const keys = new Set()
@@ -710,19 +715,41 @@ async function watch(args) {
   }
   addLinked()
 
-  // Each card's column as its last event says it ('removed' for a removed card), with the event's time: it counts
-  // until a newer cards.json, which is the board's whole view. A read logs its events before it writes cards.json.
-  // Merge, removal, round-started and sent-back events can be written outside a read, so a snapshot written just
-  // after one can still reflect an earlier view. CARDS_SKEW_MS also covers a file clock that differs from Date.now.
+  // Each card's column as its last event says it ('removed' for a removed card), with the event's time. A line counts
+  // while its time is not before the readAt of the cards.json in hand: that read began before it wrote, so a line at or
+  // after it may carry a change the file's view lacks. Before that, the file's row counts. An assign renames a card's
+  // spec, and so its key, not its title: a counting line whose key the file lacks stands for the row of its title.
   const moved = new Map()
-  const rowOf = (key, title) => state.cards.find((row) => row.key === key) ?? state.cards.find((row) => folded(row.title) === folded(title))
-  const columnOf = (key, title) => {
-    const said = moved.get(key)
-    return said && said.at + CARDS_SKEW_MS >= cardsStamp.at ? said.column : (rowOf(key, title)?.column ?? said?.column ?? null)
+  /** The keys cards.json lists now, so a line for a key it dropped can be told from a new one. */
+  let listedKeys = new Set()
+  const rememberListed = () => {
+    listedKeys = new Set(state.cards.map((row) => row.key))
   }
+  rememberListed()
+  const rowOf = (key, title) => state.cards.find((row) => row.key === key) ?? state.cards.find((row) => folded(row.title) === folded(title))
+  /** The card's last line when it counts over the cards.json in hand, else null. */
+  const lineNow = (key) => {
+    const said = moved.get(key)
+    return said && said.at >= cardsReadAt ? said : null
+  }
+  /**
+   * The newest counting line for a title whose key cards.json does not list: the card as it was before the assign. A
+   * rename keeps the title and writes no line of its own, so an `added` or `removed` line is another card that shares
+   * the title, never this one.
+   */
+  const lineRenamedTo = (title) => {
+    const wanted = folded(title)
+    let latest = null
+    for (const [key, said] of moved) {
+      if (said.at < cardsReadAt || said.titleKey !== wanted || listedKeys.has(key) || said.type === 'added' || said.type === 'removed') continue
+      if (!latest || said.at > latest.at) latest = said
+    }
+    return latest
+  }
+  const columnOf = (key, title) => lineNow(key)?.column ?? lineRenamedTo(title)?.column ?? rowOf(key, title)?.column ?? moved.get(key)?.column ?? null
   const record = (event, columns) => {
     const column = event.type === 'removed' ? 'removed' : event.column
-    if (column) columns.set(event.card, { column, at: Date.parse(event.time) || Date.now() })
+    if (column) columns.set(event.card, { column, at: Date.parse(event.time) || Date.now(), label: event.label ?? null, title: event.title, titleKey: folded(event.title), type: event.type, agents: event.agents ?? {} })
   }
 
   /**
@@ -746,26 +773,35 @@ async function watch(args) {
     else for (const line of eventLines(event)) out(line)
   }
 
-  // --since: the log's events of those last minutes first, each card's Done-ness as the earlier lines say it.
-  if (since !== null) {
-    const replay = new Map()
-    for (const line of tail.earlier()) {
-      const wasDone = isDone(replay.get(line.event.card)?.column)
-      record(line.event, replay)
-      if (Date.parse(line.event.time) >= since && shows(line.event, wasDone)) print(line)
-    }
+  // The earlier lines give each card its column by the same rule, so where the cards stand and --until done see them:
+  // a line that shows a card Done closed it before the watch began, so there is nothing left to wait for. --since
+  // prints those of its window, each card's Done-ness as the earlier lines say it.
+  const earlier = new Map()
+  for (const line of tail.earlier()) {
+    const wasDone = isDone(earlier.get(line.event.card)?.column)
+    record(line.event, earlier)
+    if (since !== null && Date.parse(line.event.time) >= since && shows(line.event, wasDone)) print(line)
   }
+  for (const [key, said] of earlier) moved.set(key, said)
 
-  // Where each followed card stands now.
+  // Where each followed card stands now: the line's column when it counts over the file, else the file's row.
+  const lineWork = (said) => Boolean(said) && [said.agents?.worker, said.agents?.reviewer, said.agents?.resolver].some((id) => folded(id) === agent)
   const ownWork = (card) =>
-    [card.worker, card.reviewer, card.resolver].some((id) => folded(id) === agent) || state.tasks.some((task) => task.open && task.card === card.key && folded(task.agent) === agent)
+    [card.worker, card.reviewer, card.resolver].some((id) => folded(id) === agent) ||
+    lineWork(lineRenamedTo(card.title)) ||
+    state.tasks.some((task) => task.open && task.card === card.key && folded(task.agent) === agent)
   const standing = state.cards.filter((card) => {
-    if (isDone(card.column) || needsYou) return false
+    if (isDone(columnOf(card.key, card.title)) || needsYou) return false
     if (!values.length && !agent) return true
     return (values.length && followed(card.key, card.title)) || (agent && ownWork(card))
   })
   for (const card of standing) {
-    out(json ? JSON.stringify({ type: 'state', card: card.key, title: card.title, spec: card.spec, column: card.column, label: card.label }) : `[${clockTime()}] ${card.title} · ${card.column} · ${card.label}`)
+    // A line that counts over the row brings its own label, or none: the row's label belongs to its older column.
+    const said = lineNow(card.key) ?? lineRenamedTo(card.title)
+    const column = said?.column ?? card.column
+    const label = said ? said.label : card.label
+    if (json) out(JSON.stringify({ type: 'state', card: card.key, title: card.title, spec: card.spec, column, label }))
+    else out(`[${clockTime()}] ${card.title} · ${column}${label ? ` · ${label}` : ''}`)
   }
 
   /** --until done: every followed card Done; an agent with no open work; with neither, nothing In Progress or Under Review. */
@@ -774,7 +810,8 @@ async function watch(args) {
       // A followed card no longer listed under its key or its title was removed.
       const open = [...keys].some((key) => {
         const row = state.cards.find((card) => card.key === key)
-        return row ? !isDone(columnOf(row.key, row.title)) : moved.has(key) && !isDone(moved.get(key).column)
+        const said = moved.get(key)
+        return row ? !isDone(columnOf(row.key, row.title)) : Boolean(said) && !isDone(columnOf(key, said.title))
       })
       const openByTitle = state.cards.some((card) => titles.has(folded(card.title)) && !isDone(columnOf(card.key, card.title)))
       if (open || openByTitle) return false
@@ -782,10 +819,16 @@ async function watch(args) {
     if (agent) {
       const busy =
         state.cards.some((card) => (folded(card.worker) === agent && columnOf(card.key, card.title) === 'In Progress') || folded(card.resolver) === agent) ||
+        // A card whose start renamed its key before the read: the line names its worker, the older row may not have it yet.
+        [...moved].some(([key, said]) => lineNow(key)?.column === 'In Progress' && folded(said.agents?.worker) === agent && !listedKeys.has(key)) ||
         state.tasks.some((task) => task.open && folded(task.agent) === agent)
       if (busy) return false
     }
-    if (!values.length && !agent) return !state.cards.some((card) => OPEN_COLUMNS.includes(columnOf(card.key, card.title)))
+    if (!values.length && !agent) {
+      const rows = state.cards.some((card) => OPEN_COLUMNS.includes(columnOf(card.key, card.title)))
+      const lines = [...moved].some(([key]) => !listedKeys.has(key) && OPEN_COLUMNS.includes(lineNow(key)?.column))
+      return !rows && !lines
+    }
     return true
   }
 
@@ -803,7 +846,9 @@ async function watch(args) {
     // Cut off or being replaced: the last good list stays, and the next tick reads it again.
     if (!next) return
     cardsStamp = stamp
+    cardsReadAt = readAtOf(next, stamp)
     state = next
+    rememberListed()
     addLinked()
   }
 

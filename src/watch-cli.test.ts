@@ -1,7 +1,7 @@
 // `orchestra-board watch` on a prepared team folder: the CLI as the board writes it, run on this Node, reading a
 // state/cards.json and a state/events.ndjson the test writes and appends to while the watch runs.
 import { spawn, type ChildProcess } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
@@ -30,6 +30,7 @@ const row = (key: string, title: string, column: CardRow['column'], patch: Parti
 
 /** Ship it runs; Old work is Done; a follow-up of Ship it and a card that depends on it wait; Other is under review by Agent B. */
 const CARDS: CardsState = {
+  readAt: '2026-01-01T00:00:00.000Z',
   cards: [
     row('spec:ship', 'Ship it', 'In Progress'),
     row('spec:old', 'Old work', 'Done'),
@@ -106,6 +107,10 @@ async function withTeam(run: (t: Team, started: Watch[]) => Promise<void>): Prom
     await Promise.all(started.map((w) => Promise.race([w.exit, sleep(2000)])))
   }, () => removeTempFolderWithRetry(t.dir))
 }
+
+/** A one-card board as cards.json holds it; `readAt` null leaves the field out, as a board older than the field wrote it. */
+const oneCard = (readAt: number | null, column: CardRow['column']): string =>
+  JSON.stringify({ ...(readAt === null ? {} : { readAt: new Date(readAt).toISOString() }), cards: [row('spec:retry', 'Retry the upload', column)], tasks: [] })
 
 test('watch prints answer-run marks on Done cards and --needs-you keeps the escalation between the answer and outcome', () =>
   withTeam(async (t, started) => {
@@ -255,6 +260,148 @@ test('--until done exits 0 once the watched cards are Done, also when only cards
     assert.equal(await exited(everything), 0, 'nothing In Progress or Under Review')
   }))
 
+test('a round-started line later than the cards.json readAt keeps --until done running though the row says Backlog, and a later read ends it', () =>
+  withTeam(async (t, started) => {
+    const lineAt = Date.now() - 30_000
+    t.append(event('spec:retry', 'Retry the upload', 'Agent A starts round 1, started by you', { type: 'round-started', time: new Date(lineAt).toISOString(), column: 'In Progress', label: null }))
+    // The board's older read: it began before the start, and its file is written well after the line.
+    t.cards(oneCard(lineAt - 1000, 'Backlog'))
+    utimesSync(join(t.dir, 'state', 'cards.json'), new Date(lineAt + 10_000), new Date(lineAt + 10_000))
+    const agent = watch(t.dir, ['--until', 'done', '--agent', 'agent-a'])
+    const all = watch(t.dir, ['--until', 'done'])
+    started.push(agent, all)
+    await waitFor(() => agent.lines.length >= 1 && all.lines.length >= 1, 'the first lines')
+    assert.deepEqual(shown(agent), ['Retry the upload · In Progress'])
+    assert.deepEqual(shown(all), ['Retry the upload · In Progress'], 'the line counts over the older row')
+    await sleep(300)
+    assert.equal(agent.child.exitCode, null, 'the worker is still on the card')
+    assert.equal(all.child.exitCode, null, 'the card is still In Progress')
+    // A read that began after the line: its row is the board's view now.
+    t.cards(oneCard(lineAt + 60_000, 'Done'))
+    assert.equal(await exited(agent), 0)
+    assert.equal(await exited(all), 0)
+  }))
+
+test('a cards.json whose readAt is after the last line counts over it at once, though the file was written less than 2 seconds after the line', () =>
+  withTeam(async (t, started) => {
+    const lineAt = Date.now() - 1500
+    t.append(event('spec:retry', 'Retry the upload', 'In Progress · Running', { type: 'moved', time: new Date(lineAt).toISOString(), column: 'In Progress', label: 'Running' }))
+    t.cards(oneCard(lineAt + 500, 'Done'))
+    // Under 2 seconds after the line, as the criterion says: the old skew rule would let the line win.
+    utimesSync(join(t.dir, 'state', 'cards.json'), new Date(lineAt + 1000), new Date(lineAt + 1000))
+    const w = watch(t.dir, ['Retry the upload', '--until', 'done'])
+    started.push(w)
+    assert.equal(await exited(w), 0)
+    assert.deepEqual(shown(w), [], 'the row Done counts, not the line before the read')
+  }))
+
+test('a Done line later than the cards.json readAt closes the card for a watch that starts after it', () =>
+  withTeam(async (t, started) => {
+    const lineAt = Date.now() - 5000
+    t.append(event('spec:retry', 'Retry the upload', 'Done · Merged', { type: 'moved', time: new Date(lineAt).toISOString(), column: 'Done', label: 'Merged' }))
+    t.cards(oneCard(lineAt - 1000, 'In Progress'))
+    const w = watch(t.dir, ['Retry the upload', '--until', 'done'])
+    started.push(w)
+    assert.equal(await exited(w), 0)
+    assert.deepEqual(shown(w), [], 'no line for a card the log closed before the watch began')
+  }))
+
+test("a watch that starts prints the line's column for a card whose line is newer than cards.json, with the line's label or none", () =>
+  withTeam(async (t, started) => {
+    const lineAt = Date.now() - 5000
+    t.append(
+      event('spec:retry', 'Retry the upload', 'Agent A starts round 1, started by you', { type: 'round-started', time: new Date(lineAt).toISOString(), column: 'In Progress', label: null }),
+      event('spec:docs', 'Document it', 'In Progress · Changes requested', { type: 'moved', time: new Date(lineAt).toISOString(), column: 'In Progress', label: 'Changes requested' })
+    )
+    t.cards(JSON.stringify({ readAt: new Date(lineAt - 1000).toISOString(), cards: [row('spec:retry', 'Retry the upload', 'Backlog'), row('spec:docs', 'Document it', 'Backlog')], tasks: [] }))
+    const retry = watch(t.dir, ['Retry the upload'])
+    const docs = watch(t.dir, ['Document it'])
+    const json = watch(t.dir, ['Retry the upload', '--json'])
+    const agent = watch(t.dir, ['--until', 'done', '--agent', 'agent-a'])
+    started.push(retry, docs, json, agent)
+    await waitFor(() => retry.lines.length >= 1 && docs.lines.length >= 1 && json.lines.length >= 1, 'the first lines')
+    assert.deepEqual(shown(retry), ['Retry the upload · In Progress'], "the line's column alone when it has no label")
+    assert.deepEqual(shown(docs), ['Document it · In Progress · Changes requested'], "the line's label over the row's")
+    assert.deepEqual(JSON.parse(json.lines[0]), { type: 'state', card: 'spec:retry', title: 'Retry the upload', spec: 'tasks/retry.md', column: 'In Progress', label: null })
+    await sleep(300)
+    assert.equal(agent.child.exitCode, null, 'the line keeps the worker busy')
+  }))
+
+test('a cards.json with no readAt is read by its modification time, with no skew', () =>
+  withTeam(async (t, started) => {
+    const lineAt = Date.now() - 10_000
+    t.append(event('spec:retry', 'Retry the upload', 'Done · Merged', { type: 'moved', time: new Date(lineAt).toISOString(), column: 'Done', label: 'Merged' }))
+    t.cards(oneCard(null, 'In Progress'))
+    utimesSync(join(t.dir, 'state', 'cards.json'), new Date(lineAt + 1000), new Date(lineAt + 1000))
+    const w = watch(t.dir, ['Retry the upload', '--until', 'done'])
+    started.push(w)
+    await waitFor(() => w.lines.length >= 1, 'the standing line')
+    assert.deepEqual(shown(w), ['Retry the upload · In Progress · Running'], "the file's later view counts")
+    await sleep(300)
+    assert.equal(w.child.exitCode, null, 'the Done line is older than the file')
+    t.cards(oneCard(null, 'Done'))
+    assert.equal(await exited(w), 0)
+  }))
+
+test('a watch that starts with an older line for a card whose key a rename replaces ends when cards.json shows it Done', () =>
+  withTeam(async (t, started) => {
+    const addedAt = Date.now() - 20_000
+    t.append(event('spec:retry', 'Retry the upload', 'added to Backlog', { type: 'added', time: new Date(addedAt).toISOString(), column: 'Backlog', label: 'Not started' }))
+    t.cards(JSON.stringify({ readAt: new Date(addedAt - 1000).toISOString(), cards: [row('spec:retry', 'Retry the upload', 'Backlog')], tasks: [] }))
+    const w = watch(t.dir, ['Retry the upload', '--until', 'done'])
+    started.push(w)
+    await waitFor(() => w.lines.length >= 1, 'the standing line')
+    await sleep(300)
+    assert.equal(w.child.exitCode, null, 'Backlog keeps it running')
+    // The assign renamed the key, and that read began after every line of the old one: the old key is renamed, not removed.
+    t.cards(JSON.stringify({ readAt: new Date(Date.now() + 1000).toISOString(), cards: [row('spec:agent-a-retry', 'Retry the upload', 'Done')], tasks: [] }))
+    assert.equal(await exited(w), 0)
+  }))
+
+test('a start line whose renamed key cards.json does not list keeps --until done and its agent running, and prints the card In Progress', () =>
+  withTeam(async (t, started) => {
+    const lineAt = Date.now() - 5000
+    t.append(event('spec:agent-a-retry', 'Retry the upload', 'Agent A starts round 1, started by you', { type: 'round-started', time: new Date(lineAt).toISOString(), column: 'In Progress', label: null, agents: { worker: 'agent-a' } }))
+    // The read began before the start renamed the key, and its row has no worker yet: the line names both.
+    t.cards(JSON.stringify({ readAt: new Date(lineAt - 1000).toISOString(), cards: [row('spec:retry', 'Retry the upload', 'Backlog', { worker: null })], tasks: [] }))
+    const named = watch(t.dir, ['Retry the upload'])
+    const all = watch(t.dir, ['--until', 'done'])
+    const agent = watch(t.dir, ['--until', 'done', '--agent', 'agent-a'])
+    started.push(named, all, agent)
+    await waitFor(() => named.lines.length >= 1, 'the standing line')
+    assert.deepEqual(shown(named), ['Retry the upload · In Progress'])
+    await sleep(300)
+    assert.equal(all.child.exitCode, null, 'the counting line keeps the card open')
+    assert.equal(agent.child.exitCode, null, "the line's worker is busy")
+    t.cards(JSON.stringify({ readAt: new Date(lineAt + 60_000).toISOString(), cards: [row('spec:agent-a-retry', 'Retry the upload', 'Done')], tasks: [] }))
+    assert.equal(await exited(all), 0)
+    assert.equal(await exited(agent), 0)
+  }))
+
+test('a removed card whose title a running card shares neither ends --until done nor hides the running card', () =>
+  withTeam(async (t, started) => {
+    const lineAt = Date.now() - 5000
+    t.append(
+      event('spec:ship', 'Ship it', 'removed', { type: 'removed', time: new Date(lineAt).toISOString(), column: null, label: null }),
+      event('spec:new', 'Old work', 'added to Backlog', { type: 'added', time: new Date(lineAt).toISOString(), column: 'Backlog', label: 'Not started' })
+    )
+    // A removed card's line and an added card's line name other cards, not the rows that share their titles.
+    t.cards(JSON.stringify({ readAt: new Date(lineAt - 1000).toISOString(), cards: [row('spec:ship-2', 'Ship it', 'In Progress'), row('spec:old', 'Old work', 'Done')], tasks: [] }))
+    const plain = watch(t.dir, ['Ship it'])
+    const old = watch(t.dir, ['Old work'])
+    const all = watch(t.dir, ['--until', 'done'])
+    const named = watch(t.dir, ['Ship it', '--until', 'done'])
+    const agent = watch(t.dir, ['--until', 'done', '--agent', 'agent-a'])
+    started.push(plain, old, all, named, agent)
+    await waitFor(() => plain.lines.length >= 1, 'the standing line')
+    assert.deepEqual(shown(plain), ['Ship it · In Progress · Running'], "the removed card's line is not the running card's")
+    await sleep(300)
+    assert.deepEqual(shown(old), [], "the added line is not the Done card's column")
+    assert.equal(all.child.exitCode, null, 'the running card keeps it open')
+    assert.equal(named.child.exitCode, null, 'the followed title is still In Progress')
+    assert.equal(agent.child.exitCode, null, "the running card is the agent's work")
+  }))
+
 test('--since prints the earlier events first, --json prints the log lines as they are, and a last line without a newline shows once it ends', () =>
   withTeam(async (t, started) => {
     const old = event('spec:ship', 'Ship it', 'an hour ago', { time: new Date(Date.now() - 60 * 60_000).toISOString() })
@@ -307,6 +454,7 @@ test('watch <parent> --links follows the follow-up of a parent whose spec is gon
     // Ship it's spec is gone: each of its rounds is a card titled as its Orca task, spec null, oldest first.
     const specLess = (key: string, column: CardRow['column']): CardRow => ({ ...row(key, 'Agent A: Ship it', column), spec: null })
     t.cards({
+      readAt: '2026-01-01T00:00:00.000Z',
       cards: [
         row('spec:retry', 'Retry the upload', 'Backlog', { followUpOf: { text: 'Ship it', key: 'task:task_2' } }),
         row('spec:other', 'Other', 'In Progress'),

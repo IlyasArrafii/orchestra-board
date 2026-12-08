@@ -29,6 +29,8 @@ const consult = (taskId: string, patch: Partial<BoardItem> = {}) =>
   item({ key: `spec:agent-b-consult-${taskId}`, title: 'Consult — Ship it', persona: 'Agent B', specFile: `tasks/agent-b-consult-${taskId}.md`, consults: 'tasks/agent-a-ship-it.md', consultRound: 1, taskId, column: 'In Progress', status: 'dispatched', brief: '## Question\nUse environment settings?\nOr a config file?\n\n## Context\nThe card.', ...patch })
 
 const NAMES: Record<string, string> = { 'agent-a': 'Agent A', 'agent-b': 'Agent B', 'agent-c': 'Agent C' }
+/** The time a read began, as cards.json carries it; the listing tests do not depend on it. */
+const READ_AT = '2026-11-09T08:00:00.000Z'
 const name = (id: string) => NAMES[id] ?? id
 const agents: Agent[] = Object.entries(NAMES).map(([id, name]) => ({ id, name, active: true, role: '', team: null, agent: null, model: null, effort: null, color: '', note: '' }))
 
@@ -514,7 +516,7 @@ test("cards.json lists each card with its links as card keys, and each review, t
   const dependent = item({ key: 'spec:docs', title: 'Document it', specFile: 'tasks/docs.md', dependsOn: ['tasks/agent-a-ship-it.md'] })
   const running = review()
   const finished = triage({ column: 'Done', status: 'completed' })
-  const state = cardsState([parent, followUp, dependent, running, finished], (task) => (task.reviews || task.triages ? parent : null), new Map([['spec:agent-a-ship-it', 'agent-c']]))
+  const state = cardsState([parent, followUp, dependent, running, finished], (task) => (task.reviews || task.triages ? parent : null), new Map([['spec:agent-a-ship-it', 'agent-c']]), READ_AT)
   assert.deepEqual(
     state.cards.map((card) => [card.key, card.column, card.worker, card.reviewer, card.followUpOf?.key ?? null, card.dependsOn.map((link) => link.key), card.resolver]),
     [
@@ -770,7 +772,7 @@ test('cards.json lists a work card with no spec file, each round oldest first wi
   const round2 = item({ key: 'task:task_2', title: 'Agent A: Ship it', column: 'In Progress', state: 'working', taskId: 'task_2', createdAt: '2026-11-09T09:00:00Z' })
   const specLessReview = item({ key: 'task:task_3', title: 'Agent B: Review — Ship it', persona: 'agent-b', column: 'Done', state: 'inline-done', taskId: 'task_3', createdAt: '2026-11-09T10:00:00Z' })
   const followUp = item({ key: 'spec:retry', title: 'Retry the upload', specFile: 'tasks/retry.md', followUpOf: 'Ship it' })
-  const state = cardsState([followUp, round2, specLessReview, round1], () => null, new Map())
+  const state = cardsState([followUp, round2, specLessReview, round1], () => null, new Map(), READ_AT)
   assert.deepEqual(
     state.cards.map((card) => [card.key, card.spec, card.followUpOf?.key ?? null]),
     [

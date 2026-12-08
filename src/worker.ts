@@ -347,6 +347,11 @@ export default function activate(orca: OrcaWorkerApi): void {
    */
   let cacheFolder: string | null = null
   let fullItems = new Map<string, BoardItem>()
+  /**
+   * When the read that made fullItems began (ISO), for state/cards.json's `readAt`: a line at or after it may be newer
+   * than that read's view. Empty before the first read.
+   */
+  let fullItemsReadAt = ''
   /** The rename version when fullItems was read. Null means the read began during a rename, or there is no read yet. */
   let fullItemsRenameVersion: number | null = null
   /**
@@ -676,6 +681,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     const folder = await teamFolder()
     // Clearing clutter must not delay the board: the sweep runs beside the read, and never rejects.
     if (folder) void detached(sweepLeftovers(folder))
+    // Before the read, so a change made after this moment need not be in what the read shows: cards.json says so.
+    const readAt = new Date().toISOString()
     let result: BoardResult
     try {
       // A job that settles during the read may have changed a card the reader already saw.
@@ -684,6 +691,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const [script, state] = folder ? await Promise.all([reader.read(folder), readTeamState(folder)]) : [emptySnapshot(null), NO_TEAM]
       for (const item of script.items) cardReads.set(item, stamp)
       fullItems = new Map(script.items.map((item) => [item.key, item]))
+      fullItemsReadAt = readAt
       fullItemsRenameVersion = readRenameVersion
       // A triage's saved report the board read before: every version of fullItems carries it for its readers.
       withTriageSavedTexts()
@@ -5697,6 +5705,8 @@ ${section}` }
     // A refresh can replace fullItems at any await. Leave newly finished triages to the pass that prepares their reports.
     const config = teamState.config
     const read = fullItems
+    // The read's start travels with the read it made: a refresh may replace fullItems at any await below.
+    const readAt = fullItemsReadAt
     const removingAtRead = new Set(removing.keys)
     await saveMissedReports(folder, [...read.values()]).catch((error) => orca.log(`The reports the mail missed were not kept: ${errorMessage(error)}`))
     await handOverTriageReports(folder, read, config.renamed)
@@ -5740,7 +5750,7 @@ ${section}` }
     // Keep active removals in view until Remove card writes their event. Drop removals that finished during the wait.
     const stillOnBoard = all.filter(({ key }) => !removingAtRead.has(key) || removing.keys.has(key) || fullItems.has(key))
     const observed = withAttention(stillOnBoard, attention.current(folder))
-    const watchState = cardsState(observed, owner, resolvers, config.renamed)
+    const watchState = cardsState(observed, owner, resolvers, readAt, config.renamed)
     await events.observe(folder, observed, drafts, { name, cardOf: owner, agents: config.agents, renamed: config.renamed })
     // The lead's questions after the triage that asked them, and what came of the answers.
     await questionsPass(folder, read, finishedTriages(all, config.renamed)).catch((error) => orca.log(`The lead's questions were not read: ${errorMessage(error)}`))

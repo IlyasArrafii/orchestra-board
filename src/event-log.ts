@@ -185,17 +185,24 @@ export type CardRow = {
 /** A review, triage, consult or the lead's run on an answer of a card, with whether it still runs (`open`). */
 export type TaskRow = { kind: 'review' | 'triage' | 'consult' | 'answer'; key: string; card: string | null; agent: string; column: Column; open: boolean }
 
-export type CardsState = { cards: CardRow[]; tasks: TaskRow[] }
+export type CardsState = {
+  /** When the read this list stands for began (ISO): a line at or after it may be newer than the list. */
+  readAt: string
+  cards: CardRow[]
+  tasks: TaskRow[]
+}
 
 const OVER: ReadonlySet<string> = new Set(['completed', 'failed', 'cancelled', 'canceled'])
 
 /**
  * state/cards.json's content: every work card with its links (a card with no spec file too, with `spec` null), then
- * every review, triage and consult. A card with no spec file lists each of its rounds as a card, oldest first.
+ * every review, triage and consult, and the time the read began (`readAt`). A card with no spec file lists each of its
+ * rounds as a card, oldest first.
  */
-export function cardsState(items: BoardItem[], cardOf: (item: BoardItem) => BoardItem | null, resolvers: Map<string, string>, renamed: RenameMap = {}): CardsState {
+export function cardsState(items: BoardItem[], cardOf: (item: BoardItem) => BoardItem | null, resolvers: Map<string, string>, readAt: string, renamed: RenameMap = {}): CardsState {
   const cards = [...items.filter(isTaskCard), ...items.filter((item) => !isTaskCard(item) && isWorkCard(item)).sort((a, b) => (a.createdAt ?? '').localeCompare(b.createdAt ?? ''))]
   return {
+    readAt,
     cards: cards.map((item) => ({
       key: item.key,
       title: item.title,
