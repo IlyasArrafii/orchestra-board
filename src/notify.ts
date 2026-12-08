@@ -1,7 +1,7 @@
 // What the board tells the person by itself: Orca desktop notifications (with the board's toast), one per card and
 // event, and the escalations that only pause a worker (an idle turn, a usage limit). The worker (worker.ts) decides
 // when; this module keeps the rules, the sent keys and the clock. Node only.
-import { NOTIFY_SETTINGS, type BoardItem, type NotifyKind } from './protocol'
+import { NOTIFY_SETTINGS, type BoardItem, type NotifyKind, type QuestionActed, type QuestionRecord } from './protocol'
 import type { InboxMessage } from './task-actions'
 import { latestReportOf, reportedFailed, reportedFailedText, reportedReviewFailureText, reportedTriageFailureText, reviewChangesWait, reviewVerdict, triageReportItems, triageSummary, type ReviewVerdict, type RoundsHold } from './shared/model'
 
@@ -263,6 +263,55 @@ export function reviewerWaits(items: BoardItem[], name: (persona: string) => str
   return items
     .filter((item) => item.taskId)
     .map((item) => ({ key: waitKey('review', item.taskId as string), kind: 'waits' as const, title: 'Waits for you', body: `${item.title}: ${name(item.persona)} finished; pick a reviewer.`, tone: 'warning' as const, item }))
+}
+
+/**
+ * The notice of what the lead did with the person's answer to a question: kind results, in the warning tone when the
+ * lead did not act. A `for-you` outcome sends none: the action it names is told as a wait (actionForYouEvent). Its key
+ * names the answer run, so a re-answer is news again, and a reload is not.
+ */
+export function answerOutcomeEvent(question: QuestionRecord, acted: QuestionActed, lead: string): BoardEvent | null {
+  const key = `answer:${question.card}:${question.n}:${question.run?.key ?? 'none'}:${question.run?.at ?? question.answer?.at ?? acted.at}`
+  const card = question.title
+  const n = question.n
+  // What follows the lead's first clause ("… as a wontfix: <this>"): the part worth saying beyond the act.
+  const said = acted.text.indexOf(': ')
+  const detail = said < 0 ? '' : acted.text.slice(said + 2)
+  switch (acted.outcome) {
+    case 'ready-for-agent':
+      return { key, kind: 'results', title: 'Task from your answer', body: `${card}: ${lead} wrote a task from your answer to question ${n}: ${acted.task ?? question.thing}`, tone: 'success' }
+    case 'wontfix':
+      return { key, kind: 'results', title: 'Answer recorded as a wontfix', body: `${card}: ${lead} recorded your answer to question ${n} as a wontfix${detail ? `: ${detail}` : ''}`, tone: 'success' }
+    case 'none':
+      return { key, kind: 'results', title: 'Nothing to do with your answer', body: `${card}: ${lead} found nothing to do with your answer to question ${n}${detail ? `: ${detail}` : ''}`, tone: 'success' }
+    case 'not-acted':
+      return { key, kind: 'results', title: 'Answer not acted on', body: `${card}: ${lead} did not act on your answer to question ${n}`, tone: 'warning' }
+    // No lead at all is told when the answer is taken, by the board's own notice; there is no run's outcome to tell.
+    case 'no-lead':
+    case 'for-you':
+      return null
+  }
+}
+
+/**
+ * The notice of an action for the person: kind waits, when it opens and again (`due`) once the task its `— after:`
+ * line names is Done. `afterRemoved`: that card is gone from the board instead of Done. The due notice names the
+ * after card itself, so the action's own words leave out the `(after <task>)` the lead's text ends with.
+ */
+export function actionForYouEvent(question: QuestionRecord, due: boolean, afterRemoved = false): BoardEvent {
+  const said = question.acted?.text.replace(/^.*? says this is for you to do: /, '') ?? question.text
+  const after = question.acted?.after
+  const suffix = after ? ` (after ${after})` : ''
+  const words = suffix && said.endsWith(suffix) ? said.slice(0, -suffix.length) : said
+  return {
+    key: `action:${question.card}:${question.n}:${due ? 'due' : 'open'}:${question.run?.at ?? question.acted?.at ?? ''}`,
+    kind: 'waits',
+    title: due ? 'Action due' : 'Action for you',
+    body: due
+      ? `${question.title}: the action for you from question ${question.n} is due: ${after ?? 'the task it waits for'} is ${afterRemoved ? 'gone' : 'Done'}. ${words}`
+      : `${question.title}: an action for you (question ${question.n}): ${said}`,
+    tone: 'warning'
+  }
 }
 
 /** How the board reads an escalation: Orca's idle turn, a usage limit (with its reset when the text says it), or any other. */
