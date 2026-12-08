@@ -658,7 +658,7 @@ orca plugin types .        # writes .orca/types for type checking
 orca plugin dev load .     # Orca asks for approval the first time
 
 cd ui
-bun run build              # writes ../editor/{index.html, main.js, main.css}
+bun run build              # replaces ../editor/ with index.html, main.js and main.css
 bun run typecheck
 bun run lint               # builds, then fails when editor/ is not what the build writes
 
@@ -670,7 +670,7 @@ orca plugin logs local.orchestra-board
 
 Notes:
 
-- The editor bundle takes in `src/shared/` and `src/protocol.ts` as well as `ui/src/`, so a change there can need the rebuild and the commit of `editor/` too. `bun run lint` in `ui/` builds the editor and fails, naming each file, when a file of `editor/` differs from git's index; run `bun run build` and commit `editor/` to fix it.
+- The editor bundle takes in `src/shared/` and `src/protocol.ts` as well as `ui/src/`, so a change there can need the rebuild and the commit of `editor/` too. The build replaces the entire `editor/` directory. `bun run lint` in `ui/` runs the build, compares the contents of `editor/` with Git's index, and names each differing file. Run `bun run build` and commit `editor/` to fix it.
 - `ui/bun.lock` is for a standalone `bun install` inside `ui/`, which works for building but puts `node_modules` in the plugin folder.
 - Type checking `src/` needs Node's typings: extend `.orca/types/tsconfig.json` in a scratch tsconfig and add `node` to `types`.
 - Orca reloads the plugin on every save in a development folder, so it can crash briefly while several files change. `orca plugin list` should show `running` when you are done.
