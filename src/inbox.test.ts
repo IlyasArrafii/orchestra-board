@@ -139,6 +139,9 @@ test('a session prompt is one line: who the agent is, where its prompts are, and
   assert.match(prompt, /You pick the worker and the reviewer of each task/)
   assert.ok(prompt.includes(START_RULE), 'a session starts teammates only through the board')
   assert.ok(prompt.includes(CHAT_SESSION_RULE), 'a session never coordinates workers itself')
+  assert.equal(prompt.split(STOP_PROCESSES_RULE).length - 1, 1, 'the first message carries the shared rule on stopping processes once')
+  assert.ok(prompt.includes(`${CHAT_SESSION_RULE} ${STOP_PROCESSES_RULE}`), 'the rule follows the chat session rule')
+  assert.ok(!prompt.includes('\r'))
   assert.match(CHAT_SESSION_RULE, /never run `orca orchestration worker-start`, `ask`, `reply` or `check` for board tasks/)
   assert.match(CHAT_SESSION_RULE, /A worker on a dispatched task is not a chat session: it asks questions and consults with `orca orchestration ask`/)
   assert.ok(prompt.includes(`are in ${join('C:', 'repo', '.orca-team', COMMANDS_FILE)}. Keep track of your own work: open by listing your open cards`), 'and opens with its own cards')
@@ -206,6 +209,7 @@ test("sessions/<id>.md and the CLI's session start the same session in any termi
     assert.deepEqual(readdirSync(join(dir, 'sessions')).sort(), ['agent-a.md', 'ana.md', 'lena.md'], 'a brief per agent, none for agents that left')
     const brief = readFileSync(join(dir, 'sessions', 'ana.md'), 'utf8')
     assert.equal(brief, `${sessionBrief({ agent: team.agents[0], teamFolder: dir, hasTeamPrompt: false, picksAgents: true })}\n`)
+    assert.equal(brief.split(STOP_PROCESSES_RULE).length - 1, 1, 'the saved session brief carries the shared rule on stopping processes once')
     assert.match(brief, /You pick the worker and the reviewer/)
     assert.ok((await run(dir, 'help')).includes("gemini takes no effort flag, so it starts on the agent's model without its effort."), 'the help says which CLI starts without the effort')
     const printed = async (...args: string[]) => JSON.parse(await run(dir, 'session', ...args, '--print-only')) as string[]

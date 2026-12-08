@@ -554,6 +554,7 @@ export function sessionBrief(input: SessionAgent): string {
       : 'The board picks the worker of each task and starts it, so write each brief for a worker who has not seen this conversation.',
     START_RULE,
     CHAT_SESSION_RULE,
+    STOP_PROCESSES_RULE,
     `The orchestra-board commands (\`tasks\`, \`assign\`, \`start\`, \`review\`, \`remove\`) are in ${join(teamFolder, COMMANDS_FILE)}. Keep track of your own work: open by listing your open cards as its \`agent <name>\` section says, and check them again before the session ends.`
   ].join(' ')
 }
