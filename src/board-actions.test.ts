@@ -2810,6 +2810,8 @@ test('a --no-ff merge made outside the board moves the Under Review card to Done
       const detail = (await worker.request('board.item', { key: 'spec:agent-a-ship-it' })) as { item: BoardItem }
       assert.deepEqual([detail.item.column, detail.item.state], ['Done', 'merged'])
       assert.deepEqual((detail.item.rounds ?? []).flatMap((round) => (round.commits ?? []).map((commit) => commit.subject)), ['ship it'], "the saved history holds the task's commit")
+      await waitForBoardWork()
+      assert.equal(logLines(dir).some((line) => line.card === detail.item.key && line.type === 'cleanup'), false)
     },
     { git: true, workers: [retained('task_1')] }
   ), () => removeTempFolder(wt))
@@ -13090,11 +13092,14 @@ nodeTest("a merge whose Merged mark failed is finished by the next refresh as th
       boardSees(bin, tasks)
       await worker.request('board.load', { force: true })
       const spec = join(dir, 'tasks', 'agent-a-ship-it.md')
+      const mergeLog = () => logLines(dir).filter((line) => line.card === SHIP_KEY && (line.type === 'merged' || line.type === 'cleanup'))
       chmodSync(spec, 0o444)
       let failed: MergeView | undefined
       try {
         await worker.request('task.merge', { key: SHIP_KEY })
         failed = await mergeEnd(worker)
+        await waitFor(() => mergeLog().find((line) => line.type === 'merged'))
+        assert.deepEqual(mergeLog().map((line) => line.type), ['merged'])
       } finally {
         chmodSync(spec, 0o644)
       }
@@ -13130,6 +13135,16 @@ nodeTest("a merge whose Merged mark failed is finished by the next refresh as th
       assert.deepEqual(stored.cleanupResult?.sessions, { closed: 2, moved: 0, kept: [], error: null })
       // What the Merge section shows with that landing: its Cleanup group, its parts, its count, folded.
       assert.deepEqual(cleanupGroup(stored.cleanupResult, { left: stored.cleanupLeft }), { state: 'passed', passed: 3, total: 3, open: false })
+      await waitForBoardWork()
+      const lines = mergeLog()
+      const identity = ({ card, title, spec, round }: LogLine) => ({ card, title, spec, round })
+      assert.deepEqual(lines.map((line) => line.type), ['merged', 'cleanup'])
+      assert.equal(lines[0].card, item.key)
+      assert.equal(lines[0].title, item.title)
+      assert.deepEqual(identity(lines[1]), identity(lines[0]))
+      assert.equal(lines[1].text, `cleanup: ${stored.cleanup}`)
+      await settle(worker, 1)
+      assert.deepEqual(mergeLog(), lines)
     },
     { git: true, agents: [AGENT_B], workers: [retained('task_1'), retained('task_2')] }
   ), () => removeTempFolder(wt))
@@ -13170,6 +13185,7 @@ nodeTest("a merge whose Merged mark failed while the lead's triage works shows t
       assert.ok(!notice.includes('outside the board'), notice)
 
       // The triage reports: the cleanup runs by itself and the landing gets its parts.
+      assert.deepEqual(cleanupLog(dir), [], 'the waiting cleanup has not run')
       triageReports(ctx, triage, ASKS)
       const after = await refreshUntil(worker, async () => {
         const answered = (await worker.request('task.mergeStatus', { key: TASK_A_KEY })) as { view: MergeView | null }
@@ -13181,6 +13197,7 @@ nodeTest("a merge whose Merged mark failed while the lead's triage works shows t
       assert.deepEqual([after.cleanupResult?.worktree.state, after.cleanupResult?.branch.state, after.cleanupLeft], ['done', 'done', false])
       assert.deepEqual(after.cleanupResult?.sessions, { closed: 3, moved: 0, kept: [], error: null })
       assert.ok(!existsSync(wt) && !hasBranch(repo, 'orchestra/agent-a-ship-it'), 'the cleanup removed them')
+      assert.deepEqual(cleanupLog(dir), [`cleanup: ${after.cleanup}`])
     },
     { ...QUESTIONS_TEAM, git: true }
   ), () => removeTempFolder(wt))
