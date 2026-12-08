@@ -104,6 +104,10 @@ export function useCardDetail(key: string | null, version: number | string): Car
     const subscription = orca.plugin.on('cleanup.finished', (event) => {
       if (event.key === key) load()
     })
+    // The runs a recorded cleanup wait held changed: this card's details stop naming a run that ended.
+    const runsSubscription = orca.plugin.on('cleanup.runsChanged', (event) => {
+      if (event.key === key) load()
+    })
     const questionSubscription = orca.plugin.on('question.attentionChanged', (event) => {
       if (event.key === key) load()
     })
@@ -111,6 +115,7 @@ export function useCardDetail(key: string | null, version: number | string): Car
     return () => {
       live = false
       subscription.dispose()
+      runsSubscription.dispose()
       questionSubscription.dispose()
     }
   }, [key, version])
