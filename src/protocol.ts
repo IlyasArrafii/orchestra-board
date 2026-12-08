@@ -280,7 +280,7 @@ export type BoardItem = {
    */
   triageItems?: TriageListed[] | null
   /**
-   * The board's reading of a finished triage: the text of its saved full report, handed over only when Orca's report
+   * The board's reading of a finished triage: the bracketed lines of its saved full report, handed over when Orca's report
    * lists no items in the board's format, so every reader takes the items by one rule (triageReportItems).
    */
   savedReportText?: string | null

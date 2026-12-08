@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { checkMinutesOf, alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, reviewOfRound, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, specOwnerOf, specOwnerWithRenamed, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementCycle, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, indexByTask, resolveOwnLinks, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
+import { bracketedLine, triageReportLines, checkMinutesOf, alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, reviewOfRound, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, specOwnerOf, specOwnerWithRenamed, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementCycle, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, indexByTask, resolveOwnLinks, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
 import { parseMarkdown } from './markdown'
 import { lightDoneItem } from '../board-source'
 
@@ -2011,6 +2011,34 @@ test("a triage report reads one item per line, and only blocking items in the bo
   }
   const changed = { ...triage('- [ready-for-agent] x — task: y'), rounds: [{ round: 1, taskId: 't', title: null, status: 'completed', createdAt: null, completedAt: null, report: null, worktreeChanged: '`git status` changed' }] }
   assert.equal(triageVerdict(card(), [changed], 'Lead')?.changed, '`git status` changed')
+})
+
+test('the saved triage report can be reduced to bracketed lines without changing its items or raw lines', () => {
+  const lines = [
+    '- [blocks] Retry on timeout — the upload hangs',
+    '- [x] Verified the current behavior',
+    '  2. [unrecognized] Confirm the timeout',
+    '- [needs-info] Quota — What is the quota?'
+  ]
+  const full = [
+    '# Triage',
+    'The upload still needs work.',
+    lines[0],
+    '- [ ] Recheck the timeout',
+    lines[1],
+    '> - [blocks] This finding is quoted from an earlier report',
+    lines[2],
+    '',
+    lines[3],
+    'End of report.'
+  ].join('\r\n')
+  const cut = triageReportLines(full)
+  assert.deepEqual(cut.split('\n'), lines)
+  assert.ok(cut.split('\n').every((line) => bracketedLine(line) !== null))
+  const whole = triageReportItems({ report: null, savedReportText: full })
+  assert.equal(whole.items.length, 2)
+  assert.deepEqual(whole.raw, [lines[1], lines[2].trim()])
+  assert.deepEqual(triageReportItems({ report: null, savedReportText: cut }), whole)
 })
 
 test("a triage's items come from Orca's report when it lists them, else from the saved full report the board hands over", () => {

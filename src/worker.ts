@@ -90,7 +90,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { cardNamed, isAction, latestReportOf, linkedSpecFile, parseUtc, personSendBackPending, questionOpen, reportedFailed, triageReportItems } from './shared/model'
+import { cardNamed, isAction, latestReportOf, linkedSpecFile, parseUtc, personSendBackPending, questionOpen, reportedFailed, triageReportItems, triageReportLines } from './shared/model'
 import { joinAnd, withSentenceStop } from './shared/sentence'
 import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, roundsHoldMergeText, reviewOfRound, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementCycle, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
@@ -350,11 +350,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** The rename version when fullItems was read. Null means the read began during a rename, or there is no read yet. */
   let fullItemsRenameVersion: number | null = null
   /**
-   * The saved full-report text of each finished triage whose Orca report lists no items in the board's format, by task
-   * id (null: the card's history keeps none). Read once per task and applied to every rebuild of fullItems (refresh),
-   * so a refresh between the hand-over and a reader cannot lose the text; cleared when a report is saved.
+   * The saved report's triage lines for each finished triage whose Orca report lists no items, by task id.
+   * Null means the card's history has no saved report or that report has no bracketed lines.
+   * Read once per task and applied to every rebuild of fullItems (refresh), so a refresh between hand-over
+   * and a reader cannot lose the text. Cleared when a report is saved.
    */
   const triageSavedText = new Map<string, string | null>()
+  /** Advance only after saveFullReport resolves, with the cache deletion, so an in-flight read detects the write. */
+  let reportSaveVersion = 0
   const cardReads = new WeakMap<BoardItem, number>()
   let teamState: TeamState | null = null
   let signature = ''
@@ -1433,6 +1436,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     if (!target) return false
     const saved = await saveFullReport(folder, target.card.key, target.task, target.path, await runWorktree(folder, taskId))
     // The saved text may have changed: the next read keeps it for the triage again.
+    reportSaveVersion += 1
     triageSavedText.delete(taskId)
     if (saved.relative) orca.log(`The report path of "${target.title}" was not absolute, and its task has no worktree to read it in: ${target.path}`)
     else if (saved.missing) orca.log(`The report file of "${target.title}" was gone when the agent reported: ${saved.path}`)
@@ -1529,6 +1533,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           const file = reportFilePath(target.path, worktree)
           if (!file || !existsSync(file)) continue
           await saveFullReport(folder, target.card.key, target.task, target.path, worktree)
+          reportSaveVersion += 1
           triageSavedText.delete(taskId)
           reportsChecked.add(taskId)
         } catch (error) {
@@ -1541,13 +1546,13 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   /**
-   * Hands each finished triage the text of its saved full report when Orca's report lists no items in the board's
+   * Hands each finished triage the lines of its saved full report when Orca's report lists no items in the board's
    * format, so the notice, the event log, the questions and the send-back read its items by one rule. The text is kept
    * by task id (triageSavedText), read once per task, and every rebuild of fullItems carries it (refresh); the card's
-   * history is read once per card.
+   * history is shared within the pass until a report save makes it stale.
    */
   async function handOverTriageReports(folder: string, read: Map<string, BoardItem>, renamed: TeamConfig['renamed']): Promise<void> {
-    const histories = new Map<string, CardHistory | null>()
+    const histories = new Map<string, { version: number; history: CardHistory | null }>()
     for (const item of read.values()) {
       if (!item.triages || item.status !== 'completed' || !item.taskId) continue
       if (triageSavedText.has(item.taskId)) continue
@@ -1557,15 +1562,20 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         continue
       }
       const card = cardOf(item, read, renamed)
-      if (!histories.has(card.key)) {
-        try {
-          histories.set(card.key, await readCardHistory(folder, card.key))
-        } catch (error) {
-          orca.log(`The saved report of "${card.title}" was not read: ${errorMessage(error)}`)
-          continue
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const version = reportSaveVersion
+        let snapshot = histories.get(card.key)
+        if (snapshot?.version !== version) {
+          const history = await readCardHistory(folder, card.key)
+          // A mail handler can save while this read waits. Retry before telling readers what the triage found.
+          if (version !== reportSaveVersion) continue
+          snapshot = { version, history }
+          histories.set(card.key, snapshot)
         }
+        const text = savedReport(snapshot.history, item.taskId)?.text
+        triageSavedText.set(item.taskId, text ? triageReportLines(text) || null : null)
+        break
       }
-      triageSavedText.set(item.taskId, savedReport(histories.get(card.key) ?? null, item.taskId)?.text ?? null)
     }
     withTriageSavedTexts(read)
     if (read !== fullItems) withTriageSavedTexts()

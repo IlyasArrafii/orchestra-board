@@ -4,7 +4,7 @@
 import { access, open, readFile, rename, rm } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { Agent, BoardItem, CardLinkTargets, FollowUpWhy, MergeView, QuestionRecord, RoundCommit, RoundPick, SavedReportInfo, TaskRound, TriageListed } from './protocol'
-import { briefField, briefSection, cardNamed, countsAsFailed, dependencyResolver, followUpCards, followUps, followUpWhy, indexByTask, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, personaName, resolveOwnLinks, triageCounts, triageListOf, triageReportItems, triageRunning, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
+import { briefField, briefSection, cardNamed, countsAsFailed, dependencyResolver, followUpCards, followUps, followUpWhy, indexByTask, isTaskCard, latestReportOf, linkedSpecFile, ownerOf, personaName, resolveOwnLinks, triageCounts, triageListOf, triageReportItems, triageReportLines, triageRunning, type EarlierRound, type RenameMap, type TriageItem } from './shared/model'
 import { assignCommits, branchCommits, branchRange, landingMerge, runGit, safeBranch, type GitRunner } from './git-history'
 import { joinAnd } from './shared/sentence'
 import { consultAnswerFile, retryRefused, writeWhole, type CardConsult, type CardReport, type RecordedRun, type RemovedCard } from './task-actions'
@@ -633,13 +633,14 @@ export function keptTriageItems(history: CardHistory | null, taskId: string | nu
 }
 
 /**
- * A triage's board item with the text of its saved full report, handed over only when Orca's report lists no items in
+ * A triage's board item with the lines of its saved full report, handed over only when Orca's report lists no items in
  * the board's format, so every reader takes the items by triageReportItems; otherwise the item unchanged.
  */
 export function withTriageSavedReport(triage: BoardItem, history: CardHistory | null): BoardItem {
   if (!triage.triages || triageReportItems(triage).items.length) return triage
   const saved = savedReport(history, triage.taskId ?? '')?.text
-  return saved ? { ...triage, savedReportText: saved } : triage
+  const lines = saved ? triageReportLines(saved) : ''
+  return lines ? { ...triage, savedReportText: lines } : triage
 }
 
 /** One of a card's triages, with the report and the items the board has of it. */
