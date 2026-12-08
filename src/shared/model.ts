@@ -1838,6 +1838,25 @@ export function dependencyResolver(items: BoardItem[], renamed: RenameMap = {}) 
 }
 
 /**
+ * Resolves a card's own links for both board.load and board.item. Depends on and Follow-up of use the board's
+ * dependency resolver, including renames, and Orca dependencies use its task ID index. Missing and self links
+ * have no entry.
+ */
+export function resolveOwnLinks(item: BoardItem, resolve: ReturnType<typeof dependencyResolver>, byTask: ReadonlyMap<string, BoardItem>) {
+  const refs = new Map<string, BoardItem>()
+  const deps = new Map<string, BoardItem>()
+  for (const ref of [...item.dependsOn, ...(item.followUpOf ? [item.followUpOf] : [])]) {
+    const target = resolve(ref, item)
+    if (target && target.key !== item.key) refs.set(ref, target)
+  }
+  for (const id of item.deps) {
+    const target = byTask.get(id)
+    if (target && target.key !== item.key) deps.set(id, target)
+  }
+  return { refs, deps }
+}
+
+/**
  * One card in a "Linked work tasks" group. `waited` in `blockedBy`: the card keeps this one from starting (this one
  * waits, or Orca queues its start behind this Orca dependency, and the card is not Done); in `blocks`: the card is not
  * Done; in `followUps`: the follow-up also depends on this card and waits for it.
