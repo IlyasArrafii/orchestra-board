@@ -879,10 +879,10 @@ test("TAP unquotes util.inspect's cut one-line message instead of keeping its st
   )
 })
 
-test('a TAP one-line error cut by the line cap loses its opening quote and its half escape', () => {
+test('a TAP one-line error of many backslashes, cut by the line cap, keeps its backslashes and loses its opening quote', () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-tap-line-'))
   writeFileSync(
-    join(dir, 'line.test.mjs'),
+    join(dir, 'slash.test.mjs'),
     [
       "import { test } from 'node:test'",
       "test('a long slash and control message', () => { throw new Error('q' + String.fromCharCode(92).repeat(5993) + String.fromCharCode(1)) })",
@@ -891,15 +891,175 @@ test('a TAP one-line error cut by the line cap loses its opening quote and its h
   )
   return runWithCleanup(
     async () => {
-      const tap = captureRun(dir, ['--test', '--test-reporter=tap', 'line.test.mjs'])
+      const tap = captureRun(dir, ['--test', '--test-reporter=tap', 'slash.test.mjs'])
       const line = tap.split('\n').find((text) => text.startsWith('  error:'))
       assert.ok(line && line.length > 12_000, `${line?.length} characters`)
       const failing = failingTests(tap, dir)
       assert.ok(failing)
-      assert.equal(failingDetail(failing), '1 failing test: line.test.mjs:2 a long slash and control message')
+      assert.equal(failingDetail(failing), '1 failing test: slash.test.mjs:2 a long slash and control message')
       const [, error] = failing.block.split('\n')
+      // The block's own cap cuts the value here, so the line ends in one "…": every backslash before it is whole text.
       assert.match(error, /^ {2}q\\+…$/)
       assert.ok(!failing.block.includes("'"), 'no quote reaches the block')
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test('a TAP one-line error the line cap cut right after an escaped quote keeps the quote and ends in one ellipsis', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-tap-quote-cut-'))
+  writeFileSync(
+    join(dir, 'quotecut.test.mjs'),
+    [
+      "import { test } from 'node:test'",
+      "test('a cut after an escaped quote', () => {",
+      "  const all = String.fromCharCode(39) + String.fromCharCode(34) + String.fromCharCode(96)",
+      "  throw new Error(all + 'ab' + String.fromCharCode(1).repeat(2995) + 'xx' + String.fromCharCode(39) + 'more')",
+      '})',
+      ''
+    ].join('\n')
+  )
+  return runWithCleanup(
+    async () => {
+      const tap = captureRun(dir, ['--test', '--test-reporter=tap', 'quotecut.test.mjs'])
+      const line = tap.split('\n').find((text) => text.startsWith('  error:'))
+      // util.inspect picks single quotes and writes the message's own `'` as `\'`, which is where the cap cuts here.
+      assert.ok(line && line.length > 12_000, `${line?.length} characters`)
+      assert.ok(line.slice(0, 12_000).endsWith(String.fromCharCode(92, 39)), JSON.stringify(line.slice(11_994, 12_000)))
+      const failing = failingTests(tap, dir)
+      assert.ok(failing)
+      assert.equal(failingDetail(failing), '1 failing test: quotecut.test.mjs:2 a cut after an escaped quote')
+      const [, error] = failing.block.split('\n')
+      // The escaped quote is whole text: it stays, the value is still read as cut, and the cut is marked once.
+      assert.equal(error, '  ' + String.fromCharCode(39, 34, 96) + 'ab' + String.fromCharCode(1).repeat(2995) + "xx'…")
+      assert.ok(!error.includes('……'), 'one ellipsis, not two')
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test('a TAP one-line error whose message holds colour codes reaches the block without them', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-tap-colour-'))
+  writeFileSync(
+    join(dir, 'colour.test.mjs'),
+    [
+      "import { test } from 'node:test'",
+      "test('a coloured message', () => {",
+      "  const esc = String.fromCharCode(27)",
+      "  throw new Error(esc + '[31mbuild failed' + esc + '[39m')",
+      '})',
+      ''
+    ].join('\n')
+  )
+  return runWithCleanup(
+    async () => {
+      const tap = captureRun(dir, ['--test', '--test-reporter=tap', 'colour.test.mjs'])
+      // util.inspect writes the ESC as the text `\x1B`, which the strip on the line cannot see: only the decoded value can.
+      assert.ok(tap.includes('\\x1B[31mbuild failed'), tap.split('\n').find((text) => text.startsWith('  error:')))
+      const failing = failingTests(tap, dir)
+      assert.ok(failing)
+      assert.equal(failingDetail(failing), '1 failing test: colour.test.mjs:2 a coloured message')
+      assert.ok(!failing.block.includes('\u001b'), 'the block holds no escape character')
+      const [, error] = failing.block.split('\n')
+      assert.equal(error, '  build failed')
+      // The spec block of the same failure reads the same, where the line's own strip already removed the codes.
+      const spec = failingTests(captureRun(dir, ['--test', 'colour.test.mjs']), dir)
+      assert.ok(spec)
+      assert.equal(spec.block.split('\n')[1], '  Error: build failed')
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test('a TAP one-line error the line cap cut right after an escaped backslash keeps the literal text after it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-tap-line-'))
+  writeFileSync(
+    join(dir, 'line.test.mjs'),
+    [
+      "import { test } from 'node:test'",
+      "test('a slash and literal x', () => { throw new Error(String.fromCharCode(1).repeat(2996) + 'aaa' + String.fromCharCode(92) + 'x more text after') })",
+      ''
+    ].join('\n')
+  )
+  return runWithCleanup(
+    async () => {
+      const tap = captureRun(dir, ['--test', '--test-reporter=tap', 'line.test.mjs'])
+      const line = tap.split('\n').find((text) => text.startsWith('  error:'))
+      // The reader keeps 12,000 characters of a line; here the cut lands right after `aaa`, the escaped backslash and
+      // the literal `x` that follows it.
+      assert.ok(line && line.length > 12_000, `${line?.length} characters`)
+      assert.ok(line.slice(0, 12_000).endsWith('aaa' + String.fromCharCode(92, 92, 120)), JSON.stringify(line.slice(11_994, 12_000)))
+      const failing = failingTests(tap, dir)
+      assert.ok(failing)
+      assert.equal(failingDetail(failing), '1 failing test: line.test.mjs:2 a slash and literal x')
+      const [, error] = failing.block.split('\n')
+      // The escaped backslash and the literal `x` are whole text: only an escape the cut left half written is dropped.
+      assert.ok(error.endsWith('aaa' + String.fromCharCode(92) + 'x…'), JSON.stringify(error.slice(-12)))
+      assert.equal(error, '  ' + String.fromCharCode(1).repeat(2996) + 'aaa' + String.fromCharCode(92) + 'x…')
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test('a TAP one-line error of control characters, cut inside an escape, loses the quote, keeps the characters and ends in one ellipsis', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-tap-cut-line-'))
+  writeFileSync(
+    join(dir, 'cutline.test.mjs'),
+    [
+      "import { test } from 'node:test'",
+      "test('mostly control characters', () => { throw new Error('S' + String.fromCharCode(1).repeat(3010) + 'END') })",
+      ''
+    ].join('\n')
+  )
+  return runWithCleanup(
+    async () => {
+      const tap = captureRun(dir, ['--test', '--test-reporter=tap', 'cutline.test.mjs'])
+      const line = tap.split('\n').find((text) => text.startsWith('  error:'))
+      // The reader keeps 12,000 characters of a line: `S`, 2,997 whole escapes, and the backslash of the next one.
+      assert.ok(line && line.length > 12_000, `${line?.length} characters`)
+      assert.ok(line.slice(0, 12_000).endsWith(String.fromCharCode(92)), JSON.stringify(line.slice(11_994, 12_000)))
+      const failing = failingTests(tap, dir)
+      assert.ok(failing)
+      assert.equal(failingDetail(failing), '1 failing test: cutline.test.mjs:2 mostly control characters')
+      const [, error] = failing.block.split('\n')
+      // Under the block's cap for one test: the cut is marked by the ellipsis alone, not by a dropped line.
+      assert.ok(error.length < 5900, `${error.length} characters`)
+      assert.ok(!failing.block.includes('more line'), failing.block.slice(-40))
+      // The dropped quote, the undone escapes, the dropped half escape and the cut's ellipsis, all at once.
+      assert.equal(error, '  S' + String.fromCharCode(1).repeat(2997) + '…')
+      assert.ok(!error.includes('\\'), 'no escape text is left')
+      assert.ok(!error.includes('……'), 'one ellipsis, not two')
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
+test('a TAP one-line error cut inside a colour code keeps no fragment of it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-tap-cut-csi-'))
+  writeFileSync(
+    join(dir, 'csicut.test.mjs'),
+    [
+      "import { test } from 'node:test'",
+      "test('a cut inside a colour code', () => {",
+      "  const esc = String.fromCharCode(27)",
+      "  throw new Error('abcdefgh' + String.fromCharCode(1).repeat(2994) + esc + '[31mred')",
+      '})',
+      ''
+    ].join('\n')
+  )
+  return runWithCleanup(
+    async () => {
+      const tap = captureRun(dir, ['--test', '--test-reporter=tap', 'csicut.test.mjs'])
+      const line = tap.split('\n').find((text) => text.startsWith('  error:'))
+      // The line cap keeps `\x1B[3`, the start of a colour code with no final byte.
+      assert.ok(line && line.length > 12_000, `${line?.length} characters`)
+      assert.ok(line.slice(0, 12_000).endsWith('\\x1B[3'), JSON.stringify(line.slice(11_994, 12_000)))
+      const failing = failingTests(tap, dir)
+      assert.ok(failing)
+      assert.equal(failingDetail(failing), '1 failing test: csicut.test.mjs:2 a cut inside a colour code')
+      const [, error] = failing.block.split('\n')
+      // No fragment of the unfinished code reaches the block, and the cut is still marked once.
+      assert.equal(error, '  abcdefgh' + String.fromCharCode(1).repeat(2994) + '…')
     },
     () => removeTempFolder(dir)
   )

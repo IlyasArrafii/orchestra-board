@@ -483,27 +483,65 @@ function specFailures(text: string): Failure[] {
 /** An escape the line cap cut in half: nothing of it can be undone, so the kept start of it is dropped. */
 const TAP_CUT_ESCAPE = /\\(?:u\{[0-9a-fA-F]*|u[0-9a-fA-F]{0,3}|x[0-9a-fA-F]?)?$/
 
+/** An ANSI control sequence the line cap cut before its final byte: no terminal would act on it, so it is dropped. */
+const TAP_CUT_CSI = /\u001b\[[0-?]*[ -/]*$/
+
+/**
+ * Whether the quote at the end of `text` closes the value. An escaped quote is written `\'`, so only an even count of
+ * backslashes precedes a closing one: a cut that lands right after `\'` ends in the quote without closing the value.
+ */
+function tapCloses(text: string, quote: string): boolean {
+  let at = text.length - 1
+  if (at < 0 || text[at] !== quote) return false
+  let before = 0
+  for (at -= 1; at >= 0 && text[at] === '\\'; at -= 1) before += 1
+  return before % 2 === 0
+}
+
+/**
+ * The kept start of a quoted value the line cap cut. Only an escape the cut left half written is dropped: a backslash
+ * opens one only when an even count of backslashes precedes it. An escaped backslash followed by literal text is whole,
+ * so it stays (an odd count means the matched backslash is itself escaped).
+ */
+function tapCutBody(body: string): string {
+  const cut = TAP_CUT_ESCAPE.exec(body)
+  if (!cut) return body
+  let before = 0
+  for (let at = cut.index; at > 0 && body[at - 1] === '\\'; at -= 1) before += 1
+  return before % 2 === 0 ? body.slice(0, cut.index) : body
+}
+
 /**
  * A string as node's TAP reporter writes an inspected one: single quotes, double quotes or backticks, its JS escapes
- * undone. util.inspect picks the quote kind itself, so all three go through the same escape rules.
+ * undone. util.inspect picks the quote kind itself, so all three go through the same escape rules. A value the line cap
+ * cut ends in "…", since the block marks every cut it shows; the escape codes it decoded to are stripped, as the line
+ * the value came from held only their `\x1B` text, and an ANSI sequence the cut left unfinished goes with them.
  */
 function tapScalar(value: string): string {
   if (value.length < 2 || !/^['"`]/.test(value[0])) return value
   const quote = value[0]
   let body: string
-  if (value.endsWith(quote)) {
+  let cut = false
+  if (tapCloses(value, quote)) {
     body = value.slice(1, -1)
   } else {
     // util.inspect cuts a one-line value past 10,000 characters as `'start…'... 140000 more characters`.
-    const cut = /^([\s\S]*)\.\.\. \d+ more characters$/.exec(value.slice(1))
-    // A quoted value with no closing quote was cut by the line cap: the text kept is still its start.
-    body = cut && cut[1].endsWith(quote) ? cut[1].slice(0, -1) : value.slice(1).replace(TAP_CUT_ESCAPE, '')
+    const inspected = /^([\s\S]*)\.\.\. \d+ more characters$/.exec(value.slice(1))
+    if (inspected && tapCloses(inspected[1], quote)) {
+      body = inspected[1].slice(0, -1)
+    } else {
+      // A quoted value with no closing quote was cut by the line cap: the text kept is still its start.
+      body = tapCutBody(value.slice(1))
+      cut = true
+    }
   }
-  return body.replace(/\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)/g, (_, code: string) => {
+  const decoded = body.replace(/\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)/g, (_, code: string) => {
     if (code.startsWith('u{')) return String.fromCodePoint(parseInt(code.slice(2, -1), 16))
     if (code.startsWith('u') || code.startsWith('x')) return String.fromCharCode(parseInt(code.slice(1), 16))
     return code === 'n' ? '\n' : code === 'r' ? '\r' : code === 't' ? '\t' : code === 'b' ? '\b' : code === 'f' ? '\f' : code === 'v' ? '\v' : code === '0' ? '\0' : code
   })
+  const text = stripAnsi(cut ? decoded.replace(TAP_CUT_CSI, '') : decoded)
+  return cut ? `${text}…` : text
 }
 
 /** The fields the reader uses. node writes a whole expected/actual too, which is never read and never kept. */
