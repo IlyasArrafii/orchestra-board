@@ -4929,7 +4929,8 @@ ${section}` }
         drafts.push(actionDraft(question, true))
         notices.push(actionForYouEvent(question, true, !after))
       }
-      // The lines before the record: a write that fails leaves the record as it was, and the next pass writes both.
+      // The record is saved either way: the log only tells. A line the log could not take is kept in the worker's
+      // memory and goes out with its next write, with the time it happened, unless the worker stops first.
       if (drafts.length) await events.write(folder, drafts)
     })
     for (const key of changedAttention) orca.panels.post('question.attentionChanged', { key })
@@ -5125,7 +5126,8 @@ ${section}` }
         question.acted = noLead(lead.none, at)
         drafts.push(actedDraft(question, question.acted))
       } else if (input.kind === 'answer' && 'inactive' in lead) question.status = 'waits-for-lead'
-      // The lines before the record: a write that fails records nothing, and the request says so.
+      // The answer is recorded either way: the log only tells. A line the log could not take is kept in the worker's
+      // memory and goes out with its next write, unless the worker stops first.
       await events.write(folder, drafts)
       return null
     })

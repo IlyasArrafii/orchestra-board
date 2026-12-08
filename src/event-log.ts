@@ -606,6 +606,11 @@ export function resolverAsks(card: MergeCard, resolver: { agent: string; name: s
 
 const stateFile = (folder: string, name: string) => join(folder, STATE_DIR, name)
 
+/** The ids of the lines in a folder's two log files. */
+async function logIds(folder: string): Promise<string[]> {
+  return [...(await idsIn(stateFile(folder, OLD_EVENTS_FILE))), ...(await idsIn(stateFile(folder, EVENTS_FILE)))]
+}
+
 /** The ids of the lines in a log file (a cut-off last line is left out). */
 async function idsIn(file: string): Promise<string[]> {
   if (!existsSync(file)) return []
@@ -626,11 +631,18 @@ async function idsIn(file: string): Promise<string[]> {
  * The log of each team folder: one writer at a time per folder, so lines never interleave. Each pass's lines go out
  * in one append, then the memory once; the ids already in the log count as written, so a stop between the two never
  * writes a line twice.
+ *
+ * A line a `write` could not append (the file held by another program for a moment) is kept in memory, per folder, and
+ * goes out first with the folder's next write or read, whichever comes first, with the time its event happened. A
+ * kept line whose id is in the log by then is dropped, and the kept lines are capped like the log's other keys: a
+ * worker that stops loses them. A read's own lines are not kept: the next read finds them again.
  */
 export class EventLog {
   private readonly memories = new Map<string, Promise<{ memory: Memory; logged: Set<string> }>>()
   private chain: Promise<void> = Promise.resolve()
   private readonly saved = new Map<string, string>()
+  /** The lines an append did not take, per folder, oldest first. */
+  private readonly kept = new Map<string, LogLine[]>()
 
   constructor(private readonly log: (message: string) => void) {}
 
@@ -645,7 +657,7 @@ export class EventLog {
         } catch {
           // No memory, or one cut off: the board seeds again (no lines for what it shows now).
         }
-        const logged = new Set([...(await idsIn(stateFile(folder, OLD_EVENTS_FILE))), ...(await idsIn(stateFile(folder, EVENTS_FILE)))])
+        const logged = new Set(await logIds(folder))
         return { memory, logged }
       })()
       this.memories.set(folder, loaded)
@@ -658,6 +670,45 @@ export class EventLog {
     const next = this.chain.then(job).catch((error: unknown) => this.log(`The board's event log was not written: ${error instanceof Error ? error.message : String(error)}`))
     this.chain = next
     return next
+  }
+
+  /**
+   * The lines this folder kept, without those whose id is in the log by now: a line is never written twice. They keep
+   * the time their event happened, so a watch reads them where they belong.
+   */
+  private async takeKept(folder: string, logged: Set<string>): Promise<LogLine[]> {
+    const held = this.kept.get(folder)
+    if (!held?.length) return []
+    this.kept.delete(folder)
+    // The log as it is now, not as this writer last saw it: a line's id may have got in meanwhile (a read wrote it).
+    // Only added to: a read that fails says nothing, and must not forget the ids this writer knows.
+    for (const id of await logIds(folder)) logged.add(id)
+    return held.filter((line) => !logged.has(line.id))
+  }
+
+  /** Keeps the lines an append did not take, past the cap the oldest go: one job at a time, so no line is kept twice. */
+  private keep(folder: string, lines: LogLine[]): void {
+    if (lines.length) this.kept.set(folder, lines.slice(-OTHER_KEYS_LIMIT))
+  }
+
+  /**
+   * The folder's kept lines first, then `drafts` as the lines of now, in one append. An append that fails keeps its
+   * lines when `keepFailed` is set (a write's: nothing finds them again), and only the ones kept before it otherwise
+   * (a read's own lines are read again, so they heal on their own).
+   */
+  private async send(folder: string, drafts: LogDraft[], logged: Set<string>, keepFailed: boolean): Promise<LogLine[]> {
+    const kept = await this.takeKept(folder, logged)
+    const keptIds = new Set(kept.map((line) => line.id))
+    const time = new Date().toISOString()
+    const lines = [...kept, ...drafts.filter((draft) => !keptIds.has(draft.id)).map((draft) => ({ ...draft, time }))]
+    if (!lines.length) return lines
+    try {
+      await this.append(folder, lines, logged)
+    } catch (error) {
+      this.keep(folder, keepFailed ? lines.filter((line) => !logged.has(line.id)) : kept)
+      throw error
+    }
+    return lines
   }
 
   /**
@@ -746,12 +797,27 @@ export class EventLog {
       }
       // A card Done now keeps no keys: no read derives its events again.
       for (const view of Object.values(next)) if (view.column === 'Done') view.keys = []
-      await this.append(folder, startAfterTold(out), logged)
+      // The kept lines go out with this read, also when it has none of its own.
+      const sent = await this.send(folder, startAfterTold(out), logged, false)
+      this.remember(next, memory.other, sent)
       memory.cards = next
       memory.seeded = true
       memory.consults = true
       await this.save(folder, memory)
     })
+  }
+
+  /** Records the ids of the lines the log now holds, in the memory: a card's while the board shows it, the others in `other`. */
+  private remember(cards: Record<string, CardView>, other: string[], lines: LogLine[]): void {
+    for (const line of lines) {
+      const view = cards[line.card]
+      if (view && view.column !== 'Done') {
+        if (!view.keys.includes(line.id)) view.keys = [...view.keys, line.id].slice(-CARD_KEYS_LIMIT)
+      } else if (!other.includes(line.id)) {
+        other.push(line.id)
+      }
+    }
+    if (other.length > OTHER_KEYS_LIMIT) other.splice(0, other.length - OTHER_KEYS_LIMIT)
   }
 
   /** An event the board saw happen (a start, a send-back, a removal, a Merge section step): written once by its id. */
@@ -760,13 +826,9 @@ export class EventLog {
       const { memory, logged } = await this.load(folder)
       const drafts = renew(memory, written)
       const out = drafts.filter((draft, index) => !logged.has(draft.id) && !memory.other.includes(draft.id) && !memory.cards[draft.card]?.keys.includes(draft.id) && drafts.findIndex((other) => other.id === draft.id) === index)
-      if (!out.length) return
-      await this.append(folder, out, logged)
-      for (const draft of out) {
-        const view = memory.cards[draft.card]
-        if (view && view.column !== 'Done') view.keys = [...view.keys, draft.id].slice(-CARD_KEYS_LIMIT)
-        else memory.other = [...memory.other, draft.id].slice(-OTHER_KEYS_LIMIT)
-      }
+      const sent = await this.send(folder, out, logged, true)
+      if (!sent.length) return
+      this.remember(memory.cards, memory.other, sent)
       await this.save(folder, memory)
     })
   }
@@ -794,11 +856,10 @@ export class EventLog {
     await writeWhole(file, text)
   }
 
-  /** Appends whole lines in one write; past the limit the log first moves to events.1.ndjson. */
-  private async append(folder: string, drafts: LogDraft[], logged: Set<string>): Promise<void> {
-    if (!drafts.length) return
-    const time = new Date().toISOString()
-    const text = drafts.map((draft) => `${JSON.stringify({ ...draft, time })}\n`).join('')
+  /** Appends the lines as they are (their time stamped when the event happened); past the limit the log first moves to events.1.ndjson. */
+  private async append(folder: string, lines: LogLine[], logged: Set<string>): Promise<void> {
+    if (!lines.length) return
+    const text = lines.map((line) => `${JSON.stringify(line)}\n`).join('')
     const file = stateFile(folder, EVENTS_FILE)
     await mkdir(join(folder, STATE_DIR), { recursive: true })
     const size = await stat(file).then(
@@ -814,7 +875,7 @@ export class EventLog {
       for (const id of await idsIn(old)) logged.add(id)
     }
     await appendFile(file, text, 'utf8')
-    for (const draft of drafts) logged.add(draft.id)
+    for (const line of lines) logged.add(line.id)
   }
 
   /** The memory, written only when it changed since this log last wrote it. */
