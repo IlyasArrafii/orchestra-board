@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { rename as renameFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import type { TeamConfig } from './protocol'
@@ -1866,6 +1866,162 @@ test("Remove card's reading of a live worktree still lists a modified file", asy
   const found = await removalWorktree({ orca, git }, CHECKOUT, 'orchestra/agent-a-ship')
   assert.deepEqual(found && (await removalLoss(git, CHECKOUT, found)), { commits: 1, uncommitted: ['src/a.ts'] })
 })
+
+/** Every file under `dir` with its bytes: what a read must leave as it was. */
+function treeOf(dir: string, prefix = ''): Record<string, string> {
+  const found: Record<string, string> = {}
+  for (const entry of readdirSync(join(dir, prefix), { withFileTypes: true })) {
+    const path = prefix ? `${prefix}/${entry.name}` : entry.name
+    if (entry.isDirectory()) Object.assign(found, treeOf(dir, path))
+    else found[path] = readFileSync(join(dir, path)).toString('base64')
+  }
+  return found
+}
+
+/**
+ * A real repository with a linked worktree of `orchestra/agent-a-ship`, left as a removal another program held open
+ * leaves it: the tracked root `.gitignore`, a subfolder's `.gitignore` and `src.txt` deleted, and the files those rules
+ * ignore still in it, as a development server's installed packages and build output would be.
+ */
+function withHalfRemovedWorktree(run: (repo: string, worktree: string, rows: WorktreeRow[]) => Promise<void>): Promise<void> {
+  const base = mkdtempSync(join(tmpdir(), 'orchestra-half-removed-'))
+  return runWithCleanup(async () => {
+    const repo = join(base, 'repo')
+    const worktree = join(base, 'ship')
+    mkdirSync(repo)
+    git(repo, 'init', '-q', '-b', 'main')
+    git(repo, 'config', 'user.name', 'Test')
+    git(repo, 'config', 'user.email', 'test@example.com')
+    git(repo, 'config', 'core.autocrlf', 'false')
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n')
+    mkdirSync(join(repo, 'sub'))
+    writeFileSync(join(repo, 'sub', '.gitignore'), 'build/\n')
+    writeFileSync(join(repo, 'sub', 'keep.txt'), 'keep\n')
+    writeFileSync(join(repo, 'src.txt'), 'src\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-q', '-m', 'base')
+    git(repo, 'worktree', 'add', '-q', '-b', 'orchestra/agent-a-ship', worktree)
+    mkdirSync(join(worktree, 'node_modules', 'pkg'), { recursive: true })
+    writeFileSync(join(worktree, 'node_modules', 'pkg', 'index.js'), 'installed\n')
+    mkdirSync(join(worktree, 'sub', 'build'), { recursive: true })
+    writeFileSync(join(worktree, 'sub', 'build', 'out.js'), 'built\n')
+    // Orca's deletions, then it stopped at the folder another program holds: the ignored files are still there.
+    rmSync(join(worktree, '.gitignore'))
+    rmSync(join(worktree, 'sub', '.gitignore'))
+    rmSync(join(worktree, 'src.txt'))
+    const rows: WorktreeRow[] = [
+      { id: `r::${repo}`, repoId: 'r', path: repo, branch: 'refs/heads/main' },
+      { id: `r::${worktree}`, repoId: 'r', path: worktree, branch: 'refs/heads/orchestra/agent-a-ship', baseRef: 'main', removalError: HELD }
+    ]
+    await run(repo, worktree, rows)
+  }, () => removeTempFolder(base))
+}
+
+/** Orca as a cleanup and Remove card's reading see a worktree it half removed: its row with the reason, and `worktree rm` removes it as Orca would. */
+function heldCleanup(repo: string, worktree: string, rows: WorktreeRow[]) {
+  let worktrees = rows
+  const calls: string[][] = []
+  const orca: OrcaCall = async (args) => {
+    calls.push(args)
+    const command = args.slice(0, 2).join(' ')
+    if (command === 'orchestration worker-list') return { workers: [], scope: { source: 'all' } }
+    if (command === 'terminal list') return { terminals: [] }
+    if (command === 'worktree list') return { worktrees }
+    if (command === 'worktree rm') {
+      git(repo, 'worktree', 'remove', '--force', worktree)
+      worktrees = worktrees.filter((row) => row.path !== worktree)
+      return { removed: true }
+    }
+    throw new Error(`No answer for orca ${args.join(' ')}`)
+  }
+  return { orca, calls }
+}
+
+test("Remove card's reading of a worktree Orca half removed leaves out the files the branch's deleted .gitignore files ignore", () =>
+  withHalfRemovedWorktree(async (repo, worktree, rows) => {
+    assert.match(git(worktree, 'status', '--porcelain', '--untracked-files=all').toString(), /node_modules\/pkg\/index\.js/, 'git lists the ignored file as untracked without the rules')
+    const orca: OrcaCall = async () => ({ worktrees: rows })
+    const found = await removalWorktree({ orca, git: gitCall }, repo, 'orchestra/agent-a-ship')
+    assert.equal(found?.removalError, HELD)
+    assert.deepEqual(found && (await removalLoss(gitCall, repo, found)), { commits: 0, uncommitted: [] })
+  }))
+
+test("Remove card's reading of a half-removed worktree still lists the untracked file no rule ignores", () =>
+  withHalfRemovedWorktree(async (repo, worktree, rows) => {
+    writeFileSync(join(worktree, 'notes.txt'), 'mine\n')
+    const orca: OrcaCall = async () => ({ worktrees: rows })
+    const found = await removalWorktree({ orca, git: gitCall }, repo, 'orchestra/agent-a-ship')
+    assert.deepEqual(found && (await removalLoss(gitCall, repo, found)), { commits: 0, uncommitted: ['notes.txt'] })
+  }))
+
+test('the read of a half-removed worktree writes nothing in it and leaves no temporary folder behind', () =>
+  withHalfRemovedWorktree(async (repo, worktree, rows) => {
+    writeFileSync(join(worktree, 'notes.txt'), 'mine\n')
+    const gitDir = git(worktree, 'rev-parse', '--absolute-git-dir').toString().trim()
+    const before = { index: readFileSync(join(gitDir, 'index')), files: treeOf(worktree) }
+    const copies: string[] = []
+    const recorded: GitCall = (args, cwd, env) => {
+      if (env?.GIT_INDEX_FILE) copies.push(env.GIT_INDEX_FILE)
+      return gitCall(args, cwd, env)
+    }
+    const orca: OrcaCall = async () => ({ worktrees: rows })
+    const found = await removalWorktree({ orca, git: recorded }, repo, 'orchestra/agent-a-ship')
+    assert.deepEqual(found && (await removalLoss(recorded, repo, found)), { commits: 0, uncommitted: ['notes.txt'] })
+    assert.equal(new Set(copies.map(dirname)).size, 1, 'the rules are read through one copy of the index')
+    assert.deepEqual(readFileSync(join(gitDir, 'index')), before.index, "the worktree's index is only read")
+    assert.deepEqual(treeOf(worktree), before.files, 'the files in its folder are only read')
+    assert.ok(!existsSync(dirname(copies[0])), 'the copy of the index is removed')
+  }))
+
+test("Clean up finishes a half-removed worktree when only the files the branch's .gitignore files ignore are left", () =>
+  withHalfRemovedWorktree(async (repo, worktree, rows) => {
+    const { orca, calls } = heldCleanup(repo, worktree, rows)
+    const { message } = await cleanUpTaskResult({ orca, git: gitCall }, { ...TEAM_INPUT, repoRoot: repo, taskIds: ['task_2'], branch: 'orchestra/agent-a-ship', merged: true })
+    assert.deepEqual(removes(calls), [['worktree', 'rm', '--worktree', `id:r::${worktree}`, '--delete-branch', '--force']])
+    assert.ok(!message.includes('uncommitted changes'), message)
+    assert.match(message, /^No session of the task was open\. Removed the worktree and deleted the branch orchestra\/agent-a-ship, was [0-9a-f]+ \(merged into main\)\.$/)
+    assert.equal(git(repo, 'branch', '--list', 'orchestra/agent-a-ship').toString().trim(), '', 'the landed branch is deleted')
+  }))
+
+test('Clean up keeps a half-removed worktree for the untracked file no rule ignores, naming it and no ignored file', () =>
+  withHalfRemovedWorktree(async (repo, worktree, rows) => {
+    writeFileSync(join(worktree, 'notes.txt'), 'mine\n')
+    const { orca, calls } = heldCleanup(repo, worktree, rows)
+    const { message } = await cleanUpTaskResult({ orca, git: gitCall }, { ...TEAM_INPUT, repoRoot: repo, taskIds: ['task_2'], branch: 'orchestra/agent-a-ship', merged: true })
+    assert.deepEqual(removes(calls), [])
+    assert.equal(message, 'No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes (notes.txt).')
+    assert.ok(!message.includes('node_modules') && !message.includes('sub/build'), message)
+    assert.ok(existsSync(worktree), 'the worktree stays')
+  }))
+
+test("without Orca's removal half done, the same status keeps the worktree and names the untracked files and the deletions", () =>
+  withHalfRemovedWorktree(async (repo, worktree, rows) => {
+    const unheld = rows.map((row) => ({ ...row, removalError: null }))
+    const { orca, calls } = heldCleanup(repo, worktree, unheld)
+    const { message } = await cleanUpTaskResult({ orca, git: gitCall }, { ...TEAM_INPUT, repoRoot: repo, taskIds: ['task_2'], branch: 'orchestra/agent-a-ship', merged: true })
+    assert.deepEqual(removes(calls), [])
+    for (const file of ['.gitignore', 'src.txt', 'sub/.gitignore', 'node_modules/pkg/index.js', 'sub/build/out.js']) assert.ok(message.includes(file), `${file} is named: ${message}`)
+  }))
+
+test("when git fails while the ignore rules are read, Clean up keeps the worktree with its reason and Remove card's reading still gives the commits", () =>
+  withHalfRemovedWorktree(async (repo, worktree, rows) => {
+    writeFileSync(join(worktree, 'work.txt'), 'work\n')
+    git(worktree, 'add', 'work.txt')
+    git(worktree, 'commit', '-q', '-m', 'work')
+    const copies: string[] = []
+    const failing: GitCall = (args, cwd, env) => {
+      if (env?.GIT_INDEX_FILE) copies.push(env.GIT_INDEX_FILE)
+      return args[0] === 'update-index' ? Promise.reject(Object.assign(new Error('fatal: unable to write the index copy'), { code: 128 })) : gitCall(args, cwd, env)
+    }
+    const { orca, calls } = heldCleanup(repo, worktree, rows)
+    const { message, result } = await cleanUpTaskResult({ orca, git: failing }, { ...TEAM_INPUT, repoRoot: repo, taskIds: ['task_2'], branch: 'orchestra/agent-a-ship', merged: true })
+    assert.deepEqual(removes(calls), [])
+    assert.equal(message, 'No session of the task was open. The worktree of orchestra/agent-a-ship was not removed: fatal: unable to write the index copy')
+    assert.deepEqual([result.worktree.state, result.branch.state], ['kept', 'kept'])
+    const found = await removalWorktree({ orca, git: failing }, repo, 'orchestra/agent-a-ship')
+    assert.deepEqual(found && (await removalLoss(failing, repo, found)), { commits: 1, uncommitted: null })
+    assert.ok(copies.length > 0 && copies.every((copy) => !existsSync(dirname(copy))), 'the copy of the index is removed after the failure')
+  }))
 
 test("a worktree whose git status fails is kept, and Clean up gives git's own reason", async () => {
   const { deps, orcaCalls, gitCalls } = fakeCleanup({

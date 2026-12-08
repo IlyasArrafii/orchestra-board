@@ -3,7 +3,7 @@
 // brief"; one with no assignee yet is tasks/unassigned-<name>.md and starts with the `---` line. Node only.
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { CHECKOUT_FILES_IN_LINE, checkoutFiles, checkoutFilesInLine, checkoutPathInLine } from './checkout-files'
@@ -2703,18 +2703,53 @@ async function isGitWorktree(git: GitCall, repoRoot: string, path: string): Prom
 }
 
 /**
- * The uncommitted files removing `path` would lose, as the cleanup and Remove card's confirmation both read them. With
- * `removalError` on the worktree's Orca row, a tracked file deleted with nothing staged for it (` D`) is Orca's own
- * deletion while it removed the worktree, not a change: it is left out. Every other entry is a change that removal
- * would lose. Empty when the folder is no longer a git worktree (Orca deleted its files); rejects with git's reason
- * when git could not tell.
+ * The uncommitted files removing `path` would lose, as the cleanup and Remove card's confirmation both read them.
+ *
+ * With `removalError` on the worktree's Orca row, Orca deleted part of the worktree, so a tracked file it deleted
+ * with nothing staged for it (` D`) is its own work, not a change: it is left out. Git reads the ignore rules from
+ * the `.gitignore` files in the folder, which Orca deleted too, so a file the branch ignores reads as untracked
+ * (`??`) and would keep a worktree that a healthy one lets go. When such a file and a deleted `.gitignore` are both
+ * listed, the rules are read again (ignoredUntracked): git takes the deleted `.gitignore` files from the worktree's
+ * index, nested ones too, and the others from the folder, and the untracked file it then leaves out is not counted
+ * either. Every other entry counts, an untracked file that no rule ignores included. Empty when the folder is no
+ * longer a git worktree (Orca deleted its files); rejects with git's reason when git could not tell.
  */
-export async function worktreeUncommitted(git: GitCall, repoRoot: string, path: string, removalError: string | null): Promise<string[]> {
+async function worktreeUncommitted(git: GitCall, repoRoot: string, path: string, removalError: string | null): Promise<string[]> {
   if (!(await isGitWorktree(git, repoRoot, path))) return []
-  const output = await git(['status', '--porcelain', '-z', '--untracked-files=all'], path)
-  return statusEntries(output)
-    .filter((entry) => !(removalError && entry.status === ' D'))
+  const entries = statusEntries(await git(['status', '--porcelain', '-z', '--untracked-files=all'], path))
+  if (!removalError) return entries.map((entry) => entry.path)
+  const deletedIgnores = entries.filter((entry) => entry.status === ' D' && basename(entry.path) === '.gitignore').map((entry) => entry.path)
+  const untracked = entries.filter((entry) => entry.status === '??').map((entry) => entry.path)
+  const ignored = deletedIgnores.length && untracked.length ? new Set(await ignoredUntracked(git, path, deletedIgnores, untracked)) : new Set<string>()
+  return entries
+    .filter((entry) => !(entry.status === ' D') && !(entry.status === '??' && ignored.has(entry.path)))
     .map((entry) => entry.path)
+}
+
+/**
+ * Which of `untracked` the branch's own `.gitignore` files ignore, one of them among `deleted` (the files Orca deleted
+ * with nothing staged, which the index still holds). Git reads those from a copy of the worktree's index outside it,
+ * with their entries marked skip-worktree, and lists the untracked files once more; a file the second listing leaves
+ * out is ignored. The worktree's folder and index are not written, and the copy is removed after the read, also when
+ * git fails. Rejects with git's reason when git could not tell.
+ */
+async function ignoredUntracked(git: GitCall, path: string, deleted: string[], untracked: string[]): Promise<string[]> {
+  const gitDir = (await git(['rev-parse', '--absolute-git-dir'], path)).trim()
+  const dir = await mkdtemp(join(tmpdir(), 'orchestra-ignore-'))
+  try {
+    const index = join(dir, 'index')
+    await copyFile(join(gitDir, 'index'), index)
+    const env = { GIT_INDEX_FILE: index }
+    await git(['update-index', '--skip-worktree', '--', ...deleted], path, env)
+    const listed = new Set(
+      statusEntries(await git(['status', '--porcelain', '-z', '--untracked-files=all'], path, env))
+        .filter((entry) => entry.status === '??')
+        .map((entry) => entry.path)
+    )
+    return untracked.filter((file) => !listed.has(file))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 }
 
 /**
@@ -2912,8 +2947,8 @@ export async function removalWorktree(deps: CleanupDeps, repoRoot: string, branc
 
 /**
  * What removing the worktree and branch loses: the commits of the branch that are not in its base, and the worktree's
- * uncommitted files (worktreeUncommitted: Orca's own deletions left out). Each is null when git could not tell (no
- * base known, git failed). Reads only.
+ * uncommitted files (worktreeUncommitted: Orca's own deletions and the files the branch ignores left out). Each is
+ * null when git could not tell (no base known, git failed). Reads only.
  */
 export async function removalLoss(git: GitCall, repoRoot: string, worktree: RemovalWorktree): Promise<{ commits: number | null; uncommitted: string[] | null }> {
   const commits = worktree.base
