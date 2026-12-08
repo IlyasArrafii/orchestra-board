@@ -1465,7 +1465,7 @@ test('a start in a new branch is refused while the checkout has uncommitted work
       const move = { key: 'spec:agent-a-ship-it', to: 'In Progress' as const }
       await assert.rejects(() => worker.request('task.move', move), (error: unknown) => {
         const { message } = error as Error
-        assert.match(message, /uncommitted changes in 2 files \(README\.md, src\/timing\.ts\)/)
+        assert.match(message, /uncommitted changes in 2 files \(README\.md \(modified\), src\/timing\.ts \(untracked\)\)/)
         assert.match(message, /Commit them, or run the task in the current checkout \(Settings → Board → Where tasks run, or a \*\*Branch:\*\* current line in the spec\), then start it again\.$/)
         return true
       })
@@ -2137,7 +2137,7 @@ test('an inbox card refused for uncommitted work is reported as not started, and
       const notice = await waitFor(() => notices(worker).find((message) => message.startsWith('New tasks from inbox/.')))
       assert.match(
         notice,
-        /^New tasks from inbox\/\. Not started: "Write docs" \(The team's checkout \(.+\) has uncommitted changes in 1 file \(src\/timing\.ts\), .+, then start it again\)\. Once that is done, the board starts it by itself\.$/
+        /^New tasks from inbox\/\. Not started: "Write docs" \(The team's checkout \(.+\) has uncommitted changes in 1 file \(src\/timing\.ts \(untracked\)\), .+, then start it again\)\. Once that is done, the board starts it by itself\.$/
       )
       assert.equal(fake.starts.length, 0)
       assert.ok(!fake.calls.includes('worktree create'))
@@ -3795,6 +3795,21 @@ test('Approve & merge merges nothing when a check fails, the checkout is dirty o
       })
       await unmerged()
       rmSync(join(repo, 'scratch.txt'))
+
+      // An empty untracked file is named once in the event log.
+      writeFileSync(join(repo, 'Board'), '')
+      const beforeEmptyFile = mergePosts(worker).length
+      await worker.request('task.merge', { key: SHIP_KEY })
+      assert.equal((await mergeEnd(worker, beforeEmptyFile)).phase, 'failed')
+      await waitForBoardWork()
+      const checkoutFailures = mergePosts(worker).slice(beforeEmptyFile).filter((view) =>
+        view.steps.some((step) => step.state === 'failed' && step.checkout?.files.some((file) => file.path === 'Board'))
+      )
+      assert.equal(checkoutFailures.length, 1, 'the failed checkout step is published once')
+      const checkoutLine = `Team's checkout is clean and on main: failed (${repo}: 1 uncommitted file: Board (untracked, empty file))`
+      assert.equal(failedStepLines().filter((line) => line.text === checkoutLine).length, 1)
+      await unmerged()
+      rmSync(join(repo, 'Board'))
 
       // The checkout on another branch.
       git(repo, 'checkout', '-q', '-b', 'other')
@@ -11125,7 +11140,7 @@ test('a ticked card refused for uncommitted work waits for a clean checkout out 
       const result = await startNextOf(worker, [pick('spec:unassigned-alpha', 'agent-a'), pick('spec:agent-a-beta'), pick('spec:agent-a-gamma')])
       assert.equal(
         result.message,
-        'Started "Beta" by Agent A. Queued "Gamma" (next in line). Waits for a clean checkout: "Alpha" (uncommitted: src/timing.ts). Commit them, or run it in the current checkout. Once that is done, the board starts it by itself.'
+        `Started "Beta" by Agent A. Queued "Gamma" (next in line). Waits for a clean checkout: "Alpha" (${repo}, uncommitted: Board (untracked, empty file), a.txt (untracked), b.txt (untracked), c.txt (untracked), d.txt (untracked) and 2 more). Commit them, or run it in the current checkout. Once that is done, the board starts it by itself.`
       )
       // Alpha holds no slot: Gamma takes the one its refused start left.
       await waitFor(() => freedUp(worker, 'Gamma'))
@@ -11150,7 +11165,7 @@ test('a ticked card refused for uncommitted work waits for a clean checkout out 
         await reloaded.deactivate()
       }
     },
-    { board: { branch: 'new', maxWorkers: 2 }, git: true, uncommitted: { 'src/timing.ts': 'export {}\n' } }
+    { board: { branch: 'new', maxWorkers: 2 }, git: true, uncommitted: { Board: '', 'a.txt': 'a', 'b.txt': 'b', 'c.txt': 'c', 'd.txt': 'd', 'e.txt': 'e', 'src/timing.ts': 'export {}\n' } }
   ))
 
 test("Start next keeps Jev's suggested worker: the card starts with it, History reads Jev's pick, and the picker is not asked again", async () => {

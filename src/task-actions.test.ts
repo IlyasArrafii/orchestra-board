@@ -1109,16 +1109,18 @@ test("uncommitted work counts file by file, apart from the board's own files", (
     await assert.rejects(() => refuseUncommitted(repo, team), (error: unknown) => {
       const { message } = error as Error
       assert.ok((error as { uncommitted?: boolean }).uncommitted, 'marked, so an automatic start tries again')
-      assert.match(message, /uncommitted changes in 3 files \(README\.md, src\/timing\.ts, src\/worker\.ts\),/)
+      assert.match(message, /uncommitted changes in 3 files \(README\.md \(modified\), src\/timing\.ts \(untracked\), src\/worker\.ts \(untracked\)\),/)
+      assert.match(message, /a new branch for this task would start without them, so nothing was created\./)
       assert.match(message, /Commit them, or run the task in the current checkout \(Settings → Board → Where tasks run, or a \*\*Branch:\*\* current line in the spec\), then start it again\.$/)
       return true
     })
     git(repo, 'add', '.')
     git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'second')
     writeFileSync(join(repo, 'README.md'), '# Repo, changed again\n')
-    await assert.rejects(() => refuseUncommitted(repo, team), /uncommitted changes in 1 file \(README\.md\),/)
+    await assert.rejects(() => refuseUncommitted(repo, team), /uncommitted changes in 1 file \(README\.md \(modified\)\),/)
+    writeFileSync(join(repo, 'Board'), '')
     for (const name of ['a', 'b', 'c', 'd', 'e', 'f', 'g']) writeFileSync(join(repo, `${name}.txt`), name)
-    await assert.rejects(() => refuseUncommitted(repo, team), /uncommitted changes in 8 files \(README\.md, a\.txt, b\.txt, c\.txt, d\.txt and 3 more\),/)
+    await assert.rejects(() => refuseUncommitted(repo, team), /uncommitted changes in 9 files \(README\.md \(modified\), Board \(untracked, empty file\), a\.txt \(untracked\), b\.txt \(untracked\), c\.txt \(untracked\) and 4 more\),/)
   }))
 
 test('git status entries name each kind of change, and a rename or copy its new path', () => {
@@ -1172,9 +1174,12 @@ test('the check takes no lock in the checkout: it never rewrites the index while
 
 test('a folder that is not a git checkout refuses the start and says why', () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-nogit-'))
-  return runWithCleanup(() => assert
-    .rejects(() => uncommittedFiles(dir, join(dir, '.orca-team')), /could not check the team's checkout .* with git/)
-    .then(() => assert.rejects(() => uncommittedEntries(dir, join(dir, '.orca-team')), /could not read the team's checkout .* with git/)), () => removeTempFolder(dir))
+  return runWithCleanup(async () => {
+    const team = join(dir, '.orca-team')
+    await assert.rejects(() => uncommittedFiles(dir, team), /could not check the team's checkout .* with git/)
+    await assert.rejects(() => refuseUncommitted(dir, team), /could not check the team's checkout .* with git, so it made no branch for this task/)
+    await assert.rejects(() => uncommittedEntries(dir, team), /could not read the team's checkout .* with git/)
+  }, () => removeTempFolder(dir))
 })
 
 test('a new task worktree is made only from a clean checkout; with uncommitted work nothing is created', () =>
@@ -1187,7 +1192,7 @@ test('a new task worktree is made only from a clean checkout; with uncommitted w
     })
     try {
       writeFileSync(join(repo, 'plugin.json'), '{"version":"1.0.0"}\n')
-      await assert.rejects(() => createTaskWorktree({}, { repoRoot: repo, teamFolder: team, specName: 'agent-a-ship' }), /uncommitted changes in 1 file \(plugin\.json\).*so nothing was created/)
+      await assert.rejects(() => createTaskWorktree({}, { repoRoot: repo, teamFolder: team, specName: 'agent-a-ship' }), /uncommitted changes in 1 file \(plugin\.json \(untracked\)\).*so nothing was created/)
       assert.deepEqual(calls.map((args) => args.slice(0, 2).join(' ')), ['worktree list'], 'no worktree create')
       rmSync(join(repo, 'plugin.json'))
       assert.equal(await createTaskWorktree({}, { repoRoot: repo, teamFolder: team, specName: 'agent-a-ship' }), 'orchestra/agent-a-ship')

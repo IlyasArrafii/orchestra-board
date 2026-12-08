@@ -6,6 +6,7 @@
 import { existsSync } from 'node:fs'
 import { appendFile, mkdir, readFile, rename, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
+import { mergeCheckoutInLine } from './checkout-files'
 import type { Agent, BoardItem, Column, ItemAttention, MergeView } from './protocol'
 import { roundNumber, type BoardEvent } from './notify'
 import { STATE_DIR } from './board-cli'
@@ -470,7 +471,8 @@ export function mergeDrafts(before: MergeView | null, next: MergeView, card: Mer
     if (step.state === 'running' && !(same && was.state === 'running')) drafts.push(base('merge-step', `step:${index}:running`, `${step.name}: running`, { step: step.name, state: 'running' }))
     if (step.state === 'failed' && !(same && was.state === 'failed')) {
       // A conflict renames the trial step and fails it in the same update as the conflict line: one wait, one mark.
-      drafts.push(base('merge-step', `step:${index}:failed`, `${step.name}: failed${step.detail ? ` (${oneLine(step.detail)})` : ''}`, { step: step.name, state: 'failed', ...(next.phase === 'conflict' ? {} : { waitsForYou: true }) }))
+      const detail = step.checkout ? mergeCheckoutInLine(step.checkout) : step.detail && oneLine(step.detail)
+      drafts.push(base('merge-step', `step:${index}:failed`, `${step.name}: failed${detail ? ` (${detail})` : ''}`, { step: step.name, state: 'failed', ...(next.phase === 'conflict' ? {} : { waitsForYou: true }) }))
     }
   }
   if (next.phase === 'failed' && phase !== 'failed' && next.message && !next.steps.some((step) => step.state === 'failed')) {
