@@ -7484,6 +7484,11 @@ test('a usage limit with "resets 6:40pm" shows Paused with its reset, notifies o
       const noTime = await waitForCard(worker, (item) => item.attention?.kind === 'paused')
       assert.equal(noTime.label, 'Paused: usage limit')
       assert.equal(noTime.attention?.resetAt, null)
+      assert.equal(
+        await waitFor(() => notices(worker).find((message) => message.includes('names no reset time'))),
+        "Ship it: Agent A hit a usage limit, and the message names no reset time. Continue in the card's details starts the session again.",
+        "the card's own worker keeps its notice"
+      )
       clock.set('2026-11-12T11:41:01Z')
       await sleep(800)
       assert.equal(continues(fake).length, 1)
@@ -12573,6 +12578,14 @@ async function answerRun(ctx: Ctx, count: number): Promise<OrcaTaskRow> {
   return task
 }
 
+/** Ship it's first question answered, and the lead's run on it started and recorded. */
+async function answerRunStarted(ctx: Ctx): Promise<OrcaTaskRow> {
+  assert.equal((await sendAnswer(ctx, 'answer.json', { question: 1, answer: 'Three times.' })).ok, true)
+  const run = await answerRun(ctx, 1)
+  await waitFor(() => storedQuestions(ctx.dir).find((question) => question.run?.taskId === run.id))
+  return run
+}
+
 /** The lead reports on an answer with `line`, and the board writes what it did. */
 async function leadActs(ctx: Ctx, task: OrcaTaskRow, line: string, acted: number): Promise<Record<string, any>> {
   Object.assign(finish(task, 'Answer', `Done.\n\n${line}`), { completed_at: orcaNow() })
@@ -12843,6 +12856,92 @@ test('answer refusals give a reason; dismissals skip the lead, and a merged card
       assert.deepEqual([pause.card, pause.title, pause.question, pause.agents.lead, pause.reason], [TASK_A_KEY, 'Ship it', 1, AGENT_C.id, 'limit'])
     },
     QUESTIONS_TEAM
+  ))
+
+test("a lead's answer run that hits a usage limit with no reset time is told once with the question's dismiss command, not the card's Continue", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker, host } = ctx
+      await triageAsked(ctx)
+      const run = await answerRunStarted(ctx)
+      await refreshUntil(worker, () => watchCards(dir)?.tasks.find((row) => row.kind === 'answer' && row.card === TASK_A_KEY && row.open), 'the open answer run')
+      const hit = limitHit('Error: The agent hit its usage limit. Try again later.')
+      const limit = { ...hit, payload: { ...hit.payload, taskId: run.id, dispatchId: `ctx_${run.id}` } }
+      sendMail(bin, limit)
+      const said = await waitFor(() => notices(worker).find((message) => message.includes('run on your answer to question 1')), WAIT_MS, 'the answer-run usage-limit notice')
+      const expected = 'Ship it: Agent C\'s run on your answer to question 1 hit a usage limit, and the message names no reset time. The board does not continue it: it waits until Agent C works again or reports. To close the question instead: orchestra-board answer "Ship it" 1 --dismiss'
+      assert.equal(said, expected)
+      assert.ok(!said.includes('Continue') && !said.includes('details'), 'no card control is named')
+      const desktop = await waitFor(() => shown(host).find((entry) => entry.title === 'Paused: usage limit'), WAIT_MS, 'the usage-limit desktop notification')
+      assert.equal(desktop.body, expected)
+      // A second copy of the same limit tells nothing again.
+      sendMail(bin, limit)
+      await settle(worker)
+      const told = notices(worker).filter((message) => message.includes('run on your answer to question 1 hit a usage limit'))
+      assert.deepEqual(told, [expected], 'said once')
+      assert.equal(shown(host).filter((entry) => entry.title === 'Paused: usage limit').length, 1)
+    },
+    QUESTIONS_TEAM
+  ))
+
+test("a lead's answer run whose terminal is gone while Orca cannot say it exited is told once with the question's dismiss command, and nothing is stopped", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker, host } = ctx
+      await triageAsked(ctx)
+      const run = await answerRunStarted(ctx)
+      const dispatchId = `ctx_${run.id}`
+      fake.shows[dispatchId] = { runId: 'run_board', taskId: run.id, terminal: 'term_gone', liveness: 'unverifiable', state: 'ready' }
+      fake.terminalErrors = { term_gone: 'terminal_handle_stale' }
+      await refreshUntil(worker, () => watchCards(dir)?.tasks.find((row) => row.kind === 'answer' && row.card === TASK_A_KEY && row.open), 'the open answer run')
+      const said = await waitFor(() => notices(worker).find((message) => message.includes('run on your answer to question 1')), WAIT_MS, 'the answer-run "not answering" notice')
+      const expected = 'Ship it: Agent C\'s run on your answer to question 1 stopped answering: its terminal is gone, and Orca cannot say whether it exited. The board stops nothing: the mark goes when Agent C answers again or reports. To close the question instead: orchestra-board answer "Ship it" 1 --dismiss'
+      assert.equal(said, expected)
+      assert.ok(!said.includes('Stop and retry') && !said.includes('details'), 'no card control is named')
+      const desktop = await waitFor(() => shown(host).find((entry) => entry.title === 'Worker not answering'), WAIT_MS, 'the "not answering" desktop notification')
+      assert.equal(desktop.body, expected)
+      assert.deepEqual(fake.stops, [], 'nothing is stopped')
+      await sleep(700)
+      assert.deepEqual(notices(worker).filter((message) => message.includes('run on your answer to question 1 stopped answering')), [expected], 'said once')
+      assert.equal(shown(host).filter((entry) => entry.title === 'Worker not answering').length, 1)
+    },
+    { ...QUESTIONS_TEAM, timing: { deadCheckMs: 200 } }
+  ))
+
+test("a lead's answer run that exits without a report is told once with the command that answers again, and the question takes that answer after its next read", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker, host } = ctx
+      await triageAsked(ctx)
+      const run = await answerRunStarted(ctx)
+      const dispatchId = `ctx_${run.id}`
+      fake.shows[dispatchId] = { runId: 'run_board', taskId: run.id, terminal: 'term_gone', liveness: 'exited', state: 'ready' }
+      fake.terminalErrors = { term_gone: 'terminal_handle_stale' }
+      await refreshUntil(worker, () => watchCards(dir)?.tasks.find((row) => row.kind === 'answer' && row.card === TASK_A_KEY && row.open), 'the open answer run')
+      const said = await waitFor(() => notices(worker).find((message) => message.includes('run on your answer to question 1')), WAIT_MS, 'the answer-run "stopped" notice')
+      const expected = 'Ship it: Agent C\'s run on your answer to question 1 exited without a report, so the board stopped it. To start it once more, answer again: orchestra-board answer "Ship it" 1 "<answer>"'
+      assert.equal(said, expected)
+      assert.ok(!said.includes('Retry') && !said.includes('details'), 'no card control is named')
+      const desktop = await waitFor(() => shown(host).find((entry) => entry.title === 'Worker stopped'), WAIT_MS, 'the "stopped" desktop notification')
+      assert.equal(desktop.body, expected)
+      assert.deepEqual(fake.stops, [dispatchId])
+      await sleep(700)
+      assert.deepEqual(notices(worker).filter((message) => message.includes('run on your answer to question 1 exited without a report')), [expected], 'said once')
+      assert.equal(shown(host).filter((entry) => entry.title === 'Worker stopped').length, 1)
+
+      // The board's next read sees the stopped run and records that it did not act, so the question takes another answer.
+      boardSees(bin, fake.tasks)
+      boardSeesWorkers(bin, [{ dispatchId, taskId: run.id, state: 'stopped', liveness: 'exited' }])
+      const settled = await refreshUntil(worker, () => storedQuestions(dir).find((question) => question.run?.taskId === run.id && question.acted?.outcome === 'not-acted'), 'the stopped run on record')
+      assert.match(settled.acted?.text ?? '', /Answer again to start it once more\.$/)
+      const again = await sendAnswer(ctx, 'again.json', { question: 1, answer: 'Three times, with backoff.' })
+      assert.deepEqual(again, { ok: true, message: 'Your answer to question 1 of "Ship it" is recorded. Agent C acts on it in a read-only run.' })
+      assert.equal(storedQuestions(dir).find((question) => question.n === 1)?.answer?.text, 'Three times, with backoff.')
+    },
+    { ...QUESTIONS_TEAM, timing: { deadCheckMs: 200 } }
   ))
 
 const ANSWER_START_ERROR = 'Orca could not open a terminal.'
