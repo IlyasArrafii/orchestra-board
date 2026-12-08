@@ -6,19 +6,19 @@ import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import type { Agent } from './protocol'
 import { agentIdAfterSave, DEFAULT_BOARD, normalizeBoard, deleteAgent, deleteTeam, followRename, idFromName, normalizePrompt, normalizeRenamed, PRESET_ROLES, readConfig, readTeamState, renameAgentLines, renamePromptHeading, saveAgent, saveBoard, saveTeam } from './team-store'
 
-function folder(): string {
+function folder(specName: string): string {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-team-'))
   mkdirSync(join(dir, 'agents'))
   mkdirSync(join(dir, 'tasks'))
   writeFileSync(join(dir, 'agents', 'agent-a.md'), '# Agent A\n')
-  writeFileSync(join(dir, 'tasks', 'agent-a-old-task.md'), 'spec\n')
+  writeFileSync(join(dir, 'tasks', specName), 'spec\n')
   return dir
 }
 
 const agent = (patch: Partial<Agent>): Agent => ({ id: 'dewi', name: 'Dewi', role: 'QA Engineer', team: null, agent: 'claude', model: 'claude-opus-5-5', effort: 'high', active: true, color: '#123456', note: '', ...patch })
 
-async function withFolder(run: (dir: string) => Promise<void>): Promise<void> {
-  const dir = folder()
+async function withFolder(run: (dir: string) => Promise<void>, specName = 'agent-a-old-task.md'): Promise<void> {
+  const dir = folder(specName)
   return runWithCleanup(async () => {
     await run(dir)
   }, () => removeTempFolder(dir))
@@ -31,6 +31,49 @@ test('without team.json, agents come from agents/*.md', () =>
     assert.equal(state.prompts.agents['agent-a'], '# Agent A\n')
     assert.equal(state.specCounts['agent-a'], 1)
   }))
+
+test('the spec count ignores case in the owner prefix and Markdown extension', () =>
+  withFolder(async (dir) => {
+    writeFileSync(join(dir, 'tasks', 'agent-a-plan.MD'), 'spec\n')
+    writeFileSync(join(dir, 'tasks', 'agent-a-notes.txt'), 'notes\n')
+    mkdirSync(join(dir, 'tasks', 'agent-a-folder.md'))
+    assert.equal((await readTeamState(dir)).specCounts['agent-a'], 2)
+  }, 'Agent-A-fix.md'))
+
+test('a mixed-case spec filename alone prevents deleting its owner', () =>
+  withFolder(async (dir) => {
+    await assert.rejects(() => deleteAgent(dir, 'agent-a'), (error) =>
+      error instanceof Error && error.message === 'agent-a has 1 spec file(s) in tasks/. Deactivate the agent instead of deleting it.'
+    )
+    assert.ok((await readConfig(dir)).agents.some((entry) => entry.id === 'agent-a'))
+  }, 'Agent-A-fix.md'))
+
+test('renaming an agent moves its unstarted spec with a mixed-case owner prefix', () =>
+  withFolder(async (dir) => {
+    const [originalAgent] = (await readConfig(dir)).agents
+    const heading = `# ${originalAgent.name}`
+    const spec = `${heading}\n\n---\n\n# Task: Fix\n`
+    writeFileSync(join(dir, 'agents', 'agent-a.md'), `${heading}\n`)
+    writeFileSync(join(dir, 'tasks', 'Agent-A-fix.md'), spec)
+    const state = await saveAgent(dir, { ...originalAgent, name: 'Agent Z' }, heading, false, new Set(['Agent-A-fix']))
+    assert.deepEqual(readdirSync(join(dir, 'tasks')), ['agent-z-fix.md'])
+    assert.equal(readFileSync(join(dir, 'tasks', 'agent-z-fix.md'), 'utf8'), spec.replace(heading, '# Agent Z'))
+    assert.equal(state.specCounts['agent-z'], 1)
+  }, 'Agent-A-fix.md'))
+
+test('renaming an agent refuses an existing spec target with different case', () =>
+  withFolder(async (dir) => {
+    const [originalAgent] = (await readConfig(dir)).agents
+    const target = join(dir, 'tasks', 'Agent-Z-fix.md')
+    writeFileSync(target, 'existing spec\n')
+    await assert.rejects(
+      () => saveAgent(dir, { ...originalAgent, name: 'Agent Z' }, '# Agent Z', false),
+      /Renaming agent-a to agent-z would move a spec onto a file that already exists \(tasks\/Agent-A-fix\.md → tasks\/agent-z-fix\.md\)/
+    )
+    assert.equal(readFileSync(join(dir, 'tasks', 'Agent-A-fix.md'), 'utf8'), 'spec\n')
+    assert.equal(readFileSync(target, 'utf8'), 'existing spec\n')
+    assert.deepEqual((await readConfig(dir)).agents.map((entry) => entry.id), ['agent-a'])
+  }, 'Agent-A-fix.md'))
 
 test('teams and agents save to team.json and their prompt files', () =>
   withFolder(async (dir) => {

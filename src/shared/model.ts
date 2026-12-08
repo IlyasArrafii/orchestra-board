@@ -3051,20 +3051,28 @@ export function nextAgentId(ids: string[], currentId: string | null, name: strin
   return idFromName(name, [...others, ...formerIds])
 }
 
-/** The agent a spec file name belongs to: the longest agent ID it starts with, since IDs may hold dashes. */
+/** Fold case without expanding characters, as the board reader does. */
+export function foldOrdinalCase(value: string): string {
+  return Array.from(value, (char) => {
+    const upper = char.toUpperCase()
+    return upper.length === 1 ? upper : char
+  }).join('')
+}
+
+/** The longest agent ID a spec file name starts with, since IDs may hold dashes. The match ignores case as the board reader does. */
 export function specOwner(name: string, ids: string[]): string | null {
-  return ids.filter((id) => name.startsWith(`${id}-`)).sort((a, b) => b.length - a.length)[0] ?? null
+  const folded = foldOrdinalCase(name)
+  return ids.filter((id) => folded.startsWith(`${foldOrdinalCase(id)}-`)).sort((a, b) => b.length - a.length)[0] ?? null
 }
 
 /** A spec file name's owner: the ID prefix the name starts with, and the current agent it belongs to. */
 export type SpecOwner = { prefix: string; agent: string }
 
 /**
- * The owner of a spec file name, as the board reader (readSpec in board-read.ts) reads it: the longest current ID the
- * name starts with; else, among the old IDs in `renamed` that lead to a current agent, the longest one it starts with,
- * and the agent that one leads to. An old ID is read only after every current one, so a name that starts with both a
- * current ID and a longer old one (`ana` and the old `ana-archive`) belongs to the current agent. Old IDs that lead to
- * no current agent are left out before the longest is picked. Null when the name starts with no ID.
+ * Matches the owner of a spec file name without regard to case, as `readSpec` in `board-read.ts` does. The longest
+ * current ID takes precedence. For example, current `agent-a` wins over old `agent-a-archive` for `Agent-A-Archive-plan`.
+ * If no current ID matches, use the longest matching old ID in `renamed` that leads to a current agent.
+ * Returns null when neither matches.
  *
  * The prefix comes with the agent because an old ID and the current ID it leads to differ in length: a caller that
  * takes the owner off the name needs the prefix that is in the name, and one that names the agent needs the agent.
@@ -3076,7 +3084,10 @@ export function specOwnerOf(name: string, ids: string[], renamed: RenameMap = {}
   return old ? { prefix: old, agent: renamed[old] } : null
 }
 
-/** The agent a spec file name belongs to (specOwnerOf), an old ID of it still reaching it after a rename; null when the name starts with no ID. */
+/**
+ * The current agent a spec file name belongs to, matching IDs without regard to case as the board reader does.
+ * Returns null when the name starts with no current ID and no old ID that leads to one.
+ */
 export function specOwnerWithRenamed(name: string, ids: string[], renamed: RenameMap = {}): string | null {
   return specOwnerOf(name, ids, renamed)?.agent ?? null
 }

@@ -62,6 +62,20 @@ test('a spec name\'s owner is the prefix it starts with and the agent it belongs
   assert.equal(specOwnerWithRenamed('ana-archive-plan', ['bea'], { ana: 'bea', 'ana-archive': 'gone' }), 'bea')
 })
 
+test('spec ownership ignores filename case and keeps current IDs ahead of old IDs', () => {
+  assert.equal(specOwner('Agent-A-fix', ['agent-a']), 'agent-a')
+  assert.equal(specOwner('AGENT-A-ARCHIVE-plan', ['agent-a', 'agent-a-archive']), 'agent-a-archive')
+  assert.equal(specOwner('AGENT-AB-fix', ['agent-a']), null)
+  assert.equal(specOwner('Agent-ſ-fix', ['agent-s']), 'agent-s')
+  assert.equal(specOwner('Agent-ß-fix', ['agent-ss']), null)
+  assert.equal(specOwner('STRAßE-fix', ['straße']), 'straße')
+  assert.deepEqual(specOwnerOf('Agent-A-fix', ['agent-a']), { prefix: 'agent-a', agent: 'agent-a' })
+  assert.deepEqual(specOwnerOf('Old-A-plan', ['agent-b'], { 'old-a': 'agent-b' }), { prefix: 'old-a', agent: 'agent-b' })
+  assert.deepEqual(specOwnerOf('AGENT-A-ARCHIVE-plan', ['agent-a', 'agent-b'], { 'agent-a-archive': 'agent-b' }), { prefix: 'agent-a', agent: 'agent-a' })
+  assert.equal(specOwnerWithRenamed('OLD-A-plan', ['agent-b'], { 'old-a': 'agent-b' }), 'agent-b')
+  assert.equal(specOwnerWithRenamed('OLD-A-plan', ['agent-b'], { 'old-a': 'gone' }), null)
+})
+
 function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
   return {
     column: 'Done',
