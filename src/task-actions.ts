@@ -2935,14 +2935,22 @@ export async function sessionsInWorktree(deps: CleanupDeps, path: string, taskId
   return otherSessionsIn(rows, await terminalRows(deps.orca), path, taskIds, (deps.now ?? Date.now)())
 }
 
-/** `stop` stops a dispatch, as the board stops a dead worker (settling a stop Orca could not prove). */
-export type RemovalDeps = CleanupDeps & { stop: (dispatchId: string) => Promise<void> }
+/**
+ * `stop` stops a dispatch, as the board stops a dead worker (settling a stop Orca could not prove). `cancel` sets an
+ * unfinished task in Orca to failed with the result cancelled, after the stops.
+ */
+export type RemovalDeps = CleanupDeps & { stop: (dispatchId: string) => Promise<void>; cancel: (taskId: string) => Promise<void> }
+
+/** One Orca task of the card a removal names, with what it is ("<agent>'s work"). */
+export type RemovalTask = { taskId: string; what: string }
 
 /**
- * `running`: the card's dispatches still working, each with what it is ("<agent>'s work"). `files`: what to delete, from
- * the team folder, the card's own spec last; `fileTasks` names the Orca tasks of each linked spec among them.
- * `keys`: the card's key and its reviews', consults' and triages'. Run records go for these keys and every Orca task
- * recorded as removed. `taskIds`: every Orca task of the card to record as removed.
+ * `running`: the card's dispatches still working, each with what it is ("<agent>'s work"). `cancel`: every unfinished
+ * Orca task of the card in the board's Run (pending, ready, dispatched or blocked), cancelled after the stops; a task
+ * of an older Run, which Orca refuses to update from the board's Run, is in `otherRun` and left as it is. `files`: what
+ * to delete, from the team folder, the card's own spec last; `fileTasks` names the Orca tasks of each linked spec
+ * among them. `keys`: the card's key and its reviews', consults' and triages'. Run records go for these keys and every
+ * Orca task recorded as removed. `taskIds`: every Orca task of the card to record as removed.
  */
 export type RemovalInput = {
   repoRoot: string
@@ -2950,6 +2958,8 @@ export type RemovalInput = {
   card: { key: string; title: string; specFile: string | null }
   taskIds: string[]
   running: Array<{ dispatchId: string; what: string }>
+  cancel: RemovalTask[]
+  otherRun: RemovalTask[]
   branch: string | null
   files: string[]
   fileTasks: Record<string, string[]>
@@ -2960,15 +2970,25 @@ export type RemovalInput = {
   outOfScope?: OutOfScopeNote
 }
 
+/** What Remove card's stop step says about the tasks it cancelled: how many, and which. */
+function cancelledLine(ids: string[]): string {
+  return `Cancelled ${ids.length} ${ids.length === 1 ? 'Orca task' : 'Orca tasks'} (${ids.join(', ')}).`
+}
+
+/** What Remove card's stop step says about the unfinished tasks it leaves in an older Run. */
+function otherRunLine(ids: string[]): string {
+  return `Left ${ids.length} ${ids.length === 1 ? 'Orca task' : 'Orca tasks'} of an older Run as ${ids.length === 1 ? 'it is' : 'they are'} (${ids.join(', ')}).`
+}
+
 /**
- * Remove card, in order: stop the card's running work, close its sessions, remove its worktree (with --force: the
- * person confirmed the loss) and delete its branch, record its Orca tasks as removed, delete its files and drop the
- * run records under its card keys or for any Orca task recorded as removed. It stops at the first step that fails
- * and says what was done and what was not; a failed last step
- * takes back the record, so the card stays on the board until every step passed (the tasks of a linked spec already
- * deleted stay hidden: they would come back as cards of their own, which a new removal no longer finds). The run records
- * go just before the card's own spec, the last file: a failure up to then leaves the card with its own rounds. A session
- * that is not the card's open in the worktree fails the worktree step. Never throws.
+ * Remove card, in order: stop the card's running work and cancel its unfinished Orca tasks, close its sessions,
+ * remove its worktree (with --force: the person confirmed the loss) and delete its branch, record its Orca tasks as
+ * removed, delete its files and drop the run records under its card keys or for any Orca task recorded as removed.
+ * It stops at the first step that fails and says what was done and what was not; a failed last step takes back the
+ * record, so the card stays on the board until every step passed (the tasks of a linked spec already deleted stay
+ * hidden: they would come back as cards of their own, which a new removal no longer finds). The run records go just
+ * before the card's own spec, the last file: a failure up to then leaves the card with its own rounds. A session that
+ * is not the card's open in the worktree fails the worktree step. Never throws.
  */
 export async function removeCardSteps(deps: RemovalDeps, input: RemovalInput): Promise<{ ok: boolean; message: string }> {
   const done: string[] = []
@@ -3002,6 +3022,18 @@ export async function removeCardSteps(deps: RemovalDeps, input: RemovalInput): P
           }
           done.push(`Stopped ${work.what}.`)
         }
+        const cancelled: string[] = []
+        for (const task of input.cancel) {
+          try {
+            await deps.cancel(task.taskId)
+          } catch (error) {
+            if (cancelled.length) done.push(cancelledLine(cancelled))
+            throw new Error(`${task.what} (Orca task ${task.taskId}) was not cancelled: ${errorText(error)}`)
+          }
+          cancelled.push(task.taskId)
+        }
+        if (cancelled.length) done.push(cancelledLine(cancelled))
+        if (input.otherRun.length) done.push(otherRunLine(input.otherRun.map((task) => task.taskId)))
       }
     },
     {
