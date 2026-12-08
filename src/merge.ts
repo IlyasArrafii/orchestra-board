@@ -294,10 +294,58 @@ type ErrorLine = { text: string; length: number }
 type Failure = FailingTest & { lines: ErrorLine[]; more: number; dropped: boolean }
 
 /** One failure as the streaming spec reader keeps it: its error lines up to the cap, and the blank lines held back. */
-type SpecFailure = Failure & { size: number; full: boolean; inStack: boolean; blanks: number }
+type SpecFailure = Failure & { inStack: boolean; blanks: number }
 
 /** A kept string's own copy: a slice of a chunk would keep the whole 64 KB chunk alive for every test that names it. */
-const copy = (text: string) => Buffer.from(text).toString('utf8')
+const copy = (text: string, encoding: BufferEncoding = 'utf8') => Buffer.from(text, encoding).toString(encoding)
+
+/** Interns the copy, so a path used for the lookup can be released with its chunk. */
+function copyFile(files: Map<string, string>, raw: string, encoding?: BufferEncoding): string {
+  const path = files.get(raw)
+  if (path !== undefined) return path
+  const kept = copy(raw, encoding)
+  files.set(kept, kept)
+  return kept
+}
+
+/** Counts the lines past each test's cap and stops keeping lines once the whole block is full. */
+class ErrorBudget {
+  private kept = 0
+  private room = true
+  private size = 0
+  private full = true
+
+  constructor(private readonly labelLimit = Infinity, private readonly encoding: BufferEncoding = 'utf8') {}
+
+  reset(): void {
+    this.kept = 0
+    this.room = true
+    this.start()
+  }
+
+  start(): void {
+    this.size = 0
+    this.full = true
+  }
+
+  keep(current: Failure, text: string, length: number): void {
+    if (!this.full || !this.room) {
+      current.more += 1
+      if (!this.room) current.dropped = true
+      return
+    }
+    // Keep the line's start and its whole length so cappedPart can count a crossing line.
+    current.lines.push({ text: copy(text, this.encoding), length })
+    const part = text ? length + 3 : 1
+    // A crossing line contributes only the start cappedPart will show, with room for its ellipsis and newline.
+    const labelSize = Math.min(this.labelLimit, testLabel(current).length)
+    const room = FAILING_LIMIT - 40 - labelSize - this.size
+    this.kept += part <= room ? part : room - 2 > 80 ? room - 2 : 0
+    this.size += part
+    if (this.size > FAILING_LIMIT - 40) this.full = false
+    if (this.kept > FAILING_LIMIT) this.room = false
+  }
+}
 
 /**
  * Splits a check's output into lines as it streams, keeping only the start of each line up to `limit` characters and
@@ -361,12 +409,10 @@ class SpecReader {
   private readonly lines = new LineSplitter(SPEC_LINE_LIMIT)
   /** One copy per distinct file path: a slice of a chunk would keep its 64 KB alive for every test that names it. */
   private readonly files = new Map<string, string>()
+  private readonly errors = new ErrorBudget()
   private current: SpecFailure | null = null
   private started = false
   private ended = false
-  /** The error-line characters kept across the block: past FAILING_LIMIT no test's part can reach the block. */
-  private kept = 0
-  private room = true
 
   push(chunk: string): void {
     this.lines.push(chunk, (raw, length, truncated) => this.line(raw, length, truncated))
@@ -386,14 +432,14 @@ class SpecReader {
       this.current = null
       this.started = true
       this.ended = false
-      this.kept = 0
-      this.room = true
+      this.errors.reset()
       return
     }
     if (!this.started || this.ended) return
     const at = TEST_AT.exec(line)
     if (at) {
-      this.current = { file: this.file(at[1].replace(/\\/g, '/')), line: Number(at[2]), name: '', lines: [], more: 0, dropped: false, size: 0, full: true, inStack: false, blanks: 0 }
+      this.current = { file: copyFile(this.files, at[1].replace(/\\/g, '/')), line: Number(at[2]), name: '', lines: [], more: 0, dropped: false, inStack: false, blanks: 0 }
+      this.errors.start()
       this.entries.push(this.current)
       return
     }
@@ -403,7 +449,8 @@ class SpecReader {
       if (this.current && !this.current.name) this.current.name = copy(named[1])
       else {
         // A failure the runner names without a `test at` line before it: it counts all the same.
-        this.current = { file: '', line: 0, name: copy(named[1]), lines: [], more: 0, dropped: false, size: 0, full: true, inStack: false, blanks: 0 }
+        this.current = { file: '', line: 0, name: copy(named[1]), lines: [], more: 0, dropped: false, inStack: false, blanks: 0 }
+        this.errors.start()
         this.entries.push(this.current)
       }
       return
@@ -432,44 +479,8 @@ class SpecReader {
     const visible = (truncated ? Math.max(length, line.length) : line.length) - indent
     const blanks = current.blanks
     current.blanks = 0
-    for (let held = 0; held < blanks; held += 1) this.keep(current, '', 0)
-    this.keep(current, text, visible)
-  }
-
-  /** The one copy a distinct file path keeps: the map's key is the copy, so the slice goes once it is looked up. */
-  private file(raw: string): string {
-    const path = this.files.get(raw)
-    if (path !== undefined) return path
-    const kept = copy(raw)
-    this.files.set(kept, kept)
-    return kept
-  }
-
-  /**
-   * Keeps an error line while the capped block can show it, then counts the rest. Once the block's own room is used up
-   * no test's lines are kept: failingFrom cuts the block at the first test whose lines were dropped, as its part would
-   * have passed FAILING_LIMIT.
-   */
-  private keep(current: SpecFailure, text: string, length: number): void {
-    if (!current.full || !this.room) {
-      current.more += 1
-      if (!this.room) current.dropped = true
-      return
-    }
-    // The line keeps its start (the pending cap bounded it) and its whole length, which says how many it leaves out.
-    current.lines.push({ text: copy(text), length })
-    // The line's whole length, not the start kept past the cap, says whether it fits.
-    const part = text ? length + 3 : 1
-    // cappedPart's room for a line is this room less 2, the "…" and the newline after the start it shows (the line's
-    // 2-character indent is inside that room). It shows the start of a crossing line only when that room is more than
-    // 80 characters, and none with 80 or fewer; kept counts only what it shows.
-    const room = FAILING_LIMIT - 40 - testLabel(current).length - current.size
-    this.kept += part <= room ? part : room - 2 > 80 ? room - 2 : 0
-    current.size += part
-    // Once the test's lines alone pass cappedPart's limit, cappedPart (whose size starts with the label) has already
-    // stopped: the rest only count.
-    if (current.size > FAILING_LIMIT - 40) current.full = false
-    if (this.kept > FAILING_LIMIT) this.room = false
+    for (let held = 0; held < blanks; held += 1) this.errors.keep(current, '', 0)
+    this.errors.keep(current, text, visible)
   }
 }
 
@@ -622,6 +633,9 @@ class TapReader {
   private readonly cwd: string | undefined
   private readonly failures: Failure[] = []
   private readonly lines = new LineSplitter(TAP_BLOCK_LIMIT)
+  private readonly files = new Map<string, string>()
+  // TAP can decode an escaped lone surrogate. Copy its UTF-16 code units as written.
+  private readonly errors = new ErrorBudget(FAILING_LIMIT / 2, 'utf16le')
   private header: { line: string; name: string; indent: number } | null = null
   private block: string[] = []
   private blockIndent = 0
@@ -693,8 +707,19 @@ class TapReader {
     if (!name || !fields.location) return
     const at = tapLocation(fields.location, this.cwd)
     if (!at) return
-    const error = fields.error ?? ''
-    this.failures.push({ ...at, name, lines: error ? error.split('\n').map((text) => ({ text, length: text.length })) : [], more: 0, dropped: false })
+    const failure: Failure = {
+      file: copyFile(this.files, at.file, 'utf16le'),
+      line: at.line,
+      name: copy(name, 'utf16le'),
+      lines: [],
+      more: 0,
+      dropped: false
+    }
+    this.errors.start()
+    if (fields.error) {
+      for (const text of fields.error.split('\n')) this.errors.keep(failure, text, text.length)
+    }
+    this.failures.push(failure)
   }
 }
 
