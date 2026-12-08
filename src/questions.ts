@@ -147,13 +147,22 @@ export function addQuestions(state: QuestionsState, triages: FinishedTriage[]): 
   return { added, quiet }
 }
 
-/** Closes the open questions and actions of removed cards as "card removed"; returns how many. */
-export function closeForRemoved(state: QuestionsState, cards: string[], at: string): number {
+/**
+ * Whether a question still needs its card on the board: exactly the ones Remove card closes with it. That is an open
+ * question or action, and an answer the lead has not acted on (waiting for it, left by a run that stopped, or with no
+ * lead); not one the lead acted on, a closed one or a dismissed one.
+ */
+const needsCard = (question: QuestionRecord): boolean =>
+  !question.closed && question.status !== 'dismissed' && (question.status !== 'acted' || isAction(question))
+
+/**
+ * Closes the questions and actions a card's removal leaves without it, as "card removed"; returns how many. `keep`
+ * leaves one as it is: a lead run still acting records what the lead did, so its question waits for that run to end.
+ */
+export function closeForRemoved(state: QuestionsState, cards: string[], at: string, keep: (question: QuestionRecord) => boolean = () => false): number {
   let closed = 0
   for (const question of state.questions) {
-    if (!cards.includes(question.card) || question.closed || question.status === 'dismissed') continue
-    // A question the lead acted on is settled; an action for the person is still open.
-    if (question.status === 'acted' && !isAction(question)) continue
+    if (!cards.includes(question.card) || !needsCard(question) || keep(question)) continue
     question.closed = { by: 'card-removed', relayedBy: null, at }
     closed += 1
   }
@@ -161,13 +170,16 @@ export function closeForRemoved(state: QuestionsState, cards: string[], at: stri
 }
 
 /**
- * The open questions of cards that left the board another way than Remove card. A card whose spec file was renamed
- * reads as a new card of the same title (as the event log reads it): its questions move to it. Any other card is gone,
- * so nobody could answer them: they close as "card removed". `cards` are the task cards of a read that succeeded.
+ * The questions of cards that left the board another way than Remove card. A card whose spec file was renamed reads as
+ * a new card of the same title (as the event log reads it): its questions move to it, so an answer still runs. Any
+ * other card is gone, so nobody could answer, act on or dismiss them: they close as "card removed". A question whose
+ * lead run still acts is left as it is until the run ends, since its report records what the lead did. `cards` are the
+ * task cards of a read that succeeded; `removing` are the keys of cards Remove card is removing now, which count as
+ * present until it forgets them.
  */
-export function followCards(state: QuestionsState, cards: Array<{ key: string; title: string; specFile: string | null }>, at: string): void {
-  const keys = new Set(cards.map((card) => card.key))
-  const gone = [...new Set(state.questions.filter((question) => !keys.has(question.card) && questionOpen(question)).map((question) => question.card))]
+export function followCards(state: QuestionsState, cards: Array<{ key: string; title: string; specFile: string | null }>, at: string, removing: Iterable<string> = []): void {
+  const keys = new Set([...cards.map((card) => card.key), ...removing])
+  const gone = [...new Set(state.questions.filter((question) => needsCard(question) && !answerRunning(question) && !keys.has(question.card)).map((question) => question.card))]
   const asked = new Set(state.questions.map((question) => question.card))
   const removed: string[] = []
   for (const key of gone) {
@@ -183,7 +195,7 @@ export function followCards(state: QuestionsState, cards: Array<{ key: string; t
       question.spec = renamed.specFile ?? question.spec
     }
   }
-  closeForRemoved(state, removed, at)
+  closeForRemoved(state, removed, at, answerRunning)
 }
 
 /**

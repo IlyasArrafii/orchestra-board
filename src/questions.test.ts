@@ -244,6 +244,53 @@ test("a card renamed by hand takes its questions along; a card gone without Remo
   assert.deepEqual(openCounts(state), new Map())
 })
 
+test("a card Remove card is removing counts as present until it is forgotten, even when another card has its title", () => {
+  const state = seeded()
+  const at = '2026-11-18T15:00:00.000Z'
+  const replacement = { key: 'spec:<worker>-ship-it-replacement', title: 'Ship it', specFile: 'tasks/<worker>-ship-it-replacement.md' }
+  // The read no longer holds the card: its spec was deleted a step before Remove card forgets it.
+  followCards(state, [replacement], at, ['spec:<worker>-ship-it'])
+  assert.deepEqual(state.questions.map((question) => [question.card, question.closed]), [['spec:<worker>-ship-it', null], ['spec:<worker>-ship-it', null]])
+  assert.deepEqual(questionsOf(state, replacement.key), [])
+  // Remove card then closes them itself.
+  assert.equal(closeForRemoved(state, ['spec:<worker>-ship-it'], at), 2)
+  assert.deepEqual(state.questions.map((question) => question.closed?.by), ['card-removed', 'card-removed'])
+})
+
+test('an answered question moves with a spec renamed by hand, so its answer run starts on the renamed card', () => {
+  const state = seeded()
+  const at = '2026-11-18T15:00:00.000Z'
+  const [answered] = questionsOf(state, 'spec:<worker>-ship-it')
+  recordAnswer(answered, { kind: 'answer', text: 'three times', relayedBy: null }, '2026-11-18T13:05:00.000Z')
+  const renamed = { key: 'spec:<worker>-ship-it-now', title: 'Ship it', specFile: 'tasks/<worker>-ship-it-now.md' }
+  followCards(state, [renamed], at)
+  assert.deepEqual(state.questions.map((question) => [question.card, question.spec, question.status, question.closed]), [
+    [renamed.key, renamed.specFile, 'answered', null],
+    [renamed.key, renamed.specFile, 'open', null]
+  ])
+  assert.ok(answerDue(questionsOf(state, renamed.key)[0]))
+})
+
+test('a question waiting for an inactive lead closes as card removed when its spec is deleted by hand, and one the lead acted on or a dismissed one stays as it is', () => {
+  const state = seeded()
+  const at = '2026-11-18T15:00:00.000Z'
+  const [acted, dismissed] = questionsOf(state, 'spec:<worker>-ship-it')
+  acted.acted = actedOf(parseAnswerReport('- [none] Retry policy — already covered'), 'Lead', '2026-11-18T13:20:00.000Z')
+  acted.status = 'acted'
+  recordAnswer(dismissed, { kind: 'dismiss', text: null, relayedBy: null }, '2026-11-18T13:06:00.000Z')
+  addQuestions(state, [triage('task_4', '- [needs-info] Quota (item 1) — What is the quota?')])
+  const waiting = state.questions.find((question) => question.n === 3) as QuestionRecord
+  recordAnswer(waiting, { kind: 'answer', text: 'a month', relayedBy: null }, '2026-11-18T13:07:00.000Z')
+  waiting.status = 'waits-for-lead'
+  followCards(state, [], at)
+  assert.deepEqual(state.questions.map((question) => [question.n, question.card, question.status, question.closed?.by ?? null]), [
+    [1, 'spec:<worker>-ship-it', 'acted', null],
+    [2, 'spec:<worker>-ship-it', 'dismissed', 'dismissed'],
+    [3, 'spec:<worker>-ship-it', 'waits-for-lead', 'card-removed']
+  ])
+  assert.equal(questionStatusText(waiting), 'closed · card removed')
+})
+
 test("the lead's answer report and the triage report read their bracketed lines alike", () => {
   assert.deepEqual(bracketedLine('1. `[For-you]` Access — grant it'), { outcome: 'for-you', rest: 'Access — grant it' })
   assert.equal(bracketedLine('Access — grant it'), null)

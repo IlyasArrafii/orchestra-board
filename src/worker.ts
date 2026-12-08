@@ -304,6 +304,16 @@ export function setAfterReviewsReadGateForTests(gate: typeof afterReviewsReadFor
   afterReviewsReadForTests = gate
 }
 
+let beforeForgetRemovedForTests: ((keys: readonly string[]) => Promise<void>) | null = null
+
+/**
+ * Tests only (see board-actions.test.ts): Remove card waits here after it deleted the card's spec and before it forgets
+ * the card, so a test can refresh the board inside that window. Null in the board itself.
+ */
+export function setBeforeForgetRemovedForTests(gate: typeof beforeForgetRemovedForTests): void {
+  beforeForgetRemovedForTests = gate
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   const observeWorkForTests = boardWorkObserverForTests
   /**
@@ -4825,9 +4835,18 @@ ${section}` }
       if (!quiet) for (const question of added) drafts.push(askedDraft(question, questionsOf(state, question.card).length, agentNameOf(question.lead ?? '')))
       // A read overlapped by an agent rename can still show old spec names; following it could undo the rename's question moves or close those questions.
       if (readRenameVersion === renameVersion) {
-        // A card renamed or gone without Remove card (its spec moved or deleted by hand); a removal running now closes its own.
-        const cards = all.filter((item) => isTaskCard(item) || removing.keys.has(item.key))
-        if (cards.length) followCards(state, cards, now)
+        // A card renamed or gone without Remove card (its spec moved or deleted by hand). A removal running now counts
+        // its cards as present: it closes their questions itself, once it has forgotten the cards. A read that lists
+        // no task card means the cards are gone only when tasks/ lists no spec file: a readdir that throws reads as
+        // none, and no card left.
+        const cards = all.filter((item) => isTaskCard(item))
+        const follow =
+          cards.length > 0 ||
+          (await readdir(join(folder, 'tasks')).then(
+            (names) => !names.some((name) => /\.md$/i.test(name)),
+            () => false
+          ))
+        if (follow) followCards(state, cards, now, removing.keys)
       }
       for (const question of state.questions) {
         if (!answerRunning(question) || !question.run) continue
@@ -6064,6 +6083,7 @@ ${section}` }
       )
       if (!outcome.ok) throw codedError('action_failed', outcome.message)
       if (item.specFile) await cleanUpSteerFiles(folder, lock.key, item.title)
+      await beforeForgetRemovedForTests?.(keys)
       await forgetRemoved(folder, keys, taskIds)
       const text = `removed from the board${replacement ? `; ${replacement.title} replaces it` : ''}`
       await events.write(folder, [cardDraft({ ...item, key: lock.key }, 'removed', `removed:${lock.key}`, text, { column: null, label: null, replacedBy: replacement?.title ?? null })])
