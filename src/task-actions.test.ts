@@ -24,7 +24,7 @@ import {
   cleanupLeft,
   createAnswerSpec,
   createReviewSpec,
-  FOREGROUND_RULE,
+  LONG_CHECKS_RULE,
   fullReportLine,
   createSpec,
   createTaskWorktree,
@@ -246,7 +246,7 @@ test('a review spec carries the reviewer prompts, links back to the card and quo
     assert.ok(body.includes('> ***'), 'a --- line in the report cannot split the spec')
     assert.ok(body.includes('**Read-only:**'))
     assert.ok(body.includes('`apps/api/src/login.ts`'))
-    assert.equal(body.split(FOREGROUND_RULE).length - 1, 1, 'the review spec carries the shared rule once')
+    assert.equal(body.split(LONG_CHECKS_RULE).length - 1, 1, 'the review spec carries the shared rule once')
     assert.equal(body.split(STOP_PROCESSES_RULE).length - 1, 1, 'the review spec carries the rule on stopping processes once')
     const again = await createReviewSpec(dir, config, target, 'agent-archive')
     assert.notEqual(again.key, spec.key, 'a second review of the same round gets its own file')
@@ -357,7 +357,7 @@ test('an answer spec for a card left under its agent\'s old ID is named from its
     assert.equal(basename(spec.specPath), 'agent-archive-answer-ship-it-q2.md')
     const body = readFileSync(spec.specPath, 'utf8')
     assert.match(body, /^\*\*Answers:\*\* tasks\/writer-old-ship-it\.md \(question 2\)$/m)
-    assert.equal(body.split(FOREGROUND_RULE).length - 1, 1, 'the answer spec carries the shared rule once')
+    assert.equal(body.split(LONG_CHECKS_RULE).length - 1, 1, 'the answer spec carries the shared rule once')
     assert.equal(body.split(STOP_PROCESSES_RULE).length - 1, 1, 'the answer spec carries the rule on stopping processes once')
   }))
 

@@ -41,7 +41,7 @@ import {
   consultWay,
   createConsultSpec,
   createReviewSpec,
-  FOREGROUND_RULE,
+  LONG_CHECKS_RULE,
   parseConsult,
   readConsultCode,
   readRuns,
@@ -125,15 +125,16 @@ test('the brokered paragraph says when to consult, what the text holds and what 
   }))
 
 test('the shared rule runs long checks to completion and requires reporting before the turn ends', () => {
-  assert.match(FOREGROUND_RULE, /^Run long checks \(tests, builds, type checks\) to their end, however long they take\./)
-  assert.match(FOREGROUND_RULE, /If a check may outlast a single command you can run, run it in the background and wait until it finishes before continuing\./)
-  assert.match(FOREGROUND_RULE, /A check stopped at a time limit has no result\. Never report it as passed, failed, stalled or hung\. Run it again to its end\./)
-  assert.match(FOREGROUND_RULE, /Never end your turn while a check runs in the background\./)
-  assert.match(FOREGROUND_RULE, /Do not end your turn before you send worker_done; a turn that ends without it leaves the task paused until someone looks\./)
+  assert.match(LONG_CHECKS_RULE, /^Run long checks \(tests, builds, type checks\) to their end, however long they take\./)
+  assert.match(LONG_CHECKS_RULE, /If a check may run longer than your tool lets one command run, run it in the background and wait until it finishes before continuing\./)
+  assert.ok(!LONG_CHECKS_RULE.includes('outlast a single command'))
+  assert.match(LONG_CHECKS_RULE, /A check stopped at a time limit has no result\. Never report it as passed, failed, stalled or hung\. Run it again to its end\./)
+  assert.match(LONG_CHECKS_RULE, /Never end your turn while a check runs in the background\./)
+  assert.match(LONG_CHECKS_RULE, /Do not end your turn before you send worker_done; a turn that ends without it leaves the task paused until someone looks\./)
   // The consult paragraph says to end the turn after asking: the rule makes that its one exception, so they agree.
-  assert.match(FOREGROUND_RULE, /The one exception: right after you ask a question or a consult through the board \(`orca orchestration ask`\), end your turn, because that is how the answer arrives\./)
+  assert.match(LONG_CHECKS_RULE, /The one exception: right after you ask a question or a consult through the board \(`orca orchestration ask`\), end your turn, because that is how the answer arrives\./)
   assert.ok(workRulesSection('Consult A.').trimEnd().endsWith(STOP_PROCESSES_RULE))
-  assert.ok(workRulesSection('No teammate can be consulted on this task: decide from the spec and your prompt.').includes(FOREGROUND_RULE))
+  assert.ok(workRulesSection('No teammate can be consulted on this task: decide from the spec and your prompt.').includes(LONG_CHECKS_RULE))
   assert.equal(workRulesSection('Consult A.').split(STOP_PROCESSES_RULE).length - 1, 1, 'the work spec carries the rule on stopping processes once')
 })
 

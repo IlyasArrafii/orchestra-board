@@ -11,7 +11,7 @@ import { boardEvents } from './notify'
 import { guideText, inboxBrief, parseInboxTask, startsManually } from './inbox'
 import type { Agent, BoardItem, TeamConfig } from './protocol'
 import { collectLeftOvers, leftOvers, parseTriage, triagePlan } from './shared/model'
-import { createReviewSpec, createTriageSpec, FOLLOW_UPS_RULE, FOREGROUND_RULE, fullReportLine, readOutOfScope, REVIEW_FOLLOW_UPS_RULE, triageItemSource, triageSpecsOf, workRulesSection, type RecordedRun } from './task-actions'
+import { createReviewSpec, createTriageSpec, FOLLOW_UPS_RULE, LONG_CHECKS_RULE, fullReportLine, readOutOfScope, REVIEW_FOLLOW_UPS_RULE, triageItemSource, triageSpecsOf, workRulesSection, type RecordedRun } from './task-actions'
 import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { DEFAULT_BOARD, normalizeBoard } from './team-store'
 
@@ -56,7 +56,7 @@ test('the triage spec holds the items, the reports and reviews, the open cards, 
     assert.equal(spec.key, 'spec:agent-c-triage-ship-it-r1')
     assert.equal(spec.title, 'Triage — Ship it (round 1)')
     const text = readFileSync(spec.specPath, 'utf8')
-    assert.equal(text.split(FOREGROUND_RULE).length - 1, 1, 'the triage spec carries the shared rule once')
+    assert.equal(text.split(LONG_CHECKS_RULE).length - 1, 1, 'the triage spec carries the shared rule once')
     assert.equal(text.split(STOP_PROCESSES_RULE).length - 1, 1, 'the triage spec carries the rule on stopping processes once')
     assert.match(text, /^# Agent C\n\n---\n\n# Task: Triage — Ship it \(round 1\)\n/)
     assert.match(text, /^\*\*Triages:\*\* tasks\/agent-a-ship-it\.md \(round 1\)$/m)

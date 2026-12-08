@@ -15,7 +15,7 @@ import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup, trackBoard
 import { testNodeCommand } from './test-node-command'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
-import { FOREGROUND_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerFile, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, setRenameRunFileForTests, withReviewLine, withReviewPair, reworkLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
+import { LONG_CHECKS_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerFile, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, setRenameRunFileForTests, withReviewLine, withReviewPair, reworkLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
 import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca, type OrcaCall } from './board-read'
 import { BOARD_LOAD_BUDGET_BYTES, BOARD_LOAD_BUDGET_OBJECTS, panelCost } from './board-source'
@@ -6508,7 +6508,7 @@ test("with consults inside the session, a work spec's first start gets the consu
       for (const text of [agentA, cody]) {
         assert.match(text, /When the spec leaves a design decision open, consult before you decide it/)
         assert.equal(rulesOf(text), 1)
-        assert.equal(text.split(FOREGROUND_RULE).length - 1, 1, 'the work spec carries the shared rule once')
+        assert.equal(text.split(LONG_CHECKS_RULE).length - 1, 1, 'the work spec carries the shared rule once')
         assert.equal(text.split(STOP_PROCESSES_RULE).length - 1, 1, 'the work spec carries the rule on stopping processes once')
         assert.match(text, /Keep this task as one commit on your branch\./)
         assert.match(text, /`git commit --amend`/)
@@ -6550,6 +6550,29 @@ test('a spec started before the board wrote the commit paragraph gets it at its 
     { agents: [AGENT_B] }
   ))
 
+test('a started spec with no check rule keeps its rules at rework and gets the current rule as a dispatch note', () => {
+  const original = `${PLAIN.trimEnd()}\n\n## Consults and commits\n\nKeep this task as one commit on your branch.\n`
+  return withBoard(
+    { 'agent-a-plain.md': original },
+    async ({ dir, bin, fake, worker }) => {
+      const file = join(dir, 'tasks', 'agent-a-plain.md')
+      const round1: OrcaTaskRow = { id: 'task_1', spec: original, status: 'completed', task_title: 'Agent A: Plain', created_at: '2026-11-09 08:00:00' }
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await worker.request('board.load', { force: true })
+      await worker.request('task.move', { key: 'spec:agent-a-plain', to: 'In Progress', note: 'Fix it.' })
+      const reworked = readFileSync(file, 'utf8')
+      assert.equal(reworked.slice(0, reworked.indexOf('\n\n## Review')), original.trimEnd(), 'nothing above the review changed')
+      const started = fake.tasks[fake.tasks.length - 1]
+      const note = fake.sent.find((args) => args[args.indexOf('--to') + 1] === `dispatch:ctx_${started.id}`)
+      assert.ok(note, 'the rework gets a dispatch note')
+      assert.equal(note[note.indexOf('--subject') + 1], 'Checks and reporting')
+      assert.equal(note[note.indexOf('--body') + 1], LONG_CHECKS_RULE)
+    },
+    { agents: [AGENT_B] }
+  )
+})
+
 test('a started spec with earlier check wording keeps its rules at rework and gets the current rule as a dispatch note', () => {
   const older = [
     PLAIN.trimEnd(),
@@ -6571,12 +6594,12 @@ test('a started spec with earlier check wording keeps its rules at rework and ge
       await worker.request('task.move', { key: 'spec:agent-a-plain', to: 'In Progress', note: 'Fix it.' })
       const reworked = readFileSync(file, 'utf8')
       assert.equal(reworked.slice(0, reworked.indexOf('\n\n## Review')), older.trimEnd(), 'nothing above the review changed')
-      assert.ok(!reworked.includes(FOREGROUND_RULE))
+      assert.ok(!reworked.includes(LONG_CHECKS_RULE))
       const started = fake.tasks[fake.tasks.length - 1]
       const note = fake.sent.find((args) => args[args.indexOf('--to') + 1] === `dispatch:ctx_${started.id}`)
       assert.ok(note, 'the rework gets a dispatch note')
       assert.equal(note[note.indexOf('--subject') + 1], 'Checks and reporting')
-      assert.equal(note[note.indexOf('--body') + 1], FOREGROUND_RULE)
+      assert.equal(note[note.indexOf('--body') + 1], LONG_CHECKS_RULE)
     },
     { agents: [AGENT_B] }
   )
