@@ -2557,7 +2557,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * board's Merged line, the updated Merge section and the same Done notice as Approve & merge.
    */
   async function finishOutsideMerges(folder: string): Promise<void> {
-    const candidates = [...fullItems.values()].filter(checksOutsideMerge)
+    // A card whose Approve & merge runs now, cleanup included, is finished by that run: waiting for its lock would hold
+    // every later step of the pass (other cards' starts and queued starts, the lead's runs, the inbox import) behind it.
+    const candidates = [...fullItems.values()].filter((item) => checksOutsideMerge(item) && !merging.has(`${folder}|${item.key}`))
     if (!candidates.length) return
     const repoRoot = dirname(folder)
     // Orca's worktrees (for a branch's baseRef) are read once a pass, and only for a branch git shows in another one.

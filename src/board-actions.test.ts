@@ -3575,6 +3575,80 @@ test('Approve & merge runs the checks on the merge in a temporary worktree, land
   ), () => removeTempFolder(wt))
 })
 
+test('a board pass runs to its end while Approve & merge holds the card after its merge commit, and the card is Done · Merged once released', () => {
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipCommits(repo, fake, 1)
+      const tasks = approvedShip()
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      await worker.request('board.load', { force: true })
+      // No pass is in flight when the landing starts: the import below is a later step of a pass the hold finds.
+      await waitForBoardWork()
+
+      const started = join(repo, '.git', 'landing-started')
+      const release = join(repo, '.git', 'landing-release')
+      // A post-merge hook holds the team's checkout with the merge commit already made. A trial merge makes no commit,
+      // and a temporary worktree's .git is a file, so only the landing in the team's checkout holds.
+      mkdirSync(join(repo, '.git', 'hooks'), { recursive: true })
+      writeFileSync(
+        join(repo, '.git', 'hooks', 'post-merge'),
+        `#!/bin/sh\nif [ -d .git ]; then\n  touch "${started.replace(/\\/g, '/')}"\n  while [ ! -f "${release.replace(/\\/g, '/')}" ]; do sleep 0.2; done\nfi\n`
+      )
+      chmodSync(join(repo, '.git', 'hooks', 'post-merge'), 0o755)
+      const shownBefore = mergePosts(worker).length
+      const head = String(git(repo, 'rev-parse', '--short', 'HEAD')).trim()
+      await worker.request('task.merge', { key: SHIP_KEY })
+      try {
+        await waitFor(() => existsSync(started) || undefined, WAIT_MS, "the landing's merge to run")
+        const merge = String(git(repo, 'rev-parse', '--short', 'HEAD')).trim()
+        assert.notEqual(merge, head, 'the merge commit is in the base')
+        assert.equal(String(git(repo, 'rev-list', '--count', 'orchestra/agent-a-ship-it', '^main')).trim(), '0', 'the branch is merged into the base')
+        const spec = join(dir, 'tasks', 'agent-a-ship-it.md')
+        assert.ok(!readFileSync(spec, 'utf8').includes('Merged — '), 'the Merged mark is not written yet')
+
+        // A task file put in inbox/ during the hold: only a pass that goes on past its merge check imports it.
+        mkdirSync(join(dir, 'inbox'), { recursive: true })
+        const inbox = join(dir, 'inbox', 'read-while-landing.md')
+        writeFileSync(inbox, '# Task: Read while landing\n\n**Priority:** P2\n\nReads.\n')
+        const old = new Date(Date.now() - 60_000)
+        utimesSync(inbox, old, old)
+        await worker.request('board.load', { force: true })
+        await waitFor(
+          () => (existsSync(join(dir, 'tasks', 'unassigned-read-while-landing.md')) ? true : undefined),
+          60_000,
+          'the pass to import the inbox file while the landing is held'
+        )
+        assert.ok(existsSync(started) && !existsSync(release), 'the landing is still held')
+      } finally {
+        writeFileSync(release, '')
+      }
+      const done = await mergeEnd(worker, shownBefore)
+      rmSync(join(repo, '.git', 'hooks', 'post-merge'), { force: true })
+      assert.equal(done.phase, 'merged', `${done.message} ${JSON.stringify(done.steps)}`)
+      const merge = String(git(repo, 'rev-parse', '--short', 'HEAD')).trim()
+      await waitFor(() => notices(worker).find((text) => text.startsWith(`"Ship it" is Done · Merged into main (${merge}).`)))
+
+      // A refresh after the run ended finds the card Done, not a merge outside the board: one Merged line and one Done
+      // notice, as before.
+      await settle(worker, 2)
+      const specText = readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')
+      const mergedLines = reviewLinesOf(specText).filter((line) => line.startsWith('Merged — '))
+      assert.equal(mergedLines.length, 1, 'one Merged line')
+      assert.ok(mergedLines[0].endsWith(` UTC (merged by Orchestra Board: orchestra/agent-a-ship-it is in main at ${merge}).`), mergedLines[0])
+      assert.equal(notices(worker).filter((text) => text.includes('is Done · Merged')).length, 1, 'one Done notice')
+      assert.deepEqual(notices(worker).filter((text) => text.includes('outside the board')), [])
+      assert.ok(!hasShipBranch(repo) && !existsSync(wt), 'the cleanup removed the worktree and the branch')
+      const detail = (await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }
+      assert.deepEqual([detail.item.column, detail.item.state], ['Done', 'merged'])
+    },
+    { git: true, agents: [AGENT_B], workers: [retained('task_1'), retained('task_2')] }
+  ), () => removeTempFolder(wt))
+})
+
 test('a round its worker reported as failed starts no review by itself; once its review approves, Approve & merge runs the checks and merges it', () => {
   let wt = ''
   return runWithCleanup(() => withBoard(
