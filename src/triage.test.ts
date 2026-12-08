@@ -119,26 +119,38 @@ test('a triage for a card left under its agent\'s old ID is named from its slug,
     assert.match(readFileSync(spec.specPath, 'utf8'), /^\*\*Triages:\*\* tasks\/writer-old-ship-it\.md \(round 1\)$/m)
   }))
 
-test("the triage spec names the worker's full report file under its latest report, and says when the board found it gone", () =>
+test("the triage spec names the worker's full report file under its latest report, as the board knew it", () =>
   withTeam(async (dir) => {
     writeFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), '# Agent A\n\n---\n\n# Task: Ship it\n\nShip it.\n')
     const report = { round: 1, who: 'Agent A', subject: 'feat: ship it', body: 'The full report is in report.md.', taskId: 'task_1' }
-    const kept = { path: '/tmp/agent-run/report.md', savedAt: '2026-01-01T00:00:00.000Z', missing: false, cut: false }
     const context = { items: [], reviews: [], openCards: [], outOfScope: [], code: { worktree: null, branch: null, base: null } }
-    const named = readFileSync((await createTriageSpec(dir, config, target, 'agent-c', { ...context, report, fullReport: { saved: kept } })).specPath, 'utf8')
-    const line = fullReportLine({ saved: kept })[0]
-    assert.ok(line.includes('`/tmp/agent-run/report.md`'), 'the absolute path, as the worker gave it')
-    assert.ok(named.includes(`- Agent A's latest report (round 1): **feat: ship it**\n\n  > The full report is in report.md.\n\n${line}\n`), 'under the worker\'s latest report')
-    // Nothing in the line points above or below it: a triage spec puts it after the excerpt, a review spec before it.
-    assert.ok(!/\b(above|below)\b/.test(line))
-    const goneLine = fullReportLine({ saved: { ...kept, missing: true } })[0]
-    const gone = readFileSync((await createTriageSpec(dir, config, target, 'agent-c', { ...context, report, fullReport: { saved: { ...kept, missing: true } } })).specPath, 'utf8')
-    assert.ok(gone.includes(goneLine))
-    assert.ok(goneLine.includes('the board found it gone when the worker reported'))
+    const path = '/tmp/agent-run/report.md'
+    const kept = { path, relative: false, copy: 'kept' as const }
+    const keptLine = `- The worker's full report file: \`${path}\` (read-only; it is the Markdown the worker wrote, and it holds the evidence the report's excerpt leaves out).`
+    const named = readFileSync((await createTriageSpec(dir, config, target, 'agent-c', { ...context, report, fullReport: kept })).specPath, 'utf8')
+    assert.deepEqual(fullReportLine(kept), [keptLine], 'one helper says it, and the board kept a copy')
+    assert.ok(named.includes(`- Agent A's latest report (round 1): **feat: ship it**\n\n  > The full report is in report.md.\n\n${keptLine}\n`), 'under the worker\'s latest report')
+    // The file gone as the worker reported: the excerpt is of the report, and the agent is not sent to look for the file.
+    const gone = { path, relative: false, copy: 'gone' as const }
+    const goneLine = fullReportLine(gone)[0]
+    const goneSpec = readFileSync((await createTriageSpec(dir, config, target, 'agent-c', { ...context, report, fullReport: gone })).specPath, 'utf8')
+    assert.ok(goneSpec.includes(goneLine))
+    assert.ok(goneLine.endsWith("so only the report's excerpt is here: do not go looking for the file."), 'the end says what is left')
+    assert.ok(!goneSpec.includes('is left of it'), 'the excerpt is of the report, not of the file')
+    // The board kept no copy: the file may be gone, and the agent knows before it looks.
+    const uncopied = { path, relative: false, copy: 'none' as const }
+    const uncopiedLine = `- The worker's full report file: \`${path}\` (read-only; the board kept no copy of it, so it may be gone; when it is there, it holds the evidence the report's excerpt leaves out).`
+    assert.deepEqual(fullReportLine(uncopied), [uncopiedLine], 'a copy the board kept none of says the file may be gone')
+    assert.ok(readFileSync((await createTriageSpec(dir, config, target, 'agent-c', { ...context, report, fullReport: uncopied })).specPath, 'utf8').includes(uncopiedLine))
+    // A path the board could not resolve is said as it is, and the board has no copy of what it never read.
+    const relativeLine = `- The worker's full report file: it named \`notes/report.md\`, which was not an absolute path and had no worktree to be read in, so the board cannot say where the file is; only the report's excerpt is here.`
+    assert.deepEqual(fullReportLine({ path: 'notes/report.md', relative: true, copy: 'none' }), [relativeLine])
+    // Nothing in any variant points above or below it: a triage spec puts it after the excerpt, a review spec before it.
+    for (const line of [keptLine, goneLine, uncopiedLine, relativeLine]) assert.ok(!/\b(above|below)\b/i.test(line))
     // No file named: no line, and the spec is as it was.
     const plain = readFileSync((await createTriageSpec(dir, config, target, 'agent-c', { ...context, report })).specPath, 'utf8')
     assert.ok(!plain.includes("The worker's full report file"))
-    assert.equal(plain, named.replace(`${line}\n`, ''))
+    assert.equal(plain, named.replace(`${keptLine}\n`, ''))
   }))
 
 test('the triage spec names each item with every writer, groups the items before any outcome, and asks for one line per group with its items', () =>

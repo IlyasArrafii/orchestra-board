@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { CHECKOUT_FILES_IN_LINE, checkoutFiles, checkoutFilesInLine, checkoutPathInLine } from './checkout-files'
 import { landingMerge, safeBranch, type GitRunner } from './git-history'
 import { launchFlags, type LaunchSettings } from './launch'
-import type { Agent, BoardItem, CheckoutFile, FollowUpWhy, CleanupLeft, CleanupPart, CleanupResult, Priority, SavedReportInfo, TeamConfig } from './protocol'
+import type { Agent, BoardItem, CheckoutFile, FollowUpWhy, CleanupLeft, CleanupPart, CleanupResult, Priority, TeamConfig } from './protocol'
 import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { withSentenceStop } from './shared/sentence'
@@ -1330,30 +1330,36 @@ export const REVIEW_FINDINGS =
 const REPORT_EXCERPT = 4000
 
 /**
- * What a brief knows of the worker's full report file (fullReportLine): the record the card's history saved when the
- * board kept the report, else the path the report itself named when the board kept none, resolved as the board resolved
- * it (`relative`: not absolute, with no worktree to read it in).
+ * What a brief knows of the worker's full report file (fullReportLine): where the report put it, whether it was not an
+ * absolute path with no worktree to read it in (`relative`), and what the board has of the file: a copy it kept, a file
+ * it found gone as the worker reported, or no copy at all.
  */
-export type FullReportRef = { saved: SavedReportInfo } | { named: string; relative: boolean }
+export type FullReportRef = {
+  /** The path as the board resolved it, or the report named it when the board could not resolve one (reportFilePath). */
+  path: string
+  /** Not an absolute path, with no worktree to read it in: the board cannot say where the file is. */
+  relative: boolean
+  /** What the board has of the file: the copy it kept, that it found the file gone as the worker reported, or no copy. */
+  copy: 'kept' | 'gone' | 'none'
+}
 
 /**
  * The line a review spec and the lead's triage spec get when the worker's report named a full report file (--report-path):
  * the file at its path, read-only, holding the evidence the report's excerpt leaves out. Nothing in it points at where
  * the line sits, since a review spec puts it above the excerpt and a triage spec below it. When the board found the
- * file gone as the worker reported, or kept no copy of it, the same line says so, so the agent knows before it looks; a
- * path the board could not resolve is said as it is. No line at all when the report named no file. Both briefs take the
- * line from here, so they say the same thing.
+ * file gone as the worker reported, the line says so; when it kept no copy of it, the line says the file may be gone,
+ * since the board cannot tell why it has none (a file it could not read or save, one already gone, or one gone since
+ * the report). A path the board could not resolve is said as it is. No line at all when the report named no file. Both
+ * briefs take the line from here, so they say the same thing.
  */
 export function fullReportLine(full: FullReportRef | null | undefined): string[] {
   if (!full) return []
-  if ('named' in full) {
-    if (full.relative) return [`- The worker's full report file: it named \`${full.named}\`, which was not an absolute path and had no worktree to be read in, so the board cannot say where the file is; only the report's excerpt is here.`]
-    return [`- The worker's full report file: \`${full.named}\` (read-only; the board kept no copy of it, and it holds the evidence the report's excerpt leaves out).`]
-  }
-  const { saved } = full
-  if (saved.relative) return [`- The worker's full report file: it named \`${saved.path}\`, which was not an absolute path and had no worktree to be read in, so the board cannot say where the file is; only the report's excerpt is here.`]
-  if (saved.missing) return [`- The worker's full report file: \`${saved.path}\` (read-only), but the board found it gone when the worker reported, so only the report's excerpt is left of it: do not go looking for the file.`]
-  return [`- The worker's full report file: \`${saved.path}\` (read-only; it is the Markdown the worker wrote, and it holds the evidence the report's excerpt leaves out).`]
+  const label = "- The worker's full report file: "
+  if (full.relative) return [`${label}it named \`${full.path}\`, which was not an absolute path and had no worktree to be read in, so the board cannot say where the file is; only the report's excerpt is here.`]
+  if (full.copy === 'gone') return [`${label}\`${full.path}\` (read-only), but the board found it gone when the worker reported, so only the report's excerpt is here: do not go looking for the file.`]
+  const evidence = "it holds the evidence the report's excerpt leaves out"
+  const note = full.copy === 'none' ? `the board kept no copy of it, so it may be gone; when it is there, ${evidence}` : `it is the Markdown the worker wrote, and ${evidence}`
+  return [`${label}\`${full.path}\` (read-only; ${note}).`]
 }
 
 /** The rule a review spec gets for a card with consults: one review is enough, and a design decision is not settled twice. */

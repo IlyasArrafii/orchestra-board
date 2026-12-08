@@ -7688,8 +7688,8 @@ test("a report whose file the board could not keep still tells the review where 
       await refreshUntil(worker, () => (reviewStarted(worker).length ? true : undefined), 'the round 1 review to start')
       assert.equal(historyOf(dir, 'agent-a-ship-it')?.rounds.find((round) => round.taskId === 'task_1')?.report, undefined, 'the board kept no copy of the report')
       assert.ok(
-        readFileSync(join(dir, 'tasks', 'agent-b-review-ship-it.md'), 'utf8').includes(`- The worker's full report file: \`${file}\` (read-only; the board kept no copy of it`),
-        'the review names the file the report named, so the reviewer does not look in the worktree'
+        readFileSync(join(dir, 'tasks', 'agent-b-review-ship-it.md'), 'utf8').includes(`- The worker's full report file: \`${file}\` (read-only; the board kept no copy of it, so it may be gone; when it is there, it holds the evidence the report's excerpt leaves out).`),
+        'the review names the file the report named and says it may be gone, so the reviewer does not look in the worktree'
       )
     },
     { board: { picker: 'lead', lead: 'agent-a' }, agents: [AGENT_B] }
@@ -7934,6 +7934,41 @@ function oneTriage(board: Record<string, unknown>): Promise<void> {
 test('with a lead and the triage on, an approving review whose report lists two follow-ups starts one triage by the lead (picker Me, no Jev key)', () => oneTriage({ picker: 'me', lead: 'agent-c' }))
 
 test("with Jev as the picker and a lead chosen, an approving review with follow-ups starts the lead's triage", () => oneTriage({ picker: 'jev', lead: 'agent-c' }))
+
+test("a started triage's spec names the full report file the board kept, under the worker's latest report", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      const scratch = mkdtempSync(join(tmpdir(), 'orchestra-agent-'))
+      return runWithCleanup(async () => {
+        // The worker reported with a report file the board keeps, and follow-ups for the lead's triage.
+        const file = join(scratch, 'report-ship-it.md')
+        writeFileSync(file, '# Ship it\n\nThe evidence the excerpt leaves out.\n')
+        const round1: OrcaTaskRow = Object.assign(finish(taskA('task_1'), 'feat: ship it', TWO_FOLLOW_UPS), {
+          completed_at: '2026-11-09 08:30:00',
+          result: JSON.stringify({ outcome: 'succeeded', subject: 'feat: ship it', body: TWO_FOLLOW_UPS, filesModified: [], reportPath: file })
+        })
+        fake.tasks.push(round1)
+        boardSees(bin, fake.tasks)
+        await worker.request('board.load', { force: true })
+        const kept = await refreshUntil(worker, () => historyOf(dir, 'agent-a-ship-it')?.rounds.find((round) => round.taskId === 'task_1' && round.report)?.report, "the worker's full report to be saved in history")
+        assert.deepEqual([kept.path, kept.missing], [file, false])
+        // Agent B approves the round, and its follow-ups start the lead's triage.
+        await worker.request('task.review', { key: TASK_A_KEY, reviewer: 'agent-b' })
+        finish(fake.tasks[1], 'Approve: clean', NO_FOLLOW_UPS)
+        boardSees(bin, fake.tasks)
+        await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined), 'the lead to start triage')
+        const spec = readFileSync(join(dir, 'tasks', TRIAGE_SPEC), 'utf8')
+        const reportAt = spec.indexOf("- Agent A's latest report (round 1): **feat: ship it**")
+        const line = `- The worker's full report file: \`${file}\` (read-only; it is the Markdown the worker wrote, and it holds the evidence the report's excerpt leaves out).`
+        const lineAt = spec.indexOf(line)
+        assert.ok(reportAt >= 0, "the triage holds the worker's latest report")
+        assert.ok(lineAt > reportAt, 'the line names the file under that report')
+        assert.ok(!/\n#{2,3} /.test(spec.slice(reportAt, lineAt)), 'nothing comes between the report and its line')
+      }, () => removeTempFolder(scratch))
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: { reviews: 'ask', reviewRounds: 1, picker: 'me', lead: 'agent-c' }, runs: [ROUND_1_RUN] }
+  ))
 
 /** No triage starts, and the card waits for the person as before. */
 function noTriage(board: Record<string, unknown>, report: string, review = NO_FOLLOW_UPS): Promise<void> {

@@ -1423,16 +1423,26 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   /**
-   * The card whose history keeps task `taskId`'s report, the task's entry there, and the report file it names
-   * (`reportPath` as the message gave it, else Orca's task result); null when the task names none or has no card.
+   * The report file a card's task named: `reportPath` as the message gave it, else the round's report, else the card's
+   * own report when the task is the card's latest. Null when the task named none. The save and the brief both read the
+   * name here, so the file the board keeps and the file the brief names cannot differ.
+   */
+  function namedReportPath(card: BoardItem, taskId: string, reportPath?: string | null): string | null {
+    const round = card.rounds?.find((entry) => entry.taskId === taskId)
+    return reportPath ?? round?.report?.reportPath ?? (card.taskId === taskId ? card.report?.reportPath : null) ?? null
+  }
+
+  /**
+   * The card whose history keeps task `taskId`'s report, the task's entry there, and the report file it named; null
+   * when the task names none or has no card.
    */
   function reportTarget(taskId: string, all: BoardItem[], reportPath?: string | null): { card: BoardItem; task: HistoryTask; path: string; title: string } | null {
     const item = all.find((entry) => entry.taskId === taskId || entry.olderTaskIds.includes(taskId))
     // The lead's run on an answer is kept in the question's record and History, not as a task of the Full report.
     if (!item || item.answers) return null
-    const round = item.rounds?.find((entry) => entry.taskId === taskId)
-    const path = reportPath ?? round?.report?.reportPath ?? (item.taskId === taskId ? item.report?.reportPath : null)
+    const path = namedReportPath(item, taskId, reportPath)
     if (!path) return null
+    const round = item.rounds?.find((entry) => entry.taskId === taskId)
     const card = linkOf(item) ? cardOwner(item, all, teamState?.config.renamed, { evenFailed: true }) : item.specFile ? item : null
     if (!card) return null
     const task: HistoryTask = item.reviews
@@ -1462,12 +1472,15 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   async function fullReportFor(folder: string, card: BoardItem, taskId: string | null): Promise<FullReportRef | null> {
     if (!taskId) return null
     const saved = savedReport(await readCardHistory(folder, card.key), taskId)
-    if (saved) return { saved }
-    const round = card.rounds?.find((entry) => entry.taskId === taskId)
-    const named = round?.report?.reportPath ?? (card.taskId === taskId ? card.report?.reportPath : null)
+    if (saved) {
+      // A path relative with no worktree was never read, so the board kept no copy of the file either way.
+      if (saved.relative) return { path: saved.path, relative: true, copy: 'none' }
+      return { path: saved.path, relative: false, copy: saved.missing ? 'gone' : 'kept' }
+    }
+    const named = namedReportPath(card, taskId)
     if (!named) return null
     const file = reportFilePath(named, await runWorktree(folder, taskId))
-    return file ? { named: file, relative: false } : { named, relative: true }
+    return file ? { path: file, relative: false, copy: 'none' } : { path: named, relative: true, copy: 'none' }
   }
 
   /** Task ids whose report the pass after a load saved or found in the card's history. */
@@ -4270,7 +4283,7 @@ ${section}` }
             round,
               reportedFailed: reportedFailed(full),
             report: full.report ? { subject: full.report.subject, body: full.report.body, filesModified: full.report.filesModified } : null,
-            // The worker's full report file, which names it and whether it was gone (fullReportLine).
+            // The worker's full report file, which names it and what the board has of it (fullReportLine).
             fullReport: await fullReportFor(folder, full, full.taskId),
             consults: cardConsults(full, [...fullItems.values()], config.agents, config.renamed),
             steers: roundSteers(full.review?.lines ?? [], round).map((entry) => ({
@@ -4581,7 +4594,7 @@ ${section}` }
         {
           items: plan.items,
           report: latest,
-          // The worker's latest full report file, which names it and whether it was gone (fullReportLine).
+          // The worker's latest full report file, which names it and what the board has of it (fullReportLine).
           fullReport: await fullReportFor(folder, full, latest?.taskId ?? null),
           reviews,
           openCards: all.filter((card) => isTaskCard(card) && card.column !== 'Done' && card.key !== item.key).map((card) => ({ title: card.title, column: card.column, label: card.label })),
