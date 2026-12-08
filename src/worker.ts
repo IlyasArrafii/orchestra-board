@@ -1480,8 +1480,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * whose entry in the card's history has none, while the file is still there. A file already gone is left to the
    * mail handler's note: this pass never says a report was gone.
    */
-  async function saveMissedReports(folder: string): Promise<void> {
-    const all = [...fullItems.values()]
+  async function saveMissedReports(folder: string, all = [...fullItems.values()]): Promise<void> {
     const histories = new Map<string, CardHistory | null>()
     for (const item of all) {
       const taskIds = [...new Set([...(item.rounds ?? []).map((round) => round.taskId), ...(item.taskId ? [item.taskId] : [])])]
@@ -1517,9 +1516,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * by task id (triageSavedText), read once per task, and every rebuild of fullItems carries it (refresh); the card's
    * history is read once per card.
    */
-  async function handOverTriageReports(folder: string): Promise<void> {
+  async function handOverTriageReports(folder: string, read: Map<string, BoardItem>, renamed: TeamConfig['renamed']): Promise<void> {
     const histories = new Map<string, CardHistory | null>()
-    for (const item of fullItems.values()) {
+    for (const item of read.values()) {
       if (!item.triages || item.status !== 'completed' || !item.taskId) continue
       if (triageSavedText.has(item.taskId)) continue
       // Orca's report wins whatever the saved one holds: only a triage it lists no items for needs the saved text.
@@ -1527,7 +1526,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         triageSavedText.set(item.taskId, null)
         continue
       }
-      const card = cardOf(item)
+      const card = cardOf(item, read, renamed)
       if (!histories.has(card.key)) {
         try {
           histories.set(card.key, await readCardHistory(folder, card.key))
@@ -1538,17 +1537,18 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       }
       triageSavedText.set(item.taskId, savedReport(histories.get(card.key) ?? null, item.taskId)?.text ?? null)
     }
-    withTriageSavedTexts()
+    withTriageSavedTexts(read)
+    if (read !== fullItems) withTriageSavedTexts()
   }
 
-  /** fullItems with each finished triage's saved report text applied, wherever the board handed one over. */
-  function withTriageSavedTexts(): void {
-    for (const [key, item] of fullItems) {
+  /** Apply each triage's saved report text, wherever the board handed one over. */
+  function withTriageSavedTexts(read = fullItems): void {
+    for (const [key, item] of read) {
       if (!item.triages || !item.taskId) continue
       const text = triageSavedText.get(item.taskId)
       if (!text || item.savedReportText === text) continue
       if (triageReportItems({ report: item.report, rounds: item.rounds }).items.length) continue
-      fullItems.set(key, { ...item, savedReportText: text })
+      read.set(key, { ...item, savedReportText: text })
     }
   }
 
@@ -4840,10 +4840,9 @@ ${section}` }
    * After each read, once the event log has the read's lines: the questions of the triages that finished (one
    * needs-you line each; the first read adds the ones the board holds already, silently), the lead's runs on answers
    * that ended (what it did, compared with the worktree as it found it), and the actions whose `after` card is Done.
+   * The report pass supplies triages and their fallback links; card ownership, following cards, answers and due actions use the latest read.
    */
-  async function questionsPass(folder: string, read: Map<string, BoardItem>, renamed: TeamConfig['renamed'], readRenameVersion: number | null): Promise<void> {
-    const all = [...read.values()]
-    const triages = finishedTriages(all, renamed)
+  async function questionsPass(folder: string, triageReportRead: Map<string, BoardItem>, triages: FinishedTriage[]): Promise<void> {
     const drafts: LogDraft[] = []
     const notices: BoardEvent[] = []
     const changedTrees: string[] = []
@@ -4852,8 +4851,20 @@ ${section}` }
     // asked before the record existed) are added silently, and ask for no notification either.
     const firstRead = !(await sent.seeded(folder))
     await questionsStore.change(folder, async (state) => {
+      const readRenameVersion = fullItemsRenameVersion
+      const renamed = teamState?.config.renamed ?? {}
+      const all = withAttention([...fullItems.values()], attention.current(folder))
+      const read = new Map(all.map((item) => [item.key, item]))
       const now = new Date().toISOString()
-      const { added, quiet } = addQuestions(state, triages)
+      // Report items come from the pass that prepared them. Questions belong to the card as it reads now.
+      const currentTriages = new Map(all.flatMap((item) => item.triages && item.taskId ? [[item.taskId, item] as const] : []))
+      const currentQuestions = triages.flatMap((triage) => {
+        const item = currentTriages.get(triage.taskId) ?? triageReportRead.get(triage.triage)
+        const card = item && cardOwner(item, all, renamed)
+        if (!card || removing.keys.has(card.key)) return []
+        return [{ ...triage, card: card.key, title: card.title, spec: card.specFile }]
+      })
+      const { added, quiet } = addQuestions(state, currentQuestions)
       if (!quiet) for (const question of added) drafts.push(askedDraft(question, questionsOf(state, question.card).length, agentNameOf(question.lead ?? '')))
       // A read overlapped by an agent rename can still show old spec names; following it could undo the rename's question moves or close those questions.
       if (readRenameVersion === renameVersion) {
@@ -5589,19 +5600,18 @@ ${section}` }
    */
   async function notifyBoard(folder: string): Promise<void> {
     if (!cache?.ok || !teamState) return
-    // A report file the mail did not keep is kept before the board tells of its task, so a triage's notice and event
-    // log line count its saved report's items the first time they are written.
-    await saveMissedReports(folder).catch((error) => orca.log(`The reports the mail missed were not kept: ${errorMessage(error)}`))
-    await handOverTriageReports(folder)
-    const pending = await reviewWait.entries(folder)
-    // A refresh can replace fullItems while the pass waits for the log.
+    // Save and hand over reports before telling so the first notice and log line count the saved items.
+    // A refresh can replace fullItems at any await. Leave newly finished triages to the pass that prepares their reports.
     const config = teamState.config
     const read = fullItems
-    const readRenameVersion = fullItemsRenameVersion
+    const removingAtRead = new Set(removing.keys)
+    await saveMissedReports(folder, [...read.values()]).catch((error) => orca.log(`The reports the mail missed were not kept: ${errorMessage(error)}`))
+    await handOverTriageReports(folder, read, config.renamed)
+    const pending = await reviewWait.entries(folder)
     const all = [...read.values()]
     const owner = (item: BoardItem) => cardOf(item, read, config.renamed)
-    // A card being removed is not news: its stopped worker would read as a failed task.
-    const items = all.filter((item) => !removing.keys.has(item.key))
+    // A removal can clear its guard while this pass waits, even though the pass still holds its stopped worker.
+    const items = all.filter((item) => !removingAtRead.has(item.key) && !removing.keys.has(item.key))
     const decided = engine.current()
     const asked = new Set(cardsNeedingReviewer({ items, board: config.board, agents: config.agents, decisions: decided, renamed: config.renamed, reviewFailed: [...reviewErrors.keys()] }).map((item) => item.key))
     const name = (persona: string) => findAgent(persona, config.agents, config.renamed)?.name ?? persona
@@ -5634,12 +5644,13 @@ ${section}` }
     // The event log first, whatever was told before: the read against the board's last view, and what the board tells.
     const drafts = told.flatMap((event) => eventDraft(event, owner) ?? [])
     const resolvers = new Map(mergeViews.current(folder).flatMap((view) => (view.phase === 'resolving' && view.resolver ? [[view.key, view.resolver.agent] as const] : [])))
-    const observed = withAttention(all, attention.current(folder))
+    // Keep active removals in view until Remove card writes their event. Drop removals that finished during the wait.
+    const stillOnBoard = all.filter(({ key }) => !removingAtRead.has(key) || removing.keys.has(key) || fullItems.has(key))
+    const observed = withAttention(stillOnBoard, attention.current(folder))
     const watchState = cardsState(observed, owner, resolvers, config.renamed)
-    // A card being removed stays in the log's view: its removal is written by Remove card, with what replaces it.
     await events.observe(folder, observed, drafts, { name, cardOf: owner, agents: config.agents, renamed: config.renamed })
     // The lead's questions after the triage that asked them, and what came of the answers.
-    await questionsPass(folder, new Map(observed.map((item) => [item.key, item])), config.renamed, readRenameVersion).catch((error) => orca.log(`The lead's questions were not read: ${errorMessage(error)}`))
+    await questionsPass(folder, read, finishedTriages(all, config.renamed)).catch((error) => orca.log(`The lead's questions were not read: ${errorMessage(error)}`))
     // A watch can exit as soon as this file says Done. Publish it after the log has written or reported its failure.
     await events.writeCards(folder, watchState).catch((error) => orca.log(`state/cards.json was not written: ${errorMessage(error)}`))
     if (!(await sent.seeded(folder))) {

@@ -4,7 +4,8 @@
 import { ChildProcess, execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
-import { readFile, rename } from 'node:fs/promises'
+import fsPromises, { readFile, rename } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -8396,6 +8397,116 @@ const FULL_TRIAGE = [
   '- [needs-info] Quota — What is the provider quota per minute?'
 ].join('\n')
 
+function finishPointerTriage(dir: string, triage: OrcaTaskRow): void {
+  const reportPath = join(dir, 'triage-report.md')
+  writeFileSync(reportPath, FULL_TRIAGE)
+  Object.assign(finish(triage, 'Triaged', 'See the full report.'), {
+    completed_at: orcaNow(),
+    result: JSON.stringify({ outcome: 'succeeded', subject: 'Triaged', body: 'See the full report.', filesModified: [], reportPath })
+  })
+}
+
+for (const during of ['missed report saving', 'the wait after report hand-over'] as const) {
+  nodeTest(`a pointer-only triage first seen finished during ${during} is told, logged and asked once`, { timeout: 4 * WAIT_MS }, (t) =>
+    withBoard(
+      { 'agent-a-ship-it.md': TASK_A },
+      async (ctx) => {
+        const { dir, bin, fake, worker, host } = ctx
+        await approvedRound(ctx, TWO_FOLLOW_UPS)
+        const triage = await refreshUntil(worker, () => fake.tasks[2], 'the triage task to be created')
+        await startRecorded(dir, triage.id)
+        await settle(worker, 1)
+
+        const reached = queueGate('the pass to reach the report gate')
+        const resume = deferred()
+        let held = false
+        const holdOnce = async () => {
+          if (held) return
+          held = true
+          reached.open()
+          await resume.promise
+        }
+        const questionsFile = join(dir, 'state', 'questions.json')
+        let firstPass: { triaged: number; read: boolean } | undefined
+        const writeCards = EventLog.prototype.writeCards
+        t.mock.method(EventLog.prototype, 'writeCards', function (this: EventLog, ...args: Parameters<typeof writeCards>) {
+          if (held) firstPass ??= { triaged: eventLines(dir).filter((line) => line.type === 'triaged').length, read: JSON.parse(readFileSync(questionsFile, 'utf8')).triages.includes(triage.id) }
+          return writeCards.apply(this, args)
+        })
+
+        if (during === 'missed report saving') {
+          // The earlier work result's new reportPath makes missed-report saving read this card's history.
+          // Hold only that file's read, including the named readFile import used by the history reader.
+          const workReport = join(dir, 'work-report.md')
+          writeFileSync(workReport, TWO_FOLLOW_UPS)
+          Object.assign(fake.tasks[0], { result: JSON.stringify({ outcome: 'succeeded', subject: 'feat: ship it', body: TWO_FOLLOW_UPS, filesModified: [], reportPath: workReport }) })
+          boardSees(bin, fake.tasks)
+          const history = join(dir, 'state', 'history', 'agent-a-ship-it.json')
+          const read = fsPromises.readFile
+          t.mock.method(fsPromises, 'readFile', async (...args: Parameters<typeof read>) => {
+            if (args[0] === history) await holdOnce()
+            return read(...args)
+          })
+          syncBuiltinESMExports()
+        } else {
+          // Notification reads pending reviews after hand-over, before it observes the log or adds questions.
+          const entries = ReviewWait.prototype.entries
+          t.mock.method(ReviewWait.prototype, 'entries', async function (this: ReviewWait, folder: string) {
+            await holdOnce()
+            return entries.call(this, folder)
+          })
+        }
+
+        try {
+          await worker.request('board.load', { force: true })
+          await reached.wait()
+          finishPointerTriage(dir, triage)
+          boardSees(bin, fake.tasks)
+          await worker.request('board.load', { force: true })
+        } finally {
+          resume.resolve()
+          await waitForBoardWork().finally(() => {
+            t.mock.restoreAll()
+            syncBuiltinESMExports()
+          })
+        }
+
+        await settle(worker)
+        assert.deepEqual(firstPass, { triaged: 0, read: false })
+        assert.deepEqual(storedQuestions(dir).map((question) => [question.triageTask, question.text]), [[triage.id, 'What is the provider quota per minute?']])
+        const summary = '3 items: 1 blocker, 1 task, 1 question'
+        assert.deepEqual(eventLines(dir).filter((line) => line.type === 'triaged').map((line) => line.summary), [summary])
+        const notices = shown(host).filter((notification) => notification.title === 'Triage finished')
+        assert.equal(notices.length, 1)
+        assert.ok(notices[0].body.includes(summary))
+        assert.ok(!/ready to merge/.test(notices[0].body))
+      },
+      { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+    ))
+}
+
+test('a board read restores a missing question from a listed pointer-only triage and logs it once', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      await approvedRound(ctx, TWO_FOLLOW_UPS)
+      const triage = await refreshUntil(worker, () => fake.tasks[2], 'the triage task to be created')
+      await startRecorded(dir, triage.id)
+      await settle(worker, 1)
+      writeFileSync(join(dir, 'state', 'questions.json'), JSON.stringify({ version: 1, seeded: true, triages: [triage.id], questions: [] }))
+      finishPointerTriage(dir, triage)
+      boardSees(bin, fake.tasks)
+      await settle(worker, 1)
+      assert.deepEqual(storedQuestions(dir).map((question) => [question.triageTask, question.text]), [[triage.id, 'What is the provider quota per minute?']])
+      assert.equal(questionLines(dir).length, 1)
+      await settle(worker)
+      assert.equal(storedQuestions(dir).length, 1)
+      assert.equal(questionLines(dir).length, 1)
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+  ))
+
 test("a triage whose Orca report only points to its saved full report is read with the report's items: told, logged, asked and sent back once", () =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
@@ -9138,6 +9249,97 @@ test('a removal whose step fails says which step and what was done, and the card
       assert.ok((await loadBoard(worker)).items.some((item) => item.key === SHIP_A_KEY), 'the card is still on the board')
     },
     { ...REMOVE_TEAM, runs: shipARuns(), workers: shipAWorkers() }
+  ), () => removeTempFolder(wt))
+})
+
+for (const consult of [false, true]) nodeTest(`a pass saving reports stays quiet after card removal finishes${consult ? ' with a consult' : ''}`, { timeout: 4 * WAIT_MS }, (t) => {
+  const consultKey = 'spec:agent-b-consult-ship-it'
+  const taskIds = consult ? ['task_2', 'task_4'] : ['task_2']
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    {
+      'agent-a-ship-it.md': SHIP_A_REWORKED,
+      'agent-a-follow-it.md': FOLLOW_A,
+      ...(consult ? { 'agent-b-consult-ship-it.md': CONSULT_A } : {})
+    },
+    async (ctx) => {
+      const { dir, bin, fake, worker, host } = ctx
+      wt = shipAOnDisk(dir, fake)
+      const follow = finish({ id: 'task_other', spec: FOLLOW_A, task_title: 'Agent A: Follow it' }, 'Done', 'Followed it.')
+      const tasks = shipATasks()
+      fake.tasks.push(...tasks.slice(0, 2), ...(consult ? [tasks[3]] : []), follow)
+      boardSees(bin, fake.tasks)
+      mirrorCleanupStops(ctx, ...taskIds)
+      await settle(worker, 1)
+
+      // Hold the first cancel so the next read sees stopped workers whose tasks are still blocked.
+      const resumeCancellation = deferred()
+      fake.holds['orchestration task-update'] = resumeCancellation.promise
+      const removal = worker.request('task.remove', { key: SHIP_A_KEY }) as Promise<{ message: string }>
+      const saving = queueGate("the pass to read the other card's history while saving its report")
+      const resumeSaving = deferred()
+      const published: CardsState[] = []
+      try {
+        await waitFor(() => fake.calls.includes('orchestration task-update') || undefined)
+        assert.equal(fake.tasks[1].status, 'blocked')
+        const reportPath = join(dir, 'follow-report.md')
+        writeFileSync(reportPath, 'Followed it.')
+        follow.result = JSON.stringify({ outcome: 'succeeded', subject: 'Done', body: 'Followed it.', reportPath })
+        boardSees(bin, fake.tasks)
+        // Hold missed-report saving on a different card so removal can finish and refresh before this pass resumes.
+        const history = join(dir, 'state', 'history', 'agent-a-follow-it.json')
+        const read = fsPromises.readFile
+        t.mock.method(fsPromises, 'readFile', async (...args: Parameters<typeof read>) => {
+          if (args[0] === history) {
+            saving.open()
+            await resumeSaving.promise
+          }
+          return read(...args)
+        })
+        syncBuiltinESMExports()
+        const during = await loadBoard(worker)
+        assert.equal(during.items.find((item) => item.key === SHIP_A_KEY)?.workerEnded, true)
+        if (consult) assert.equal(during.items.find((item) => item.key === consultKey)?.workerEnded, true)
+        await saving.wait()
+
+        resumeCancellation.resolve()
+        assert.match((await removal).message, /^Removed "Ship it"\./)
+        assert.deepEqual(
+          fake.taskUpdates.map((args) => [flagOf(args, '--id'), flagOf(args, '--status'), flagOf(args, '--result')]),
+          taskIds.map((taskId) => [taskId, 'failed', 'cancelled'])
+        )
+        assert.ok(!(await loadBoard(worker)).items.some((item) => item.key === SHIP_A_KEY))
+        const writeCards = EventLog.prototype.writeCards
+        t.mock.method(EventLog.prototype, 'writeCards', function (this: EventLog, folder: string, state: CardsState) {
+          if (folder === dir) published.push(state)
+          return writeCards.call(this, folder, state)
+        })
+      } finally {
+        resumeCancellation.resolve()
+        resumeSaving.resolve()
+        delete fake.holds['orchestration task-update']
+        await Promise.allSettled([removal])
+        await waitForBoardWork().finally(() => {
+          t.mock.restoreAll()
+          syncBuiltinESMExports()
+        })
+      }
+
+      assert.deepEqual({
+        notices: shown(host).filter((notification) => notification.title === 'Worker failed'),
+        lines: logLines(dir).filter((line) => line.type === 'failed' && line.card === SHIP_A_KEY && line.role === 'work')
+      }, { notices: [], lines: [] })
+      const lines = logLines(dir)
+      const removed = lines.findIndex((line) => line.type === 'removed' && line.card === SHIP_A_KEY)
+      assert.ok(removed >= 0, 'Remove card wrote its event')
+      assert.deepEqual(lines.slice(removed + 1).filter((line) => line.card === SHIP_A_KEY || line.card === consultKey), [])
+      assert.ok(published.length > 0, 'the resumed pass published cards.json')
+      for (const state of published) {
+        assert.ok(!state.cards.some((card) => card.key === SHIP_A_KEY), 'cards.json never shows the removed card again')
+        assert.ok(!state.tasks.some((task) => task.key === consultKey), 'cards.json never shows the removed consult again')
+      }
+    },
+    { ...REMOVE_TEAM, runs: shipARuns().slice(0, consult ? 2 : 1), workers: taskIds.map(retained) }
   ), () => removeTempFolder(wt))
 })
 
