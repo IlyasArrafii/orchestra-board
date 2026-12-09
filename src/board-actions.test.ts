@@ -12161,6 +12161,57 @@ for (const consult of [false, true]) {
   })
 }
 
+nodeTest('a read that began before a start publishes its older cards.json after the start line, and the read after it publishes next', { timeout: 4 * WAIT_MS }, (t) =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async ({ dir, bin, fake, worker }) => {
+      boardSees(bin, [])
+      await worker.request('board.load', { force: true })
+      await waitFor(() => watchCards(dir)?.cards.find((card) => card.key === TASK_A_KEY) || undefined, WAIT_MS, 'the first cards.json')
+      assert.equal(watchCards(dir)?.cards.find((card) => card.key === TASK_A_KEY)?.column, 'Backlog')
+      await waitForBoardWork()
+
+      const reached = queueGate('the older read to reach cards.json')
+      const resume = deferred()
+      /** Each cards.json this board published: its readAt, its row's column, and when it was written. */
+      const published: { readAt: string; column: string; at: number }[] = []
+      const writeCards = EventLog.prototype.writeCards
+      t.mock.method(EventLog.prototype, 'writeCards', async function (this: EventLog, folder: string, state: CardsState) {
+        const row = state.cards.find((card) => card.key === TASK_A_KEY)
+        if (folder === dir && row?.column === 'Backlog') {
+          reached.open()
+          await resume.promise
+        }
+        if (folder === dir) published.push({ readAt: state.readAt, column: row?.column ?? 'none', at: Date.now() })
+        return writeCards.call(this, folder, state)
+      })
+
+      const loading = worker.request('board.load', { force: true })
+      await reached.wait()
+      // The person's Start while the older read waits: its line lands before that read's cards.json does.
+      const started = (await worker.request('task.move', { key: TASK_A_KEY, to: 'In Progress', agent: 'agent-a' })) as { started: boolean }
+      assert.equal(started.started, true)
+      const line = logLines(dir).find((entry) => entry.type === 'round-started' && entry.card === TASK_A_KEY)
+      assert.ok(line, 'the start wrote its line')
+      resume.resolve()
+      await loading
+      // The tasks snapshot the reader takes from: the started round shows on the next read.
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+
+      await waitFor(() => published.find((entry) => entry.column === 'In Progress'), WAIT_MS, 'the read that began after the line')
+      const older = published.find((entry) => entry.column === 'Backlog')
+      assert.ok(older, 'the older read published its cards.json')
+      assert.ok(Date.parse(older.readAt) < Date.parse(line.time), 'its readAt is before the line')
+      assert.ok(older.at > Date.parse(line.time), 'it was written after the line')
+      const newer = published.find((entry) => entry.column === 'In Progress')
+      assert.ok(newer, 'the read after the line published its cards.json')
+      assert.ok(Date.parse(newer.readAt) > Date.parse(line.time), 'the next read began after the line')
+      await waitFor(() => watchCards(dir)?.cards.find((card) => card.key === TASK_A_KEY)?.column === 'In Progress' || undefined, WAIT_MS, 'the next read in cards.json')
+    },
+    { agents: [AGENT_A] }
+  ))
+
 test('cards.json still publishes the read when appending its event fails', () =>
   withBoard(
     { 'agent-a-ship-it.md': SHIPPED },
