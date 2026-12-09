@@ -960,15 +960,9 @@ function changeRuns<T>(job: () => Promise<T>): Promise<T> {
   return next
 }
 
-let renameRunFileForTests: RenameFile | undefined
-/** Lets tests fail a run-record replacement. Calling with no argument restores the real rename. */
-export function setRenameRunFileForTests(renameFile?: RenameFile): void {
-  renameRunFileForTests = renameFile
-}
-
 /** Writes the run records, the last 500, whole: a write cut off leaves the earlier file, never half of a new one. */
 function writeRuns(teamFolder: string, runs: RecordedRun[]): Promise<void> {
-  return writeWhole(runsFile(teamFolder), `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`, renameRunFileForTests)
+  return writeWhole(runsFile(teamFolder), `${JSON.stringify({ runs: runs.slice(-500) }, null, 2)}\n`)
 }
 
 /** Records a task the board started, for review automation and for coordinator tooling that should leave it alone. */
@@ -1088,12 +1082,19 @@ function tempFileOf(file: string): string {
   return `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
 }
 
+let renameWholeFileForTests: RenameFile | undefined
+
+/** Replaces the rename used by whole-file writes for tests only. Calling with no argument restores the real rename. */
+export function setRenameWholeFileForTests(renameFile?: RenameFile): void {
+  renameWholeFileForTests = renameFile
+}
+
 /**
  * Writes a file whole, then renames it into place: a cut-off write never leaves half a file. A rename that is refused
  * for a moment is tried again; when the write or the rename fails for good, the temporary file is removed and the
  * error thrown, so the folder and the earlier file stay as they were. Tests can supply a replacement for `renameFile`.
  */
-export async function writeWhole(file: string, text: string, renameFile: RenameFile = rename): Promise<void> {
+export async function writeWhole(file: string, text: string, renameFile: RenameFile = renameWholeFileForTests ?? rename): Promise<void> {
   await mkdir(dirname(file), { recursive: true })
   const temp = tempFileOf(file)
   try {
