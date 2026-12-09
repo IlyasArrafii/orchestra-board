@@ -90,7 +90,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { cardNamed, isAction, latestReportOf, linkedSpecFile, parseUtc, personSendBackPending, questionOpen, reportedFailed, triageReportItems, triageReportLines } from './shared/model'
+import { answerCommand, cardNamed, dismissCommand, isAction, latestReportOf, linkedSpecFile, parseUtc, personSendBackPending, questionOpen, reportedFailed, triageReportItems, triageReportLines } from './shared/model'
 import { joinAnd, withSentenceStop } from './shared/sentence'
 import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, roundsHoldMergeText, reviewOfRound, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementCycle, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
@@ -1844,9 +1844,12 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const reset = read.reset
       const resetAt = reset ? new Date(reset.at).toISOString() : null
       const where = card ? `${card.title}: ` : ''
+      const answered = item?.answers || run?.kind === 'answer' ? await answerRunQuestion(folder, taskId, item?.key) : null
       const body = reset
         ? withSentenceStop(`${where}${name} hit a usage limit; the board continues the session after it resets ${reset.text}`)
-        : `${where}${name} hit a usage limit, and the message names no reset time. Continue in the card's details starts the session again.`
+        : answered
+          ? answerLimitText(answered, name, card?.title ?? answered.title)
+          : `${where}${name} hit a usage limit, and the message names no reset time. Continue in the card's details starts the session again.`
       // Orca can send the same limit more than once: it is told once per reset.
       await notify(folder, { key: `limit:${taskId ?? message.id}:${resetAt ?? 'none'}`, kind: 'problems', title: 'Paused: usage limit', body, tone: 'warning' })
       if (!current) return
@@ -1872,6 +1875,28 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
 
   function answerTask(taskId: string): boolean {
     return [...fullItems.values()].some((item) => item.answers && item.taskId === taskId)
+  }
+
+  /** The question whose lead run on an answer is this Orca task (or spec key), for the notices that name it. */
+  async function answerRunQuestion(folder: string, taskId: string | undefined, key: string | undefined): Promise<QuestionRecord | null> {
+    const { questions } = await questionsStore.read(folder)
+    return questions.find((question) => question.run && (question.run.taskId === taskId || (key !== undefined && question.run.key === key))) ?? null
+  }
+
+  /**
+   * The notices for a lead's run on an answer name the question and only what acts on that run: the card's details act
+   * on its own worker and review, not on a run the answer started.
+   */
+  function answerLimitText(question: QuestionRecord, lead: string, cardTitle: string): string {
+    return `${cardTitle}: ${lead}'s run on your answer to question ${question.n} hit a usage limit, and the message names no reset time. The board does not continue it: it waits until ${lead} works again or reports. To close the question instead: ${dismissCommand(question)}`
+  }
+
+  function answerSilentText(question: QuestionRecord, lead: string, cardTitle: string): string {
+    return `${cardTitle}: ${lead}'s run on your answer to question ${question.n} stopped answering: its terminal is gone, and Orca cannot say whether it exited. The board stops nothing: the mark goes when ${lead} answers again or reports. To close the question instead: ${dismissCommand(question)}`
+  }
+
+  function answerStoppedText(question: QuestionRecord, lead: string, cardTitle: string): string {
+    return `${cardTitle}: ${lead}'s run on your answer to question ${question.n} exited without a report, so the board stopped it. To start it once more, answer again: ${answerCommand(question)}`
   }
 
   const continueKey = (taskId: string, resetAt: string) => `continue:${taskId}:${resetAt}`
@@ -2134,7 +2159,11 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     if (!name) return
     stopTold.delete(taskId)
     if (consult) await consultantStopped(folder, card, name, run)
-    else await notify(folder, { key: `failed:${taskId}`, kind: 'problems', title: 'Worker stopped', body: `Worker stopped: ${name} left no report on "${card.title}". Retry in its details starts ${name} again.`, tone: 'warning' })
+    else {
+      const answered = seen.answers || run.kind === 'answer' ? await answerRunQuestion(folder, taskId, seen.key) : null
+      const body = answered ? answerStoppedText(answered, name, card.title) : `Worker stopped: ${name} left no report on "${card.title}". Retry in its details starts ${name} again.`
+      await notify(folder, { key: `failed:${taskId}`, kind: 'problems', title: 'Worker stopped', body, tone: 'warning' })
+    }
     void load(true)
   }
 
@@ -2177,7 +2206,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       return name
     })
     if (!name) return
-    await notify(folder, { key: `silent:${taskId}:${run.dispatchId}`, kind: 'problems', title: 'Worker not answering', body: `Worker not answering: ${name} on "${card.title}". Its details have Stop and retry.`, tone: 'warning' })
+    const answered = seen.answers || run.kind === 'answer' ? await answerRunQuestion(folder, taskId, seen.key) : null
+    const body = answered ? answerSilentText(answered, name, card.title) : `Worker not answering: ${name} on "${card.title}". Its details have Stop and retry.`
+    await notify(folder, { key: `silent:${taskId}:${run.dispatchId}`, kind: 'problems', title: 'Worker not answering', body, tone: 'warning' })
     await republish()
     if (seen.answers) boardPass()
     else slotFreed()

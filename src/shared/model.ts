@@ -2093,6 +2093,11 @@ export function answerCommand(question: Pick<QuestionRecord, 'title' | 'spec' | 
   return isAction(question) ? `orchestra-board answer ${card} --done` : `orchestra-board answer ${card} "<answer>"`
 }
 
+/** The command that closes a question with no answer. */
+export function dismissCommand(question: Pick<QuestionRecord, 'title' | 'spec' | 'n'>): string {
+  return `orchestra-board answer "${commandCardName(question)}" ${question.n} --dismiss`
+}
+
 /** A record's time as "YYYY-MM-DD HH:MM" on this machine's clock; the text as it is when it does not parse. */
 export function questionTime(at: string): string {
   const date = new Date(at)
