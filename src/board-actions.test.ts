@@ -16,7 +16,7 @@ import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup, trackBoard
 import { testNodeCommand } from './test-node-command'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
-import { LONG_CHECKS_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerFile, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, setRenameRunFileForTests, withReviewLine, withReviewPair, reworkLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
+import { LONG_CHECKS_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerFile, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, setRenameWholeFileForTests, withReviewLine, withReviewPair, reworkLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
 import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca, type OrcaCall } from './board-read'
 import { BOARD_LOAD_BUDGET_BYTES, BOARD_LOAD_BUDGET_OBJECTS, panelCost } from './board-source'
@@ -9582,11 +9582,11 @@ test("when the run records cannot be written, the card's own spec stays and the 
       boardSees(bin, tasks)
       await loadBoard(worker)
       const writeError = 'run records could not be replaced'
-      setRenameRunFileForTests(async (from, to) => {
+      setRenameWholeFileForTests(async (from, to) => {
         if (to === runs) throw new Error(writeError)
         await rename(from, to)
       })
-      const message = (await removeError(worker, SHIP_A_KEY).finally(() => setRenameRunFileForTests())) ?? ''
+      const message = (await removeError(worker, SHIP_A_KEY).finally(() => setRenameWholeFileForTests())) ?? ''
       assert.ok(message.startsWith(`"Ship it" was not removed: deleting its files failed: ${writeError}.`), message)
       assert.ok(message.includes('Kept the 2 Orca tasks of the deleted specs recorded as removed (task_3, task_4).'), message)
       assert.ok(message.includes(`Deleted ${SHIP_A_FILES.slice(0, -1).join(', ')}. The card stays on the board`), message)
@@ -10063,8 +10063,11 @@ test('when a link cannot move, nothing is removed, the specs already written get
     await loadBoard(worker)
     // The replacement's spec is written last: the dependent's change is written first, then given back.
     const locked = join(dir, 'tasks', 'agent-a-new-api.md')
-    chmodSync(locked, 0o444)
-    const message = await replaceError(worker, NEW_API_KEY).finally(() => chmodSync(locked, 0o644))
+    setRenameWholeFileForTests(async (from, to) => {
+      if (to === locked) throw new Error('spec could not be replaced')
+      await rename(from, to)
+    })
+    const message = await replaceError(worker, NEW_API_KEY).finally(() => setRenameWholeFileForTests())
     assert.match(
       message ?? '',
       /^"Old API" was not removed: moving its links to "New API" failed: the spec of "New API" could not be written \(.+\), so no link moved\. Nothing was changed\. Not done: stop its running work; close its sessions; remove its worktree and branch; record its Orca tasks as removed; delete its files\. The card stays on the board; Remove card tries again\.$/
@@ -14342,9 +14345,7 @@ test("a card merged by Approve & merge while the lead's triage works keeps its w
   ), () => removeTempFolder(wt))
 })
 
-// Windows refuses to replace a read-only file, which is how the Merged mark is made to fail here; elsewhere the test is
-// reported as skipped rather than passing without asserting anything.
-nodeTest("a merge whose Merged mark failed is finished by the next refresh as the board's own merge, with the cleanup in its Merge section", { skip: process.platform !== 'win32' && 'a read-only file blocks its replacement only on Windows' }, () => {
+nodeTest("a merge whose Merged mark failed is finished by the next refresh as the board's own merge, with the cleanup in its Merge section", () => {
   let wt = ''
   return runWithCleanup(() => withBoard(
     { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
@@ -14357,7 +14358,10 @@ nodeTest("a merge whose Merged mark failed is finished by the next refresh as th
       await worker.request('board.load', { force: true })
       const spec = join(dir, 'tasks', 'agent-a-ship-it.md')
       const mergeLog = () => logLines(dir).filter((line) => line.card === SHIP_KEY && (line.type === 'merged' || line.type === 'cleanup'))
-      chmodSync(spec, 0o444)
+      setRenameWholeFileForTests(async (from, to) => {
+        if (to === spec) throw new Error('spec could not be replaced')
+        await rename(from, to)
+      })
       let failed: MergeView | undefined
       try {
         await worker.request('task.merge', { key: SHIP_KEY })
@@ -14365,7 +14369,7 @@ nodeTest("a merge whose Merged mark failed is finished by the next refresh as th
         await waitFor(() => mergeLog().find((line) => line.type === 'merged'))
         assert.deepEqual(mergeLog().map((line) => line.type), ['merged'])
       } finally {
-        chmodSync(spec, 0o644)
+        setRenameWholeFileForTests()
       }
       assert.equal(failed?.phase, 'merged', `${failed?.message} ${JSON.stringify(failed?.steps)}`)
       assert.match(failed?.message ?? '', /could not mark the card Merged/)
@@ -14414,7 +14418,7 @@ nodeTest("a merge whose Merged mark failed is finished by the next refresh as th
   ), () => removeTempFolder(wt))
 })
 
-nodeTest("a merge whose Merged mark failed while the lead's triage works shows the wait in its Merge section, then the cleanup once the triage reports", { skip: process.platform !== 'win32' && 'a read-only file blocks its replacement only on Windows' }, () => {
+nodeTest("a merge whose Merged mark failed while the lead's triage works shows the wait in its Merge section, then the cleanup once the triage reports", () => {
   let wt = ''
   return runWithCleanup(() => withBoard(
     { 'agent-a-ship-it.md': TASK_A },
@@ -14425,13 +14429,16 @@ nodeTest("a merge whose Merged mark failed while the lead's triage works shows t
       const triage = await triageWorks(ctx)
       keepSessions(ctx)
       const spec = join(dir, 'tasks', 'agent-a-ship-it.md')
-      chmodSync(spec, 0o444)
+      setRenameWholeFileForTests(async (from, to) => {
+        if (to === spec) throw new Error('spec could not be replaced')
+        await rename(from, to)
+      })
       let failed: MergeView | undefined
       try {
         await worker.request('task.merge', { key: TASK_A_KEY })
         failed = await mergeEnd(worker)
       } finally {
-        chmodSync(spec, 0o644)
+        setRenameWholeFileForTests()
       }
       assert.equal(failed?.phase, 'merged', `${failed?.message} ${JSON.stringify(failed?.steps)}`)
       assert.match(failed?.message ?? '', /could not mark the card Merged/)
@@ -15059,7 +15066,7 @@ test("an answer run in the team's checkout whose end is read while another card'
   ), () => removeTempFolder(wt))
 })
 
-nodeTest("an answer run in the team's checkout still ignores the board's merge when the landing's Merge section could not be saved", { skip: process.platform !== 'win32' && 'a read-only file blocks its replacement only on Windows' }, () => {
+nodeTest("an answer run in the team's checkout still ignores the board's merge when the landing's Merge section could not be saved", () => {
   let wt = ''
   return runWithCleanup(() => withBoard(
     { 'agent-a-ship-it.md': SHIP_HERE, 'agent-a-other.md': OTHER_OWN, 'agent-b-review-other.md': OTHER_OWN_REVIEW },
@@ -15072,18 +15079,21 @@ nodeTest("an answer run in the team's checkout still ignores the board's merge w
       await worker.request('board.load', { force: true })
       const answer = await answeredRunInCheckout(ctx)
 
-      // The landing saves its Merge section in state/history/, and a read-only file blocks that write: the merge's hash
-      // is then only in the board's memory, and the run's end is compared after the landing settled without it.
+      // If the landing cannot save its Merge section in state/history/, the merge's hash stays in memory.
+      // Compare the run's end after the landing settles without saving it.
       await waitForBoardWork()
       const history = join(dir, 'state', 'history', 'agent-a-other.json')
       await waitFor(() => (existsSync(history) ? true : undefined), WAIT_MS, "the other card's history file")
-      chmodSync(history, 0o444)
+      setRenameWholeFileForTests(async (from, to) => {
+        if (to === history) throw new Error('history file could not be replaced')
+        await rename(from, to)
+      })
       let merged: MergeView | undefined
       try {
         await worker.request('task.merge', { key: OTHER_OWN_KEY })
         merged = await mergeEnd(worker)
       } finally {
-        chmodSync(history, 0o644)
+        setRenameWholeFileForTests()
       }
       assert.equal(merged?.phase, 'merged', `${merged?.message} ${JSON.stringify(merged?.steps)}`)
       assert.ok(merged.merge?.hash)

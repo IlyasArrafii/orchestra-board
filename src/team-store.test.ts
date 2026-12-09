@@ -1,8 +1,10 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { rename } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { removeTempFolder, runWithCleanup } from './test-temp-folder'
+import { setRenameWholeFileForTests } from './task-actions'
 import type { Agent } from './protocol'
 import { agentIdAfterSave, DEFAULT_BOARD, normalizeBoard, deleteAgent, deleteTeam, followRename, idFromName, normalizePrompt, normalizeRenamed, PRESET_ROLES, readConfig, readTeamState, renameAgentLines, renamePromptHeading, saveAgent, saveBoard, saveTeam } from './team-store'
 
@@ -241,8 +243,11 @@ test('a spec the rename cannot write is logged and skipped, and the agent still 
     writeFileSync(locked, plan)
     writeFileSync(join(dir, 'tasks', 'agent-a-run.md'), plan)
     writeFileSync(join(dir, 'tasks', 'agent-archive-check.md'), own)
-    chmodSync(locked, 0o444)
     const logs: string[] = []
+    setRenameWholeFileForTests(async (from, to) => {
+      if (to === locked) throw new Error('spec could not be replaced')
+      await rename(from, to)
+    })
     try {
       const agentArchive = (await readConfig(dir)).agents.find((entry) => entry.id === 'agent-archive') as Agent
       const state = await saveAgent(dir, { ...agentArchive, name: 'Agent B' }, '# Agent Archive', false, new Set(['agent-a-plan', 'agent-a-run', 'agent-archive-check']), (message) => logs.push(message))
@@ -255,7 +260,7 @@ test('a spec the rename cannot write is logged and skipped, and the agent still 
       assert.ok(existsSync(join(dir, 'agents', 'agent-b.md')) && !existsSync(join(dir, 'agents', 'agent-archive.md')))
       assert.deepEqual(state.config.renamed, { 'agent-archive': 'agent-b' })
     } finally {
-      chmodSync(locked, 0o644)
+      setRenameWholeFileForTests()
     }
   }))
 
@@ -308,8 +313,11 @@ test('a Reviews link the rename cannot rewrite is logged and skipped, and the ag
     writeFileSync(join(dir, 'tasks', 'agent-archive-review-krisna-plan-r3.md'), review.replace('round 2', 'round 3'))
     mkdirSync(join(dir, 'state'))
     writeFileSync(join(dir, 'state', 'orchestra-runs.json'), JSON.stringify({ runs: [{ runId: 'r', taskId: 't', dispatchId: 'd', key: 'spec:krisna-plan', agent: 'krisna', kind: 'work', startedAt: 'x' }] }))
-    chmodSync(locked, 0o444)
     const logs: string[] = []
+    setRenameWholeFileForTests(async (from, to) => {
+      if (to === locked) throw new Error('spec could not be replaced')
+      await rename(from, to)
+    })
     try {
       const krisna = (await readConfig(dir)).agents.find((entry) => entry.id === 'krisna') as Agent
       const notStarted = new Set(['agent-archive-review-krisna-plan-r2', 'agent-archive-review-krisna-plan-r3'])
@@ -323,7 +331,7 @@ test('a Reviews link the rename cannot rewrite is logged and skipped, and the ag
       assert.ok(existsSync(join(dir, 'agents', 'agent-lead.md')) && !existsSync(join(dir, 'agents', 'krisna.md')))
       assert.deepEqual(state.config.renamed, { krisna: 'agent-lead' })
     } finally {
-      chmodSync(locked, 0o644)
+      setRenameWholeFileForTests()
     }
   }))
 
