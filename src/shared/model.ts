@@ -1196,6 +1196,11 @@ export function parseTriage(body: string | null | undefined): { items: TriageIte
   return { items, raw }
 }
 
+/** The lines parseTriage reads, including bracketed lines with an unknown outcome. */
+export function triageReportLines(text: string): string {
+  return text.replace(/\r\n/g, '\n').split('\n').filter((line) => bracketedLine(line) !== null).join('\n')
+}
+
 /** What a triage's items are read from: its latest Orca report, and the saved full report the board handed over. */
 export type TriageText = Pick<BoardItem, 'rounds' | 'report'> & { savedReportText?: string | null }
 

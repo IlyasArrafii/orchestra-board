@@ -8624,7 +8624,108 @@ test("a triage whose Orca report only points to its saved full report is read wi
     { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
   ))
 
-test("a triage's report file the mail keeps before the read counts its items the first time the card is told", () =>
+for (const saveBegins of ['before', 'during'] as const) {
+  nodeTest(`a triage report save that begins ${saveBegins} the history read reaches the first notice, event, question and send-back`, { timeout: 4 * WAIT_MS }, (t) =>
+    withBoard(
+      { 'agent-a-ship-it.md': TASK_A },
+      async (ctx) => {
+        const { dir, bin, fake, worker, host } = ctx
+        await approvedRound(ctx, TWO_FOLLOW_UPS)
+        const triage = await refreshUntil(worker, () => fake.tasks[2])
+        await startRecorded(dir, triage.id)
+        boardSees(bin, fake.tasks)
+        await settle(worker, 1)
+
+        const reportPath = join(dir, 'triage-report.md')
+        const fullReport = `# Triage report\n\n${FULL_TRIAGE}\n\nThis is the lead's full report.\n`
+        writeFileSync(reportPath, fullReport)
+        const history = join(dir, 'state', 'history', 'agent-a-ship-it.json')
+        const captured = queueGate('the hand-over to capture the old history')
+        const saved = queueGate('the mail handler to save the report and read the board')
+        const resumeRead = deferred()
+        const saving = queueGate('the mail handler to reach the history file replacement')
+        const resumeSave = deferred()
+        const mailReport = () => sendMail(bin, { type: 'worker_done', subject: 'Triaged', body: 'See the full report.', payload: { taskId: triage.id, dispatchId: 'ctx_task_3', outcome: 'succeeded', reportPath } })
+        let reads = 0
+        const read = fsPromises.readFile
+        // Count the hand-over's reads of this file. Other readers also use it to save reports and plan the send-back.
+        // Hold the first hand-over read after it captures the old bytes so the mail can overtake it.
+        t.mock.method(fsPromises, 'readFile', async (...args: Parameters<typeof read>) => {
+          if (args[0] !== history || !new Error().stack?.includes('at handOverTriageReports ') || ++reads !== 1) return read(...args)
+          const old = await read(...args)
+          captured.open()
+          await resumeRead.promise
+          return old
+        })
+        if (saveBegins === 'before') {
+          // Start the save before the hand-over, but hold the atomic replacement so the read still sees the old file.
+          const replace = fsPromises.rename
+          t.mock.method(fsPromises, 'rename', async (...args: Parameters<typeof replace>) => {
+            if (args[1] === history) {
+              saving.open()
+              await resumeSave.promise
+            }
+            return replace(...args)
+          })
+        }
+        syncBuiltinESMExports()
+        try {
+          try {
+            const lists = fixtureLists(bin)
+            setBoardOrca((args, ...rest) => {
+              if (args[1] === 'task-list' && historyOf(dir, 'agent-a-ship-it')?.linked?.some((entry) => entry.taskId === triage.id && entry.report?.text === fullReport)) saved.open()
+              return lists(args, ...rest)
+            })
+            if (saveBegins === 'before') {
+              mailReport()
+              await saving.wait()
+            }
+            Object.assign(finish(triage, 'Triaged', 'See the full report.'), { completed_at: orcaNow() })
+            boardSees(bin, fake.tasks)
+            await worker.request('board.load', { force: true })
+            await captured.wait()
+            if (saveBegins === 'during') mailReport()
+            resumeSave.resolve()
+            await saved.wait()
+
+            // The worker's hand-over is still paused. The details have to take their triage lines from disk.
+            const detail = (await worker.request('board.item', { key: TASK_A_KEY })) as { item: BoardItem }
+            assert.equal(detail.item.triageTasks?.find((task) => task.taskId === triage.id)?.savedReportText, FULL_TRIAGE)
+            const report = (await worker.request('task.fullReport', { key: TASK_A_KEY, taskId: triage.id })) as { text: string | null }
+            assert.equal(report.text, fullReport)
+          } finally {
+            resumeSave.resolve()
+            resumeRead.resolve()
+            await waitForBoardWork()
+          }
+
+          const summary = '3 items: 1 blocker, 1 task, 1 question'
+          assert.deepEqual(eventLines(dir).filter((line) => line.type === 'triaged').map((line) => [line.summary, line.blocks]), [[summary, ['Retry on timeout']]])
+          const told = shown(host).filter((notification) => notification.title === 'Triage finished')
+          assert.deepEqual(told.map((notification) => notification.body.includes(`${summary}; an item blocks the merge`)), [true])
+          assert.ok(!notices(worker).some((message) => /Agent C triaged · .*ready to merge/.test(message)))
+          assert.deepEqual(storedQuestions(dir).map(({ card, triageTask, lead, outcome, text }) => [card, triageTask, lead, outcome, text]), [
+            [TASK_A_KEY, triage.id, 'agent-c', 'needs-info', 'What is the provider quota per minute?']
+          ])
+          assert.match(taskASpec(dir), /Agent C's triage of round 1: these items block the merge\.\n {2}1\. Retry on timeout — bug: the upload hangs, AC 3 fails/)
+          assert.equal(fake.tasks.length, 4, 'the send-back starts one new task')
+          assert.equal(reads, 2, 'one overtaken read and one retry')
+          await settle(worker)
+          assert.equal(reads, 2, 'later board reads reuse the saved triage text')
+          const detail = (await worker.request('board.item', { key: TASK_A_KEY })) as { item: BoardItem }
+          assert.equal(detail.item.triageTasks?.find((task) => task.taskId === triage.id)?.savedReportText, FULL_TRIAGE)
+          assert.equal((taskASpec(dir).match(/^Changes requested — /gm) ?? []).length, 1, 'sent back once')
+          assert.equal(fake.tasks.length, 4)
+        } finally {
+          t.mock.restoreAll()
+          syncBuiltinESMExports()
+        }
+      },
+      { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+    ))
+}
+
+nodeTest("a triage's report file the mail keeps before the read counts its items the first time the card is told", { timeout: 4 * WAIT_MS }, (t) =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
     async (ctx) => {
@@ -8633,7 +8734,10 @@ test("a triage's report file the mail keeps before the read counts its items the
       return runWithCleanup(async () => {
         await approvedRound(ctx, TWO_FOLLOW_UPS)
         await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
-        await startRecorded(dir, fake.tasks[2].id)
+        const triage = fake.tasks[2]
+        await startRecorded(dir, triage.id)
+        boardSees(bin, fake.tasks)
+        await settle(worker, 1)
         // The report arrives with its file named, and the mail keeps it before the read that first sees the triage
         // finished (the production order), so the telling counts the saved report's items and never says "ready to merge".
         const reportFile = join(scratch, 'triage-ship-it.md')
@@ -8641,13 +8745,28 @@ test("a triage's report file the mail keeps before the read counts its items the
         const gate = deferred()
         fake.holds['orchestration worker-start'] = gate.promise
         try {
-          sendMail(bin, { type: 'worker_done', subject: 'Triaged', body: 'See the full report.', payload: { taskId: fake.tasks[2].id, dispatchId: 'ctx_task_3', outcome: 'succeeded', reportPath: reportFile } })
-          Object.assign(finish(fake.tasks[2], 'Triaged', 'See the full report.'), {
-            completed_at: new Date().toISOString().slice(0, 19).replace('T', ' '),
-            result: JSON.stringify({ outcome: 'succeeded', subject: 'Triaged', body: 'See the full report.', filesModified: [], reportPath: reportFile })
+          let keptBeforeRead: boolean | undefined
+          let published = false
+          const run = CardQueue.prototype.run
+          t.mock.method(CardQueue.prototype, 'run', async function <T>(this: CardQueue, target: string | CardRequest, label: string, job: (lock: CardLock) => Promise<T>) {
+            const result = await run.call(this, target, label, job) as T
+            // The report's attention cleanup can reread the working card before the handler gets to the save.
+            if (label === 'report') {
+              Object.assign(finish(triage, 'Triaged', 'See the full report.'), { completed_at: orcaNow() })
+              boardSees(bin, fake.tasks)
+              published = true
+            }
+            return result
           })
-          boardSees(bin, fake.tasks)
-          const line = await refreshUntil(worker, () => eventLines(dir).find((entry) => entry.type === 'triaged'))
+          const lists = fixtureLists(bin)
+          setBoardOrca((args, ...rest) => {
+            if (published && args[1] === 'task-list') keptBeforeRead ??= historyOf(dir, 'agent-a-ship-it')?.linked?.some((entry) => entry.taskId === triage.id && entry.report?.path === reportFile) ?? false
+            return lists(args, ...rest)
+          })
+          sendMail(bin, { type: 'worker_done', subject: 'Triaged', body: 'See the full report.', payload: { taskId: triage.id, dispatchId: 'ctx_task_3', outcome: 'succeeded', reportPath: reportFile } })
+          // Let the mail handler initiate the read. Check at task-list because the pass can run after the read returns.
+          const line = await waitFor(() => eventLines(dir).find((entry) => entry.type === 'triaged'))
+          assert.equal(keptBeforeRead, true, 'the mail handler kept the report before listing tasks')
           assert.deepEqual([line.summary, line.blocks, line.tasks], ['3 items: 1 blocker, 1 task, 1 question', ['Retry on timeout'], ['Cache the agent list']])
           await waitFor(() => shown(host).find((notification) => notification.title === 'Triage finished' && /3 items: 1 blocker, 1 task, 1 question; an item blocks the merge/.test(notification.body)))
           await waitFor(() => notices(worker).find((message) => /Agent C triaged · 3 items: 1 blocker, 1 task, 1 question; an item blocks the merge/.test(message)))
