@@ -1375,6 +1375,35 @@ test('a spec block with several hundred failures names their full count, past th
   )
 })
 
+test('a capped TAP block retains the full failure count and the visible error lines', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-many-tap-failures-'))
+  const errorLines = Array.from({ length: 220 }, (_, index) => `line ${String(index).padStart(3, '0')} ${'x'.repeat(24)}`)
+  const source = MANY_FAILING_SOURCE.replace(
+    'assert.equal(index, -index)',
+    `if (index === 1) throw new Error(${JSON.stringify(errorLines.join('\n'))}); if (index === 2) throw new Error('x'.repeat(100)); assert.equal(index, -index)`
+  )
+  writeFileSync(join(dir, 'many.test.mjs'), source)
+  return runWithCleanup(
+    async () => {
+      const tap = captureRun(dir, ['--test', '--test-reporter=tap', 'many.test.mjs'], { FORCE_COLOR: '0' })
+      const result = await runCaptured(dir, tap)
+      assert.equal(result.code, 1)
+      assert.ok(result.failing)
+      assert.equal(result.failing.tests.length, 400)
+      assert.equal(failingDetail(result.failing), '400 failing tests: many.test.mjs:4 case number 1; many.test.mjs:4 case number 2; many.test.mjs:4 case number 3 and 397 more')
+      assert.equal(result.failing.block, [
+        'many.test.mjs:4 case number 1',
+        ...errorLines.slice(0, 164).map((line) => `  ${line}`),
+        '  … 56 more lines',
+        '',
+        'and 399 more'
+      ].join('\n'))
+      assert.ok(result.failing.block.length <= 6000, `${result.failing.block.length} characters`)
+    },
+    () => removeTempFolder(dir)
+  )
+})
+
 test("a capped deep-equal diff's blank line before its stack is not one of its more lines", async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-deep-equal-'))
   writeFileSync(join(dir, 'deep.test.mjs'), DEEP_EQUAL_SOURCE)
