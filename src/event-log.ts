@@ -501,9 +501,9 @@ export function mergeDrafts(before: MergeView | null, next: MergeView, card: Mer
     const limit = Boolean(resolver.resetAt)
     const asked = Boolean(resolver.waiting && resolver.pausedAt && resolver.pausedAt !== wasResolver.pausedAt)
     if (limit && resolver.resetAt !== wasResolver.resetAt) {
-      const draft = base('paused', `resolver:${resolver.taskId}:limit:${resolver.resetAt}`, `${resolver.name} paused at a usage limit while resolving the conflicts (resets ${resolver.resets})`, { agents, reason: 'limit' })
       // One line per reset, also when the same limit pauses the resolver again after a Continue: the id leaves out the stamp.
-      drafts.push({ ...draft, id: `merge:${card.key}:resolver:${resolver.taskId}:limit:${resolver.resetAt}` })
+      const what = `resolver:${resolver.taskId}:limit:${resolver.resetAt}`
+      drafts.push(base('paused', what, `${resolver.name} paused at a usage limit while resolving the conflicts (resets ${resolver.resets})`, { agents, reason: 'limit', id: `merge:${card.key}:${what}` }))
     } else if (!limit && !asked && resolver.pausedAt && resolver.pausedAt !== wasResolver.pausedAt) {
       drafts.push(base('paused', `resolver:${resolver.taskId}:paused:${resolver.pausedAt}`, `${resolver.name} paused while resolving the conflicts: the turn ended without a report`, { agents, reason: 'idle' }))
     }
@@ -521,15 +521,15 @@ export function mergeDrafts(before: MergeView | null, next: MergeView, card: Mer
     }
   }
   if (next.merge && !before?.merge) {
-    drafts.push(base('merged', 'merged', `merged into ${next.base ?? 'the base'} at ${next.merge.hash.slice(0, 7)}`, { commit: next.merge.hash, column: 'Done', label: 'Merged' }))
+    drafts.push(mergedDraft(card, next.base, next.merge.hash, stamp))
   }
   if (next.cleanup && next.cleanup !== before?.cleanup) drafts.push(cleanupDraft(card, next.cleanup, next.cleanupLeft, stamp))
   return drafts
 }
 
-/** A line of the Merge section's, or a cleanup's, for one card: its id carries the time of the change, so each is its own. */
-const mergeBase = (card: MergeCard, stamp: string) => (type: EventType, what: string, text: string, extra: Partial<LogDraft> = {}): LogDraft => ({
-  id: `merge:${card.key}:${stamp}:${what}`,
+/** A line of the Merge section's or a cleanup's. By default its id carries the time of the change. */
+const mergeBase = (card: MergeCard, stamp: string) => (type: EventType, what: string, text: string, { id = `merge:${card.key}:${stamp}:${what}`, ...extra }: Partial<LogDraft> = {}): LogDraft => ({
+  id,
   type,
   card: card.key,
   title: card.title,
@@ -541,6 +541,12 @@ const mergeBase = (card: MergeCard, stamp: string) => (type: EventType, what: st
   text,
   ...extra
 })
+
+/** A landing is logged once per card and commit, including when the Merge section is published later. */
+export const mergedDraft = (card: MergeCard, base: string | null, hash: string, stamp: string): LogDraft =>
+  mergeBase(card, stamp)('merged', 'merged', `merged into ${base ?? 'the base'} at ${hash.slice(0, 7)}`, {
+    id: `merge:${card.key}:merged:${hash}`, commit: hash, column: 'Done', label: 'Merged'
+  })
 
 /** What a cleanup said, with `left`: it kept something. The cleanup the board runs by itself (once a lead's run ended) writes it too. */
 export const cleanupDraft = (card: MergeCard, text: string, left: boolean, stamp: string): LogDraft => mergeBase(card, stamp)('cleanup', 'cleanup', `cleanup: ${oneLine(text)}`, { left })

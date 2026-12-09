@@ -14396,6 +14396,97 @@ test("a card merged by Approve & merge while the lead's triage works keeps its w
   ), () => removeTempFolder(wt))
 })
 
+nodeTest('Approve & merge logs the commit before a read can publish Done, even while cleanup waits', (t) => {
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipCommits(repo, fake, 1)
+      fake.tasks.push(...approvedShip())
+      boardSees(bin, fake.tasks)
+      const column = () => watchCards(dir)?.cards.find((row) => row.key === SHIP_KEY)?.column
+      const cardLog = () => logLines(dir).filter((line) => line.card === SHIP_KEY)
+      await worker.request('board.load', { force: true })
+      await waitFor(() => column() === 'Under Review' || undefined)
+      await waitForBoardWork()
+
+      const append = deferred()
+      const cleanup = deferred()
+      fake.holds['worktree rm'] = cleanup.promise
+      let held = false
+      const write = EventLog.prototype.write
+      t.mock.method(EventLog.prototype, 'write', async function (this: EventLog, ...args: Parameters<typeof write>) {
+        if (!held && args[0] === dir && args[1].some((draft) => draft.type === 'merged' && draft.card === SHIP_KEY)) {
+          held = true
+          await append.promise
+        }
+        return write.apply(this, args)
+      })
+      const donePublishedWithCommit: boolean[] = []
+      const writeCards = EventLog.prototype.writeCards
+      t.mock.method(EventLog.prototype, 'writeCards', async function (this: EventLog, ...args: Parameters<typeof writeCards>) {
+        if (args[0] === dir && args[1].cards.some((card) => card.key === SHIP_KEY && card.column === 'Done')) {
+          donePublishedWithCommit.push(cardLog().some((line) => line.type === 'merged' && typeof line.commit === 'string'))
+        }
+        return writeCards.apply(this, args)
+      })
+      try {
+        await worker.request('task.merge', { key: SHIP_KEY })
+        await waitFor(() => held || fake.calls.includes('worktree rm') || undefined)
+        assert.ok(held, 'the merge event is written before cleanup')
+        assert.equal(column(), 'Under Review')
+        assert.ok(!reviewLinesOf(readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')).some((line) => line.startsWith('Merged — ')))
+        assert.equal(cardLog().find((line) => line.type === 'merged'), undefined)
+        append.resolve()
+
+        await waitFor(() => fake.calls.includes('worktree rm') || undefined)
+        await refreshUntil(worker, () => column() === 'Done' || undefined, 'the card is Done while cleanup waits')
+        const commit = String(git(repo, 'rev-parse', 'HEAD')).trim()
+        const closing = cardLog().filter((line) => line.type === 'merged' || (line.type === 'moved' && line.column === 'Done') || line.type === 'cleanup')
+        assert.deepEqual(closing.map((line) => line.type), ['merged', 'moved'])
+        assert.equal(closing[0].commit, commit)
+        assert.ok(existsSync(wt), 'cleanup is still held')
+        assert.ok(donePublishedWithCommit.length > 0 && donePublishedWithCommit.every(Boolean), 'every Done snapshot had the merged line')
+      } finally {
+        append.resolve()
+        cleanup.resolve()
+      }
+      const merged = await mergeEnd(worker)
+      assert.equal(merged.phase, 'merged')
+      await waitFor(() => cardLog().find((line) => line.type === 'cleanup'))
+      assert.deepEqual(cardLog().filter((line) => line.type === 'merged' || line.type === 'cleanup').map((line) => line.type), ['merged', 'cleanup'])
+      assert.ok(!existsSync(wt))
+    },
+    { git: true, agents: [AGENT_B], workers: [retained('task_1'), retained('task_2')] }
+  ), () => removeTempFolder(wt))
+})
+
+test('Approve & merge marks the verdict and cleans up when the event log cannot be written', () => {
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      wt = shipCommits(dirname(dir), fake, 1)
+      fake.tasks.push(...approvedShip())
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      const logPath = join(dir, 'state', 'events.ndjson')
+      rmSync(logPath, { force: true })
+      mkdirSync(logPath, { recursive: true })
+      await worker.request('task.merge', { key: SHIP_KEY })
+      const merged = await mergeEnd(worker)
+      assert.equal(merged.phase, 'merged')
+      assert.equal(merged.message, null)
+      assert.ok(reviewLinesOf(readFileSync(join(dir, 'tasks', 'agent-a-ship-it.md'), 'utf8')).some((line) => line.startsWith('Merged — ')))
+      assert.equal(merged.cleanupResult?.worktree.state, 'done')
+      assert.ok(!existsSync(wt))
+      assert.ok(worker.logs.some((line) => line.startsWith("The board's event log was not written: EISDIR")), worker.logs.join('\n'))
+    },
+    { git: true, agents: [AGENT_B], workers: [retained('task_1'), retained('task_2')] }
+  ), () => removeTempFolder(wt))
+})
+
 nodeTest("a merge whose Merged mark failed is finished by the next refresh as the board's own merge, with the cleanup in its Merge section", () => {
   let wt = ''
   return runWithCleanup(() => withBoard(
@@ -14419,6 +14510,7 @@ nodeTest("a merge whose Merged mark failed is finished by the next refresh as th
         failed = await mergeEnd(worker)
         await waitFor(() => mergeLog().find((line) => line.type === 'merged'))
         assert.deepEqual(mergeLog().map((line) => line.type), ['merged'])
+        assert.equal(mergeLog()[0].commit, String(git(repo, 'rev-parse', 'HEAD')).trim())
       } finally {
         setRenameWholeFileForTests()
       }

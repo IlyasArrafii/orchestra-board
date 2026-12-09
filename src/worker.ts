@@ -83,7 +83,7 @@ import { actedDraft, actedOf, actionDraft, addQuestions, followCards, answerAtte
 import { DEFAULT_MODEL } from './jev'
 import { launchFlags, launchSettings } from './launch'
 import { AttentionStore, settleFailedStop, dispatchHealth, workerEnded, hiddenMark, readKilledCheck, RunWatcher, terminalClosed, watchTiming, withAttention, type AttentionEntry, type DispatchHealth } from './run-watch'
-import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeCard, mergeDrafts, resolverAsks, stoppedCheckDraft, type LogDraft } from './event-log'
+import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeCard, mergeDrafts, mergedDraft, resolverAsks, stoppedCheckDraft, type LogDraft } from './event-log'
 import { CHECKOUT_FILES_IN_LINE, checkoutFiles, checkoutFilesInLine, checkoutPathInLine } from './checkout-files'
 import { actionForYouEvent, answerOutcomeEvent, boardEvents, classifyEscalation, clock, CONTINUE_NOTE, notifyKinds, pauseTiming, reviewerWaits, roundNumber, SentLog, showsNotification, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
@@ -2991,14 +2991,17 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const squashed = landed.landed !== commit.tip ? ` The ${commit.count} commits landed as one, ${landed.landed.slice(0, 7)}.` : ''
       let short = landed.merge.slice(0, 7)
       Object.assign(land, { state: 'passed', detail: `Merge commit ${short} in the team's checkout (git merge --no-ff).${squashed}` })
+      const merge = { hash: landed.merge, at: new Date().toISOString() }
       const merged: MergeView = {
         ...view,
         phase: 'merged',
         message: null,
         commit: view.commit ? { ...view.commit, hash: landed.landed, count: 1 } : null,
-        merge: { hash: landed.merge, at: new Date().toISOString() },
+        merge,
         steps: view.steps.map((entry) => ({ ...entry }))
       }
+      // A read can show Done as soon as the verdict is saved. Give watch the merge commit first.
+      await events.write(folder, [mergedDraft(mergeCard(item.key, item), base, merge.hash, merge.at)])
       // Saved before the merge is marked under ## Review: an answer run that ends here never reads HEAD moved without
       // the merge that moved it. A write that fails leaves the hash to this activation (landedMerges) either way.
       await keep(merged)

@@ -534,10 +534,29 @@ test("cards.json lists each card with its links as card keys, and each review, t
   )
 })
 
+test('publishing the same merge at different times logs its commit once', async () => {
+  const folder = tempFolder()
+  await runWithCleanup(async () => {
+    const log = new EventLog(() => {})
+    const commit = '0123456789abcdef'
+    const viewOfMerge = view({ phase: 'merged', merge: { hash: commit, at: 's1' } })
+    await log.write(folder, mergeDrafts(null, viewOfMerge, SHIP_CARD, 's1'))
+    await log.write(folder, mergeDrafts(null, viewOfMerge, SHIP_CARD, 's2'))
+    const otherCommit = '0123456fedcba987'
+    await log.write(folder, mergeDrafts(null, { ...viewOfMerge, merge: { hash: otherCommit, at: 's3' } }, SHIP_CARD, 's3'))
+    assert.deepEqual(lines(folder).map((line) => [line.type, line.commit]), [['merged', commit], ['merged', otherCommit]])
+  }, () => removeTempFolder(folder))
+})
+
 test('the Merge section: a resolver at a usage limit with a reset is one paused line, however many copies arrive, and no needs-you line', () => {
   const resolver = { agent: 'agent-a', name: 'Agent A', taskId: 'task_9', startedAt: '', report: null }
   const resolving = view({ phase: 'resolving', resolver })
   const limit = view({ phase: 'resolving', resolver: { ...resolver, pausedAt: '2026-11-16T13:00:00Z', waiting: false, resets: '6:40pm (Asia/Jakarta)', resetAt: '2026-11-16T11:40:00.000Z' } })
+  for (const stamp of ['s', 's2']) {
+    assert.deepEqual(mergeDrafts(resolving, limit, SHIP_CARD, stamp).map((draft) => draft.id), [
+      `merge:${SHIP_CARD.key}:resolver:${resolver.taskId}:limit:2026-11-16T11:40:00.000Z`
+    ])
+  }
   assert.deepEqual(
     mergeDrafts(resolving, limit, SHIP_CARD, 's').map((draft) => [draft.type, draft.reason, draft.waitsForYou, draft.text]),
     [['paused', 'limit', undefined, 'Agent A paused at a usage limit while resolving the conflicts (resets 6:40pm (Asia/Jakarta))']]
