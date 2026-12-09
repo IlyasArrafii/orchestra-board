@@ -838,17 +838,55 @@ export async function sendDispatchNote(env: NodeJS.ProcessEnv, home: BoardHome, 
 export const steerFile = (teamFolder: string, key: string, now: Date) =>
   join(teamFolder, 'state', 'steers', `${specPathOf(teamFolder, key).name}-${now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}.md`)
 
+const STEER_STAMP = /^\d{8}T\d{6}Z\.md$/
+
+/** The stamp in a steers/ file name kept for exactly `specName` (`<spec name>-<stamp>.md`), or null for another card's. */
+export function steerStampOf(specName: string, file: string): string | null {
+  const prefix = `${specName}-`
+  if (!file.startsWith(prefix)) return null
+  const stamp = file.slice(prefix.length)
+  return STEER_STAMP.test(stamp) ? stamp : null
+}
+
 /** List the long updates kept for exactly this card. The UTC stamp distinguishes longer spec names. */
 export async function steerFilesOf(teamFolder: string, key: string): Promise<string[]> {
-  const prefix = `${specPathOf(teamFolder, key).name}-`
+  const name = specPathOf(teamFolder, key).name
   const files = await readdir(join(teamFolder, 'state', 'steers')).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return []
     throw error
   })
   return files
-    .filter((file) => file.startsWith(prefix) && /^\d{8}T\d{6}Z\.md$/.test(file.slice(prefix.length)))
+    .filter((file) => steerStampOf(name, file) !== null)
     .sort()
     .map((file) => `state/steers/${file}`)
+}
+
+/**
+ * After an agent's new ID renamed its specs (`moves`, old spec name -> new): each moved spec's long steer updates
+ * in state/steers/ follow. A file whose new name is taken already stays; one that does not move is logged and kept.
+ */
+export async function renameSteerFiles(teamFolder: string, moves: ReadonlyMap<string, string>, log: (message: string) => void): Promise<void> {
+  const dir = join(teamFolder, 'state', 'steers')
+  const files = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return []
+    throw error
+  })
+  for (const [name, next] of moves) {
+    for (const file of files) {
+      const stamp = steerStampOf(name, file)
+      if (stamp === null) continue
+      const to = `${next}-${stamp}`
+      if (await stat(join(dir, to)).then(() => true, () => false)) {
+        log(`state/steers/${file} stays: state/steers/${to} is there already.`)
+        continue
+      }
+      try {
+        await rename(join(dir, file), join(dir, to))
+      } catch (error) {
+        log(`state/steers/${file} was not renamed to ${to} (${errorText(error)}).`)
+      }
+    }
+  }
 }
 
 export async function removeSteerFiles(teamFolder: string, key: string): Promise<void> {

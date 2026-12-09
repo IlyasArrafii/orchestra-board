@@ -7,6 +7,7 @@ import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { setRenameWholeFileForTests } from './task-actions'
 import type { Agent } from './protocol'
 import { agentIdAfterSave, DEFAULT_BOARD, normalizeBoard, deleteAgent, deleteTeam, followRename, idFromName, normalizePrompt, normalizeRenamed, PRESET_ROLES, readConfig, readTeamState, renameAgentLines, renamePromptHeading, saveAgent, saveBoard, saveTeam } from './team-store'
+import { steerFile } from './task-actions'
 
 function folder(specName: string): string {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-team-'))
@@ -158,6 +159,65 @@ test('renaming an agent gives it a new ID and moves its prompt, specs, run recor
     const same = await saveAgent(dir, { ...state.config.agents[1], name: 'Agent Lead santoso', role: 'Lead Engineer' }, '# Agent Lead', false)
     assert.ok(same.config.agents.some((entry) => entry.id === 'agent-lead-santoso'), 'a name with the same slug keeps the ID')
   }))
+
+/** A steers/ file for `key`, written as a steer writes it: `steerFile` with the stamp's own date. */
+function keepSteer(dir: string, key: string, stamp: string, text: string): string {
+  const file = steerFile(dir, key, new Date(`${stamp.slice(0, 4)}-${stamp.slice(4, 6)}-${stamp.slice(6, 8)}T${stamp.slice(9, 11)}:${stamp.slice(11, 13)}:${stamp.slice(13, 15)}Z`))
+  mkdirSync(join(dir, 'state', 'steers'), { recursive: true })
+  writeFileSync(file, text)
+  return file
+}
+
+test("renaming an agent moves its cards' long steer updates to their new spec names, keeping their stamps and content", () =>
+  withFolder(async (dir) => {
+    const first = keepSteer(dir, 'spec:agent-a-fix', '20261118T103000Z', 'First update.\n')
+    const second = keepSteer(dir, 'spec:agent-a-fix', '20261118T104500Z', 'Second update.\n')
+    const other = keepSteer(dir, 'spec:agent-b-fix', '20261118T103000Z', 'Another agent.\n')
+    const before = (await readConfig(dir)).agents[0]
+    await saveAgent(dir, { ...before, name: 'Agent Z' }, '# Agent Z', false)
+    assert.ok(!existsSync(first) && !existsSync(second), 'no steer file stays under the old spec name')
+    assert.equal(readFileSync(join(dir, 'state', 'steers', 'agent-z-fix-20261118T103000Z.md'), 'utf8'), 'First update.\n')
+    assert.equal(readFileSync(join(dir, 'state', 'steers', 'agent-z-fix-20261118T104500Z.md'), 'utf8'), 'Second update.\n')
+    assert.equal(readFileSync(other, 'utf8'), 'Another agent.\n', "another agent's steer file stays where it is")
+  }, 'agent-a-fix.md'))
+
+test("a rename sends each steer file to its own card when one spec name begins another's", () =>
+  withFolder(async (dir) => {
+    writeFileSync(join(dir, 'tasks', 'agent-a-fix-again.md'), '# Task: Again\n')
+    keepSteer(dir, 'spec:agent-a-fix', '20261118T103000Z', 'The first card.\n')
+    keepSteer(dir, 'spec:agent-a-fix-again', '20261118T103000Z', 'The second card.\n')
+    const before = (await readConfig(dir)).agents[0]
+    await saveAgent(dir, { ...before, name: 'Agent Z' }, '# Agent Z', false)
+    assert.deepEqual(readdirSync(join(dir, 'state', 'steers')).sort(), ['agent-z-fix-20261118T103000Z.md', 'agent-z-fix-again-20261118T103000Z.md'])
+    assert.equal(readFileSync(join(dir, 'state', 'steers', 'agent-z-fix-20261118T103000Z.md'), 'utf8'), 'The first card.\n')
+    assert.equal(readFileSync(join(dir, 'state', 'steers', 'agent-z-fix-again-20261118T103000Z.md'), 'utf8'), 'The second card.\n')
+  }, 'agent-a-fix.md'))
+
+test("a steer file whose new name is taken stays, keeps both files' content, and the rename goes on with the log", () =>
+  withFolder(async (dir) => {
+    const kept = keepSteer(dir, 'spec:agent-a-fix', '20261118T103000Z', 'The old card.\n')
+    const taken = keepSteer(dir, 'spec:agent-z-fix', '20261118T103000Z', 'The new card.\n')
+    const logs: string[] = []
+    const before = (await readConfig(dir)).agents[0]
+    const state = await saveAgent(dir, { ...before, name: 'Agent Z' }, '# Agent Z', false, new Set(), (line) => logs.push(line))
+    assert.deepEqual(state.config.agents.map((entry) => entry.id), ['agent-z'])
+    assert.ok(existsSync(join(dir, 'tasks', 'agent-z-fix.md')), 'the spec moved')
+    assert.ok(existsSync(kept), 'the old steer file stays')
+    assert.equal(readFileSync(kept, 'utf8'), 'The old card.\n')
+    assert.equal(readFileSync(taken, 'utf8'), 'The new card.\n', 'the taken file keeps its content')
+    assert.deepEqual(logs, ['state/steers/agent-a-fix-20261118T103000Z.md stays: state/steers/agent-z-fix-20261118T103000Z.md is there already.'])
+  }, 'agent-a-fix.md'))
+
+test('a rename with no state/steers/ folder completes without a steer log line', () =>
+  withFolder(async (dir) => {
+    const logs: string[] = []
+    const before = (await readConfig(dir)).agents[0]
+    const state = await saveAgent(dir, { ...before, name: 'Agent Z' }, '# Agent Z', false, new Set(), (line) => logs.push(line))
+    assert.deepEqual(state.config.agents.map((entry) => entry.id), ['agent-z'])
+    assert.ok(existsSync(join(dir, 'tasks', 'agent-z-fix.md')))
+    assert.ok(!existsSync(join(dir, 'state', 'steers')))
+    assert.deepEqual(logs.filter((line) => line.includes('state/steers/')), [])
+  }, 'agent-a-fix.md'))
 
 test('an agent with specs cannot be deleted; one without goes, its prompt to .trash', () =>
   withFolder(async (dir) => {
