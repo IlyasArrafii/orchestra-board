@@ -138,10 +138,13 @@ test('the shared rule runs long checks to completion and requires reporting befo
   assert.equal(workRulesSection('Consult A.').split(STOP_PROCESSES_RULE).length - 1, 1, 'the work spec carries the rule on stopping processes once')
 })
 
-test('the shared rule stops only the processes a worker started itself, by the process ID it holds, because the machine is shared', () => {
-  assert.match(STOP_PROCESSES_RULE, /^Stop only processes you started yourself, by the process ID you hold \(the one your command printed or your tool returned\)\./)
-  assert.match(STOP_PROCESSES_RULE, /Never stop processes found by name or by a match on their command line: other agents' work runs on the same machine, and such a stop ends it too\.$/)
+test('the shared rule stops only the processes a worker started itself, by the process ID it got then, because the machine and its process lists are shared', () => {
+  assert.match(STOP_PROCESSES_RULE, /^Stop only processes you started yourself, by the process ID you got when you started each one\./)
+  assert.match(STOP_PROCESSES_RULE, /Never stop a process you found by name, by a match on its command line or in a list of running processes, even by its ID:/)
+  assert.match(STOP_PROCESSES_RULE, /such a list shows every session's processes on the machine, other agents' work runs there too, and such a stop ends it\.$/)
+  assert.ok(!STOP_PROCESSES_RULE.includes('command printed') && !STOP_PROCESSES_RULE.includes('tool returned'), 'an ID a command printed is not one the agent holds')
   assert.ok(!/taskkill|pkill|Stop-Process|node\.exe|\.exe/.test(STOP_PROCESSES_RULE), 'it names no tool and no process, so it reads the same for every CLI and team')
+  assert.ok(!STOP_PROCESSES_RULE.includes('\n'), 'it stays one line, because the board types a brief that carries it as one line')
 })
 
 test('the commit paragraph keeps a task as one commit, amended in later rounds, and never a commit for a consult', () => {
