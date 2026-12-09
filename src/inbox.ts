@@ -225,13 +225,17 @@ Show this list, as it is:
         --until done, --since <minutes>, --json  end when the cards are Done; earlier events first; JSON lines
         --needs-you                              only what waits for the person: questions, actions, and every marked wait (see below)
     orchestra-board questions [<task>]           the lead's open questions, open actions, and answer runs that are paused or need you (--all: every one)
-    orchestra-board answer <task> <n> "<answer>" send the person's answer to the lead's question n (--dismiss, --done)
+    orchestra-board answer <task> <n> "<answer>" [agent]
+                                                 send the person's answer to the lead's question n (--dismiss, --done)
+                                                 [agent]: the agent of the team whose session relays the person's answer
 ${runtime ? "    orchestra-board dev                          move the board's runtime folder to each merge, in the background\n" : ''}    orchestra-board task <title>                 write a task for the board, as CREATING-TASKS.md says
     orchestra-board assign <task> <agent>        put an agent on a card that has not started
     orchestra-board start <task> [agent]         start a card, as Start on the board does
     orchestra-board start --next [n]             start the first n cards of ready, as Start next… on the board does
     orchestra-board review <task> <agent>        start a review of an Under Review card by that agent
-    orchestra-board steer <task> "<update>"      send a running card's worker an update to its task
+    orchestra-board steer <task> "<update>" [agent]
+                                                 send a running card's worker an update to its task
+                                                 [agent]: the agent of the team sending it, who signs the Steer line
     orchestra-board remove <task> [agent]        remove a card: stop its work and delete it from the board;
                                                  [agent]: the agent of the team removing it, who signs the
                                                  History lines a removal with --replaced-by writes
@@ -341,7 +345,7 @@ Run this and show its output as it is:
 
 It prints the lead's open questions and the open actions for the person, as the board wrote them after its last read. Each block has the card, the question's number, its status, the question, the lead's recommendation when there is one, and the command that answers it. The **Answer runs that are paused or need you** section shows questions the person already answered and what is holding each lead's run. A question stays open until the person answers or dismisses it, also after its card is merged. \`<task>\` keeps one card's entries. \`--all\` also lists the other answered, acted-on and dismissed questions.
 
-## answer <task> <n> "<answer>"
+## answer <task> <n> "<answer>" [agent]
 
 Ask the person, never answer yourself. Write the person's answer, in their words, to a text file (see "Text in a file" above), then run exactly this one command. When this session is an agent of the team (\`agent <name>\`), put that agent's ID last, so the board records that you relayed it; the answer is always recorded as the person's:
 
@@ -377,7 +381,7 @@ Run exactly this one command:
 
     ${cli} review "<task>" "<agent>"
 
-## steer <task> "<update>"
+## steer <task> "<update>" [agent]
 
 Write the update, as the person gave it, to a text file (see "Text in a file" above), then run exactly this one command. When this session is an agent of the team (\`agent <name>\`), put that agent's ID last, so the Steer line names it; otherwise leave out "<your id>", and the line is the person's:
 

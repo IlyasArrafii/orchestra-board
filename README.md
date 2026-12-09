@@ -225,7 +225,8 @@ orchestra-board start "Add the login endpoint"            start it, as Start doe
 orchestra-board start --next 4                            start the first 4 cards of ready, as Start next… does
 orchestra-board review "Add the login endpoint" agent-b   Agent B reviews it, as Review does
 orchestra-board steer "Add the login endpoint" "Accept an email too"   its running worker gets the update, as Steer does
-orchestra-board remove "Add the login endpoint" [agent]               remove the card, as Remove card does; an agent of the team names itself last, and signs the History lines a removal with a replacement writes
+orchestra-board remove "Add the login endpoint"           remove the card, as Remove card does
+orchestra-board remove "Add the login endpoint" --replaced-by "Add the auth endpoint" agent-a   its links move to the replacement and the History lines name Agent A
 orchestra-board help                              this list
 ```
 

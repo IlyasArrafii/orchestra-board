@@ -373,18 +373,21 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     assert.ok(newTab.includes(`\n${SESSION_NEW_TAB_RULE}\n`), 'the session section says an agent runs session only with --new-tab, and why')
     assert.match(SESSION_NEW_TAB_RULE, /only with --new-tab: without it, the agent's CLI .* takes its keyboard/)
     assert.ok(manual.includes(`## board\n\nRun this and show its output as it is:\n\n    ${command} board\n`), 'board prints the columns the board wrote')
-    for (const line of ['orchestra-board tasks ', 'orchestra-board assign <task> <agent> ', 'orchestra-board start <task> [agent] ', 'orchestra-board review <task> <agent> ', 'orchestra-board steer <task> "<update>" ', 'orchestra-board remove <task> ']) {
+    for (const line of ['orchestra-board tasks ', 'orchestra-board assign <task> <agent> ', 'orchestra-board start <task> [agent] ', 'orchestra-board review <task> <agent> ', 'orchestra-board remove <task> ']) {
       assert.ok(manual.includes(`    ${line}`), `help lists ${line.trim()}`)
     }
+    const help = manual.split('## help\n')[1].split('\n## ')[0]
+    assert.match(help, /\n {4}orchestra-board steer <task> "<update>" \[agent\]\n {49}send a running card's worker an update to its task\n {49}\[agent\]: the agent of the team sending it, who signs the Steer line\n/)
+    assert.match(help, /\n {4}orchestra-board answer <task> <n> "<answer>" \[agent\]\n {49}send the person's answer to the lead's question n \(--dismiss, --done\)\n {49}\[agent\]: the agent of the team whose session relays the person's answer\n/)
     for (const action of ['assign "<task>" "<agent>"', 'start "<task>" "<agent>"', 'review "<task>" "<agent>"', 'steer "<task>" --text-file "<file>" "<your id>"', 'remove "<task>" "<your id>"']) {
       assert.ok(manual.includes(`    ${command} ${action}\n`), `${action.split(' ')[0]} runs the CLI`)
     }
     assert.ok(manual.includes(TEXT_RULE), 'text with shell characters goes through --text-file')
     assert.match(TEXT_RULE, /> < \| & \^ % ! ` \$ and quotes[^]*--text-file "<file>"[^]*--text-file -/)
     assert.match(manual, /The file way is always safe, whatever the text holds, because no shell reads it: write that JSON yourself/)
-    assert.match(manual, /## steer <task> "<update>"[\s\S]*A running task you wrote that only needs an update is steered, never replaced or removed\./, 'agents steer their running tasks instead of replacing them')
+    const steer = manual.split('## steer <task> "<update>" [agent]\n')[1].split('\n## ')[0]
+    assert.match(steer, /A running task you wrote that only needs an update is steered, never replaced or removed\./, 'agents steer their running tasks instead of replacing them')
     assert.match(manual, /refuses a card that has not started \(edit its spec instead\), one under review \(send it back with a note instead\) and one that is done/)
-    const steer = manual.slice(manual.indexOf('## steer <task>'), manual.indexOf('## remove <task>'))
     assert.match(steer, /If the command prints a line beginning "Orca did not answer in time" or the outcome file in requests\/done\/ has that line as its message, the update stays recorded as a `Steer` line and may have reached the worker\./)
     assert.match(steer, /If the command prints a line beginning "The board restarted while it ran this steer" or the outcome file in requests\/done\/ has that line as its message, the update may be recorded as a `Steer` line and may have reached the worker\. Show the line as it is\. Send the same update again only if the person asks after checking the worker's session\./)
     const requests = manual.slice(manual.indexOf('### How assign, start, review, steer, remove and answer run'), manual.indexOf('## task <title>'))
@@ -963,7 +966,7 @@ test('ORCHESTRA.md, the skill and the CLI name dev only for a board that runs fr
     // An installed board, or one dev-loaded from the checkout: no dev anywhere.
     await ensureGuide(team, withSkill)
     assert.ok(!mentionsDev(readFileSync(join(team, COMMANDS_FILE), 'utf8')), 'ORCHESTRA.md')
-    assert.ok(readFileSync(join(team, COMMANDS_FILE), 'utf8').includes(`(--dismiss, --done)${taskLine}`), 'the help list as before')
+    assert.ok(readFileSync(join(team, COMMANDS_FILE), 'utf8').includes(`[agent]: the agent of the team whose session relays the person's answer${taskLine}`), 'the help list continues from answer to task')
     assert.ok(!mentionsDev(readFileSync(skill, 'utf8')), 'the skill')
     assert.ok(!readFileSync(join(team, CLI_SCRIPT), 'utf8').includes('"runtime"'), 'the CLI')
   }, () => removeTempFolder(repo))
@@ -990,7 +993,7 @@ test("ORCHESTRA.md and the skill tell a session to show the lead's questions and
   assert.match(watch, /On a question line, show the person the question and the lead's recommendation, and ask for their answer\. Never answer a question yourself/)
   assert.match(watch, /`needs-you · <lead> asks \(1 of 2\): <question>`, then `<lead> recommends: <answer>`/)
   assert.match(watch, /--needs-you/)
-  const answer = manual.split('## answer <task> <n> "<answer>"\n')[1].split('\n## ')[0]
+  const answer = manual.split('## answer <task> <n> "<answer>" [agent]\n')[1].split('\n## ')[0]
   assert.match(answer, /^\nAsk the person, never answer yourself\. Write the person's answer, in their words, to a text file/)
   assert.match(answer, /answer "<task>" <n> --text-file "<file>" "<your id>"/)
   assert.match(answer, /--dismiss[^]*--done/)
