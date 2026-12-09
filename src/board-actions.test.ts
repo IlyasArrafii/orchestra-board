@@ -13148,6 +13148,81 @@ nodeTest('a board read overlapped by an agent rename leaves questions under the 
     ])
   }, QUESTIONS_TEAM))
 
+nodeTest('a triage finished before a read an agent rename overlapped records its questions on the next read, under the new card key', { timeout: 12 * WAIT_MS }, (t) =>
+  withBoard({ 'agent-a-ship-it.md': TASK_A }, async (ctx) => {
+    const { dir, bin, fake, worker } = ctx
+    await waitForBoardWork()
+    holdQuestions(dir, { ...answeredQuestion(SHIP_IT), status: 'open', answer: null })
+    await loadBoard(worker)
+    await waitForBoardWork()
+
+    // The round is approved and the lead's triage starts; its report ends with one question for the person.
+    await approvedRound(ctx, TWO_FOLLOW_UPS)
+    const triageStart = await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined))
+    const triage = fake.tasks[2]
+    await startRecorded(dir, triage.id)
+    const triageKey = `spec:${specArg(triageStart).replace(/\.md$/, '')}`
+    const asks = '- [ready-for-human] Logs — Keep the upload logs a week or a month?'
+    const stateFile = () => JSON.parse(readFileSync(join(dir, 'state', 'questions.json'), 'utf8')) as { triages: string[]; questions: QuestionRecord[] }
+    const locations = () => stateFile().questions.map((question) => [question.n, question.card, question.spec, question.status])
+
+    // Hold the pass that reads the triage finished, just before it records that triage's questions.
+    const pass = queueGate('the pass to reach the log with the finished triage')
+    const resume = queueGate('permission for the pass to process questions')
+    const checkedQuestions = queueGate('the pass to finish processing questions')
+    let heldRead = false
+    const observe = EventLog.prototype.observe
+    t.mock.method(EventLog.prototype, 'observe', async function (this: EventLog, ...args: Parameters<typeof observe>) {
+      if (!heldRead && args[1].some((item) => item.key === triageKey && item.status === 'completed')) {
+        heldRead = true
+        pass.open()
+        await resume.wait()
+      }
+      return observe.apply(this, args)
+    })
+    const writeCards = EventLog.prototype.writeCards
+    t.mock.method(EventLog.prototype, 'writeCards', function (this: EventLog, ...args: Parameters<typeof writeCards>) {
+      if (heldRead) checkedQuestions.open()
+      return writeCards.apply(this, args)
+    })
+    const { held, release } = holdWaitingRecordMove(t, StartQueue.prototype, SHIP_IT.key)
+    const newKey = 'spec:renamed-agent-ship-it'
+    const newSpec = 'tasks/renamed-agent-ship-it.md'
+    let saving: Promise<TeamState> | undefined
+    try {
+      Object.assign(finish(triage, 'Triaged: 1 task, questions', asks), { completed_at: orcaNow() })
+      boardSees(bin, fake.tasks)
+      await loadBoard(worker)
+      await pass.wait()
+      saving = renameAgent(worker, 'agent-a', 'Renamed Agent')
+      await Promise.race([held.wait(), saving.then(() => assert.fail('the rename finished before the record move was held'))])
+      assert.ok(existsSync(join(dir, newSpec)), 'the rename moved the spec')
+      assert.deepEqual(locations(), [[1, newKey, newSpec, 'open']], 'and the earlier question')
+
+      resume.open()
+      await checkedQuestions.wait()
+      assert.deepEqual(locations(), [[1, newKey, newSpec, 'open']], 'the stale read recorded no question')
+      assert.ok(!stateFile().triages.includes(triage.id), 'and left the triage unread')
+    } finally {
+      resume.open()
+      release.open()
+      await saving
+    }
+
+    // The rename's own read, a read no rename overlapped, records the triage's question under the card's new key.
+    await waitForBoardWork()
+    const added = await refreshUntil(worker, () => stateFile().questions.find((question) => question.n === 2))
+    assert.deepEqual([added.card, added.spec, added.status, added.closed], [newKey, newSpec, 'open', null])
+    await settle(worker, 2)
+    assert.deepEqual(locations(), [
+      [1, newKey, newSpec, 'open'],
+      [2, newKey, newSpec, 'open']
+    ])
+    assert.ok(stateFile().triages.includes(triage.id), 'the triage is read now')
+    assert.equal((await loadBoard(worker)).items.find((item) => item.key === newKey)?.openQuestions, 2)
+    assert.deepEqual(questionLines(dir).map((line) => line.question), [2], 'one needs-you line, for the new question')
+  }, QUESTIONS_TEAM))
+
 nodeTest('the board read after an agent rename follows a spec renamed by hand', { timeout: 4 * WAIT_MS }, () =>
   withBoard({ 'agent-a-ship-it.md': SHIPPED_A }, async ({ dir, worker }) => {
     await waitForBoardWork()
