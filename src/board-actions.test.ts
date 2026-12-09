@@ -15413,6 +15413,64 @@ test("an answer run in the team's checkout is not told of another card's Approve
   ), () => removeTempFolder(wt))
 })
 
+/** Hold git after it stages a landing, before it creates the merge commit. */
+function holdLanding(repo: string) {
+  const posix = (path: string) => path.replace(/\\/g, '/')
+  const started = join(repo, '.git', 'landing-started')
+  const release = join(repo, '.git', 'landing-release')
+  const hook = join(repo, '.git', 'hooks', 'pre-merge-commit')
+  mkdirSync(dirname(hook), { recursive: true })
+  writeFileSync(hook, `#!/bin/sh\ntouch "${posix(started)}"\nwhile [ ! -f "${posix(release)}" ]; do sleep 0.2; done\n`)
+  chmodSync(hook, 0o755)
+  return { started, release, hook }
+}
+
+test("an answer due in the team's checkout waits until another card's landing settles", () => {
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': SHIP_HERE, 'agent-a-other.md': OTHER_OWN, 'agent-b-review-other.md': OTHER_OWN_REVIEW },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      const repo = dirname(dir)
+      wt = otherWorktree(repo, fake)
+      fake.tasks.push(...otherApproved())
+      boardSees(bin, fake.tasks)
+      await settle(worker)
+
+      const { started, release, hook } = holdLanding(repo)
+      const shown = mergePosts(worker).length
+      await worker.request('task.merge', { key: OTHER_OWN_KEY })
+      try {
+        await waitFor(() => existsSync(started) || undefined, WAIT_MS, "the landing's merge to run")
+        assert.match(String(git(repo, 'status', '--porcelain')), /^[MARC]  README\.md$/m, 'the merge is staged')
+        const question = answeredQuestion(SHIP_HERE_CARD)
+        holdQuestions(dir, question)
+        mkdirSync(join(dir, 'inbox'), { recursive: true })
+        // The import follows startAnswers in the same pass, proving the board tried to act while git was held.
+        await observeAnswerPass(ctx, 1)
+        assert.equal(answerStarts(fake).length, 0, 'no answer start while the landing runs')
+        assert.deepEqual(readdirSync(join(dir, 'tasks')).filter((name) => name.includes('-answer-')), [], 'no answer spec')
+        assert.equal((await readRuns(dir)).filter((run) => run.kind === 'answer').length, 0, 'no answer run record')
+        assert.deepEqual(storedQuestions(dir), [question], 'the question is unchanged')
+      } finally {
+        writeFileSync(release, '')
+        await mergeEnd(worker, shown).catch(() => undefined)
+        rmSync(hook, { force: true })
+      }
+      assert.equal((await mergeEnd(worker, shown)).phase, 'merged')
+      // The landing's own refresh starts the answer without a timer or a forced refresh from the test.
+      const answer = await waitFor(() => answerTasks(fake)[0], WAIT_MS, 'the answer to start after the landing')
+      await startRecorded(dir, answer.id)
+      await answerReports(ctx, answer)
+      assert.deepEqual(warningNotices(worker).filter((message) => message.includes('changed the worktree')), [])
+      assert.equal(storedQuestions(dir)[0].acted?.changed, undefined)
+      const step = (await questionHistory(worker)).find((entry) => entry.title === 'Question 1 for you')
+      assert.ok(step && !/changed the worktree/.test(`${step.aside} ${step.detail}`), JSON.stringify(step))
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ), () => removeTempFolder(wt))
+})
+
 test("an answer run in the team's checkout whose end is read while another card's merge lands is compared once it settled", () => {
   // A pre-merge-commit hook holds the landing inside `git merge`, after its index is staged but before HEAD moves: the
   // run's end is read there, while a comparison would take the merge's own files for the run's change, and the board
@@ -15436,13 +15494,7 @@ test("an answer run in the team's checkout whose end is read while another card'
       await waitFor(() => answerRow()?.open || undefined, WAIT_MS, 'cards.json to show the open answer run')
       await waitForBoardWork()
 
-      const posix = (path: string) => path.replace(/\\/g, '/')
-      const started = join(repo, '.git', 'landing-started')
-      const release = join(repo, '.git', 'landing-release')
-      const hook = join(repo, '.git', 'hooks', 'pre-merge-commit')
-      mkdirSync(join(repo, '.git', 'hooks'), { recursive: true })
-      writeFileSync(hook, `#!/bin/sh\ntouch "${posix(started)}"\nwhile [ ! -f "${posix(release)}" ]; do sleep 0.2; done\n`)
-      chmodSync(hook, 0o755)
+      const { started, release, hook } = holdLanding(repo)
       const shown = mergePosts(worker).length
       const head = String(git(repo, 'rev-parse', 'HEAD')).trim()
       await worker.request('task.merge', { key: OTHER_OWN_KEY })
@@ -15522,6 +15574,59 @@ nodeTest("an answer run in the team's checkout still ignores the board's merge w
     { ...QUESTIONS_TEAM, git: true }
   ), () => removeTempFolder(wt))
 })
+
+test("an answer run in the team's checkout ignores a board merge that starts ignoring the team folder", () => {
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': SHIP_HERE, 'agent-a-other.md': OTHER_OWN, 'agent-b-review-other.md': OTHER_OWN_REVIEW },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      const repo = dirname(dir)
+      const team = basename(dir)
+      wt = otherWorktree(repo, fake)
+      writeFileSync(join(wt, '.gitignore'), `/${team}/\n`)
+      git(wt, 'add', '.gitignore')
+      git(wt, 'commit', '-q', '--amend', '--no-edit')
+      fake.tasks.push(...otherApproved())
+      boardSees(bin, fake.tasks)
+      await worker.request('board.load', { force: true })
+      const answer = await answeredRunInCheckout(ctx)
+      assert.ok(String(git(repo, 'status', '--porcelain')).includes(`?? ${team}/`))
+
+      await worker.request('task.merge', { key: OTHER_OWN_KEY })
+      assert.equal((await mergeEnd(worker)).phase, 'merged')
+      assert.ok(!String(git(repo, 'status', '--porcelain')).includes(`?? ${team}/`))
+      await answerReports(ctx, answer)
+      assert.deepEqual(warningNotices(worker).filter((message) => message.includes('changed the worktree')), [])
+      assert.equal(storedQuestions(dir)[0].acted?.changed, undefined)
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ), () => removeTempFolder(wt))
+})
+
+test("an answer run in the team's checkout ignores a new inbox task inside a tracked team folder", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIP_HERE },
+    async (ctx) => {
+      const { dir, bin, fake, worker } = ctx
+      const repo = dirname(dir)
+      const team = basename(dir)
+      await settle(worker)
+      // Track the team folder, including its tasks, so new files are visible individually to plain git status.
+      git(repo, 'add', team)
+      git(repo, 'commit', '-q', '-m', 'Track the team folder')
+      boardSees(bin, fake.tasks)
+      const answer = await answeredRunInCheckout(ctx)
+      mkdirSync(join(dir, 'inbox'), { recursive: true })
+      await observeAnswerPass(ctx, 1)
+      assert.match(String(git(repo, 'status', '--porcelain')), /manual-task-1\.md|inbox\//)
+
+      await answerReports(ctx, answer)
+      assert.deepEqual(warningNotices(worker).filter((message) => message.includes('changed the worktree')), [])
+      assert.equal(storedQuestions(dir)[0].acted?.changed, undefined)
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ))
 
 test("an answer run in the team's checkout that sees a commit that is not a board merge still has HEAD reported", () =>
   withBoard(

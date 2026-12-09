@@ -95,6 +95,7 @@ import { joinAnd, withSentenceStop } from './shared/sentence'
 import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, roundsHoldMergeText, reviewOfRound, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementCycle, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
   answerQuestion,
+  boardPathspecs,
   appendReview,
   appendReviewPair,
   assignSpec,
@@ -4761,10 +4762,18 @@ ${section}` }
   }
 
   /** HEAD and `git status --porcelain` of a worktree, to tell whether a read-only triage left it as it was. */
-  async function worktreeState(path: string): Promise<{ head: string; status: string }> {
+  async function worktreeState(path: string, pathspecs: string[] = []): Promise<{ head: string; status: string }> {
     const head = (await runGit(['rev-parse', 'HEAD'], path)).trim()
-    const status = (await runGit(['status', '--porcelain'], path)).trimEnd()
+    const status = (await runGit(['status', '--porcelain', ...pathspecs], path)).trimEnd()
     return { head, status }
+  }
+
+  /** A landing can leave the checkout half-written while git reads it. Retry on the pass after it settles. */
+  async function answerCheckoutState(repoRoot: string, folder: string) {
+    const id = repoRoot.toLowerCase()
+    if (landings.has(id)) return 'pending' as const
+    const state = await worktreeState(repoRoot, ['--', '.', ...boardPathspecs(repoRoot, folder)]).catch(() => null)
+    return landings.has(id) ? 'pending' as const : state
   }
 
   /** The worktree a run read, and what it was when the run started; null when the run or its worktree is gone. */
@@ -4835,25 +4844,21 @@ ${section}` }
   /**
    * What the lead's run on an answer changed in the worktree it ran in: as a triage (triageWorktree), except that in
    * the team's checkout a HEAD move through merge commits the board's own Approve & merge recorded during the run is
-   * no change of the run's. `git status` is compared as before. 'pending': an Approve & merge lands in that checkout
-   * now, so neither can be told apart from the run's own yet, and the next pass compares.
+   * no change of the run's. `git status` excludes the board's files there. 'pending': an Approve & merge lands in
+   * that checkout now, so the next pass compares.
    */
   async function answerWorktree(folder: string, taskId: string): Promise<{ changed: string | null } | 'pending' | null> {
     const run = await runWorktreeRead(folder, taskId)
     if (!run) return null
     const repoRoot = dirname(folder)
     const inCheckout = resolve(run.path) === resolve(repoRoot)
-    const id = repoRoot.toLowerCase()
-    // A landing here makes its merge commit before the board keeps its hash, and its `git merge` writes the working tree
-    // while it runs: the comparison waits for the pass after it settled, before the read as well as after it.
-    if (inCheckout && landings.has(id)) return 'pending'
-    const now = await worktreeState(run.path).catch(() => null)
+    const now = inCheckout ? await answerCheckoutState(repoRoot, folder) : await worktreeState(run.path).catch(() => null)
+    if (now === 'pending') return now
     if (!now) return null
-    if (inCheckout && landings.has(id)) return 'pending'
     const found: RunWorktreeState = { ...run, now }
     if (!inCheckout || now.head === run.before.head) return worktreeChange(found, false)
     const merges = await boardMergeCommits(folder)
-    for (const merge of landedMerges.get(id) ?? []) merges.add(merge)
+    for (const merge of landedMerges.get(repoRoot.toLowerCase()) ?? []) merges.add(merge)
     return worktreeChange(found, await onlyBoardMerges(repoRoot, run.before.head, now.head, merges))
   }
 
@@ -5209,6 +5214,9 @@ ${section}` }
       worktree = worktreeSelector('current', repoRoot)
       path = repoRoot
     }
+    const inCheckout = path !== null && resolve(path) === resolve(repoRoot)
+    const checkoutBefore = inCheckout ? await answerCheckoutState(repoRoot, folder) : null
+    if (checkoutBefore === 'pending') return null
     const all = [...fullItems.values()]
     const spec = await createAnswerSpec(
       folder,
@@ -5231,7 +5239,7 @@ ${section}` }
         now.status = 'answered'
       }
     })
-    const before = path ? await worktreeState(path).catch(() => null) : null
+    const before = inCheckout ? checkoutBefore : path ? await worktreeState(path).catch(() => null) : null
     try {
       const started = await launch(folder, lead.id, spec.key, 'answer', spec.title, { worktree: worktree as string, card: lock.key, ...(before ? { before } : {}) })
       await questionsStore.change(folder, (state) => {
