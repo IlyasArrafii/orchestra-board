@@ -4952,8 +4952,9 @@ ${section}` }
 
   /**
    * After each read, once the event log has the read's lines: the questions of the triages that finished (one
-   * needs-you line each; the first read adds the ones the board holds already, silently), the lead's runs on answers
-   * that ended (what it did, compared with the worktree as it found it), and the actions whose `after` card is Done.
+   * needs-you line each; the first read adds the ones the board holds already, silently; a read an agent rename
+   * overlapped leaves them for the next read), the lead's runs on answers that ended (what it did, compared with the
+   * worktree as it found it), and the actions whose `after` card is Done.
    * The report pass supplies triages and their fallback links; card ownership, following cards, answers and due actions use the latest read.
    */
   async function questionsPass(folder: string, triageReportRead: Map<string, BoardItem>, triages: FinishedTriage[]): Promise<void> {
@@ -4970,18 +4971,22 @@ ${section}` }
       const all = withAttention([...fullItems.values()], attention.current(folder))
       const read = new Map(all.map((item) => [item.key, item]))
       const now = new Date().toISOString()
-      // Report items come from the pass that prepared them. Questions belong to the card as it reads now.
-      const currentTriages = new Map(all.flatMap((item) => item.triages && item.taskId ? [[item.taskId, item] as const] : []))
-      const currentQuestions = triages.flatMap((triage) => {
-        const item = currentTriages.get(triage.taskId) ?? triageReportRead.get(triage.triage)
-        const card = item && cardOwner(item, all, renamed)
-        if (!card || removing.keys.has(card.key)) return []
-        return [{ ...triage, card: card.key, title: card.title, spec: card.specFile }]
-      })
-      const { added, quiet } = addQuestions(state, currentQuestions)
-      if (!quiet) for (const question of added) drafts.push(askedDraft(question, questionsOf(state, question.card).length, agentNameOf(question.lead ?? '')))
-      // A read overlapped by an agent rename can still show old spec names; following it could undo the rename's question moves or close those questions.
+      // A read overlapped by an agent rename can still show the cards under the keys they had before it: it would
+      // record the questions of the triages it shows finished under those keys, numbered as if the card had none, and
+      // following it could undo the rename's question moves or close those questions. So such a read records neither,
+      // and leaves its triages unread: the next read that no rename overlapped records them, under the card's key in
+      // that read. The check is inside this change, so a hook change queued before it is always seen.
       if (readRenameVersion === renameVersion) {
+        // Report items come from the pass that prepared them. Questions belong to the card as it reads now.
+        const currentTriages = new Map(all.flatMap((item) => item.triages && item.taskId ? [[item.taskId, item] as const] : []))
+        const currentQuestions = triages.flatMap((triage) => {
+          const item = currentTriages.get(triage.taskId) ?? triageReportRead.get(triage.triage)
+          const card = item && cardOwner(item, all, renamed)
+          if (!card || removing.keys.has(card.key)) return []
+          return [{ ...triage, card: card.key, title: card.title, spec: card.specFile }]
+        })
+        const { added, quiet } = addQuestions(state, currentQuestions)
+        if (!quiet) for (const question of added) drafts.push(askedDraft(question, questionsOf(state, question.card).length, agentNameOf(question.lead ?? '')))
         // A card renamed or gone without Remove card (its spec moved or deleted by hand). A removal running now counts
         // its cards as present: it closes their questions itself, once it has forgotten the cards. A read that lists
         // no task card means the cards are gone only when tasks/ lists no spec file: a readdir that throws reads as
