@@ -194,7 +194,11 @@ function StepRow({ entry, marked, conflicts, onOpenConflict }: { entry: MergeSte
   )
 }
 
-/** A group's row: its chevron, its outcome, its name, how many of its parts passed of how many and their time; a click folds or opens it. */
+/**
+ * A group's row: its chevron, its outcome, its name, how many of its parts passed of how many and their time; a click
+ * folds or opens it. The button is a whole 24px tall, in every group: with one height everywhere the equal gaps between
+ * the groups are equal gaps to the eye, and the click target is the size WCAG 2.2 asks for.
+ */
 function GroupRow({
   name,
   label,
@@ -221,9 +225,9 @@ function GroupRow({
   className?: string
 }) {
   return (
-    <button type="button" className={cn('flex min-w-0 items-baseline gap-1.5 rounded-sm text-left text-xs hover:bg-muted/50', className)} aria-expanded={open} onClick={onToggle}>
-      <ChevronRight className={cn('size-3 shrink-0 translate-y-0.5 text-muted-foreground transition-transform', open && 'rotate-90')} />
-      <Icon className={cn('size-3.5 shrink-0 translate-y-0.5', iconClass)} aria-label={label} />
+    <button type="button" className={cn('flex h-6 min-w-0 items-baseline gap-1.5 rounded-sm py-1 text-left text-xs hover:bg-muted/50', className)} aria-expanded={open} onClick={onToggle}>
+      <ChevronRight className={cn('size-3 shrink-0 self-center text-muted-foreground transition-transform', open && 'rotate-90')} />
+      <Icon className={cn('size-3.5 shrink-0 self-center', iconClass)} aria-label={label} />
       <span className="shrink-0 font-medium">{name}</span>
       {passed !== null && total !== null && (
         <span className="ml-auto shrink-0 pl-2 text-[11px] text-muted-foreground tabular-nums">
