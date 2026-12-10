@@ -14980,6 +14980,11 @@ test("an agent rename while the lead acts on an answer keeps the merged card's c
       await leadActs(ctx, run, '- [none] Retry policy — the client retries already (src/client.ts)', 1)
       const line = await refreshUntil(worker, () => cleanupLog(dir).find((entry) => entry.startsWith('cleanup: Closed 4 sessions')))
       assert.match(line, /Removed the worktree/)
+      await refreshUntil(
+        worker,
+        () => mergePosts(worker).find((entry) => entry.key === RENAMED_TASK_A_KEY && entry.cleanupResult),
+        "the merge post with the cleanup's result, after which the board drops the stored wait"
+      )
       assert.ok(!existsSync(wt))
       assert.deepEqual(host.data().storage.cleanupWait, {})
       assert.deepEqual([releases(fake), fake.calls.filter((call) => call === 'worktree rm').length], [4, 1])
