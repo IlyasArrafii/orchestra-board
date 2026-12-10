@@ -376,10 +376,12 @@ export default function activate(orca: OrcaWorkerApi): void {
    * The saved report's triage lines for each finished triage whose Orca report lists no items, by task id.
    * Null means the card's history has no saved report text, including when its file was gone. An empty string
    * means the full report was read and has no bracketed lines.
-   * Read once per task and applied to every rebuild of fullItems (refresh), so a refresh between hand-over
-   * and a reader cannot lose the text. Cleared when a report is saved.
+   * A read is kept only if it succeeds without a report save or agent rename making it stale. Failures and reads
+   * overlapped by a rename leave the entry absent for the next pass. Kept text is applied to every rebuild of
+   * fullItems (refresh), so a refresh between hand-over and a reader cannot lose it. Cleared when a report is saved.
    */
   const triageSavedText = new Map<string, string | null>()
+  const triageReadFailuresLogged = new Set<string>()
   /** Advance only after saveFullReport resolves, with the cache deletion, so an in-flight read detects the write. */
   let reportSaveVersion = 0
   const cardReads = new WeakMap<BoardItem, number>()
@@ -1577,10 +1579,11 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   /**
    * Hands each finished triage the lines of its saved full report when Orca's report lists no items in the board's
    * format, so the notice, the event log, the questions and the send-back read its items by one rule. The text is kept
-   * by task id (triageSavedText), read once per task, and every rebuild of fullItems carries it (refresh); the card's
-   * history is shared within the pass until a report save makes it stale.
+   * by task id (triageSavedText) and every rebuild of fullItems carries it (refresh). A failed read or one overlapped
+   * by an agent rename leaves the task for a later pass. The card's history is shared within the pass until a report
+   * save makes it stale.
    */
-  async function handOverTriageReports(folder: string, read: Map<string, BoardItem>, renamed: TeamConfig['renamed']): Promise<void> {
+  async function handOverTriageReports(folder: string, read: Map<string, BoardItem>, renamed: TeamConfig['renamed'], readRenameVersion: number | null): Promise<void> {
     const histories = new Map<string, { version: number; history: CardHistory | null }>()
     for (const item of read.values()) {
       if (!item.triages || item.status !== 'completed' || !item.taskId) continue
@@ -1591,11 +1594,24 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         continue
       }
       const card = cardOf(item, read, renamed)
+      const file = historyFile(folder, card.key)
       for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (readRenameVersion !== renameVersion) break
         const version = reportSaveVersion
         let snapshot = histories.get(card.key)
         if (snapshot?.version !== version) {
-          const history = await readCardHistory(folder, card.key)
+          let history: CardHistory | null
+          try {
+            history = file ? await readHistoryForWrite(file, card.key) : null
+          } catch (error) {
+            if (!triageReadFailuresLogged.has(item.taskId)) {
+              triageReadFailuresLogged.add(item.taskId)
+              orca.log(`The saved report of "${item.title}" (${item.taskId}) was not read: ${errorMessage(error)}`)
+            }
+            break
+          }
+          // The next pass has a fresh card key. A retry here would still use the one this board read saw.
+          if (readRenameVersion !== renameVersion) break
           // A mail handler can save while this read waits. Retry before telling readers what the triage found.
           if (version !== reportSaveVersion) continue
           snapshot = { version, history }
@@ -5792,11 +5808,12 @@ ${section}` }
     // A refresh can replace fullItems at any await. Leave newly finished triages to the pass that prepares their reports.
     const config = teamState.config
     const read = fullItems
-    // The read's start travels with the read it made: a refresh may replace fullItems at any await below.
+    // The read's start and rename version travel with it: a refresh may replace fullItems at any await below.
     const readAt = fullItemsReadAt
+    const readRenameVersion = fullItemsRenameVersion
     const removingAtRead = new Set(removing.keys)
     await saveMissedReports(folder, [...read.values()]).catch((error) => orca.log(`The reports the mail missed were not kept: ${errorMessage(error)}`))
-    await handOverTriageReports(folder, read, config.renamed)
+    await handOverTriageReports(folder, read, config.renamed, readRenameVersion)
     const pending = await reviewWait.entries(folder)
     const all = [...read.values()]
     const owner = (item: BoardItem) => cardOf(item, read, config.renamed)
