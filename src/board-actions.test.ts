@@ -9585,6 +9585,74 @@ test('an unfinished older round in another Run, with no run record, is left as i
     REMOVE_TEAM
   ))
 
+test('Remove card leaves unfinished tasks alone when the board has no saved Run', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIP_A },
+    async ({ dir, bin, fake, worker }) => {
+      fake.tasks.push(
+        { id: 'task_round_1', spec: SHIP_A, status: 'blocked', task_title: 'Agent A: Ship it', created_at: '2026-11-08 08:00:00' },
+        { id: 'task_round_2', spec: SHIP_A, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }
+      )
+      boardSees(bin, fake.tasks)
+      boardSeesWorkers(bin, [{ dispatchId: 'ctx_round_1', taskId: 'task_round_1', state: 'stopped', liveness: 'exited' }])
+      await loadBoard(worker)
+      rmSync(join(dir, 'state', 'orchestra-board.json'))
+      const orca = fakeOrca(fake)
+      setOrcaRunner(async (args, env, timeoutMs) => {
+        if (args[1] === 'run-create') return { runId: 'run_new' }
+        return orca(args, env, timeoutMs)
+      })
+      fake.updateFailures.task_round_1 = 'Task task_round_1 was not found in Run run_new.'
+
+      const removed = (await worker.request('task.remove', { key: SHIP_A_KEY })) as { message: string }
+      assert.match(removed.message, /Left 1 Orca task of an older Run as it is \(task_round_1\)\./)
+      assert.equal(count(fake, 'orchestration task-update'), 0)
+      assert.deepEqual(removedRecord(dir), [{ key: SHIP_A_KEY, title: 'Ship it', taskIds: ['task_round_1', 'task_round_2'] }])
+      assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-ship-it.md')))
+    },
+    REMOVE_TEAM
+  ))
+
+test("Remove card uses run records and the latest task's row when the Run's task list fails", () =>
+  withBoard(
+    { 'agent-a-ship-it.md': SHIP_A },
+    async ({ dir, bin, fake, worker }) => {
+      const latest = { id: 'task_round_3', spec: SHIP_A, status: 'ready', task_title: 'Agent A: Ship it', created_at: '2026-11-10 08:00:00', run_id: 'run_old' }
+      fake.tasks.push(
+        { id: 'task_round_1', spec: SHIP_A, status: 'pending', task_title: 'Agent A: Ship it', created_at: '2026-11-08 08:00:00' },
+        { id: 'task_round_2', spec: SHIP_A, status: 'ready', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' },
+        latest
+      )
+      boardSees(bin, fake.tasks)
+      await loadBoard(worker)
+      const orca = fakeOrca(fake)
+      const failedReads: Array<string | undefined> = []
+      setOrcaRunner(async (args, env, timeoutMs) => {
+        if (args[0] === 'orchestration' && args[1] === 'task-list') {
+          failedReads.push(flagOf(args, '--run'))
+          throw new Error('Could not read tasks')
+        }
+        return orca(args, env, timeoutMs)
+      })
+
+      const removed = (await worker.request('task.remove', { key: SHIP_A_KEY })) as { message: string }
+      assert.deepEqual(failedReads, ['run_board'])
+      assert.deepEqual(
+        fake.taskUpdates.map((args) => [flagOf(args, '--id'), flagOf(args, '--status'), flagOf(args, '--result'), flagOf(args, '--run')]),
+        [['task_round_2', 'failed', 'cancelled', 'run_board']]
+      )
+      assert.match(removed.message, /Left 2 Orca tasks of an older Run as they are \(task_round_1, task_round_3\)\./)
+      assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-ship-it.md')))
+    },
+    {
+      ...REMOVE_TEAM,
+      runs: [
+        { ...shipARun('task_round_1', SHIP_A_KEY, 'agent-a', 'work'), runId: 'run_old' },
+        shipARun('task_round_2', SHIP_A_KEY, 'agent-a', 'work')
+      ]
+    }
+  ))
+
 test("a task the board shows on no card is cancelled from Orca's own status", () =>
   withBoard(
     { 'agent-a-ship-it.md': SHIP_A },

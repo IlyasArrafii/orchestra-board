@@ -6085,8 +6085,11 @@ ${section}` }
       const status = (task.status ?? orcaStatus.get(task.taskId) ?? '').toLowerCase()
       // A task with no status anywhere is cancelled when its worker still runs: a live worker means it has not finished.
       if (status ? UNFINISHED_TASK_STATUS.has(status) : live) {
-        // Orca refuses a status update for a task outside the Run the board is bound to: cancel only a task in that Run.
-        if (boardTasksRead) {
+        // With no saved Run, a cancel would create an empty Run. Every unfinished task predates it, so leave them all alone.
+        if (!boardRun) {
+          otherRun.push({ taskId: task.taskId, what })
+        } else if (boardTasksRead) {
+          // Orca refuses a status update for a task outside the board's Run.
           const orca = orcaStatus.get(task.taskId)
           if (orca) {
             if (UNFINISHED_TASK_STATUS.has(orca)) cancel.push({ taskId: task.taskId, what })
