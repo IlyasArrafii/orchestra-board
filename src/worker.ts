@@ -64,6 +64,7 @@ import {
   step as mergeStep,
   sweepCheckWorktrees,
   trialMerge,
+  type CheckResult,
   type MergeReason,
   type TaskCommit
 } from './merge'
@@ -327,6 +328,20 @@ let afterCleanupRunForTests: (() => Promise<void>) | null = null
  */
 export function setAfterCleanupRunGateForTests(gate: typeof afterCleanupRunForTests): void {
   afterCleanupRunForTests = gate
+}
+
+/**
+ * The detail a failed check's step reads: the stop, a held output past the time limit, the failing tests, or the
+ * exit code. A stopped check reads as stopped even when a process outside the stopped tree held its output.
+ */
+export function checkFailureDetail(result: CheckResult, checkMinutes: number): string {
+  const limit = `${checkMinutes} ${checkMinutes === 1 ? 'minute' : 'minutes'}`
+  if (result.timedOut && result.stopped) return `Stopped after ${limit}, the Check time limit in Settings → Board.`
+  if (result.timedOut && result.held)
+    return `Its shell exited with code ${result.code ?? 'none'}, but a process it started still held its output after ${limit}, the Check time limit in Settings → Board.`
+  if (result.failing) return failingDetail(result.failing)
+  if (result.code === null) return 'It did not run.'
+  return `Exit code ${result.code}.`
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -2951,18 +2966,13 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         // check is the stop's doing, not a failure: the stop writes nothing for it.
         if (signal.aborted) return
         entry.ms = Date.now() - at
-        if (result.code === 0) {
+        const exceededLimit = result.timedOut && (result.held || result.stopped)
+        if (result.code === 0 && !exceededLimit) {
           entry.state = 'passed'
           continue
         }
-        const why = result.timedOut
-          ? `Stopped after ${checkMinutes} ${checkMinutes === 1 ? 'minute' : 'minutes'}, the Check time limit in Settings → Board.`
-          : result.failing
-            ? failingDetail(result.failing)
-            : result.code === null
-              ? 'It did not run.'
-              : `Exit code ${result.code}.`
-        Object.assign(entry, { state: 'failed', detail: why, output: result.output, ...(result.failing && !result.timedOut ? { failing: result.failing.block } : {}) })
+        const why = checkFailureDetail(result, checkMinutes)
+        Object.assign(entry, { state: 'failed', detail: why, output: result.output, ...(result.failing && !exceededLimit ? { failing: result.failing.block } : {}) })
         for (const rest of steps.slice(index + 1)) rest.state = 'skipped'
         return refuse(`${check.name} failed (\`${check.command}\`), so nothing was merged.`)
       }

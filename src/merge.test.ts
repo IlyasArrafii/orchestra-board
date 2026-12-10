@@ -7,6 +7,7 @@ import { basename, join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { testNodeCommand } from './test-node-command'
+import { endHolder, processAlive } from './test-holder'
 import { readCardHistory, saveCardHistory, writeLanding } from './card-detail'
 import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import {
@@ -309,16 +310,32 @@ test("a plugin's repository writes its gitignored types before the first check, 
   }, () => removeTempFolder(root))
 })
 
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+/** Waits for a file the check's holder writes, up to `ms`; true when it is there. */
+async function waitForFile(path: string, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (existsSync(path)) return true
+    await sleep(25)
+  }
+  return existsSync(path)
+}
+
 test('a check runs through the shell: its exit code and the end of its output', async () => {
   const cwd = tmpdir()
   const passed = await runCheck(`${testNodeCommand()} -e "console.log(42)"`, cwd, process.env, 30_000)
   assert.equal(passed.code, 0)
   assert.match(passed.output, /42/)
   assert.equal(passed.failing, null)
+  assert.equal(passed.timedOut, false)
+  assert.equal(passed.held, false, 'the output closed before the limit: the check settled on close as before')
   const failed = await runCheck(`${testNodeCommand()} -e "console.error('broken'); process.exit(3)"`, cwd, process.env, 30_000)
   assert.equal(failed.code, 3)
   assert.match(failed.output, /broken/)
   assert.equal(failed.failing, null, 'no failing-tests block: the tail alone, as before')
+  assert.equal(failed.timedOut, false)
+  assert.equal(failed.held, false)
   const slow = await runCheck(`${testNodeCommand()} -e "setTimeout(() => {}, 20000)"`, cwd, process.env, 300)
   assert.ok(slow.timedOut)
   assert.notEqual(slow.code, 0)
@@ -343,25 +360,29 @@ test('a check whose shell still runs at its time limit is stopped by that shell�
   )
 })
 
-test('a check whose shell has exited is not stopped at its time limit, though a process it started holds the output open', async () => {
+test('a check past its time limit settles within two seconds when its shell has exited and a process it started holds the output open', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-check-exited-'))
   return runWithCleanup(
     async () => {
-      // Started by the shell and outliving it: it keeps the shell's stdout and stderr open, so the check stays
-      // unsettled after the shell has exited (the time limit passes in that window). The shell's process ID is the
-      // one passed on the shell line ($$), or on Windows its PID as this process's parent; once that process is gone,
-      // the holder says so and goes on holding the output open.
+      // Started by the shell and outliving it: it keeps the shell's stdout and stderr open, so the check cannot wait
+      // for `close`. The shell's process ID is the one passed on the shell line ($$), or on Windows its PID as this
+      // process's parent; the holder writes "shell gone" only when it saw that process exit, then holds the output
+      // for longer than the time limit (1 s) plus five seconds.
       writeFileSync(
         join(dir, 'hold.mjs'),
         [
           "import { writeFileSync } from 'node:fs'",
+          "writeFileSync(new URL('./holder.pid', import.meta.url), String(process.pid))",
           'const shellPid = Number(process.argv[2]) || process.ppid',
           'const alive = () => { try { process.kill(shellPid, 0); return true } catch { return false } }',
-          'const until = Date.now() + 20_000',
+          'const until = Date.now() + 10_000',
           'while (alive() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20))',
+          'if (alive()) process.exit(1)',
           "writeFileSync(new URL('./shell-gone.txt', import.meta.url), String(shellPid))",
-          'const hold = Date.now() + 4_500',
+          "writeFileSync(new URL('./holding.txt', import.meta.url), String(Date.now()))",
+          'const hold = Date.now() + 6_500',
           'while (Date.now() < hold) await new Promise((resolve) => setTimeout(resolve, 25))',
+          "writeFileSync(new URL('./ended.txt', import.meta.url), String(Date.now()))",
           ''
         ].join('\n')
       )
@@ -375,19 +396,125 @@ test('a check whose shell has exited is not stopped at its time limit, though a 
       const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
       delete env.NODE_TEST_CONTEXT
       const started = Date.now()
-      const result = await runCheck(command, dir, env, 3_000)
+      const result = await runCheck(command, dir, env, 1_000)
       const elapsed = Date.now() - started
-      assert.ok(existsSync(join(dir, 'shell-gone.txt')), 'the holder saw the shell exit before it let the output go')
-      assert.ok(elapsed > 3_000, `the check settled at ${elapsed} ms, after the time limit, since its output stayed open`)
+      assert.ok(existsSync(join(dir, 'shell-gone.txt')), 'the holder saw the shell exit, not its own wait run out')
+      assert.ok(existsSync(join(dir, 'holding.txt')), 'the holder held the shell’s output after the shell exited')
+      assert.ok(!existsSync(join(dir, 'ended.txt')), 'the holder still held the output when the check settled')
+      const holderPid = Number(readFileSync(join(dir, 'holder.pid'), 'utf8'))
+      assert.ok(processAlive(holderPid), 'the holder was still running when the check settled')
+      assert.ok(elapsed > 1_000, `the check settled at ${elapsed} ms, after the time limit`)
+      assert.ok(elapsed <= 3_500, `the check settled at ${elapsed} ms, more than 2.5 seconds after the 1 second time limit`)
       assert.deepEqual(stops, [], 'no stop ran by the shell’s process ID')
-      assert.equal(result.timedOut, true, 'the time limit still reports timedOut')
-      assert.equal(result.code, 0, "the shell's own exit code, reported as before")
+      assert.equal(result.timedOut, true, 'the time limit passed')
+      assert.equal(result.code, 0, "the shell's own exit code")
+      assert.equal(result.held, true, 'the output was still held open when the check settled')
+      assert.equal(result.stopped, false, 'the stop did not run: the shell had exited')
     },
-    () => {
+    async () => {
       setCheckTreeKill(null)
+      await endHolder(dir)
       removeTempFolder(dir)
     }
   )
+})
+
+test('an aborted merge settles within two seconds when its check’s shell has exited and a process it started holds the output open', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-check-abort-'))
+  return runWithCleanup(
+    async () => {
+      // The shell exits at once and the holder keeps its output open until the test's cleanup writes stop.txt.
+      writeFileSync(
+        join(dir, 'hold.mjs'),
+        [
+          "import { existsSync, writeFileSync } from 'node:fs'",
+          "writeFileSync(new URL('./holder.pid', import.meta.url), String(process.pid))",
+          'const shellPid = Number(process.argv[2]) || process.ppid',
+          'const alive = () => { try { process.kill(shellPid, 0); return true } catch { return false } }',
+          'const stop = () => existsSync(new URL("./stop.txt", import.meta.url))',
+          'const until = Date.now() + 10_000',
+          'while (alive() && Date.now() < until && !stop()) await new Promise((resolve) => setTimeout(resolve, 20))',
+          'if (alive()) process.exit(1)',
+          "writeFileSync(new URL('./shell-gone.txt', import.meta.url), String(shellPid))",
+          "writeFileSync(new URL('./holding.txt', import.meta.url), String(Date.now()))",
+          'const end = Date.now() + 20_000',
+          'while (Date.now() < end && !stop()) await new Promise((resolve) => setTimeout(resolve, 25))',
+          "writeFileSync(new URL('./ended.txt', import.meta.url), String(Date.now()))",
+          ''
+        ].join('\n')
+      )
+      const node = `"${process.execPath}"`
+      const command = process.platform === 'win32' ? `start "" /b ${node} hold.mjs` : `${node} hold.mjs $$ &`
+      const stops: number[] = []
+      setCheckTreeKill((child) => {
+        stops.push(child.pid ?? -1)
+      })
+      const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+      delete env.NODE_TEST_CONTEXT
+      const controller = new AbortController()
+      const pending = runCheck(command, dir, env, 60_000, controller.signal)
+      assert.ok(await waitForFile(join(dir, 'holding.txt'), 10_000), 'the holder held the shell’s output when the abort came')
+      assert.ok(existsSync(join(dir, 'shell-gone.txt')), 'the holder saw the shell exit before the abort')
+      const abortedAt = Date.now()
+      controller.abort()
+      const result = await pending
+      const elapsed = Date.now() - abortedAt
+      assert.ok(elapsed <= 2_500, `the check settled ${elapsed} ms after the abort, past the 2.5 second test bound`)
+      assert.deepEqual(stops, [], 'no stop ran by the shell’s process ID')
+      assert.equal(result.timedOut, false, 'the abort is not the time limit')
+      assert.equal(result.code, 0, "the shell's own exit code")
+      assert.equal(result.held, true, 'the output was still held open when the check settled')
+      assert.equal(result.stopped, false, 'the stop did not run: the shell had exited')
+    },
+    async () => {
+      setCheckTreeKill(null)
+      writeFileSync(join(dir, 'stop.txt'), '')
+      await endHolder(dir)
+      removeTempFolder(dir)
+    }
+  )
+})
+
+test('a stopped check settles even when a grandchild outside the stopped tree still holds its output', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchestra-check-grandchild-'))
+  return runWithCleanup(async () => {
+    writeFileSync(join(dir, 'launch.cjs'), [
+      "const { spawn } = require('node:child_process')",
+      "const { writeFileSync } = require('node:fs')",
+      "const holder = spawn(process.execPath, ['hold.cjs'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] })",
+      "writeFileSync('holder.pid', String(holder.pid))",
+      'holder.unref()'
+    ].join('\n'))
+    writeFileSync(join(dir, 'hold.cjs'), [
+      "const { existsSync, writeFileSync } = require('node:fs')",
+      "writeFileSync('holding.txt', '')",
+      'const end = Date.now() + 10_000',
+      'const wait = new Int32Array(new SharedArrayBuffer(4))',
+      "while (Date.now() < end && !existsSync('stop.txt')) Atomics.wait(wait, 0, 0, 25)",
+      "writeFileSync('ended.txt', '')"
+    ].join('\n'))
+    const node = `"${process.execPath}"`
+    // The launcher exits before the shell waits on stdin, leaving the holder outside the tree a stop can reach.
+    const command = process.platform === 'win32' ? `${node} launch.cjs && set /p wait=` : `${node} launch.cjs && read -r wait`
+    const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+    delete env.NODE_TEST_CONTEXT
+    let stopped = false
+    setCheckTreeKill((child) => { stopped = child.kill('SIGKILL') })
+    const started = Date.now()
+    const result = await runCheck(command, dir, env, 1_500)
+    assert.ok(stopped, 'the test stopped its own shell')
+    assert.ok(existsSync(join(dir, 'holding.txt')), 'the grandchild started')
+    assert.ok(!existsSync(join(dir, 'ended.txt')), 'the grandchild was still holding output when the check settled')
+    assert.ok(Date.now() - started <= 4_000, 'the check settled within 2.5 seconds after the limit')
+    assert.equal(result.timedOut, true)
+    assert.equal(result.held, true)
+    assert.equal(result.stopped, true)
+  }, async () => {
+    setCheckTreeKill(null)
+    writeFileSync(join(dir, 'stop.txt'), '')
+    await endHolder(dir)
+    removeTempFolder(dir)
+  })
 })
 
 /** `orca plugin test .` with one failing test, as the node test runner prints it piped on Windows (Node 24). */

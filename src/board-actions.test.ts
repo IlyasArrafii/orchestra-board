@@ -14,6 +14,7 @@ import { assert, mockHost, test } from 'orca/testing'
 import { assertJsonAnswer, mountCheckedWorker, type MountedWorker } from './test-worker'
 import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup, trackBoardWork } from './test-temp-folder'
 import { testNodeCommand } from './test-node-command'
+import { endHolder } from './test-holder'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { LONG_CHECKS_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerFile, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, setRenameWholeFileForTests, withReviewLine, withReviewPair, reworkLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
@@ -4022,6 +4023,74 @@ for (const [board, expectedMinutes, detail] of [
     ), () => removeTempFolder(wt))
   })
 }
+
+test('Approve & merge fails a check whose shell exited while a process it started held its output past the Check time limit', () => {
+  const scripts = mkdtempSync(join(tmpdir(), 'orchestra-hold-'))
+  const holder = join(scripts, 'hold.cjs')
+  // Started by the check's shell and outliving it: the holder keeps the shell's output open until the test's cleanup
+  // writes stop.txt, from the temp folder (so it never holds the check's temporary worktree).
+  writeFileSync(
+    holder,
+    [
+      "const fs = require('fs')",
+      "const os = require('os')",
+      "const path = require('path')",
+      "const dir = __dirname",
+      "fs.writeFileSync(path.join(dir, 'holder.pid'), String(process.pid))",
+      'process.chdir(os.tmpdir())',
+      "fs.writeFileSync(path.join(dir, 'holding.txt'), String(Date.now()))",
+      'const end = Date.now() + 30_000',
+      "while (Date.now() < end && !fs.existsSync(path.join(dir, 'stop.txt'))) {",
+      '  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)',
+      '}',
+      "fs.writeFileSync(path.join(dir, 'ended.txt'), String(Date.now()))",
+      ''
+    ].join('\n')
+  )
+  const node = `"${process.execPath}"`
+  const command = process.platform === 'win32'
+    ? `set "ELECTRON_RUN_AS_NODE=1" && start "" /b ${node} "${holder}"`
+    : `ELECTRON_RUN_AS_NODE=1 ${node} "${holder}" &`
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
+    async ({ dir, bin, fake, worker }) => {
+      const repo = dirname(dir)
+      wt = shipCommits(repo, fake, 1)
+      const base = git(repo, 'rev-parse', 'main')
+      const tasks = approvedShip()
+      fake.tasks.push(...tasks)
+      boardSees(bin, tasks)
+      await worker.request('board.load', { force: true })
+      setMergeTiming({ adjustCheckTimeout: () => 1_000 })
+
+      await worker.request('task.merge', { key: SHIP_KEY })
+      const failed = await mergeEnd(worker)
+      await checksCleanedUp(repo)
+      assert.equal(failed.phase, 'failed')
+      const [step, rest] = failed.steps.filter((entry) => entry.kind === 'check')
+      assert.equal(step?.state, 'failed')
+      assert.equal(
+        step?.detail,
+        'Its shell exited with code 0, but a process it started still held its output after 2 minutes, the Check time limit in Settings → Board.'
+      )
+      assert.equal(step?.worker, true, 'a failed check offers Send back with this failure')
+      assert.equal(rest?.state, 'skipped', 'the rest of the checks are skipped')
+      assert.deepEqual(git(repo, 'rev-parse', 'main'), base, 'nothing was merged')
+    },
+    {
+      git: true,
+      agents: [AGENT_B],
+      workers: [retained('task_1')],
+      board: { checkMinutes: 2, checks: [{ name: 'Holds the output', command }, { name: 'Runs after it', command: readmeHas('shipped 1') }] }
+    }
+  ), async () => {
+    writeFileSync(join(scripts, 'stop.txt'), '')
+    await endHolder(scripts)
+    removeTempFolder(scripts)
+    removeTempFolder(wt)
+  })
+})
 
 test('a file that appears while the checks run stops the merge with the same list, and the next click lands once it is gone', () => {
   let wt = ''

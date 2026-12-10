@@ -96,6 +96,33 @@ async function withWorker(
   }, () => removeTempFolderWithRetry(repo), () => removeTempFolderWithRetry(bin))
 }
 
+test('a failed check detail keeps "Stopped after" for a stopped shell whose output a process outside the tree held', () => {
+  const check = (detail: { code: number | null; timedOut: boolean; held: boolean; stopped: boolean; failing?: { tests: Array<{ file: string; line: number; name: string }>; block: string } | null }) => ({
+    output: '',
+    failing: null,
+    ...detail
+  })
+  const limit = 'the Check time limit in Settings → Board.'
+  assert.equal(
+    workerModule.checkFailureDetail(check({ code: 1, timedOut: true, held: true, stopped: true }), 2),
+    `Stopped after 2 minutes, ${limit}`,
+    'the stop names stopped first, even when a process outside its tree held the output'
+  )
+  assert.equal(
+    workerModule.checkFailureDetail(check({ code: 0, timedOut: true, held: true, stopped: false }), 1),
+    `Its shell exited with code 0, but a process it started still held its output after 1 minute, ${limit}`
+  )
+  assert.equal(
+    workerModule.checkFailureDetail(
+      check({ code: 1, timedOut: true, held: false, stopped: false, failing: { tests: [{ file: 'src/a.test.ts', line: 5, name: 'fails' }], block: '' } }),
+      2
+    ),
+    '1 failing test: src/a.test.ts:5 fails',
+    'a check that settled past the limit without being stopped still names its failing tests'
+  )
+  assert.equal(workerModule.checkFailureDetail(check({ code: 3, timedOut: false, held: false, stopped: false }), 20), 'Exit code 3.')
+})
+
 test('inbox files become cards; without a clear Jev pick they wait in Backlog, and the board says why', () =>
   withWorker({ 'docs.md': '# Task: Write the setup docs\n\n**Priority:** P1\n**From:** agent-a\n\nDescribe the setup.\n', 'notes.md': 'no title here\n' }, async ({ dir, worker }) => {
     const post = await waitFor(() => worker.posts.find((entry) => entry.event === 'board.notice'))
