@@ -577,12 +577,12 @@ function statusEntries(output: string): Array<{ path: string; status: string }> 
  * source path, which follows its entry, left out.
  */
 export function porcelainEntries(output: string): UncommittedEntry[] {
-  return statusEntries(output).map(({ path, status }) => ({ path, kind: entryKind(status) }))
+  return withKinds(statusEntries(output))
 }
 
-/** The paths in `git status --porcelain -z` output (see porcelainEntries). */
-export function porcelainPaths(output: string): string[] {
-  return porcelainEntries(output).map((entry) => entry.path)
+/** `entries` each with its kind, as git status reports it. */
+function withKinds(entries: Array<{ path: string; status: string }>): UncommittedEntry[] {
+  return entries.map(({ path, status }) => ({ path, kind: entryKind(status) }))
 }
 
 /** `git status --porcelain -z` for the team's checkout, the board's own files left out; rejects with git's reason. */
@@ -2467,11 +2467,11 @@ export function otherSessionsIn(
   return { sessions: [...new Set([...others, ...agents])], activeShells }
 }
 
-/** Up to five cleanup paths by name, then how many more. */
+/** Up to `CHECKOUT_FILES_IN_LINE` cleanup paths by name, then how many more. */
 function namedFiles(files: string[]): string {
-  const limit = 5
-  const more = files.length > limit ? ` and ${files.length - limit} more` : ''
-  return `${files.slice(0, limit).join(', ')}${more}`
+  const shown = files.slice(0, CHECKOUT_FILES_IN_LINE)
+  const more = files.length > CHECKOUT_FILES_IN_LINE ? ` and ${files.length - CHECKOUT_FILES_IN_LINE} more` : ''
+  return `${shown.join(', ')}${more}`
 }
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
@@ -2695,7 +2695,10 @@ async function removeLanded(deps: CleanupDeps, input: CleanupInput, sessions: { 
         keep(`${what} printed output in the last 10 minutes (${which}), so a command may be running there; Clean up can be tried again later`, `${what} printed output in the last 10 minutes`)
       }
     }
-    if (changes.length) keep(`its worktree has uncommitted changes (${namedFiles(changes)})`)
+    if (changes.length) {
+      const files = await checkoutFiles(path, changes, CHECKOUT_FILES_IN_LINE)
+      keep(`its worktree has uncommitted changes (${checkoutFilesInLine(files, changes.length - files.length)})`)
+    }
     if (!landing.landed) keep(notLanded(landing, base, baseCheckout))
     if (kept.length) {
       return bothKept(`Kept the worktree and the branch ${branch}: ${kept.map((entry) => entry.full).join('; ')}.`, kept.map((entry) => entry.short).join('; '))
@@ -2754,7 +2757,7 @@ async function isGitWorktree(git: GitCall, repoRoot: string, path: string): Prom
 }
 
 /**
- * The uncommitted files removing `path` would lose, as the cleanup and Remove card's confirmation both read them.
+ * The uncommitted files removing `path` would lose, each with its kind, as the cleanup reads them.
  *
  * With `removalError` on the worktree's Orca row, Orca deleted part of the worktree, so a tracked file it deleted
  * with nothing staged for it (` D`) is its own work, not a change: it is left out. Git reads the ignore rules from
@@ -2765,16 +2768,14 @@ async function isGitWorktree(git: GitCall, repoRoot: string, path: string): Prom
  * either. Every other entry counts, an untracked file that no rule ignores included. Empty when the folder is no
  * longer a git worktree (Orca deleted its files); rejects with git's reason when git could not tell.
  */
-async function worktreeUncommitted(git: GitCall, repoRoot: string, path: string, removalError: string | null): Promise<string[]> {
+async function worktreeUncommitted(git: GitCall, repoRoot: string, path: string, removalError: string | null): Promise<UncommittedEntry[]> {
   if (!(await isGitWorktree(git, repoRoot, path))) return []
   const entries = statusEntries(await git(['status', '--porcelain', '-z', '--untracked-files=all'], path))
-  if (!removalError) return entries.map((entry) => entry.path)
+  if (!removalError) return withKinds(entries)
   const deletedIgnores = entries.filter((entry) => entry.status === ' D' && basename(entry.path) === '.gitignore').map((entry) => entry.path)
   const untracked = entries.filter((entry) => entry.status === '??').map((entry) => entry.path)
   const ignored = deletedIgnores.length && untracked.length ? new Set(await ignoredUntracked(git, path, deletedIgnores, untracked)) : new Set<string>()
-  return entries
-    .filter((entry) => !(entry.status === ' D') && !(entry.status === '??' && ignored.has(entry.path)))
-    .map((entry) => entry.path)
+  return withKinds(entries.filter((entry) => !(entry.status === ' D') && !(entry.status === '??' && ignored.has(entry.path))))
 }
 
 /**
@@ -3008,7 +3009,7 @@ export async function removalLoss(git: GitCall, repoRoot: string, worktree: Remo
         () => null
       )
     : null
-  const uncommitted = worktree.path ? await worktreeUncommitted(git, repoRoot, worktree.path, worktree.removalError).catch(() => null) : []
+  const uncommitted = worktree.path ? await worktreeUncommitted(git, repoRoot, worktree.path, worktree.removalError).then((entries) => entries.map((entry) => entry.path)).catch(() => null) : []
   return { commits: commits !== null && Number.isFinite(commits) ? commits : null, uncommitted }
 }
 

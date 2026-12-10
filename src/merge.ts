@@ -6,10 +6,10 @@ import { existsSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import type { ItemAttention, MergeCheckConfig, MergeCheckout, MergeStep, MergeTotals, MergeView } from './protocol'
-import { checkoutFiles } from './checkout-files'
+import { CHECKOUT_FILES_IN_LINE, checkoutFiles, checkoutFilesInLine } from './checkout-files'
 import { STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { RESOLVE_NOTE_LIMIT } from './shared/model'
-import { porcelainPaths, type GitCall, type UncommittedEntry } from './task-actions'
+import { porcelainEntries, type GitCall, type UncommittedEntry } from './task-actions'
 
 /** The folder name every temporary worktree of the checks starts with: the sweep at start removes only these. */
 export const CHECK_PREFIX = 'orchestra-check-'
@@ -155,8 +155,9 @@ export async function shapeSteps(
   if (!input.worktree) settle(worktree, true, 'The task has no worktree left.')
   else {
     try {
-      const files = porcelainPaths(await git(['status', '--porcelain', '-z', '--untracked-files=all'], input.worktree))
-      settle(worktree, !files.length, files.length ? `Uncommitted in ${input.worktree}: ${named(files)}.` : 'Nothing uncommitted.')
+      const entries = porcelainEntries(await git(['status', '--porcelain', '-z', '--untracked-files=all'], input.worktree))
+      const files = await checkoutFiles(input.worktree, entries, CHECKOUT_FILES_IN_LINE)
+      settle(worktree, !entries.length, entries.length ? `Uncommitted in ${input.worktree}: ${checkoutFilesInLine(files, entries.length - files.length)}.` : 'Nothing uncommitted.')
     } catch (error) {
       settle(worktree, false, `git could not read the task's worktree: ${errorText(error)}`)
     }
@@ -173,8 +174,6 @@ export async function shapeSteps(
   }
   return [own, message, worktree, checkoutStep]
 }
-
-const named = (files: string[]) => `${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''}`
 
 /** A command the checks run, from `cwd` (relative to the worktree root, '' for the root). */
 /** `worker: false`: a step the task's worker cannot fix (Plugin types), so its failure offers no Send back. */
