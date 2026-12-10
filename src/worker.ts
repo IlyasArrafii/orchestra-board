@@ -86,7 +86,7 @@ import { launchFlags, launchSettings } from './launch'
 import { AttentionStore, settleFailedStop, dispatchHealth, workerEnded, hiddenMark, readKilledCheck, RunWatcher, terminalClosed, watchTiming, withAttention, type AttentionEntry, type DispatchHealth } from './run-watch'
 import { cardDraft, cardsState, cleanupDraft, eventDraft, EventLog, mergeCard, mergeDrafts, mergedDraft, resolverAsks, stoppedCheckDraft, type LogDraft } from './event-log'
 import { CHECKOUT_FILES_IN_LINE, checkoutFiles, checkoutFilesInLine, checkoutPathInLine } from './checkout-files'
-import { actionForYouEvent, answerOutcomeEvent, boardEvents, classifyEscalation, clock, CONTINUE_NOTE, notifyKinds, pauseTiming, reviewerWaits, roundNumber, SentLog, showsNotification, waitKey, type BoardEvent } from './notify'
+import { actionForYouEvent, answerOutcomeEvent, boardEvents, classifyEscalation, clock, CONTINUE_NOTE, noLeadAnswerEvent, notifyKinds, pauseTiming, reviewerWaits, roundNumber, SentLog, showsNotification, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
@@ -841,6 +841,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         // The checkout's state is read again by the pass's first start that needs it.
         dirtyReads.clear()
         const step = (name: string, run: (folder: string) => Promise<void>) => passStep(name, () => run(folder))
+        // notifyBoard seeds the sent log on the first read, before startAnswers gets to the waiting answers.
+        const firstRead = !(await sent.seeded(folder))
         await step('notifyBoard', notifyBoard)
         // After notifyBoard: its questions step records what an answer run did, so a wait that run held reads as ended.
         await step('announceCleanupHoldChanges', announceCleanupHoldChanges)
@@ -857,7 +859,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         await step('finishWaitingCleanups', finishWaitingCleanups)
         await step('sendBackTriages', sendBackTriages)
         await step('startTriages', startTriages)
-        await step('startAnswers', startAnswers)
+        await step('startAnswers', (folder) => startAnswers(folder, firstRead))
         await step('importInbox', importInbox)
         await step('retryPicks', retryPicks)
         await step('startReady', startReady)
@@ -5143,21 +5145,25 @@ ${section}` }
    * oldest answer first, through the card's queue and lock), whether or not the lead triages new cards. With no lead, or
    * a lead with no agent CLI, the answer is kept for the person to act on; with the lead inactive it waits for the lead.
    */
-  async function startAnswers(folder: string): Promise<void> {
+  async function startAnswers(folder: string, firstRead: boolean): Promise<void> {
     const due = (await questionsStore.read(folder)).questions.filter(answerDue)
     if (!due.length) return
     const config = await readConfig(folder)
     const lead = answerLead(config)
     if ('none' in lead) {
       const drafts: LogDraft[] = []
+      const notices: BoardEvent[] = []
       await questionsStore.change(folder, async (state) => {
         for (const question of state.questions.filter(answerDue)) {
           question.status = 'answered'
           question.acted = noLead(lead.none, new Date().toISOString())
-          drafts.push(actedDraft(question, question.acted))
+          const acted = actedDraft(question, question.acted)
+          drafts.push(acted)
+          notices.push(noLeadAnswerEvent(question, lead.none, acted.id))
         }
         if (drafts.length) await events.write(folder, drafts)
       })
+      if (!firstRead) for (const event of notices) await notify(folder, event)
       await refreshQuestionCounts(folder)
       return
     }

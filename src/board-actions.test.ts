@@ -13368,6 +13368,110 @@ test('the lead acts on answers one at a time per card: wontfix, an action for th
   ))
 
 const ANSWER_RESULT_TITLES = ['Task from your answer', 'Answer recorded as a wontfix', 'Nothing to do with your answer', 'Answer not acted on']
+const ANSWER_KEPT_TITLE = 'Answer kept for you'
+const NO_LEAD_SET = 'no lead is set in Settings → Decisions'
+
+test('clearing an inactive lead tells the person once with Waits for you on and writes the same log with it off', async () => {
+  const question: QuestionRecord = { ...answeredQuestion(SHIP_IT, 2), status: 'open', answer: null }
+  const logs: Array<ReturnType<typeof eventLines>> = []
+  for (const notifyWaits of [true, false]) {
+    await withBoard(
+      MANUAL_SHIP_IT,
+      async (ctx) => {
+        const { dir, fake, host, worker } = ctx
+        await settle(worker, 1)
+        await seeded(host, dir)
+        const team = (await worker.request('team.load')) as TeamState
+        assert.match((await sendAnswer(ctx, 'waiting.json', { question: 2, answer: 'Three times.' })).message, /waits for the lead/)
+        await settle(worker, 1)
+        assert.equal(storedQuestions(dir)[0].status, 'waits-for-lead')
+        assert.equal(answerStarts(fake).length, 0)
+        assert.equal(shown(host).filter((entry) => entry.title === ANSWER_KEPT_TITLE).length, 0)
+
+        await worker.request('team.saveBoard', { board: { ...team.config.board, lead: null } })
+        await refreshUntil(worker, () => storedQuestions(dir)[0].acted?.outcome === 'no-lead' || undefined)
+        const body = `Ship it: no lead acts on your answer to question 2 (${NO_LEAD_SET}). Act on it yourself.`
+        await waitFor(() => warningNotices(worker).includes(body) || undefined)
+        await settle(worker, 2)
+        const kept = () => shown(host).filter((entry) => entry.title === ANSWER_KEPT_TITLE)
+        const expected = notifyWaits ? [{ title: ANSWER_KEPT_TITLE, body }] : []
+        assert.deepEqual(kept(), expected)
+        const log = eventLines(dir)
+        assert.deepEqual(log.filter((line) => line.type === 'acted').map(({ title, outcome, text }) => [title, outcome, text]), [
+          ['Ship it', 'no-lead', `No lead to act on your answer (${NO_LEAD_SET}): act on it yourself.`]
+        ])
+        logs.push(log.map(({ id, time, ...line }) => line))
+        if (!notifyWaits) return
+
+        await worker.deactivate()
+        const reloaded = await mountCheckedWorker(workerModule, { host })
+        try {
+          await settle(reloaded, 2)
+        } finally {
+          await reloaded.deactivate()
+        }
+        assert.deepEqual(kept(), expected)
+      },
+      {
+        board: { lead: AGENT_C.id },
+        agents: [{ ...AGENT_C, active: false }],
+        settings: { notifyWaits },
+        uncommitted: { '.orca-team/state/questions.json': JSON.stringify({ version: 1, seeded: true, triages: [], questions: [question] }) }
+      }
+    )
+  }
+  assert.deepEqual(logs[0], logs[1])
+})
+
+test('an answer queued behind a running answer is kept and told once if the lead loses its agent CLI', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker, host } = ctx
+      await triageAsked(ctx)
+      await seeded(host, dir)
+      await answerRunStarted(ctx)
+      assert.deepEqual(await sendAnswer(ctx, 'queued.json', { question: 2, answer: '600 a minute.' }), {
+        ok: true,
+        message: 'Your answer to question 2 of "Ship it" is recorded. Agent C acts on it in a read-only run.'
+      })
+      assert.equal(storedQuestions(dir)[1].status, 'answered')
+      assert.equal(storedQuestions(dir)[1].run, null)
+      const config = JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8')) as TeamState['config']
+      config.agents.find((agent) => agent.id === AGENT_C.id)!.agent = ''
+      writeFileSync(join(dir, 'team.json'), JSON.stringify(config))
+
+      const body = 'Ship it: no lead acts on your answer to question 2 (Agent C has no agent CLI). Act on it yourself.'
+      await refreshUntil(worker, () => shownBodies(host).includes(body) || undefined)
+      await settle(worker, 2)
+      assert.deepEqual(shown(host).filter((entry) => entry.title === ANSWER_KEPT_TITLE), [{ title: ANSWER_KEPT_TITLE, body }])
+      assert.equal(answerStarts(fake).length, 1)
+      assert.equal(storedQuestions(dir)[1].acted?.outcome, 'no-lead')
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('the first read records a finished answer run and a waiting answer with no lead without sending either notice', () => {
+  const spec = 'agent-c-answer-ship-it-q1'
+  const run = { key: `spec:${spec}`, taskId: 'task_4', lead: AGENT_C.id, at: '2026-11-18T10:30:00.000Z' }
+  const task = finish({ id: run.taskId, spec: ANSWER_SHIP_A, task_title: 'Answer — Ship it (question 1)', created_at: '2026-11-18 10:30:00', status: 'running' }, 'Answer', '- [none] Retry policy — already covered')
+  const questions = [{ ...answeredQuestion(SHIP_IT), run }, { ...answeredQuestion(SHIP_IT, 2), status: 'waits-for-lead' }]
+  return withBoard(
+    { ...MANUAL_SHIP_IT, [`${spec}.md`]: ANSWER_SHIP_A },
+    async ({ dir, bin, host, worker }) => {
+      boardSees(bin, [task])
+      await refreshUntil(worker, () => storedQuestions(dir).every((question) => question.acted) || undefined)
+      await settle(worker, 2)
+      assert.deepEqual(eventLines(dir).filter((line) => line.type === 'acted').map((line) => line.outcome), ['none', 'no-lead'])
+      assert.deepEqual(shown(host).filter((entry) => [...ANSWER_RESULT_TITLES, ANSWER_KEPT_TITLE].includes(entry.title)), [])
+    },
+    {
+      ...QUESTIONS_TEAM,
+      board: { ...QUESTIONS_TEAM.board, lead: null },
+      uncommitted: { '.orca-team/state/questions.json': JSON.stringify({ version: 1, seeded: true, triages: [], questions }) }
+    }
+  )
+})
 
 test('a lead run that writes a task from an answer tells it once by desktop notification, naming the card, the question and the task; a refresh or a reload tells it no more', () =>
   withBoard(
@@ -13513,7 +13617,7 @@ test('with the lead inactive an answer waits for the lead and runs once it is ac
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
     async (ctx) => {
-      const { dir, fake, worker } = ctx
+      const { dir, fake, worker, host } = ctx
       await triageAsked(ctx)
       const team = () => JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8'))
       const setTeam = (change: (config: any) => void) => {
@@ -13543,6 +13647,7 @@ test('with the lead inactive an answer waits for the lead and runs once it is ac
       assert.equal(eventLines(dir).filter((line) => line.type === 'acted').at(-1)?.outcome, 'no-lead')
       await settle(worker, 2)
       assert.equal(answerStarts(fake).length, 1)
+      assert.deepEqual(shown(host).filter((entry) => [...ANSWER_RESULT_TITLES, ANSWER_KEPT_TITLE].includes(entry.title)), [])
     },
     QUESTIONS_TEAM
   ))

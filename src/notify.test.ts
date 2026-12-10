@@ -1,7 +1,8 @@
 // What the board tells the person by itself: the events it reads off its cards, the sent keys it keeps, and how it
 // reads Orca's escalations that only pause a worker (an idle turn, a usage limit).
 import { assert, test } from 'orca/testing'
-import type { BoardItem, QuestionActed, QuestionRecord } from './protocol'
+import type { BoardItem, QuestionRecord } from './protocol'
+import { actedOf, actionDraft, notActed, parseAnswerReport } from './questions'
 import { actionForYouEvent, answerOutcomeEvent, boardEvents, classifyEscalation, CONTINUE_NOTE, lastOutputLine, notifyKinds, readReset, reviewerWaits, SentLog, showsNotification, waitKey } from './notify'
 
 test('the usage-limit reset note asks the worker to run long checks to their end', () => {
@@ -362,28 +363,34 @@ const answerQuestion = (overrides: Partial<QuestionRecord> = {}): QuestionRecord
   ...overrides
 })
 const ANSWER_ACTED_AT = '2026-11-18T10:30:00.000Z'
-const answeredWith = (outcome: QuestionActed['outcome'], text: string, rest: Partial<QuestionActed> = {}): QuestionActed => ({ outcome, text, at: ANSWER_ACTED_AT, ...rest })
+const answeredWith = (line: string, lead = 'Agent C') => {
+  const report = parseAnswerReport(line)
+  assert.ok(report)
+  return actedOf(report, lead, ANSWER_ACTED_AT)
+}
 
 test('what the lead did with an answer is a results notice, in the warning tone when it did not act, and a for-you answer is only its action', () => {
-  const ready = answerOutcomeEvent(answerQuestion(), answeredWith('ready-for-agent', 'Agent C wrote a task from your answer: Retry the upload', { task: 'Retry the upload' }), 'Agent C')
+  const task = answeredWith('- [ready-for-agent] Retry — retry the upload — task: Retry the upload')
+  const ready = answerOutcomeEvent(answerQuestion(), task, 'Agent C')
   assert.deepEqual([ready?.kind, ready?.tone, ready?.title, ready?.body], [
     'results',
     'success',
     'Task from your answer',
     'Ship it: Agent C wrote a task from your answer to question 2: Retry the upload'
   ])
-  const sameRun = answerOutcomeEvent(answerQuestion(), answeredWith('ready-for-agent', 'Agent C wrote a task from your answer: Retry the upload', { task: 'Retry the upload' }), 'Agent C')
+  const sameRun = answerOutcomeEvent(answerQuestion(), task, 'Agent C')
   assert.equal(sameRun?.key, ready?.key, 'one key per answer run')
-  const reanswered = answerOutcomeEvent(answerQuestion({ run: { key: 'spec:agent-c-answer-ship-it-q2-2', taskId: 'task_9', lead: 'agent-c', at: '2026-11-18T11:20:00.000Z' } }), answeredWith('ready-for-agent', 'Agent C wrote a task from your answer: Retry the upload', { task: 'Retry the upload' }), 'Agent C')
+  const reanswered = answerOutcomeEvent(answerQuestion({ run: { key: 'spec:agent-c-answer-ship-it-q2-2', taskId: 'task_9', lead: 'agent-c', at: '2026-11-18T11:20:00.000Z' } }), task, 'Agent C')
   assert.notEqual(reanswered?.key, ready?.key, 'answering again is news again')
 
-  const wontfix = answerOutcomeEvent(answerQuestion(), answeredWith('wontfix', 'Agent C recorded your answer as a wontfix: Retry policy (out-of-scope/retry-policy.md)'), 'Agent C')
-  assert.deepEqual([wontfix?.kind, wontfix?.tone, wontfix?.body], ['results', 'success', 'Ship it: Agent C recorded your answer to question 2 as a wontfix: Retry policy (out-of-scope/retry-policy.md)'])
-  const none = answerOutcomeEvent(answerQuestion(), answeredWith('none', 'Agent C found nothing to do with your answer: already covered'), 'Agent C')
-  assert.deepEqual([none?.kind, none?.tone, none?.body], ['results', 'success', 'Ship it: Agent C found nothing to do with your answer to question 2: already covered'])
-  const stopped = answerOutcomeEvent(answerQuestion(), answeredWith('not-acted', 'Agent C did not act on your answer: the run stopped without a report. Answer again to start it once more.'), 'Agent C')
+  const lead = 'QA: Lead'
+  const wontfix = answerOutcomeEvent(answerQuestion(), answeredWith('- [wontfix] Retry policy: never — document the decision — record: out-of-scope/retry-policy.md', lead), lead)
+  assert.deepEqual([wontfix?.kind, wontfix?.tone, wontfix?.body], ['results', 'success', 'Ship it: QA: Lead recorded your answer to question 2 as a wontfix: Retry policy: never (out-of-scope/retry-policy.md)'])
+  const none = answerOutcomeEvent(answerQuestion(), answeredWith('- [none] Retry policy — already covered: see the guide', lead), lead)
+  assert.deepEqual([none?.kind, none?.tone, none?.body], ['results', 'success', 'Ship it: QA: Lead found nothing to do with your answer to question 2: already covered: see the guide'])
+  const stopped = answerOutcomeEvent(answerQuestion(), notActed('Agent C', ANSWER_ACTED_AT), 'Agent C')
   assert.deepEqual([stopped?.kind, stopped?.tone, stopped?.body], ['results', 'warning', 'Ship it: Agent C did not act on your answer to question 2'])
-  assert.equal(answerOutcomeEvent(answerQuestion(), answeredWith('for-you', 'Agent C says this is for you to do: grant access (after Other)', { after: 'Other' }), 'Agent C'), null, 'for-you is told as its action, not as a result')
+  assert.equal(answerOutcomeEvent(answerQuestion(), answeredWith('- [for-you] Access — grant access — after: Other'), 'Agent C'), null, 'for-you is told as its action, not as a result')
 
   assert.ok(ready && stopped)
   const on = (off: string[] = [], all = true) => (key: string) => all && !off.includes(key)
@@ -393,8 +400,9 @@ test('what the lead did with an answer is a results notice, in the warning tone 
 })
 
 test('an action for the person is a waits notice when it opens and when its after task is Done, told apart by their keys', () => {
-  const acted = answeredWith('for-you', 'Agent C says this is for you to do: grant the team read access to the provider console (after Other)', { after: 'Other' })
+  const acted = answeredWith('- [for-you] Access — grant the team read access to the provider console — after: Other', 'QA: Lead')
   const question = answerQuestion({ status: 'acted', acted })
+  assert.equal(actionDraft(question, false).text, 'action for you (2): grant the team read access to the provider console (after Other)')
   const open = actionForYouEvent(question, false)
   assert.deepEqual([open.kind, open.tone, open.title, open.body], [
     'waits',

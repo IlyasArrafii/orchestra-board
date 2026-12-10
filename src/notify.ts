@@ -2,6 +2,7 @@
 // event, and the escalations that only pause a worker (an idle turn, a usage limit). The worker (worker.ts) decides
 // when; this module keeps the rules, the sent keys and the clock. Node only.
 import { NOTIFY_SETTINGS, type BoardItem, type NotifyKind, type QuestionActed, type QuestionRecord } from './protocol'
+import { answerDetail } from './questions'
 import type { InboxMessage } from './task-actions'
 import { latestReportOf, reportedFailed, reportedFailedText, reportedReviewFailureText, reportedTriageFailureText, reviewChangesWait, reviewVerdict, triageReportItems, triageSummary, type ReviewVerdict, type RoundsHold } from './shared/model'
 
@@ -274,9 +275,7 @@ export function answerOutcomeEvent(question: QuestionRecord, acted: QuestionActe
   const key = `answer:${question.card}:${question.n}:${question.run?.key ?? 'none'}:${question.run?.at ?? question.answer?.at ?? acted.at}`
   const card = question.title
   const n = question.n
-  // What follows the lead's first clause ("… as a wontfix: <this>"): the part worth saying beyond the act.
-  const said = acted.text.indexOf(': ')
-  const detail = said < 0 ? '' : acted.text.slice(said + 2)
+  const detail = answerDetail(acted, lead)
   switch (acted.outcome) {
     case 'ready-for-agent':
       return { key, kind: 'results', title: 'Task from your answer', body: `${card}: ${lead} wrote a task from your answer to question ${n}: ${acted.task ?? question.thing}`, tone: 'success' }
@@ -286,10 +285,21 @@ export function answerOutcomeEvent(question: QuestionRecord, acted: QuestionActe
       return { key, kind: 'results', title: 'Nothing to do with your answer', body: `${card}: ${lead} found nothing to do with your answer to question ${n}${detail ? `: ${detail}` : ''}`, tone: 'success' }
     case 'not-acted':
       return { key, kind: 'results', title: 'Answer not acted on', body: `${card}: ${lead} did not act on your answer to question ${n}`, tone: 'warning' }
-    // No lead at all is told when the answer is taken, by the board's own notice; there is no run's outcome to tell.
+    // An answer kept during a refresh has its own wait. The answer request explains it in its reply.
     case 'no-lead':
     case 'for-you':
       return null
+  }
+}
+
+/** A waiting answer the board kept for the person during a refresh. */
+export function noLeadAnswerEvent(question: QuestionRecord, why: string, actedId: string): BoardEvent {
+  return {
+    key: actedId,
+    kind: 'waits',
+    title: 'Answer kept for you',
+    body: `${question.title}: no lead acts on your answer to question ${question.n} (${why}). Act on it yourself.`,
+    tone: 'warning'
   }
 }
 
@@ -299,7 +309,7 @@ export function answerOutcomeEvent(question: QuestionRecord, acted: QuestionActe
  * after card itself, so the action's own words leave out the `(after <task>)` the lead's text ends with.
  */
 export function actionForYouEvent(question: QuestionRecord, due: boolean, afterRemoved = false): BoardEvent {
-  const said = question.acted?.text.replace(/^.*? says this is for you to do: /, '') ?? question.text
+  const said = question.acted ? answerDetail(question.acted) ?? question.acted.text : question.text
   const after = question.acted?.after
   const suffix = after ? ` (after ${after})` : ''
   const words = suffix && said.endsWith(suffix) ? said.slice(0, -suffix.length) : said

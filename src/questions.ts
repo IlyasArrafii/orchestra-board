@@ -321,7 +321,25 @@ export function parseAnswerReport(body: string | null | undefined): AnswerLine |
   return null
 }
 
-/** What the lead did with an answer, in the board's words, from its line; a run with no line acted on nothing. */
+/** The words between the lead's name and its detail, written by actedOf and read by answerDetail. */
+const answerClauses = {
+  wontfix: ' recorded your answer as a wontfix: ',
+  'for-you': ' says this is for you to do: ',
+  none: ' found nothing to do with your answer: '
+}
+
+/** The detail in a stored outcome, after the clause that follows the lead's name. */
+export function answerDetail(acted: QuestionActed, lead?: string): string | undefined {
+  const { outcome, text } = acted
+  if (outcome !== 'wontfix' && outcome !== 'none' && outcome !== 'for-you') return undefined
+  const clause = answerClauses[outcome]
+  const prefix = lead === undefined ? undefined : lead + clause
+  if (prefix && text.startsWith(prefix)) return text.slice(prefix.length)
+  const start = text.indexOf(clause)
+  return start < 0 ? undefined : text.slice(start + clause.length)
+}
+
+/** What the lead did with an answer, in the board's words, from its line. A run with no line acted on nothing. */
 export function actedOf(line: AnswerLine | null, lead: string, at: string): QuestionActed {
   if (!line) return { outcome: 'not-acted', text: `${lead} did not act on your answer: its report has no line in the board's format`, at }
   const said = line.detail || line.thing
@@ -329,11 +347,11 @@ export function actedOf(line: AnswerLine | null, lead: string, at: string): Ques
     case 'ready-for-agent':
       return { outcome: 'ready-for-agent', text: `${lead} wrote a task from your answer: ${line.task ?? line.thing}`, task: line.task ?? line.thing, at }
     case 'wontfix':
-      return { outcome: 'wontfix', text: `${lead} recorded your answer as a wontfix: ${line.thing}${line.record ? ` (${line.record})` : ''}`, record: line.record, at }
+      return { outcome: 'wontfix', text: `${lead}${answerClauses.wontfix}${line.thing}${line.record ? ` (${line.record})` : ''}`, record: line.record, at }
     case 'for-you':
-      return { outcome: 'for-you', text: `${lead} says this is for you to do: ${said}${line.after ? ` (after ${line.after})` : ''}`, after: line.after, at }
+      return { outcome: 'for-you', text: `${lead}${answerClauses['for-you']}${said}${line.after ? ` (after ${line.after})` : ''}`, after: line.after, at }
     case 'none':
-      return { outcome: 'none', text: `${lead} found nothing to do with your answer: ${said}`, at }
+      return { outcome: 'none', text: `${lead}${answerClauses.none}${said}`, at }
   }
 }
 
@@ -410,7 +428,7 @@ export function actedDraft(question: QuestionRecord, acted: QuestionActed): LogD
 
 /** An action for the person: when it opens, and again (`due`) once the card it waits for is Done. */
 export function actionDraft(question: QuestionRecord, due: boolean): LogDraft {
-  const action = question.acted?.text.replace(/^.*? says this is for you to do: /, '') ?? question.text
+  const action = question.acted ? answerDetail(question.acted) ?? question.acted.text : question.text
   const text = due ? `action ${question.n} is due now that ${question.acted?.after ?? 'the task it waits for'} is Done: ${oneLine(action)}` : `action for you (${question.n}): ${oneLine(action)}`
   return draft(question, 'needs-you', `action:${question.card}:${question.n}:${due ? 'due' : 'open'}:${question.run?.at ?? question.acted?.at ?? ''}`, text, {
     reason: 'action',
