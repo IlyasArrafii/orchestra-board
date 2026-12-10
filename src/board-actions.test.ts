@@ -8642,24 +8642,60 @@ for (const during of ['missed report saving', 'the wait after report hand-over']
     ))
 }
 
-test('a board read restores a missing question from a listed pointer-only triage and logs it once', () =>
+test('a board read restores a question when a missing full triage report becomes available', () =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
     async (ctx) => {
-      const { dir, bin, fake, worker } = ctx
+      const { dir, bin, fake, worker, host } = ctx
       await approvedRound(ctx, TWO_FOLLOW_UPS)
       const triage = await refreshUntil(worker, () => fake.tasks[2], 'the triage task to be created')
       await startRecorded(dir, triage.id)
       await settle(worker, 1)
-      writeFileSync(join(dir, 'state', 'questions.json'), JSON.stringify({ version: 1, seeded: true, triages: [triage.id], questions: [] }))
       finishPointerTriage(dir, triage)
+      const reportPath = join(dir, 'triage-report.md')
+      rmSync(reportPath)
+      boardSees(bin, fake.tasks)
+      await settle(worker, 1)
+      assert.deepEqual(storedQuestions(dir), [])
+      assert.deepEqual(questionLines(dir), [])
+
+      writeFileSync(reportPath, FULL_TRIAGE)
       boardSees(bin, fake.tasks)
       await settle(worker, 1)
       assert.deepEqual(storedQuestions(dir).map((question) => [question.triageTask, question.text]), [[triage.id, 'What is the provider quota per minute?']])
       assert.equal(questionLines(dir).length, 1)
+      const told = shown(host).filter((notification) => notification.title === 'Triage finished')
       await settle(worker)
       assert.equal(storedQuestions(dir).length, 1)
       assert.equal(questionLines(dir).length, 1)
+      assert.equal(told.length, 1)
+      assert.deepEqual(shown(host).filter((notification) => notification.title === 'Triage finished'), told)
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
+  ))
+
+test('a triage read with a report that asks nothing adds no question when its report changes', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, bin, fake, worker, host } = ctx
+      await approvedRound(ctx, TWO_FOLLOW_UPS)
+      const triage = await refreshUntil(worker, () => fake.tasks[2], 'the triage task to be created')
+      await startRecorded(dir, triage.id)
+      finishPointerTriage(dir, triage)
+      writeFileSync(join(dir, 'triage-report.md'), 'No questions to ask.')
+      boardSees(bin, fake.tasks)
+      await settle(worker, 1)
+      assert.deepEqual(storedQuestions(dir), [])
+      const before = shownBodies(host)
+      assert.ok(shown(host).some((notification) => notification.title === 'Triage finished'))
+
+      finish(triage, 'Triaged', FULL_TRIAGE)
+      boardSees(bin, fake.tasks)
+      await settle(worker)
+      assert.deepEqual(storedQuestions(dir), [])
+      assert.deepEqual(questionLines(dir), [])
+      assert.deepEqual(shownBodies(host), before)
     },
     { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', lead: 'agent-c', reviews: 'ask', reviewRounds: 1 }, runs: [ROUND_1_RUN] }
   ))
@@ -13897,6 +13933,13 @@ test('on the first read after the change, the questions of the triages the board
       await settle(worker, 2)
       assert.deepEqual(questionLines(dir), [], 'the questions of the first read are not news, on a board read before')
       assert.deepEqual(shownBodies(host), [], 'no desktop notification either')
+
+      // A record seeded by an earlier version already holds this triage.
+      writeFileSync(join(dir, 'state', 'questions.json'), JSON.stringify({ version: 1, seeded: true, triages: [triaged.id], questions: [] }))
+      await settle(worker)
+      assert.deepEqual(storedQuestions(dir), [])
+      assert.deepEqual(questionLines(dir), [])
+      assert.deepEqual(shownBodies(host), [])
     },
     { ...QUESTIONS_TEAM, tasks: [shipped, triaged] }
   )

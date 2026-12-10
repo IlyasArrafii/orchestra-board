@@ -104,22 +104,24 @@ test('questions are numbered per card in the order the triages asked them; a lat
   assert.deepEqual(addQuestions(state, [triage('task_11', '- [needs-info] Quota (item 1) — What is the provider quota per minute?', { at: '2026-11-18T14:00:00.000Z' })]).added.map((question) => question.n), [4])
 })
 
-test('a listed triage with no questions on record adds both newly read questions as news', () => {
+test('a triage read without its report adds both newly read questions as news once', () => {
   const state = seeded()
   const late = triage('task_5', '- [ready-for-human] Logs — Keep the logs a week?\n- [needs-info] Region — Which region?')
-  state.triages.push(late.taskId)
+  assert.deepEqual(addQuestions(state, [{ ...late, items: null }]).added, [])
+  assert.deepEqual(state.pendingReports, [late.taskId])
   const { added, quiet } = addQuestions(state, [late])
   assert.equal(quiet, false)
   assert.deepEqual(added.map((question) => [question.n, question.text, question.triageTask]), [[3, 'Keep the logs a week?', late.taskId], [4, 'Which region?', late.taskId]])
   assert.deepEqual(addQuestions(state, [late]).added, [])
   assert.deepEqual(state.triages, ['task_3', late.taskId])
+  assert.deepEqual(state.pendingReports, [])
 })
 
-test('a listed triage with no questions on record skips repeats in every status', () => {
+test('a late triage report skips repeats in every status', () => {
   for (const status of ['open', 'answered', 'acted', 'dismissed', 'closed'] as const) {
     const state = seeded()
     const late = triage('task_5', TWO_QUESTIONS)
-    state.triages.push(late.taskId)
+    addQuestions(state, [{ ...late, items: null }])
     for (const question of state.questions) {
       if (status === 'closed') question.closed = { by: 'card-removed', relayedBy: null, at: late.at }
       else question.status = status
@@ -128,10 +130,21 @@ test('a listed triage with no questions on record skips repeats in every status'
   }
 })
 
+test('a late report that asks nothing clears the pending triage', () => {
+  const state = seeded()
+  const late = triage('task_5', TWO_QUESTIONS)
+  addQuestions(state, [{ ...late, items: null }])
+  addQuestions(state, [{ ...late, items: null }])
+  assert.deepEqual(state.pendingReports, [late.taskId])
+  assert.deepEqual(addQuestions(state, [{ ...late, items: [] }]).added, [])
+  assert.deepEqual(state.pendingReports, [])
+  assert.deepEqual(addQuestions(state, [late]).added, [])
+})
+
 test('a listed triage with a question on record adds none even when the question has moved to another card key', () => {
   const state = emptyQuestions()
   const both = triage('task_3', TWO_QUESTIONS)
-  addQuestions(state, [{ ...both, items: both.items.slice(1, 2) }])
+  addQuestions(state, [triage(both.taskId, TWO_QUESTIONS.split('\n')[1])])
   assert.deepEqual(addQuestions(state, [both]).added, [])
   assert.equal(moveCardQuestions(state, both.card, 'spec:renamed-ship-it', 'tasks/renamed-ship-it.md').moved, 1)
   assert.deepEqual(addQuestions(state, [both]).added, [])

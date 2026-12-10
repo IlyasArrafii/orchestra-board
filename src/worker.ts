@@ -357,7 +357,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   let fullItemsRenameVersion: number | null = null
   /**
    * The saved report's triage lines for each finished triage whose Orca report lists no items, by task id.
-   * Null means the card's history has no saved report or that report has no bracketed lines.
+   * Null means the card's history has no saved report text, including when its file was gone. An empty string
+   * means the full report was read and has no bracketed lines.
    * Read once per task and applied to every rebuild of fullItems (refresh), so a refresh between hand-over
    * and a reader cannot lose the text. Cleared when a report is saved.
    */
@@ -1582,7 +1583,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           histories.set(card.key, snapshot)
         }
         const text = savedReport(snapshot.history, item.taskId)?.text
-        triageSavedText.set(item.taskId, text ? triageReportLines(text) || null : null)
+        triageSavedText.set(item.taskId, text == null ? null : triageReportLines(text))
         break
       }
     }
@@ -1595,7 +1596,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     for (const [key, item] of read) {
       if (!item.triages || !item.taskId) continue
       const text = triageSavedText.get(item.taskId)
-      if (!text || item.savedReportText === text) continue
+      if (text == null || item.savedReportText === text) continue
       if (triageReportItems({ report: item.report, rounds: item.rounds }).items.length) continue
       read.set(key, { ...item, savedReportText: text })
     }
@@ -4982,7 +4983,10 @@ ${section}` }
       for (const triage of triageTasksOf(card, all, renamed)) {
         if (triage.status !== 'completed' || !triage.taskId) continue
         const at = new Date(parseUtc(triage.completedAt) ?? parseUtc(triage.time) ?? Date.now()).toISOString()
-        found.push({ card: card.key, title: card.title, spec: card.specFile, triage: triage.key, taskId: triage.taskId, round: triage.triageRound ?? null, lead: triage.persona, at, items: triageReportItems(triage).items })
+        const report = latestReportOf(triage)
+        const { items } = triageReportItems(triage)
+        const reportRead = triage.savedReportText != null || (report && (!report.reportPath || items.length > 0))
+        found.push({ card: card.key, title: card.title, spec: card.specFile, triage: triage.key, taskId: triage.taskId, round: triage.triageRound ?? null, lead: triage.persona, at, items: reportRead ? items : null })
       }
     }
     return found
