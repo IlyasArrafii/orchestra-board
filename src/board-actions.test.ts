@@ -13564,6 +13564,86 @@ test('a for-you answer tells one wait for the action and no result, and the same
     QUESTIONS_TEAM
   ))
 
+/** The action's due words for Other Done, as the notification says them. */
+const ACTION_DUE = 'Ship it: the action for you from question 2 is due: Other is Done. grant the team read access to the provider console'
+const actionNoticeTitles = (host: ReturnType<typeof boardHost>) => shown(host).filter((entry) => entry.title === 'Action for you' || entry.title === 'Action due')
+const actionLines = (dir: string) => eventLines(dir).filter((line) => line.type === 'needs-you' && line.reason === 'action')
+
+/** Ship it's question 2 answered, and the lead names a for-you action after Other, which is Done already. */
+async function actionAfterDone(ctx: Ctx & { host: ReturnType<typeof boardHost> }): Promise<void> {
+  const { dir, fake, worker, host } = ctx
+  await triageAsked(ctx)
+  await seeded(host, dir)
+  decide(dir, 'agent-a-other.md', 'Closed')
+  await refreshUntil(worker, async () => {
+    const found = (await worker.request('board.item', { key: 'spec:agent-a-other' })) as { item: BoardItem }
+    return found.item.column === 'Done' || undefined
+  }, 'Other Done')
+  assert.equal((await sendAnswer(ctx, 'a1.json', { question: 2, answer: '600 a minute.' })).ok, true)
+  const run = await answerRun(ctx, 1)
+  await leadActs(ctx, run, '- [for-you] Provider access — grant the team read access to the provider console — after: Other', 1)
+}
+
+test('an action whose after task is already Done is due as the lead names it: its open and due lines are in the log at once, and only the due notification is sent, once', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A, 'agent-a-other.md': OTHER_SPEC },
+    async (ctx) => {
+      const { dir, fake, worker, host } = ctx
+      await actionAfterDone(ctx)
+
+      const [open, due] = await refreshUntil(worker, () => (actionLines(dir).length >= 2 ? actionLines(dir) : undefined), 'the open and due lines')
+      assert.deepEqual([open.question, open.due, open.text], [2, false, 'action for you (2): grant the team read access to the provider console (after Other)'])
+      assert.deepEqual([due.question, due.due, due.text], [2, true, 'action 2 is due now that Other is Done: grant the team read access to the provider console (after Other)'])
+
+      // One desktop notification, the due one: the open words never come.
+      await waitFor(() => (shownBodies(host).includes(ACTION_DUE) ? true : undefined), WAIT_MS, 'the due notification')
+      assert.deepEqual(actionNoticeTitles(host), [{ title: 'Action due', body: ACTION_DUE }])
+
+      // A refresh and a reload write neither line again and send nothing again.
+      await settle(worker, 2)
+      assert.equal(actionLines(dir).length, 2)
+      await worker.deactivate()
+      const reloaded = await mountCheckedWorker(workerModule, { host })
+      try {
+        await reloaded.request('board.load', { force: true })
+        await waitForBoardWork()
+        await reloaded.request('board.load', { force: true })
+        await waitForBoardWork()
+      } finally {
+        await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
+      assert.equal(actionLines(dir).length, 2)
+      assert.deepEqual(actionNoticeTitles(host), [{ title: 'Action due', body: ACTION_DUE }])
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('with Waits for you off, an action whose after task is already Done logs its open and due lines like with it on, and sends no notification', async () => {
+  const logs: Array<Array<Record<string, unknown>>> = []
+  const told: number[] = []
+  for (const notifyWaits of [true, false]) {
+    await withBoard(
+      { 'agent-a-ship-it.md': TASK_A, 'agent-a-other.md': OTHER_SPEC },
+      async (ctx) => {
+        const { dir, fake, worker, host } = ctx
+        await actionAfterDone(ctx)
+        await refreshUntil(worker, () => (actionLines(dir).length >= 2 ? true : undefined), 'the open and due lines')
+        await settle(worker, 1)
+        logs.push(eventLines(dir).map(({ id, time, ...line }) => line))
+        told.push(actionNoticeTitles(host).length)
+      },
+      { ...QUESTIONS_TEAM, settings: { notifyWaits } }
+    )
+  }
+  assert.deepEqual(logs[0], logs[1])
+  assert.deepEqual(logs[0].filter((line) => line.type === 'needs-you' && line.reason === 'action').map((line) => line.text), [
+    'action for you (2): grant the team read access to the provider console (after Other)',
+    'action 2 is due now that Other is Done: grant the team read access to the provider console (after Other)'
+  ])
+  assert.deepEqual(told, [1, 0])
+})
+
 test('with Finished work and reviews off, what the lead did with an answer is written to the log and shown as its toast but no desktop notification; the action for the person still is', () =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },

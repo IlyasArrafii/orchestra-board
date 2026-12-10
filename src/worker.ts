@@ -5097,11 +5097,17 @@ ${section}` }
         if (outcome) notices.push(outcome)
         if (acted.outcome !== 'for-you') continue
         drafts.push(actionDraft(question, false))
-        notices.push(actionForYouEvent(question, false))
-        // An action whose task is Done already is due at once: it needs no second line.
         const after = acted.after ? cardNamed(acted.after, all, { renamed }) : null
         if (after) question.afterKey = after.key
-        if (after?.column === 'Done') question.afterDue = true
+        if (after?.column === 'Done') {
+          // The action is due as the lead names it: its due line follows its open line in the same pass, and the due
+          // notification is the only one, so watch and a person with the board closed see it once, at once.
+          question.afterDue = true
+          drafts.push(actionDraft(question, true))
+          notices.push(actionForYouEvent(question, true))
+        } else {
+          notices.push(actionForYouEvent(question, false))
+        }
       }
       for (const question of state.questions) {
         if (!questionOpen(question) || !isAction(question) || !question.acted?.after || question.afterDue) continue
