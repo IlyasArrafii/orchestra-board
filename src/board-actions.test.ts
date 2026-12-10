@@ -32,7 +32,7 @@ import { CheckoutWait, CleanupWait, PickWait, ReadySince, ReviewWait, StartQueue
 import { EventLog, type CardsState, type LogLine } from './event-log'
 import { boardCards, cardReviewStatus, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionOpen, questionStatusText, removableFollowUp, triageTaskRows, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote, boardAuthor } from './shared/model'
 import { cleanupGroup, cleanupLines, mergeGroups } from './shared/merge-steps'
-import { cleanupAboutToRunText, recordTriageWorktree, type CardHistory } from './card-detail'
+import { cleanupAboutToRunText, recordTriageWorktree, setReadHistoryFileForTests, type CardHistory } from './card-detail'
 
 const NO_RUNS = '{"ok":true,"result":{"runs":[]}}'
 /** A team of Agent A (does the task) and Agent B (reviews it), as the README's example team. */
@@ -5121,6 +5121,83 @@ test('a card merged before the steps had kinds of their own shows its saved step
 
 test('a Merged card whose round failed with no report shows its saved legacy Merge steps and links to its Cleanup step', () => checkSavedLegacyMergeSteps('failed'))
 
+for (const code of ['EIO', 'EBUSY'] as const) {
+  nodeTest(`Clean up of a merged card handles a history read that fails with ${code}`, (t) => {
+    const merged = `${SHIP.trimEnd()}\n\n## Review\nMerged — 2026-11-09 10:00 UTC (user via Orchestra Board).\n`
+    const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Ship it', created_at: '2026-11-09 08:00:00' }
+    return withBoard(
+      { 'agent-a-ship-it.md': merged },
+      async ({ dir, bin, fake, worker }) => {
+        fake.tasks.push(task)
+        boardSees(bin, [task])
+        const file = join(dir, 'state', 'history', 'agent-a-ship-it.json')
+        const landing: MergeView = {
+          key: SHIP_KEY,
+          phase: 'merged',
+          base: 'main',
+          branch: 'orchestra/agent-a-ship-it',
+          commit: null,
+          totals: null,
+          steps: [],
+          conflicts: [],
+          message: null,
+          merge: null,
+          cleanup: 'A session was left open.',
+          cleanupLeft: true,
+          resolver: null,
+          updatedAt: '2026-11-09T10:00:00.000Z'
+        }
+        const before = JSON.stringify({ version: 1, savedAt: landing.updatedAt, rounds: [], branch: landing.branch, landing })
+        mkdirSync(dirname(file), { recursive: true })
+        writeFileSync(file, before)
+        await worker.request('board.load', { force: true })
+
+        const read = fsPromises.readFile
+        const error = Object.assign(new Error(`${code}: history read failed`), { code })
+        if (code === 'EIO') {
+          // The display reader bypasses the write test setter, but sees the same unreadable file.
+          t.mock.method(fsPromises, 'readFile', async (...args: Parameters<typeof read>) => {
+            if (args[0] === file) throw error
+            return read(...args)
+          })
+          syncBuiltinESMExports()
+        }
+        let reads = 0
+        setReadHistoryFileForTests(async (path) => {
+          if (path === file && (++reads === 1 || code === 'EIO')) throw error
+          return read(path, 'utf8')
+        })
+        try {
+          const postCount = mergePosts(worker).length
+          const { message } = (await worker.request('task.cleanup', { key: SHIP_KEY })) as { message: string }
+          assert.match(message, /^Closed 1 session of the task\./)
+          const updates = mergePosts(worker).slice(postCount).filter((view) => view.key === SHIP_KEY)
+          const failures = worker.logs.filter((line) => line.startsWith('The Merge section of "Ship it" was not updated after Clean up:'))
+          if (code === 'EIO') {
+            assert.deepEqual(failures, [`The Merge section of "Ship it" was not updated after Clean up: could not read the card's history at ${file}: EIO: history read failed`])
+            assert.equal(readFileSync(file, 'utf8'), before)
+            assert.ok(!updates.some((view) => view.cleanupResult))
+            assert.equal(reads, 1)
+          } else {
+            const history = JSON.parse(readFileSync(file, 'utf8')) as CardHistory
+            assert.equal(history.landing?.cleanup, message)
+            assert.equal(history.landing?.cleanupResult?.sessions.closed, 1)
+            assert.equal(history.landing?.cleanupLeft, false)
+            assert.deepEqual(updates.at(-1), history.landing)
+            assert.deepEqual(failures, [])
+            assert.equal(reads, 3, 'the cleanup read retries, then the save reads the history again')
+          }
+        } finally {
+          setReadHistoryFileForTests()
+          t.mock.restoreAll()
+          syncBuiltinESMExports()
+        }
+      },
+      { git: true, workers: [retained('task_1')] }
+    )
+  })
+}
+
 test('a Merged card that still holds sessions or its worktree offers Clean up, which runs the same steps; a refresh never cleans up', () => {
   const merged = `${SHIP.trimEnd()}\n\n## Review\nMerged — 2026-11-09 10:00 UTC (user via Orchestra Board).\n`
   const task: OrcaTaskRow = { id: 'task_1', spec: SHIP, status: 'completed', task_title: 'Agent A: Ship it', created_at: '2026-11-09 08:00:00' }
@@ -5154,6 +5231,7 @@ test('a Merged card that still holds sessions or its worktree offers Clean up, w
       assert.equal(second.message, `No session of the task was open. Removed the worktree and deleted the branch orchestra/agent-a-ship-it, was ${tip} (merged into main).`)
       assert.ok(!existsSync(wt) && !hasShipBranch(repo))
       assert.equal(await left(), null)
+      assert.ok(!worker.logs.some((line) => line.includes('was not updated after Clean up')))
     },
     { git: true, workers: [retained('task_1')] }
   ), () => removeTempFolder(wt))

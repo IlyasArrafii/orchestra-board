@@ -29,6 +29,8 @@ import {
   recordTriageItems,
   triageRounds,
   readCardHistory,
+  historyFile,
+  readHistoryForWrite,
   recordAssignment,
   recordPick,
   saveCardHistory,
@@ -5991,7 +5993,9 @@ ${section}` }
   ): Promise<void> {
     let saved = false
     try {
-      const history = await readCardHistory(folder, item.key)
+      const file = historyFile(folder, item.key)
+      if (!file) return
+      const history = await readHistoryForWrite(file, item.key)
       if (!history?.landing) return
       const next: MergeView = { ...history.landing, message: null, cleanup: message, cleanupLeft: left ?? (await leftAfterCleanup(folder, item)), cleanupResult: result, updatedAt: new Date().toISOString() }
       await writeLanding(folder, item, history.branch, next)
