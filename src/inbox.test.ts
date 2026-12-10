@@ -379,7 +379,7 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     const help = manual.split('## help\n')[1].split('\n## ')[0]
     assert.match(help, /\n {4}orchestra-board steer <task> "<update>" \[agent\]\n {49}send a running card's worker an update to its task\n {49}\[agent\]: the agent of the team sending it, who signs the Steer line\n/)
     assert.match(help, /\n {4}orchestra-board answer <task> <n> "<answer>" \[agent\]\n {49}send the person's answer to the lead's question n \(--dismiss, --done\)\n {49}\[agent\]: the agent of the team whose session relays the person's answer\n/)
-    for (const action of ['assign "<task>" "<agent>"', 'start "<task>" "<agent>"', 'review "<task>" "<agent>"', 'steer "<task>" --text-file "<file>" "<your id>"', 'remove "<task>" "<your id>"']) {
+    for (const action of ['assign "<task>" "<agent>"', 'start "<task>" "<agent>"', 'review "<task>" "<agent>"', 'steer "<task>" --text-file "<file>" "<agent>"', 'remove "<task>" "<agent>"']) {
       assert.ok(manual.includes(`    ${command} ${action}\n`), `${action.split(' ')[0]} runs the CLI`)
     }
     assert.ok(manual.includes(TEXT_RULE), 'text with shell characters goes through --text-file')
@@ -986,6 +986,31 @@ test('runtimeFolder is the folder the board runs from when it is a detached work
   assert.equal(await runtimeFolder(repo, runtime, async () => Promise.reject(new Error('not a git repository'))), null, 'git cannot read it')
 })
 
+test('ORCHESTRA.md uses the agent the person typed before falling back to the session agent', () => {
+  const manual = commandsText('team')
+  for (const heading of ['steer <task> "<update>" [agent]', 'answer <task> <n> "<answer>" [agent]', 'remove <task> [agent]']) {
+    const section = manual.split('\n## ' + heading + '\n')[1]?.split('\n## ')[0]
+    assert.ok(section, heading)
+    assert.match(section, /If the person typed an agent, put it last as they typed it, whatever this session is\./, heading)
+    assert.match(section, /If the person named no agent, put this session's own ID last when it is an agent of the team \(`agent <name>`\), and leave out "<agent>" otherwise\./, heading)
+  }
+})
+
+for (const runtime of [null, 'runtime']) {
+  test('the skill description lists the help commands ' + (runtime ? 'with' : 'without') + ' a runtime folder', () => {
+    const help = commandsText('team', runtime).split('\n## help\n')[1].split('\n## ')[0]
+    const helpCommands = new Set(Array.from(help.matchAll(/^ {4}orchestra-board (\S+)/gm), ([, command]) => command))
+    const description = skillText('team', runtime).match(/^description: (.+)$/m)?.[1]
+    assert.ok(description)
+    const commandList = description.match(/with a command \(([^)]+)\)/)?.[1]
+    assert.ok(commandList)
+    const skillCommands = commandList.split(', ').map((entry) => entry.split(' ')[0])
+    assert.deepEqual(skillCommands.sort(), [...helpCommands].sort())
+    assert.equal(skillCommands.includes('dev'), runtime !== null)
+    assert.match(commandList, /\breview, steer, remove\b/)
+  })
+}
+
 test("ORCHESTRA.md and the skill tell a session to show the lead's questions and ask the person, never answer itself, relay the answer with answer, and run questions when a watch starts", () => {
   const manual = commandsText('team')
   const watch = manual.split('## watch [<task> ...]\n')[1].split('\n## ')[0]
@@ -995,7 +1020,7 @@ test("ORCHESTRA.md and the skill tell a session to show the lead's questions and
   assert.match(watch, /--needs-you/)
   const answer = manual.split('## answer <task> <n> "<answer>" [agent]\n')[1].split('\n## ')[0]
   assert.match(answer, /^\nAsk the person, never answer yourself\. Write the person's answer, in their words, to a text file/)
-  assert.match(answer, /answer "<task>" <n> --text-file "<file>" "<your id>"/)
+  assert.match(answer, /answer "<task>" <n> --text-file "<file>" "<agent>"/)
   assert.match(answer, /--dismiss[^]*--done/)
   assert.match(manual, /\n## questions \[<task>\]\n/)
   assert.match(manual, /orchestra-board questions \[<task>\] {11}the lead's open questions/)
