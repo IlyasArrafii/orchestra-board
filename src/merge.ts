@@ -806,10 +806,15 @@ export function failingDetail(failing: FailingTests): string {
 
 /**
  * What a check command did: its exit code (null when it did not run or was stopped), the end of its output, and the
- * failing-tests block read from more of the output than the tail (null when it failed otherwise, or passed).
+ * failing-tests block read from more of the output than the tail (null when it failed otherwise, or passed). `held`
+ * says a process the check started still held its output open when the check settled; `stopped` says the stop ran by
+ * the shell's process ID, so the shell was still running at the limit or the abort.
  */
-export type CheckResult = { code: number | null; output: string; timedOut: boolean; failing: FailingTests | null }
+export type CheckResult = { code: number | null; output: string; timedOut: boolean; held: boolean; stopped: boolean; failing: FailingTests | null }
 export type CheckRunner = (command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, signal?: AbortSignal) => Promise<CheckResult>
+
+/** Allows final output and EOF to arrive after both the shell's exit and the time limit. */
+const CHECK_OUTPUT_DRAIN_MS = 500
 
 /**
  * Ends a check's tree: on Windows `taskkill` on the shell's process ID and every process listed under it, since the
@@ -833,11 +838,18 @@ export const runCheck: CheckRunner = (command, cwd, env, timeoutMs, signal) =>
     // Only the end of the output is kept, for the tail: the failing tests are read as the output streams.
     let output = ''
     let timedOut = false
+    let exited = false
+    let exitCode: number | null = null
+    let closed = false
+    let settled = false
+    let stopped = false
+    let drainTimer: NodeJS.Timeout | undefined
     // TAP prints a failure where it happens, and the spec reporter prints its block last, however far back it starts:
     // both keep what they need as the output streams, not what a window of the end holds.
     const tap = new TapReader(cwd)
     const spec = new SpecReader()
     const add = (chunk: unknown) => {
+      if (settled) return
       const text = String(chunk)
       output += text
       if (output.length > TAIL_WINDOW * 2) output = output.slice(-TAIL_WINDOW)
@@ -848,29 +860,60 @@ export const runCheck: CheckRunner = (command, cwd, env, timeoutMs, signal) =>
     // Decoded as a stream: a chunk can end inside a multi-byte character such as the runner's ✖.
     child.stdout?.setEncoding('utf8')
     child.stderr?.setEncoding('utf8')
-    const stop = () => {
-      // A shell that has exited is left alone: Windows may have given its process ID to another process by now, and
-      // `taskkill /T` would end that one with everything listed under it (src/run-watch.ts's killTree guards alike).
-      if (child.exitCode !== null || child.signalCode !== null) return
-      treeKill(child)
-    }
-    const timer = setTimeout(() => {
-      timedOut = true
-      stop()
-    }, mergeTiming.adjustCheckTimeout?.(timeoutMs) ?? timeoutMs)
-    signal?.addEventListener('abort', stop, { once: true })
-    child.stdout?.on('data', add)
-    child.stderr?.on('data', add)
-    const done = (code: number | null, extra = '') => {
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', stop)
+    // The check settles once, with the output read until then. Closing the board's ends of its output pipes here is
+    // all a stop past the shell's exit does: the process that holds them is not in the shell's tree any more.
+    const settle = (code: number | null, extra = '') => {
+      if (settled) return
+      settled = true
+      clearTimeout(limitTimer)
+      clearTimeout(drainTimer)
+      signal?.removeEventListener('abort', abort)
       // Colour is stripped here, before the tail is kept: the Merge section shows plain text.
       const all = stripAnsi(output + extra)
       const failing = code === 0 ? null : failingOf(spec.end(), tap.end())
-      resolve({ code, output: all.slice(-OUTPUT_TAIL), timedOut, failing })
+      child.stdout?.destroy()
+      child.stderr?.destroy()
+      resolve({ code, output: all.slice(-OUTPUT_TAIL), timedOut, held: !closed, stopped, failing })
     }
-    child.on('error', (error) => done(null, `\n${error.message}`))
-    child.on('close', (code) => done(code))
+    const settleAfterExit = () => {
+      if (!exited || settled) return
+      if (signal?.aborted) settle(exitCode)
+      // The exit event can arrive just before the last output or EOF, even for a check with no holder.
+      else if (timedOut) drainTimer ??= setTimeout(() => settle(exitCode), CHECK_OUTPUT_DRAIN_MS)
+    }
+    const stop = () => {
+      // A shell that has exited is left alone: Windows may have given its process ID to another process by now, and
+      // `taskkill /T` would end that one with everything listed under it (src/run-watch.ts's killTree guards alike).
+      if (stopped || child.exitCode !== null || child.signalCode !== null) return
+      stopped = true
+      treeKill(child)
+    }
+    const abort = () => {
+      stop()
+      settleAfterExit()
+    }
+    const limitTimer = setTimeout(() => {
+      timedOut = true
+      stop()
+      settleAfterExit()
+    }, mergeTiming.adjustCheckTimeout?.(timeoutMs) ?? timeoutMs)
+    child.stdout?.on('data', add)
+    child.stderr?.on('data', add)
+    child.on('exit', (code) => {
+      exited = true
+      exitCode = code
+      settleAfterExit()
+    })
+    child.on('error', (error) => {
+      closed = true
+      settle(null, `\n${error.message}`)
+    })
+    child.on('close', (code) => {
+      closed = true
+      settle(code)
+    })
+    if (signal?.aborted) abort()
+    else signal?.addEventListener('abort', abort, { once: true })
   })
 
 /** The folders of each package.json git tracks in a worktree (node_modules left out), the root first: where dependencies are linked. */
