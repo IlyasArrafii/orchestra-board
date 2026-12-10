@@ -648,7 +648,9 @@ async function idsIn(file: string): Promise<string[]> {
  * A line a `write` could not append (the file held by another program for a moment) is kept in memory, per folder, and
  * goes out first with the folder's next write or read, whichever comes first, with the time its event happened. A
  * kept line whose id is in the log by then is dropped, and the kept lines are capped like the log's other keys: a
- * worker that stops loses them. A read's own lines are not kept: the next read finds them again.
+ * worker that stops loses them. A read's own lines are not kept: a read whose append fails changes nothing in the
+ * memory, so the next read finds its lines again. A kept line wins over a read's copy of its id, with the fields only
+ * the board's own write knows (a removal's replacement) and the time its event happened.
  */
 export class EventLog {
   private readonly memories = new Map<string, Promise<{ memory: Memory; logged: Set<string> }>>()
@@ -749,9 +751,12 @@ export class EventLog {
           keys: was && was.column !== 'Done' ? [...was.keys] : []
         }
       }
+      // The ids this read records go in once its append worked, as the shown cards' keys do with `next`: a read that
+      // fails changes nothing in the memory, so the next read finds its lines again.
+      const other = [...memory.other]
       const written = (draft: LogDraft) => {
         const key = views.has(draft.card) ? draft.card : null
-        return logged.has(draft.id) || (key ? next[key].keys.includes(draft.id) : memory.other.includes(draft.id))
+        return logged.has(draft.id) || (key ? next[key].keys.includes(draft.id) : other.includes(draft.id))
       }
       // The stop mark's log line, if an earlier read wrote it: the line written first keeps the mark.
       const attentionWritten = (cardKey: string) => {
@@ -799,7 +804,7 @@ export class EventLog {
         const key = cardKeyOf(draft)
         const known = written(draft)
         if (key) next[key].keys = [...next[key].keys.filter((id) => id !== draft.id), draft.id].slice(-CARD_KEYS_LIMIT)
-        else if (!known) memory.other = [...memory.other, draft.id].slice(-OTHER_KEYS_LIMIT)
+        else if (!known) other.push(draft.id)
         if (known || (draft.type !== 'removed' && quiet(draft))) continue
         if (!memory.seeded && draft.type === 'removed') continue
         if (unmarked.has(draft.id)) {
@@ -810,9 +815,11 @@ export class EventLog {
       }
       // A card Done now keeps no keys: no read derives its events again.
       for (const view of Object.values(next)) if (view.column === 'Done') view.keys = []
-      // The kept lines go out with this read, also when it has none of its own.
+      // The kept lines go out with this read, also when it has none of its own. A failed append throws here, before
+      // the memory changes: the next read finds this read's lines again.
       const sent = await this.send(folder, startAfterTold(out), logged, false)
-      this.remember(next, memory.other, sent)
+      this.remember(next, other, sent)
+      memory.other = other
       memory.cards = next
       memory.seeded = true
       memory.consults = true
