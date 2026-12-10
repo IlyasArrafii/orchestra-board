@@ -14911,6 +14911,75 @@ test("the open details stop naming the run on an answer as soon as it reports, w
     QUESTIONS_TEAM
   ))
 
+/** Holds one pass at the selected boundary, then lands the first read of the ended triage before releasing it. */
+async function reportTriageDuringCleanupPass(ctx: Ctx, triage: OrcaTaskRow, after: 'announceCleanupHoldChanges' | 'checkTriages'): Promise<void> {
+  const { worker } = ctx
+  await waitForBoardWork()
+  const release = deferred()
+  let held = false
+  workerModule.setCleanupPassGateForTests(async (step) => {
+    if (step !== after) return
+    held = true
+    await release.promise
+  })
+  try {
+    await worker.request('board.load', { force: true })
+    await waitFor(() => held || undefined, WAIT_MS, `the pass after ${after}`)
+    triageReports(ctx, triage, ASKS)
+    await worker.request('board.load', { force: true })
+  } finally {
+    workerModule.setCleanupPassGateForTests(null)
+    release.resolve()
+  }
+}
+
+test('a Closed card announces the end of its cleanup wait when the triage reports after the comparison', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { fake, worker } = ctx
+      const triage = await triageWorks(ctx)
+      keepSessions(ctx)
+      assert.ok((await closeCard(worker)).message.endsWith(TRIAGE_WAITS))
+
+      await reportTriageDuringCleanupPass(ctx, triage, 'announceCleanupHoldChanges')
+      await waitForBoardWork()
+      const finished = worker.posts.filter((entry) => entry.event === 'cleanup.finished')
+      assert.equal(finished.length, 1, 'the queued pass finishes the cleanup once')
+      const changes = cleanupHoldPosts(worker)
+      assert.equal(changes.length, 1, 'the end of the wait was announced')
+      assert.ok(worker.posts.indexOf(changes[0]) < worker.posts.indexOf(finished[0]), 'the announcement comes before cleanup finishes')
+      assert.equal(releases(fake), 3, 'each session is released once')
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('a Merged card keeps the triage worktree comparison when the triage reports after triages were checked', () => {
+  let wt = ''
+  return runWithCleanup(() => withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      wt = taskACommit(dirname(dir), fake)
+      const triage = await triageWorks(ctx)
+      keepSessions(ctx)
+      await worker.request('task.merge', { key: TASK_A_KEY })
+      const merged = await mergeEnd(worker)
+      assert.equal(merged.phase, 'merged', merged.message ?? undefined)
+      assert.equal(merged.cleanup, TRIAGE_WAITS)
+      assert.ok(existsSync(wt))
+
+      await reportTriageDuringCleanupPass(ctx, triage, 'checkTriages')
+      await waitForBoardWork()
+      assert.equal(worker.posts.filter((entry) => entry.event === 'cleanup.finished').length, 1)
+      assert.ok(!existsSync(wt), 'the cleanup removed the worktree')
+      const comparison = historyOf(dir, 'agent-a-ship-it')?.linked?.find((entry) => entry.taskId === triage.id)?.worktree
+      assert.equal(comparison?.changed, null, 'history records that the triage left the worktree unchanged')
+    },
+    { ...QUESTIONS_TEAM, git: true }
+  ), () => removeTempFolder(wt))
+})
+
 test('when one of two runs a cleanup waits for ends, the open details name only the other and the cleanup still waits', () =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
@@ -15527,6 +15596,35 @@ test("a plugin reload between the start of the wait and the lead's report does n
         assert.equal(releases(fake), 3)
       } finally {
         await reloaded.request('board.load', { force: true }).catch(() => undefined)
+        await reloaded.deactivate()
+      }
+    },
+    QUESTIONS_TEAM
+  ))
+
+test('the first pass after reload finishes a cleanup whose last run already ended', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, host, worker } = ctx
+      const triage = await triageWorks(ctx)
+      keepSessions(ctx)
+      assert.ok((await closeCard(worker)).message.endsWith(TRIAGE_WAITS))
+      await waitForBoardWork()
+      await worker.deactivate()
+      assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [TASK_A_KEY] })
+      // The first comparison sees zero runs and has no earlier in-memory signature to compare against.
+      triageReports(ctx, triage, ASKS)
+      const reloadedHost = boardHost(dir, { storage: host.data().storage })
+      const reloaded = await mountCheckedWorker(workerModule, { host: reloadedHost })
+      try {
+        await reloaded.request('board.load', { force: true })
+        await waitForBoardWork()
+        assert.equal(reloaded.posts.filter((entry) => entry.event === 'cleanup.finished').length, 1)
+        assert.deepEqual(cleanupHoldPosts(reloaded), [])
+        assert.equal(releases(fake), 3)
+        assert.deepEqual(Object.keys(reloadedHost.data().storage.cleanupWait ?? {}), [])
+      } finally {
         await reloaded.deactivate()
       }
     },

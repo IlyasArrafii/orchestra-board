@@ -332,6 +332,13 @@ export function setAfterCleanupRunGateForTests(gate: typeof afterCleanupRunForTe
   afterCleanupRunForTests = gate
 }
 
+let cleanupPassGateForTests: ((after: 'announceCleanupHoldChanges' | 'checkTriages') => Promise<void>) | null = null
+
+/** Tests only: holds the pass at either boundary before automatic cleanup so a test can refresh the board there. */
+export function setCleanupPassGateForTests(gate: typeof cleanupPassGateForTests): void {
+  cleanupPassGateForTests = gate
+}
+
 /**
  * The detail a failed check's step reads: the stop, a held output past the time limit, the failing tests, or the
  * exit code. A stopped check reads as stopped even when a process outside the stopped tree held its output.
@@ -847,7 +854,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         const firstRead = !(await sent.seeded(folder))
         await step('notifyBoard', notifyBoard)
         // After notifyBoard: its questions step records what an answer run did, so a wait that run held reads as ended.
-        await step('announceCleanupHoldChanges', announceCleanupHoldChanges)
+        const cleanupReady = new Set<string>()
+        await step('announceCleanupHoldChanges', (folder) => announceCleanupHoldChanges(folder, cleanupReady))
+        if (cleanupPassGateForTests) await cleanupPassGateForTests('announceCleanupHoldChanges')
         await step('settleQueue', settleQueue)
         await step('sweepChecks', sweepChecks)
         await step('finishOutsideMerges', finishOutsideMerges)
@@ -857,8 +866,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         await step('sendBackReviews', sendBackReviews)
         await step('startReviews', startReviews)
         await step('checkTriages', checkTriages)
-        // After checkTriages: a triage that ended is compared with the task's worktree before the cleanup removes it.
-        await step('finishWaitingCleanups', finishWaitingCleanups)
+        if (cleanupPassGateForTests) await cleanupPassGateForTests('checkTriages')
+        // For known holds, cleanup uses this pass's comparison. checkTriages reads at least as new a board, so it can
+        // compare the ended triage with the task's worktree before cleanup removes it.
+        await step('finishWaitingCleanups', (folder) => finishWaitingCleanups(folder, cleanupReady))
         await step('sendBackTriages', sendBackTriages)
         await step('startTriages', startTriages)
         await step('startAnswers', (folder) => startAnswers(folder, firstRead))
@@ -2463,10 +2474,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
 
   /**
    * After each refresh: when the runs that hold a recorded cleanup wait change (one of several ended, or none is left),
-   * tells the card's open details to read again, before the pass reaches the held-back cleanup. A pass that reads the
-   * same runs posts nothing, and so does a card the wait no longer lists.
+   * tells the card's open details to read again. Marks a card ready for this pass's cleanup when no holds remain, after
+   * posting any change. A pass that reads the same runs posts nothing, and so does a card the wait no longer lists.
    */
-  async function announceCleanupHoldChanges(folder: string): Promise<void> {
+  async function announceCleanupHoldChanges(folder: string, cleanupReady: Set<string>): Promise<void> {
     const prefix = `${folder}\u0000`
     const waiting = await cleanupWait.keys(folder)
     const present = new Set(waiting.map((key) => `${prefix}${key}`))
@@ -2486,6 +2497,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       const before = cleanupHoldSignatures.get(id)
       cleanupHoldSignatures.set(id, now)
       if (before !== undefined && before !== now) orca.panels.post('cleanup.runsChanged', { key })
+      if (!holds.length) cleanupReady.add(key)
     }
   }
 
@@ -2541,11 +2553,12 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
 
   /**
    * After each refresh: a Done card whose cleanup waited for a lead's run (cleanUpCardResult) gets that cleanup, once, as
-   * soon as no such run is left: each one reported or stopped without a report. It runs through the card's queue and
-   * lock as Clean up does, so a Clean up click that got there first leaves nothing to do, and the cleanup never runs
-   * twice. The person has nothing to decide: the card's Merge section shows what it did, and so do the log and the event log.
+   * soon as this pass's comparison and the current read both find no run left. If a newer refresh first shows that the
+   * last run ended, the pass requested by that refresh compares the holds and announces the change before cleanup.
+   * A wait with no remembered holds can use the current read alone. The card's queue and lock keep cleanup from
+   * running twice when Clean up was clicked first.
    */
-  async function finishWaitingCleanups(folder: string): Promise<void> {
+  async function finishWaitingCleanups(folder: string, cleanupReady: ReadonlySet<string>): Promise<void> {
     // A refresh can see a moved card before its cleanup wait has moved. A settle that ran now would drop the entry
     // the rename is about to move, and the Done card's cleanup would never run by itself once the lead's run ended.
     while (renaming) await renaming
@@ -2553,6 +2566,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     let finished = false
     for (const key of await cleanupWait.keys(folder)) {
       if (stopped) return
+      if (!cleanupReady.has(key) && cleanupHoldSignatures.has(`${folder}\u0000${key}`)) continue
       const seen = fullItems.get(key)
       // A card the board does not show as Done yet (it read the board just before the verdict) waits for the next pass.
       if (!seen || seen.column !== 'Done' || (await runsHoldingCleanup(folder, seen)).length) continue
