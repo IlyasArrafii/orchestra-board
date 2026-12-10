@@ -19,12 +19,12 @@ export const QUESTIONS_MD = 'questions.md'
 
 /**
  * `seeded`: the board has read its triages once, so a question it adds now is news (the first read adds the questions
- * of the triages it already holds, and writes no event for them). `triages`: the Orca tasks of the triages read,
- * including those with no question on record that can still add questions from a later report read.
+ * of the triages it already holds, and writes no event for them). `triages`: the Orca tasks of the triages read.
+ * `pendingReports`: the triages read while their reports were unavailable. Older records start with none pending.
  */
-export type QuestionsState = { version: 1; seeded: boolean; triages: string[]; questions: QuestionRecord[] }
+export type QuestionsState = { version: 1; seeded: boolean; triages: string[]; pendingReports: string[]; questions: QuestionRecord[] }
 
-export const emptyQuestions = (): QuestionsState => ({ version: 1, seeded: false, triages: [], questions: [] })
+export const emptyQuestions = (): QuestionsState => ({ version: 1, seeded: false, triages: [], pendingReports: [], questions: [] })
 
 const fileOf = (folder: string, name: string) => join(folder, STATE_DIR, name)
 
@@ -35,7 +35,13 @@ export async function readQuestions(folder: string): Promise<QuestionsState> {
   try {
     const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<QuestionsState>
     if (parsed?.version !== 1 || !Array.isArray(parsed.questions)) return emptyQuestions()
-    return { version: 1, seeded: parsed.seeded === true, triages: Array.isArray(parsed.triages) ? parsed.triages.filter((id) => typeof id === 'string') : [], questions: parsed.questions }
+    return {
+      version: 1,
+      seeded: parsed.seeded === true,
+      triages: Array.isArray(parsed.triages) ? parsed.triages.filter((id) => typeof id === 'string') : [],
+      pendingReports: Array.isArray(parsed.pendingReports) ? parsed.pendingReports.filter((id) => typeof id === 'string') : [],
+      questions: parsed.questions
+    }
   } catch {
     return emptyQuestions()
   }
@@ -92,8 +98,8 @@ export function openCounts(state: Pick<QuestionsState, 'questions'>): Map<string
   return counts
 }
 
-/** A triage of a card that finished with a report: the questions it asked are read from its items. */
-export type FinishedTriage = { card: string; title: string; spec: string | null; triage: string; taskId: string; round: number | null; lead: string; at: string; items: TriageItem[] }
+/** A finished triage. Its items are null while the report is unavailable. */
+export type FinishedTriage = { card: string; title: string; spec: string | null; triage: string; taskId: string; round: number | null; lead: string; at: string; items: TriageItem[] | null }
 
 /** The triage report's line a question came from, written back in the report's own format (History's is model.ts's). */
 function reportLine(item: TriageItem): string {
@@ -103,21 +109,31 @@ function reportLine(item: TriageItem): string {
 
 /**
  * Adds questions numbered after the card's last, in the order each triage asked them. A new triage's question adds
- * nothing if an open question of the card has the same words. A triage read before can add questions only if it has
- * none on record, and then checks for repeats in every status. Returns the additions and `quiet` on the first read.
+ * nothing if an open question of the card has the same words. A triage read without its report can add questions
+ * when that report arrives, checking for repeats in every status. Returns the additions and `quiet` on the first read.
  */
 export function addQuestions(state: QuestionsState, triages: FinishedTriage[]): { added: QuestionRecord[]; quiet: boolean } {
   const quiet = !state.seeded
   const added: QuestionRecord[] = []
   const read = new Set(state.triages)
+  const pending = new Set(state.pendingReports)
   const recorded = new Set(state.questions.map((question) => question.triageTask))
   for (const triage of [...triages].sort((a, b) => a.at.localeCompare(b.at))) {
-    if (recorded.has(triage.taskId)) continue
     const readBefore = read.has(triage.taskId)
+    if (readBefore && !pending.has(triage.taskId)) continue
+    if (recorded.has(triage.taskId)) {
+      pending.delete(triage.taskId)
+      continue
+    }
     if (!readBefore) {
       read.add(triage.taskId)
       state.triages.push(triage.taskId)
     }
+    if (triage.items === null) {
+      pending.add(triage.taskId)
+      continue
+    }
+    pending.delete(triage.taskId)
     for (const item of triage.items) {
       if (!isQuestionOutcome(item.outcome)) continue
       const text = item.detail || item.text
@@ -149,6 +165,7 @@ export function addQuestions(state: QuestionsState, triages: FinishedTriage[]): 
       recorded.add(triage.taskId)
     }
   }
+  state.pendingReports = [...pending]
   state.seeded = true
   return { added, quiet }
 }
