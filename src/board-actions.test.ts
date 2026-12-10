@@ -11025,6 +11025,10 @@ test("limit 3, automatic reviews: a report starts the card's review and the queu
     {},
     async ({ dir, bin, fake, worker }) => {
       await waitFor(() => notices(worker).find((message) => message === 'New tasks from inbox/. Started "Task 1" by Agent A, "Task 2" by Agent A, "Task 3" by Agent A. Assigned and queued (3 of 3 workers busy): "Task 4" for Agent A.'))
+      // The inbox import's pass began on a read from before the three started cards were on the board. A read with
+      // the report during that pass frees Task 1's slot to the queued card before the review step sees the report.
+      // Letting the import settle first makes every later pass begin on a read that lists the started cards.
+      await settle(worker)
       // Task 1's worker reports: the pass that reads it starts the review first, and the review holds Task 1's slot for
       // the rest of that pass, before the board's read lists the review's spec.
       reported(fake, bin, 'Task 1')
