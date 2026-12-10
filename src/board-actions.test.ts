@@ -10823,6 +10823,11 @@ test('limit 3, automatic reviews: two workers that report in the same pass both 
     {},
     async ({ dir, bin, fake, worker }) => {
       await waitFor(() => notices(worker).find((message) => message.endsWith('Assigned and queued (3 of 3 workers busy): "Task 4" for Agent A, "Task 5" for Agent A.')))
+      // The inbox import's pass began on a read from before its three started cards were cards, so its hold for the
+      // cards of that read does not cover them: a read with the reports that lands in that pass frees their slots to a
+      // queued card before its review step sees them. Letting the import's work settle first makes every later pass
+      // begin on a read that lists them, so both reviews start in that pass.
+      await settle(worker)
       reported(fake, bin, 'Task 1', 'Task 2')
       await worker.request('board.load', { force: true })
       await reviewTaskOf(dir, fake, 'task-1')
