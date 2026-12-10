@@ -104,7 +104,7 @@ test('the landing shape passes on a clean task and checkout, and says which chec
     writeFileSync(join(wt, 'stray.txt'), 'x')
     const dirty = await shape()
     assert.equal(dirty[2].state, 'failed')
-    assert.match(dirty[2].detail, /stray\.txt/)
+    assert.equal(dirty[2].detail, `Uncommitted in ${wt}: stray.txt (untracked).`)
     rmSync(join(wt, 'stray.txt'))
 
     // A message that is not <type>: <summary>.
@@ -135,6 +135,29 @@ test('the landing shape passes on a clean task and checkout, and says which chec
       ],
       more: 0
     })
+  }, () => cleanup())
+})
+
+test("the task's worktree check names each file with its kind, an empty untracked one too", async () => {
+  const { repo, wt, cleanup } = repoWithTask(1)
+  return runWithCleanup(async () => {
+    writeFileSync(join(wt, 'Board'), '')
+    writeFileSync(join(wt, 'notes.md'), 'changed\n')
+    const steps = await shapeSteps(gitCall, { commit: await readTaskCommit(gitCall, repo, BRANCH, 'main'), base: 'main', worktree: wt, checkout: { root: repo, uncommitted: async () => [] } })
+    assert.equal(steps[2].state, 'failed')
+    assert.equal(steps[2].detail, `Uncommitted in ${wt}: notes.md (modified), Board (untracked, empty file).`)
+  }, () => cleanup())
+})
+
+test("the task's worktree check names five files with their kinds, then counts the rest", async () => {
+  const { repo, wt, cleanup } = repoWithTask(1)
+  return runWithCleanup(async () => {
+    for (const name of ['a.txt', 'b.txt', 'c.txt', 'd.txt', 'e.txt', 'f.txt']) writeFileSync(join(wt, name), 'x\n')
+    const steps = await shapeSteps(gitCall, { commit: await readTaskCommit(gitCall, repo, BRANCH, 'main'), base: 'main', worktree: wt, checkout: { root: repo, uncommitted: async () => [] } })
+    assert.equal(
+      steps[2].detail,
+      `Uncommitted in ${wt}: a.txt (untracked), b.txt (untracked), c.txt (untracked), d.txt (untracked), e.txt (untracked) and 1 more.`
+    )
   }, () => cleanup())
 })
 

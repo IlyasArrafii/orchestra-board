@@ -43,7 +43,6 @@ import {
   outsideMerge,
   otherSessionsIn,
   porcelainEntries,
-  porcelainPaths,
   readBoardHome,
   readNoTerminalSessions,
   readRuns,
@@ -1153,12 +1152,6 @@ test('git status entries name each kind of change, and a rename or copy its new 
   )
 })
 
-test('git status paths: a rename names its new path, and a path with spaces is kept whole', () => {
-  assert.deepEqual(porcelainPaths(''), [])
-  assert.deepEqual(porcelainPaths(' M README.md\0R  src/new name.ts\0src/old.ts\0?? notes.txt\0'), ['README.md', 'src/new name.ts', 'notes.txt'])
-  assert.deepEqual(porcelainPaths('C  copy.ts\0from.ts\0 D gone.ts\0'), ['copy.ts', 'gone.ts'])
-})
-
 test('the merge check reads each file with its kind, apart from the board files', () =>
   withRepo(async (repo, team) => {
     assert.deepEqual(await uncommittedEntries(repo, team), [])
@@ -1545,7 +1538,30 @@ test('a worktree with uncommitted changes is never removed, even when its branch
   const { deps, orcaCalls } = fakeCleanup({ worktrees: TASK_WORKTREES, git: (args) => (args[0] === 'status' ? ' M src/a.ts\u0000?? notes.txt\u0000' : gone(args)) })
   const message = await cleanUpTask(deps, { ...TEAM_INPUT, repoRoot: CHECKOUT, taskIds: ['task_2'], branch: 'orchestra/agent-a-ship', merged: true })
   assert.deepEqual(removes(orcaCalls), [])
-  assert.equal(message, 'No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes (src/a.ts, notes.txt).')
+  assert.equal(message, 'No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes (src/a.ts (modified), notes.txt (untracked)).')
+})
+
+test('Clean up names an empty untracked file in the worktree as untracked and empty', () =>
+  withTaskBranch(async ({ repo, team, wt, deps }) => {
+    git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'merge', '-q', '--no-edit', 'orchestra/ship')
+    writeFileSync(join(wt, 'Board'), '')
+    const kept = await cleanUpTask(deps, { ...teamOf(team), repoRoot: repo, taskIds: [], branch: 'orchestra/ship', merged: true })
+    assert.equal(kept, 'Kept the worktree and the branch orchestra/ship: its worktree has uncommitted changes (Board (untracked, empty file)).')
+    assert.ok(hasBranch(repo) && existsSync(join(wt, 'Board')), 'the worktree and the empty file stay')
+  }))
+
+test('Clean up names five uncommitted files with their kinds, then counts the rest', async () => {
+  const files = ['a.txt', 'b.txt', 'c.txt', 'd.txt', 'e.txt', 'f.txt']
+  const { deps, orcaCalls } = fakeCleanup({
+    worktrees: TASK_WORKTREES,
+    git: (args) => (args[0] === 'status' ? files.map((file) => `?? ${file}\u0000`).join('') : gone(args))
+  })
+  assert.equal(
+    await cleanUpTask(deps, SHIP_INPUT),
+    'No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes ' +
+      '(a.txt (untracked), b.txt (untracked), c.txt (untracked), d.txt (untracked), e.txt (untracked) and 1 more).'
+  )
+  assert.deepEqual(removes(orcaCalls), [])
 })
 
 /**
@@ -1711,7 +1727,7 @@ test('Clean up once the held folder is free removes the worktree and deletes the
 test("a worktree that is still a git worktree is checked as before, also when Orca's last removal of it failed", async () => {
   return runWithCleanup(async () => {
     const changed = fakeCleanup({ worktrees: HELD_WORKTREES, git: (args) => (args[0] === 'status' ? ' M src/a.ts\u0000' : keptBranch(args)) })
-    assert.equal(await cleanUpTask(changed.deps, SHIP_INPUT), 'No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes (src/a.ts).')
+    assert.equal(await cleanUpTask(changed.deps, SHIP_INPUT), 'No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes (src/a.ts (modified)).')
     assert.ok(changed.gitCalls.some((call) => call.args[0] === 'status' && call.cwd === 'C:/wt/ship'))
     assert.deepEqual(removes(changed.orcaCalls), [])
 
@@ -1777,20 +1793,20 @@ test("a worktree Orca half removed whose folder is still held gives the held-ope
 })
 
 test("with Orca's removal half done, a modified file, an untracked file and a deletion with a change staged each keep the worktree", async () => {
-  for (const [status, file] of [
-    [' M', 'src/a.ts'],
-    ['??', 'notes.txt'],
-    ['AD', 'src/gone.ts']
+  for (const [status, file, kind] of [
+    [' M', 'src/a.ts', 'modified'],
+    ['??', 'notes.txt', 'untracked'],
+    ['AD', 'src/gone.ts', 'deleted']
   ] as const) {
     const { deps, orcaCalls } = fakeCleanup({ worktrees: HELD_WORKTREES, git: (args) => (args[0] === 'status' ? `${status} ${file}\u0000` : keptBranch(args)) })
-    assert.equal(await cleanUpTask(deps, SHIP_INPUT), `No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes (${file}).`)
+    assert.equal(await cleanUpTask(deps, SHIP_INPUT), `No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes (${file} (${kind})).`)
     assert.deepEqual(removes(orcaCalls), [], `${status} keeps it`)
   }
 })
 
 test("without Orca's removal half done, a worktree holding only deletions is kept for uncommitted changes", async () => {
   const { deps, orcaCalls } = fakeCleanup({ worktrees: TASK_WORKTREES, git: orcaDeletionsOnly })
-  assert.equal(await cleanUpTask(deps, SHIP_INPUT), 'No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes (src/a.ts, src/b.ts).')
+  assert.equal(await cleanUpTask(deps, SHIP_INPUT), 'No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes (src/a.ts (deleted), src/b.ts (deleted)).')
   assert.deepEqual(removes(orcaCalls), [])
 })
 
@@ -1999,7 +2015,7 @@ test('Clean up keeps a half-removed worktree for the untracked file no rule igno
     const { orca, calls } = heldCleanup(repo, worktree, rows)
     const { message } = await cleanUpTaskResult({ orca, git: gitCall }, { ...TEAM_INPUT, repoRoot: repo, taskIds: ['task_2'], branch: 'orchestra/agent-a-ship', merged: true })
     assert.deepEqual(removes(calls), [])
-    assert.equal(message, 'No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes (notes.txt).')
+    assert.equal(message, 'No session of the task was open. Kept the worktree and the branch orchestra/agent-a-ship: its worktree has uncommitted changes (notes.txt (untracked)).')
     assert.ok(!message.includes('node_modules') && !message.includes('sub/build'), message)
     assert.ok(existsSync(worktree), 'the worktree stays')
   }))
@@ -2429,7 +2445,7 @@ test('a merged branch whose worktree holds uncommitted work is kept until that w
     git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'merge', '-q', '--no-edit', 'orchestra/ship')
     writeFileSync(join(wt, 'notes.txt'), 'scratch\n')
     const kept = await cleanUpTask(deps, { ...teamOf(team), repoRoot: repo, taskIds: [], branch: 'orchestra/ship', merged: true })
-    assert.equal(kept, 'Kept the worktree and the branch orchestra/ship: its worktree has uncommitted changes (notes.txt).')
+    assert.equal(kept, 'Kept the worktree and the branch orchestra/ship: its worktree has uncommitted changes (notes.txt (modified)).')
     assert.ok(hasBranch(repo) && statSync(join(wt, 'notes.txt')).isFile())
     git(wt, 'checkout', '--', 'notes.txt')
     const tip = tipOf(repo)
