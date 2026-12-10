@@ -367,14 +367,14 @@ type ReadHistoryFile = (file: string) => Promise<string>
 let readHistoryFileForTests: ReadHistoryFile | undefined
 
 /**
- * Makes the read that starts a history write fail as a test needs, with the code the real read would answer; pass
- * nothing to restore the real read. The board's own code never sets it.
+ * Makes the read that starts a history write or a cleanup's Merge section update fail as a test needs, with the
+ * code the real read would answer. Pass nothing to restore the real read. The board's own code never sets it.
  */
 export function setReadHistoryFileForTests(readFileOf?: ReadHistoryFile): void {
   readHistoryFileForTests = readFileOf
 }
 
-/** A card's history from its file's text: null when the text is not JSON or not a version 1 history with a rounds list. */
+/** Throws when the text is not JSON. Returns null when it is not a version 1 history with a rounds list. */
 function parseCardHistory(text: string, key: string): CardHistory | null {
   const history = JSON.parse(text.replace(/^﻿/, '')) as Partial<CardHistory> | null
   if (history?.version !== 1 || !Array.isArray(history.rounds)) return null
@@ -384,11 +384,11 @@ function parseCardHistory(text: string, key: string): CardHistory | null {
 }
 
 /**
- * The history a write starts from: an empty one (null) only when the file is not there. A read Windows refuses for a
- * moment is tried again as writeWhole's rename is; any other failed read throws with the file and its error, without
- * writing, so a write never replaces a history it could not read.
+ * The history a write starts from: null when the file is missing or its text is not a card history. A read Windows
+ * refuses for a moment is tried again as writeWhole's rename is. Other read failures throw with the file and its
+ * error, so a write never replaces a history it could not read.
  */
-async function readHistoryForWrite(file: string, key: string): Promise<CardHistory | null> {
+export async function readHistoryForWrite(file: string, key: string): Promise<CardHistory | null> {
   let text: string
   try {
     text = await retryRefused(() => (readHistoryFileForTests ? readHistoryFileForTests(file) : readFile(file, 'utf8')))
