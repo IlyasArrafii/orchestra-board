@@ -674,6 +674,7 @@ orca plugin logs local.orchestra-board
 Notes:
 
 - The editor bundle takes in `src/shared/` and `src/protocol.ts` as well as `ui/src/`, so a change there can need the rebuild and the commit of `editor/` too. The build replaces the entire `editor/` directory. `bun run lint` in `ui/` runs the build, compares the contents of `editor/` with Git's index, and names each differing file. Run `bun run build` and commit `editor/` to fix it.
+- The build runs the Tailwind CLI that the UI's dependencies installed, found from `ui/` the way an import is, and needs no network, so any checkout or worktree under the workspace folder builds.
 - `ui/bun.lock` is for a standalone `bun install` inside `ui/`, which works for building but puts `node_modules` in the plugin folder.
 - Type checking `src/` needs Node's typings: extend `.orca/types/tsconfig.json` in a scratch tsconfig and add `node` to `types`.
 - Orca reloads the plugin on every save in a development folder, so it can crash briefly while several files change. `orca plugin list` should show `running` when you are done.
