@@ -431,30 +431,59 @@ async function renameInSpecs(
   }
 }
 
+type SpecMove = [name: string, next: string]
+
+let taskListingForTests: (() => string[]) | undefined
+
+/**
+ * Tests only: the names the move planning reads from tasks/. A case-insensitive filesystem cannot hold two names
+ * that differ only in case side by side, so a test hands the planning both. Calling with no argument restores the
+ * real listing.
+ */
+export function setTaskListingForTests(listing?: () => string[]): void {
+  taskListingForTests = listing
+}
+
 /**
  * The spec moves of an agent going from `oldId` to `newId` (<old>-<rest> → <new>-<rest>, by spec name). Refused when
- * a target already exists or two specs would move to the same target. Old links rely on the original suffix.
+ * an existing file holds a target: every spec that would move onto it is named, with its own target. Refused too when
+ * two or more specs would move onto one name that no file holds (targets compared without case): each group's specs
+ * are named with their own target, and groups are separated by `; `. A rename with both kinds holds both sentences,
+ * the existing-file one first. Each sentence lists its specs sorted by the spec's name (the default string sort).
+ * Old links rely on the original suffix.
  */
 async function planSpecMoves(teamFolder: string, oldId: string, newId: string, ids: string[]): Promise<Map<string, string>> {
   const tasks = join(teamFolder, 'tasks')
   const moves = new Map<string, string>()
   if (!existsSync(tasks)) return moves
-  const entries = await readdir(tasks)
+  const entries = taskListingForTests ? taskListingForTests() : await readdir(tasks)
   for (const file of entries.filter((file) => file.endsWith('.md'))) {
     const name = file.slice(0, -3)
     if (specOwner(name, ids) === oldId) moves.set(name, `${newId}-${name.slice(oldId.length + 1)}`)
   }
   const occupied = new Set(entries.map(foldOrdinalCase))
-  const clashes = [...moves].filter(([, next]) => {
+  const ontoExistingFile: SpecMove[] = []
+  const sharingAName = new Map<string, SpecMove[]>()
+  for (const [name, next] of [...moves].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     const target = foldOrdinalCase(`${next}.md`)
-    if (occupied.has(target)) return true
-    occupied.add(target)
-    return false
-  })
-  if (clashes.length) {
-    const list = clashes.map(([name, next]) => `tasks/${name}.md → tasks/${next}.md`).join(', ')
-    fail([`Renaming ${oldId} to ${newId} would move a spec onto a file that already exists (${list}). Rename or remove that file first, or choose another name.`])
+    if (occupied.has(target)) {
+      ontoExistingFile.push([name, next])
+      continue
+    }
+    const group = sharingAName.get(target)
+    if (group) group.push([name, next])
+    else sharingAName.set(target, [[name, next]])
   }
+  const list = (group: SpecMove[]) => group.map(([name, next]) => `tasks/${name}.md → tasks/${next}.md`).join(', ')
+  const errors: string[] = []
+  if (ontoExistingFile.length) {
+    errors.push(`Renaming ${oldId} to ${newId} would move a spec onto a file that already exists (${list(ontoExistingFile)}). Rename or remove that file first, or choose another name.`)
+  }
+  const shared = [...sharingAName.values()].filter((group) => group.length > 1)
+  if (shared.length) {
+    errors.push(`Renaming ${oldId} to ${newId} would move more than one spec onto the same name (${shared.map(list).join('; ')}). Rename or remove all but one of them first, or choose another name.`)
+  }
+  if (errors.length) fail(errors)
   return moves
 }
 
@@ -551,7 +580,7 @@ export async function saveAgent(
   const movesId = current !== null && current !== agent.id
   const renamed = previous !== null && (movesId || previous.name !== agent.name)
   const from = previous ? { ids: [previous.id, ...renamedFrom(previous.id, config.renamed)], name: previous.name } : null
-  // Planned before anything is written, so a rename that would move a spec onto an existing file changes nothing.
+  // Planned before anything is written, so a refused move changes nothing.
   const moves = current && movesId ? await planSpecMoves(teamFolder, current, agent.id, [...ids, agent.id]) : new Map<string, string>()
   if (current && movesId) {
     if (config.board.lead === current) config.board = { ...config.board, lead: agent.id }

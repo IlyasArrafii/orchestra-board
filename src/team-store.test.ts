@@ -6,7 +6,7 @@ import { assert, test } from 'orca/testing'
 import { removeTempFolder, runWithCleanup } from './test-temp-folder'
 import { setRenameWholeFileForTests } from './task-actions'
 import type { Agent } from './protocol'
-import { agentIdAfterSave, DEFAULT_BOARD, normalizeBoard, deleteAgent, deleteTeam, followRename, idFromName, normalizePrompt, normalizeRenamed, PRESET_ROLES, readConfig, readTeamState, renameAgentLines, renamePromptHeading, saveAgent, saveBoard, saveTeam } from './team-store'
+import { agentIdAfterSave, DEFAULT_BOARD, normalizeBoard, deleteAgent, deleteTeam, followRename, idFromName, normalizePrompt, normalizeRenamed, PRESET_ROLES, readConfig, readTeamState, renameAgentLines, renamePromptHeading, saveAgent, saveBoard, saveTeam, setTaskListingForTests } from './team-store'
 import { steerFile } from './task-actions'
 
 function folder(specName: string): string {
@@ -77,6 +77,70 @@ test('renaming an agent refuses an existing spec target with different case', ()
     assert.equal(readFileSync(target, 'utf8'), 'existing spec\n')
     assert.deepEqual((await readConfig(dir)).agents.map((entry) => entry.id), ['agent-a'])
   }, 'Agent-A-fix.md'))
+
+test('a rename that would move two specs onto one name is refused with both specs named', () =>
+  withFolder(async (dir) => {
+    const [originalAgent] = (await readConfig(dir)).agents
+    writeFileSync(join(dir, 'tasks', 'agent-a-fix.md'), 'spec\n')
+    setTaskListingForTests(() => ['agent-a-fix.md', 'Agent-A-fix.md'])
+    try {
+      await assert.rejects(
+        () => saveAgent(dir, { ...originalAgent, name: 'Agent Z' }, '# Agent Z', false),
+        (error) => error instanceof Error && error.message === 'Renaming agent-a to agent-z would move more than one spec onto the same name (tasks/Agent-A-fix.md → tasks/agent-z-fix.md, tasks/agent-a-fix.md → tasks/agent-z-fix.md). Rename or remove all but one of them first, or choose another name.'
+      )
+    } finally {
+      setTaskListingForTests()
+    }
+    assert.deepEqual((await readConfig(dir)).agents.map((entry) => entry.id), ['agent-a'])
+    assert.deepEqual(readdirSync(join(dir, 'tasks')).sort(), ['agent-a-fix.md', 'agent-a-old-task.md'])
+  }))
+
+test('two specs that would move onto a name an existing file holds are both named in the existing-file refusal', () =>
+  withFolder(async (dir) => {
+    const [originalAgent] = (await readConfig(dir)).agents
+    writeFileSync(join(dir, 'tasks', 'agent-z-fix.md'), 'left behind\n')
+    setTaskListingForTests(() => ['agent-a-fix.md', 'Agent-A-fix.md', 'agent-z-fix.md'])
+    try {
+      await assert.rejects(
+        () => saveAgent(dir, { ...originalAgent, name: 'Agent Z' }, '# Agent Z', false),
+        (error) => error instanceof Error && error.message === 'Renaming agent-a to agent-z would move a spec onto a file that already exists (tasks/Agent-A-fix.md → tasks/agent-z-fix.md, tasks/agent-a-fix.md → tasks/agent-z-fix.md). Rename or remove that file first, or choose another name.'
+      )
+    } finally {
+      setTaskListingForTests()
+    }
+    assert.deepEqual((await readConfig(dir)).agents.map((entry) => entry.id), ['agent-a'])
+    assert.equal(readFileSync(join(dir, 'tasks', 'agent-z-fix.md'), 'utf8'), 'left behind\n')
+  }))
+
+test('a rename that would both share a name and move a spec onto an existing file holds both refusals, the existing-file one first', () =>
+  withFolder(async (dir) => {
+    const [originalAgent] = (await readConfig(dir)).agents
+    writeFileSync(join(dir, 'tasks', 'agent-z-plan.md'), 'left behind\n')
+    setTaskListingForTests(() => ['agent-a-fix.md', 'Agent-A-fix.md', 'agent-a-plan.md', 'agent-z-plan.md'])
+    try {
+      await assert.rejects(
+        () => saveAgent(dir, { ...originalAgent, name: 'Agent Z' }, '# Agent Z', false),
+        (error) => error instanceof Error && error.message === 'Renaming agent-a to agent-z would move a spec onto a file that already exists (tasks/agent-a-plan.md → tasks/agent-z-plan.md). Rename or remove that file first, or choose another name. Renaming agent-a to agent-z would move more than one spec onto the same name (tasks/Agent-A-fix.md → tasks/agent-z-fix.md, tasks/agent-a-fix.md → tasks/agent-z-fix.md). Rename or remove all but one of them first, or choose another name.'
+      )
+    } finally {
+      setTaskListingForTests()
+    }
+    assert.deepEqual((await readConfig(dir)).agents.map((entry) => entry.id), ['agent-a'])
+  }))
+
+test('each group of specs that would share a name is listed apart, the specs sorted by name', () =>
+  withFolder(async (dir) => {
+    const [originalAgent] = (await readConfig(dir)).agents
+    setTaskListingForTests(() => ['agent-a-fix.md', 'Agent-A-fix.md', 'agent-a-plan.md', 'Agent-A-plan.md'])
+    try {
+      await assert.rejects(
+        () => saveAgent(dir, { ...originalAgent, name: 'Agent Z' }, '# Agent Z', false),
+        (error) => error instanceof Error && error.message === 'Renaming agent-a to agent-z would move more than one spec onto the same name (tasks/Agent-A-fix.md → tasks/agent-z-fix.md, tasks/agent-a-fix.md → tasks/agent-z-fix.md; tasks/Agent-A-plan.md → tasks/agent-z-plan.md, tasks/agent-a-plan.md → tasks/agent-z-plan.md). Rename or remove all but one of them first, or choose another name.'
+      )
+    } finally {
+      setTaskListingForTests()
+    }
+  }))
 
 test('teams and agents save to team.json and their prompt files', () =>
   withFolder(async (dir) => {
