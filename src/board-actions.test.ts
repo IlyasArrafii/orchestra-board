@@ -2866,6 +2866,7 @@ test('a --no-ff merge made outside the board moves the Under Review card to Done
       boardSees(bin, [task])
       const open = (await worker.request('board.load', { force: true })) as BoardResult
       assert.equal(open.ok && open.snapshot.items.find((item) => item.key === 'spec:agent-a-ship-it')?.column, 'Under Review')
+      assert.equal(existsSync(join(dir, 'state', 'history', 'agent-a-ship-it.json')), false)
       git(repo, 'merge', '-q', '--no-ff', '-m', 'Merge orchestra/agent-a-ship-it', 'orchestra/agent-a-ship-it')
       const merge = String(git(repo, 'rev-parse', '--short', 'HEAD')).trim()
 
@@ -15492,6 +15493,88 @@ nodeTest("a merge whose Merged mark failed is finished by the next refresh as th
     { git: true, agents: [AGENT_B], workers: [retained('task_1'), retained('task_2')] }
   ), () => removeTempFolder(wt))
 })
+
+for (const code of ['EBUSY', 'EIO'] as const) {
+  nodeTest(`the merge check recovers the board's own merge after a history read fails with ${code}`, (t) => {
+    let wt = ''
+    return runWithCleanup(() => withBoard(
+      { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
+      async ({ dir, bin, fake, worker }) => {
+        wt = shipCommits(dirname(dir), fake, 1)
+        const tasks = approvedShip()
+        fake.tasks.push(...tasks)
+        boardSees(bin, tasks)
+        await settle(worker, 1)
+        const spec = join(dir, 'tasks', 'agent-a-ship-it.md')
+        const file = join(dir, 'state', 'history', 'agent-a-ship-it.json')
+        const mergedLines = () => reviewLinesOf(readFileSync(spec, 'utf8')).filter((line) => line.startsWith('Merged — '))
+        const doneNotices = () => notices(worker).filter((notice) => notice.includes('is Done · Merged'))
+        setRenameWholeFileForTests(async (from, to) => {
+          if (to === spec) throw new Error('spec could not be replaced')
+          await rename(from, to)
+        })
+        try {
+          await worker.request('task.merge', { key: SHIP_KEY })
+          const failed = await mergeEnd(worker)
+          assert.equal(failed.phase, 'merged')
+          assert.match(failed.message ?? '', /could not mark the card Merged/)
+          await waitForBoardWork()
+          assert.match(historyOf(dir, 'agent-a-ship-it')?.landing?.message ?? '', /could not mark the card Merged/)
+          assert.deepEqual(mergedLines(), [])
+        } finally {
+          setRenameWholeFileForTests()
+        }
+
+        const read = fsPromises.readFile
+        const error = Object.assign(new Error(`${code}: history read failed`), { code })
+        let failures = 0
+        t.mock.method(fsPromises, 'readFile', async (...args: Parameters<typeof read>) => {
+          if (args[0] === file && (code === 'EIO' || failures === 0)) {
+            failures += 1
+            throw error
+          }
+          return read(...args)
+        })
+        syncBuiltinESMExports()
+        try {
+          await settle(worker, 1)
+          assert.ok(failures > 0, 'the history read failed during refresh')
+          if (code === 'EIO') {
+            assert.ok(worker.logs.includes(`The merge check of "Ship it" failed: could not read the card's history at ${file}: EIO: history read failed`))
+            const detail = (await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }
+            assert.equal(detail.item.column, 'Under Review')
+            assert.deepEqual(mergedLines(), [])
+            assert.deepEqual(doneNotices(), [])
+            assert.ok(existsSync(wt), 'cleanup did not remove the worktree')
+          } else {
+            assert.equal(failures, 1)
+            assert.equal(doneNotices().length, 1, 'the same refresh finished the card after retrying')
+          }
+        } finally {
+          t.mock.restoreAll()
+          syncBuiltinESMExports()
+        }
+
+        if (code === 'EIO') await settle(worker, 1)
+        const lines = mergedLines()
+        assert.equal(lines.length, 1)
+        assert.match(lines[0], /merged by Orchestra Board/)
+        assert.ok(!lines[0].includes('detected by Orchestra Board'), lines[0])
+        const [notice] = doneNotices()
+        assert.ok(notice)
+        assert.ok(!notice.includes('outside the board'), notice)
+        const detail = (await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }
+        assert.equal(detail.item.column, 'Done')
+        assert.ok(historySteps(detail.item).some((step) => step.title === 'Merged from the board'))
+        const { view } = (await worker.request('task.mergeStatus', { key: SHIP_KEY })) as { view: MergeView }
+        assert.equal(view.message, null)
+        assert.equal(view.cleanupResult?.sessions.closed, 2)
+        assert.equal(view.cleanupResult?.worktree.state, 'done')
+      },
+      { git: true, agents: [AGENT_B], workers: [retained('task_1'), retained('task_2')] }
+    ), () => removeTempFolder(wt))
+  })
+}
 
 nodeTest("a merge whose Merged mark failed while the lead's triage works shows the wait in its Merge section, then the cleanup once the triage reports", () => {
   let wt = ''

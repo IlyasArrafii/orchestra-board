@@ -2674,8 +2674,10 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         const message = await onCard(seen.key, 'merged', seen, async (item, lock) => {
           // A person's move while this waited for the lock (a new round, a verdict) wins.
           if (item.column !== 'Under Review' || item.branch !== seen.branch) return null
-          // The landing says the board merged it and could not write the Merged line: the merge is the board's own.
-          const landed = Boolean((await readCardHistory(folder, lock.key))?.landing)
+          // A saved landing identifies the board's own merge. A failed read leaves the verdict for the next refresh.
+          const file = historyFile(folder, lock.key)
+          const history = file ? await readHistoryForWrite(file, lock.key) : null
+          const landed = Boolean(history?.landing)
           if (landed) await recordBoardMerge(folder, lock.key, found)
           else await recordOutsideMerge(folder, lock.key, found)
           const cleaned = await cleanUpCardResult(folder, item, lock.key, true)
