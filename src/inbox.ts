@@ -347,11 +347,11 @@ It prints the lead's open questions and the open actions for the person, as the 
 
 ## answer <task> <n> "<answer>" [agent]
 
-Ask the person, never answer yourself. Write the person's answer, in their words, to a text file (see "Text in a file" above), then run exactly this one command. When this session is an agent of the team (\`agent <name>\`), put that agent's ID last, so the board records that you relayed it; the answer is always recorded as the person's:
+Ask the person, never answer yourself. Write the person's answer, in their words, to a text file (see "Text in a file" above), then run exactly this one command. If the person typed an agent, put it last as they typed it, whatever this session is. If the person named no agent, put this session's own ID last when it is an agent of the team (\`agent <name>\`), and leave out "<agent>" otherwise. The agent's session relays the answer, which is always recorded as the person's:
 
-    ${cli} answer "<task>" <n> --text-file "<file>" "<your id>"
+    ${cli} answer "<task>" <n> --text-file "<file>" "<agent>"
 
-An answer of plain words only (letters, digits, spaces and . , : ; ? -) may go on the command line instead: \`${cli} answer "<task>" <n> "<answer>" "<your id>"\`.
+An answer of plain words only (letters, digits, spaces and . , : ; ? -) may go on the command line instead: \`${cli} answer "<task>" <n> "<answer>" "<agent>"\`.
 
 The board records the answer in the card's History and starts the team's lead once, read-only, to act on it: the lead writes a task (it waits in Backlog for the person's Start), records a wontfix, names an action only the person can take, or says there is nothing to do; each comes as a watch line. With the lead inactive the answer waits for the lead; with no lead it is kept for the person to act on. When the person wants no answer, \`${cli} answer "<task>" <n> --dismiss\` closes the question with no lead run. When the person has taken an action the lead named, \`${cli} answer "<task>" <n> --done\` closes it. The board refuses, and the line says why: no such card, a card with no question, no question <n> (it says how many the card has), a question already answered or dismissed, an empty answer, and \`--done\` on a question that is not an action.
 ${runtime ? devSection(cli, repo, runtime) : ''}
@@ -383,11 +383,11 @@ Run exactly this one command:
 
 ## steer <task> "<update>" [agent]
 
-Write the update, as the person gave it, to a text file (see "Text in a file" above), then run exactly this one command. When this session is an agent of the team (\`agent <name>\`), put that agent's ID last, so the Steer line names it; otherwise leave out "<your id>", and the line is the person's:
+Write the update, as the person gave it, to a text file (see "Text in a file" above), then run exactly this one command. If the person typed an agent, put it last as they typed it, whatever this session is. If the person named no agent, put this session's own ID last when it is an agent of the team (\`agent <name>\`), and leave out "<agent>" otherwise. The agent signs the Steer line. Without one, the line is the person's:
 
-    ${cli} steer "<task>" --text-file "<file>" "<your id>"
+    ${cli} steer "<task>" --text-file "<file>" "<agent>"
 
-An update of plain words only (letters, digits, spaces and . , : ; ? -) may go on the command line instead: \`${cli} steer "<task>" "<update>" "<your id>"\`.
+An update of plain words only (letters, digits, spaces and . , : ; ? -) may go on the command line instead: \`${cli} steer "<task>" "<update>" "<agent>"\`.
 
 Steer a card whose worker runs (In Progress, working or paused) when its task is right but needs an update. When Orca confirms the send, the worker gets the update at once in its own session and applies it in the same round. The board records the update in the spec as a \`Steer\` line under \`## Review\`, which the review checks too. A running task you wrote that only needs an update is steered, never replaced or removed. The board refuses a card that has not started (edit its spec instead), one under review (send it back with a note instead) and one that is done (there is nothing to steer).
 
@@ -395,9 +395,9 @@ If the command prints a line beginning "Orca did not answer in time" or the outc
 
 ## remove <task> [agent]
 
-Run exactly this one command. When this session is an agent of the team (\`agent <name>\`), put that agent's ID last; otherwise leave out "<your id>". The agent signs the History lines a removal with \`--replaced-by\` writes, as a steer's signer signs its line; without one, they are the person's:
+Run exactly this one command. If the person typed an agent, put it last as they typed it, whatever this session is. If the person named no agent, put this session's own ID last when it is an agent of the team (\`agent <name>\`), and leave out "<agent>" otherwise. The agent signs the History lines a removal with \`--replaced-by\` writes. Without one, they are the person's:
 
-    ${cli} remove "<task>" "<your id>"
+    ${cli} remove "<task>" "<agent>"
 
 It removes the card as Remove card in its details does, and cannot be undone: the board stops the card's running work (its worker, review, consult, triage or conflict resolver), closes its sessions, deletes its worktree and its branch with any commits and uncommitted files on them, deletes its spec, its review, consult and triage specs and its history, and the card never shows on the board again. A removal with no replacement writes no History line, since the card's history goes with it. A Merged card cannot be removed. A card whose **Depends on:** names the removed one waits for a removed task until a person starts it or edits that line. A <task> here may also be the Orca task ID of a card that has no spec file. A name that is no agent of the team is refused with the team's agents, and nothing changes.
 
@@ -452,7 +452,7 @@ export function skillText(teamFolder: string, runtime: string | null = null): st
   const folder = basename(teamFolder)
   return `---
 name: orchestra-board
-description: Orchestra Board commands for this repository's agent team. Use when the user types "orchestra-board" with a command (setup, help, agents, agent <name>, board, tasks, ready, watch, questions, answer, ${runtime ? 'dev, ' : ''}task, assign, start, review, remove), or /orchestra-board, or asks to set up the board, call a board agent by name, follow the board's cards as they move, or answer the lead's questions.
+description: Orchestra Board commands for this repository's agent team. Use when the user types "orchestra-board" with a command (setup, help, agents, agent <name>, board, tasks, ready, watch, questions, answer, ${runtime ? 'dev, ' : ''}task, assign, start, review, steer, remove), or /orchestra-board, or asks to set up the board, call a board agent by name, follow the board's cards as they move, or answer the lead's questions.
 ---
 <!-- ${SKILL_MARKER}: written by the Orchestra Board plugin; it rewrites this file. Turn it off in Settings → Board. -->
 
