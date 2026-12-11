@@ -7,7 +7,7 @@ import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFil
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import type { ItemAttention, MergeCheckConfig, MergeCheckout, MergeStep, MergeTotals, MergeView } from './protocol'
 import { CHECKOUT_FILES_IN_LINE, checkoutFiles, checkoutFilesInLine } from './checkout-files'
-import { STOP_PROCESSES_RULE } from './shared/brief-rules'
+import { REPORT_FILE_RULE, STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { RESOLVE_NOTE_LIMIT } from './shared/model'
 import { porcelainEntries, type GitCall, type UncommittedEntry } from './task-actions'
 
@@ -1252,6 +1252,7 @@ export function resolveBrief(input: {
     '',
     '## Report',
     '- Finish the rebase and report with worker_done before you end a turn: a turn that ends without a report shows as paused on the board.',
+    `- ${REPORT_FILE_RULE}`,
     '- Report with outcome succeeded, the new commit hash and what you resolved (each file, and any trade-off). Do not push and do not merge: the person merges from the board.',
     `- If you cannot resolve it, finish with outcome failed and say why. Do not leave the rebase half done: \`git rebase --abort\` only then.`,
     ''

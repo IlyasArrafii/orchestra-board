@@ -18,7 +18,7 @@ import { endHolder } from './test-holder'
 import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { LONG_CHECKS_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerFile, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, setRenameWholeFileForTests, withReviewLine, withReviewPair, reworkLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
-import { STOP_PROCESSES_RULE } from './shared/brief-rules'
+import { REPORT_FILE_RULE, STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca, type OrcaCall } from './board-read'
 import { BOARD_LOAD_BUDGET_BYTES, BOARD_LOAD_BUDGET_OBJECTS, panelCost } from './board-source'
 import { CardQueue, type CardLock, type CardRequest } from './card-queue'
@@ -6774,6 +6774,7 @@ test("with consults inside the session, a work spec's first start gets the consu
         assert.match(text, /When the spec leaves a design decision open, consult before you decide it/)
         assert.equal(rulesOf(text), 1)
         assert.equal(text.split(LONG_CHECKS_RULE).length - 1, 1, 'the work spec carries the shared rule once')
+        assert.equal(text.split(REPORT_FILE_RULE).length - 1, 1, 'the work spec carries the report-file rule once')
         assert.equal(text.split(STOP_PROCESSES_RULE).length - 1, 1, 'the work spec carries the rule on stopping processes once')
         assert.match(text, /Keep this task as one commit on your branch\./)
         assert.match(text, /`git commit --amend`/)
@@ -6865,6 +6866,27 @@ test('a started spec with earlier check wording keeps its rules at rework and ge
       assert.ok(note, 'the rework gets a dispatch note')
       assert.equal(note[note.indexOf('--subject') + 1], 'Checks and reporting')
       assert.equal(note[note.indexOf('--body') + 1], LONG_CHECKS_RULE)
+    },
+    { agents: [AGENT_B] }
+  )
+})
+
+test('a started spec whose rules section predates the report-file rule keeps its text as it is at its next start', () => {
+  const original = `${PLAIN.trimEnd()}\n\n## Consults and commits\n\n${LONG_CHECKS_RULE}\n\n${STOP_PROCESSES_RULE}\n`
+  return withBoard(
+    { 'agent-a-plain.md': original },
+    async ({ dir, bin, fake, worker }) => {
+      const file = join(dir, 'tasks', 'agent-a-plain.md')
+      const round1: OrcaTaskRow = { id: 'task_1', spec: original, status: 'completed', task_title: 'Agent A: Plain', created_at: '2026-11-09 08:00:00' }
+      fake.tasks.push(round1)
+      boardSees(bin, [round1])
+      await worker.request('board.load', { force: true })
+      await worker.request('task.move', { key: 'spec:agent-a-plain', to: 'In Progress', note: 'Fix it.' })
+      const reworked = readFileSync(file, 'utf8')
+      assert.equal(reworked.slice(0, reworked.indexOf('\n\n## Review')), original.trimEnd(), 'nothing above the review changed')
+      assert.ok(!reworked.includes(REPORT_FILE_RULE), 'the started spec keeps its text')
+      const started = fake.tasks[fake.tasks.length - 1]
+      assert.ok(!fake.sent.some((args) => args[args.indexOf('--to') + 1] === `dispatch:ctx_${started.id}`), 'no rule is sent to a started spec: it keeps its text as it is')
     },
     { agents: [AGENT_B] }
   )
