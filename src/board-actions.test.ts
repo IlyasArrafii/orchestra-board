@@ -9012,6 +9012,144 @@ for (const saveBegins of ['before', 'during'] as const) {
     ))
 }
 
+async function prepareSavedTriage(ctx: { dir: string; bin: string; fake: FakeOrca; worker: MountedWorker }): Promise<OrcaTaskRow> {
+  const { dir, fake, worker } = ctx
+  await approvedRound(ctx, TWO_FOLLOW_UPS)
+  const triage = await refreshUntil(worker, () => fake.tasks[2], 'the triage task to be created')
+  await startRecorded(dir, triage.id)
+  await waitForBoardWork()
+  return triage
+}
+
+function mockTriageHistoryRead(t: TestContext, history: string, beforeRead: () => void | Promise<void>): void {
+  const read = fsPromises.readFile
+  t.mock.method(fsPromises, 'readFile', async (...args: Parameters<typeof read>) => {
+    if (args[0] === history && new Error().stack?.includes('at handOverTriageReports ')) await beforeRead()
+    return read(...args)
+  })
+  syncBuiltinESMExports()
+}
+
+async function assertSavedTriageSendBack(dir: string, fake: FakeOrca, triage: OrcaTaskRow, agent: string): Promise<void> {
+  const card = `${agent}-ship-it`
+  const spec = readFileSync(join(dir, 'tasks', `${card}.md`), 'utf8')
+  assert.match(spec, /Agent C's triage of round 1: these items block the merge\.\n {2}1\. Retry on timeout — bug: the upload hangs, AC 3 fails/)
+  assert.equal((spec.match(/^Changes requested — /gm) ?? []).length, 1, 'sent back once')
+  assert.equal(fake.tasks.length, 4, 'one rework task started')
+  const rework = await startRecorded(dir, fake.tasks[3].id)
+  assert.deepEqual([rework.key, rework.agent, rework.kind], [`spec:${card}`, agent, 'work'])
+  assert.deepEqual(storedQuestions(dir).map(({ card, triageTask, lead, outcome, text }) => [card, triageTask, lead, outcome, text]), [
+    [`spec:${card}`, triage.id, 'agent-c', 'needs-info', 'What is the provider quota per minute?']
+  ])
+}
+
+nodeTest('a saved triage report reaches the send-back and questions after EBUSY', { timeout: 4 * WAIT_MS }, (t) =>
+  withBoard({ 'agent-a-ship-it.md': TASK_A }, async (ctx) => {
+    const { dir, bin, fake, worker, host } = ctx
+    const triage = await prepareSavedTriage(ctx)
+    const history = join(dir, 'state', 'history', 'agent-a-ship-it.json')
+    let reads = 0
+    mockTriageHistoryRead(t, history, () => {
+      if (++reads === 1) throw Object.assign(new Error('EBUSY: reading history'), { code: 'EBUSY' })
+    })
+    try {
+      finishPointerTriage(dir, triage)
+      boardSees(bin, fake.tasks)
+      await settle(worker, 1)
+
+      assert.ok(reads > 0, 'the hand-over hit the refused read')
+      const told = shown(host).filter(({ title }) => title === 'Triage finished')
+      assert.deepEqual(told.map(({ body }) => body.includes('3 items: 1 blocker, 1 task, 1 question; an item blocks the merge')), [true])
+      await settle(worker)
+      await assertSavedTriageSendBack(dir, fake, triage, 'agent-a')
+    } finally {
+      try {
+        await waitForBoardWork()
+      } finally {
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
+      }
+    }
+  }, QUESTIONS_TEAM))
+
+nodeTest('a saved triage report reaches the send-back and questions after EIO', { timeout: 4 * WAIT_MS }, (t) =>
+  withBoard({ 'agent-a-ship-it.md': TASK_A }, async (ctx) => {
+    const { dir, bin, fake, worker } = ctx
+    const triage = await prepareSavedTriage(ctx)
+    const history = join(dir, 'state', 'history', 'agent-a-ship-it.json')
+    let observedPasses = 0
+    const readPasses: number[] = []
+    // A file watcher can start another pass before a forced refresh drains. Count passes at the log boundary.
+    const observe = EventLog.prototype.observe
+    t.mock.method(EventLog.prototype, 'observe', function (this: EventLog, ...args: Parameters<typeof observe>) {
+      observedPasses++
+      return observe.apply(this, args)
+    })
+    mockTriageHistoryRead(t, history, () => {
+      readPasses.push(observedPasses)
+      if (readPasses.length <= 2) throw Object.assign(new Error('EIO: reading history'), { code: 'EIO' })
+    })
+    try {
+      finishPointerTriage(dir, triage)
+      boardSees(bin, fake.tasks)
+      await settle(worker)
+
+      assert.equal(readPasses.length, 3, 'the successful read is reused')
+      assert.ok(readPasses[0] < readPasses[1] && readPasses[1] < readPasses[2], 'each read starts in a new pass')
+      const failures = worker.logs.filter((line) => line.includes('EIO'))
+      assert.equal(failures.length, 1)
+      assert.ok(failures[0].includes(history))
+      assert.match(failures[0], /Triage.*Ship it/)
+      assert.ok(failures[0].includes(triage.id))
+      await assertSavedTriageSendBack(dir, fake, triage, 'agent-a')
+    } finally {
+      try {
+        await waitForBoardWork()
+      } finally {
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
+      }
+    }
+  }, QUESTIONS_TEAM))
+
+nodeTest('a saved triage report reaches the send-back and questions after rename', { timeout: 4 * WAIT_MS }, (t) =>
+  withBoard({ 'agent-a-ship-it.md': TASK_A }, async (ctx) => {
+    const { dir, bin, fake, worker } = ctx
+    const triage = await prepareSavedTriage(ctx)
+    const history = join(dir, 'state', 'history', 'agent-a-ship-it.json')
+    const held = queueGate('the hand-over to read under the old card key')
+    const release = queueGate('the rename to move the history file')
+    mockTriageHistoryRead(t, history, async () => {
+      held.open()
+      await release.wait()
+    })
+    try {
+      finishPointerTriage(dir, triage)
+      boardSees(bin, fake.tasks)
+      await loadBoard(worker)
+      await held.wait()
+      assert.equal(historyOf(dir, 'agent-a-ship-it')?.linked?.find((entry) => entry.taskId === triage.id)?.report?.text, FULL_TRIAGE)
+      await waitForAgentRename(() => renameAgent(worker, 'agent-a', 'Renamed Agent'), 'the agent rename')
+      assert.ok(!existsSync(history), 'the old history path is gone before the read resumes')
+      assert.equal(historyOf(dir, 'renamed-agent-ship-it')?.linked?.find((entry) => entry.taskId === triage.id)?.report?.text, FULL_TRIAGE)
+      release.open()
+      await waitForBoardWork()
+      assert.equal(fake.tasks.length, 4, "the rename's own pass starts the rework")
+      assert.deepEqual(storedQuestions(dir).map((question) => question.card), ['spec:renamed-agent-ship-it'])
+
+      await settle(worker)
+      await assertSavedTriageSendBack(dir, fake, triage, 'renamed-agent')
+    } finally {
+      release.open()
+      try {
+        await waitForBoardWork()
+      } finally {
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
+      }
+    }
+  }, QUESTIONS_TEAM))
+
 nodeTest("a triage's report file the mail keeps before the read counts its items the first time the card is told", { timeout: 4 * WAIT_MS }, (t) =>
   withBoard(
     { 'agent-a-ship-it.md': TASK_A },
