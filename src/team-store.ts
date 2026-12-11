@@ -494,9 +494,10 @@ type AgentRenameHooks = {
 
 /**
  * Moves an agent to a new ID: its specs (`moves`, from planSpecMoves), the `**Reviews:**` links that point at them
- * in the specs not started yet (`notStarted`, by spec name before the move), the board's run records and the cards'
- * state/history/ files. A spec in Orca keeps its text, as renameInSpecs leaves it: its old link still reaches the card
- * through team.json `renamed` (linkedSpecFile, board-read.ts). The prompt file is moved by saveAgent.
+ * in the specs not started yet (`notStarted`, by spec name before the move), the board's run records, the cards'
+ * state/history/ files and their long steer updates in state/steers/. A spec in Orca keeps its text, as renameInSpecs
+ * leaves it: its old link still reaches the card through team.json `renamed` (linkedSpecFile, board-read.ts).
+ * The prompt file is moved by saveAgent.
  * The link rewrite is best effort, as in renameInSpecs: a spec that cannot be read or written is logged and skipped,
  * so the run records still move; its old link keeps reaching the card through `renamed`.
  */
