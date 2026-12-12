@@ -28,7 +28,7 @@ import { setCheckWorktreeRemovalGate, setMergeTiming } from './merge'
 import type { Agent, BoardItem, BoardResult, CleanupResult, Decision, MergeView, NextPick, QuestionRecord, ReadyList, RemovalPlan, StartNextResult, TaskConflicts, TeamState, WatchStatus } from './protocol'
 import { BOARD_FILE, LEGACY_BOARD_FILE } from './setup'
 import { CLI_MODULES, CLI_SCRIPT, cliScriptText, ensureCli, readyText } from './board-cli'
-import { answerRunning, QuestionStore } from './questions'
+import { answerRunning, QuestionStore, type QuestionsState } from './questions'
 import { CheckoutWait, CleanupWait, PickWait, ReadySince, ReviewWait, StartQueue } from './card-wait'
 import { EventLog, type CardsState, type LogLine } from './event-log'
 import { boardCards, cardReviewStatus, cardsNeedingYou, cardsReviewChanges, firstTicks, historySteps, linkedCards, linkGroups, nextStep, parseTriage, PERSON_AUTHOR, questionOpen, questionStatusText, removableFollowUp, triageTaskRows, triageRowText, slotLine, reviewHandbackNote, roundsHoldText, roundsOf, roundsUsedHold, triageHandbackNote, boardAuthor } from './shared/model'
@@ -11975,6 +11975,82 @@ function holdWaitingRecordMove(t: TestContext, records: Pick<StartQueue, 'rename
 }
 
 /**
+ * Hold the first matching board-pass call and the rename's record move. The caller picks the pass method,
+ * which call to pause and when within it, and the record store and card key. Cleanup resumes the pass,
+ * releases the record move, then awaits the rename.
+ */
+async function racePassWithRename(
+  t: TestContext,
+  records: Pick<StartQueue, 'rename'>,
+  key: string,
+  installHold: (holdPass: () => Promise<void>) => void,
+  run: (race: {
+    pass: ReturnType<typeof queueGate>
+    resume: ReturnType<typeof queueGate>
+    held: ReturnType<typeof queueGate>
+    startRename: <T>(rename: Promise<T>) => Promise<T>
+  }) => Promise<void>
+): Promise<void> {
+  const pass = queueGate('the pass to reach its hold')
+  const resume = queueGate('permission for the pass to continue')
+  let paused = false
+  installHold(async () => {
+    if (paused) return
+    paused = true
+    pass.open()
+    await resume.wait()
+  })
+  const { held, release } = holdWaitingRecordMove(t, records, key)
+  let saving: Promise<unknown> | undefined
+  try {
+    await run({
+      pass, resume, held,
+      startRename: (rename) => {
+        saving = rename
+        return rename
+      }
+    })
+  } finally {
+    resume.open()
+    release.open()
+    await saving
+  }
+}
+
+/** Watch the resumed pass's questions change and its final count refresh, or the step's caught error. */
+function watchHeldQuestions(t: TestContext, worker: MountedWorker, dir: string) {
+  const failure = (line: string) => line.startsWith("The lead's questions were not read")
+  let resumed = false
+  let changed: QuestionStore | undefined
+  let finished = false
+  const change = QuestionStore.prototype.change
+  t.mock.method(QuestionStore.prototype, 'change', async function <T>(this: QuestionStore, folder: string, job: (state: QuestionsState) => T | Promise<T>) {
+    const fromHeldPass = resumed && folder === dir
+    const result = await change.call(this, folder, job) as T
+    if (fromHeldPass) changed = this
+    return result
+  })
+  const read = QuestionStore.prototype.read
+  t.mock.method(QuestionStore.prototype, 'read', async function (this: QuestionStore, folder: string) {
+    const result = await read.call(this, folder)
+    if (this === changed && folder === dir) {
+      changed = undefined
+      resumed = false
+      finished = true
+    }
+    return result
+  })
+  return async (resumePass: () => void) => {
+    // The rename has already changed the questions and is paused at the record move.
+    resumed = true
+    resumePass()
+    await waitFor(() => finished || worker.logs.some(failure), WAIT_MS, 'the pass to finish processing questions')
+    const errors = worker.logs.filter(failure)
+    assert.deepEqual(errors, [])
+  }
+}
+
+/**
  * Give the pass time to reach the guarded operation while the rename is paused. This delay cannot prove the pass
  * reached the guard. A slow pass can miss the race, so removing the wait should be checked in a separate run.
  */
@@ -12055,48 +12131,34 @@ for (const wait of ['pickWait', 'checkoutWait'] as const) {
         await waitForBoardWork()
         const waiting = () => (host.data().storage[wait] as Record<string, string[]>)[dir]
         assert.deepEqual(waiting(), ['spec:worker-waiting'])
-        const pass = queueGate('the pass after its queue settlement')
-        const resume = queueGate('permission for the pass to reach the next settlement')
-        let pause = true
-        const holdPass = async () => {
-          if (!pause) return
-          pause = false
-          pass.open()
-          await resume.wait()
-        }
-        if (picker) {
-          // The pass reads question counts in notifyBoard, then reads due answers just before importing inbox.
-          // An extra earlier read would shift this hold and could stop the test from catching a missing retry wait.
-          const read = QuestionStore.prototype.read
-          let reads = 0
-          t.mock.method(QuestionStore.prototype, 'read', async function (this: QuestionStore, folder: string) {
-            if (++reads === 2) await holdPass()
-            return read.call(this, folder)
-          })
-        } else {
-          // Finish retryPicks' settlement first so its own rename guard cannot hold startReady back.
-          const settle = PickWait.prototype.settle
-          t.mock.method(PickWait.prototype, 'settle', async function (this: PickWait, ...args: Parameters<typeof settle>) {
-            await settle.apply(this, args)
-            await holdPass()
-          })
-        }
-        const { held, release } = holdWaitingRecordMove(t, picker ? PickWait.prototype : CheckoutWait.prototype, 'spec:worker-waiting')
-        let saving: Promise<unknown> | undefined
-        try {
+        await racePassWithRename(t, picker ? PickWait.prototype : CheckoutWait.prototype, 'spec:worker-waiting', (holdPass) => {
+          if (picker) {
+            // The pass reads question counts in notifyBoard, then reads due answers just before importing inbox.
+            // An extra earlier read would shift this hold and could stop the test from catching a missing retry wait.
+            const read = QuestionStore.prototype.read
+            let reads = 0
+            t.mock.method(QuestionStore.prototype, 'read', async function (this: QuestionStore, folder: string) {
+              if (++reads === 2) await holdPass()
+              return read.call(this, folder)
+            })
+          } else {
+            // Finish retryPicks' settlement first so its own rename guard cannot hold startReady back.
+            const settle = PickWait.prototype.settle
+            t.mock.method(PickWait.prototype, 'settle', async function (this: PickWait, ...args: Parameters<typeof settle>) {
+              await settle.apply(this, args)
+              await holdPass()
+            })
+          }
+        }, async ({ pass, resume, held, startRename }) => {
           await loadBoard(worker)
           await pass.wait()
-          saving = saveWorkerName(worker, 'New Worker')
+          startRename(saveWorkerName(worker, 'New Worker'))
           await held.wait()
           const during = await loadBoard(worker)
           assert.ok(during.items.some((item) => item.key === 'spec:new-worker-waiting'))
           resume.open()
           await letPassReachRenameWait()
-        } finally {
-          resume.open()
-          release.open()
-          await saving
-        }
+        })
         await waitForBoardWork()
         assert.deepEqual(waiting(), ['spec:new-worker-waiting'])
       }, {
@@ -14248,45 +14310,27 @@ nodeTest('a board read overlapped by an agent rename leaves questions under the 
     const oldKey = SHIP_IT.key
     const newKey = 'spec:renamed-agent-ship-it'
     const newSpec = 'tasks/renamed-agent-ship-it.md'
-    const pass = queueGate('the pass to reach the log with the old card key')
-    const resume = queueGate('permission for the pass to process questions')
-    const checkedQuestions = queueGate('the pass to finish processing questions')
-    let heldRead = false
-    const observe = EventLog.prototype.observe
-    t.mock.method(EventLog.prototype, 'observe', async function (this: EventLog, ...args: Parameters<typeof observe>) {
-      if (!heldRead && args[1].some((item) => item.key === oldKey)) {
-        heldRead = true
-        pass.open()
-        await resume.wait()
-      }
-      return observe.apply(this, args)
-    })
-    const writeCards = EventLog.prototype.writeCards
-    t.mock.method(EventLog.prototype, 'writeCards', function (this: EventLog, ...args: Parameters<typeof writeCards>) {
-      if (heldRead) checkedQuestions.open()
-      return writeCards.apply(this, args)
-    })
-    const { held, release } = holdWaitingRecordMove(t, StartQueue.prototype, oldKey)
+    const checkQuestions = watchHeldQuestions(t, worker, dir)
     const expected = [[1, newKey, newSpec, 'open'], [2, newKey, newSpec, 'dismissed']]
     const locations = () => storedQuestions(dir).map((question) => [question.n, question.card, question.spec, question.status])
-    let saving: Promise<TeamState> | undefined
-    try {
+    await racePassWithRename(t, StartQueue.prototype, oldKey, (holdPass) => {
+      const observe = EventLog.prototype.observe
+      t.mock.method(EventLog.prototype, 'observe', async function (this: EventLog, ...args: Parameters<typeof observe>) {
+        if (args[1].some((item) => item.key === oldKey)) await holdPass()
+        return observe.apply(this, args)
+      })
+    }, async ({ pass, resume, held, startRename }) => {
       const before = await loadBoard(worker)
       assert.ok(before.items.some((item) => item.key === oldKey))
       await pass.wait()
-      saving = renameAgent(worker, 'agent-a', 'Renamed Agent')
+      const saving = startRename(renameAgent(worker, 'agent-a', 'Renamed Agent'))
       await Promise.race([held.wait(), saving.then(() => assert.fail('the rename finished before the record move was held'))])
       assert.ok(existsSync(join(dir, newSpec)))
       assert.deepEqual(locations(), expected, 'the rename moved both questions')
 
-      resume.open()
-      await checkedQuestions.wait()
+      await checkQuestions(resume.open)
       assert.deepEqual(locations(), expected, 'the stale read left both questions under the new key')
-    } finally {
-      resume.open()
-      release.open()
-      await saving
-    }
+    })
 
     const after = await loadBoard(worker)
     await waitForBoardWork()
@@ -14317,47 +14361,29 @@ nodeTest('a triage finished before a read an agent rename overlapped records its
     const locations = () => stateFile().questions.map((question) => [question.n, question.card, question.spec, question.status])
 
     // Hold the pass that reads the triage finished, just before it records that triage's questions.
-    const pass = queueGate('the pass to reach the log with the finished triage')
-    const resume = queueGate('permission for the pass to process questions')
-    const checkedQuestions = queueGate('the pass to finish processing questions')
-    let heldRead = false
-    const observe = EventLog.prototype.observe
-    t.mock.method(EventLog.prototype, 'observe', async function (this: EventLog, ...args: Parameters<typeof observe>) {
-      if (!heldRead && args[1].some((item) => item.key === triageKey && item.status === 'completed')) {
-        heldRead = true
-        pass.open()
-        await resume.wait()
-      }
-      return observe.apply(this, args)
-    })
-    const writeCards = EventLog.prototype.writeCards
-    t.mock.method(EventLog.prototype, 'writeCards', function (this: EventLog, ...args: Parameters<typeof writeCards>) {
-      if (heldRead) checkedQuestions.open()
-      return writeCards.apply(this, args)
-    })
-    const { held, release } = holdWaitingRecordMove(t, StartQueue.prototype, SHIP_IT.key)
+    const checkQuestions = watchHeldQuestions(t, worker, dir)
     const newKey = 'spec:renamed-agent-ship-it'
     const newSpec = 'tasks/renamed-agent-ship-it.md'
-    let saving: Promise<TeamState> | undefined
-    try {
+    await racePassWithRename(t, StartQueue.prototype, SHIP_IT.key, (holdPass) => {
+      const observe = EventLog.prototype.observe
+      t.mock.method(EventLog.prototype, 'observe', async function (this: EventLog, ...args: Parameters<typeof observe>) {
+        if (args[1].some((item) => item.key === triageKey && item.status === 'completed')) await holdPass()
+        return observe.apply(this, args)
+      })
+    }, async ({ pass, resume, held, startRename }) => {
       Object.assign(finish(triage, 'Triaged: 1 task, questions', asks), { completed_at: orcaNow() })
       boardSees(bin, fake.tasks)
       await loadBoard(worker)
       await pass.wait()
-      saving = renameAgent(worker, 'agent-a', 'Renamed Agent')
+      const saving = startRename(renameAgent(worker, 'agent-a', 'Renamed Agent'))
       await Promise.race([held.wait(), saving.then(() => assert.fail('the rename finished before the record move was held'))])
       assert.ok(existsSync(join(dir, newSpec)), 'the rename moved the spec')
       assert.deepEqual(locations(), [[1, newKey, newSpec, 'open']], 'and the earlier question')
 
-      resume.open()
-      await checkedQuestions.wait()
+      await checkQuestions(resume.open)
       assert.deepEqual(locations(), [[1, newKey, newSpec, 'open']], 'the stale read recorded no question')
       assert.ok(!stateFile().triages.includes(triage.id), 'and left the triage unread')
-    } finally {
-      resume.open()
-      release.open()
-      await saving
-    }
+    })
 
     // The rename's own read, a read no rename overlapped, records the triage's question under the card's new key.
     await waitForBoardWork()
@@ -14961,34 +14987,23 @@ nodeTest('a review waiting to start keeps its wait when an agent rename lands wh
 
       // Hold the pass at the end of its queue settlement, so the review settlement it guards is reached while the
       // rename is still moving the review's own entry.
-      const pass = queueGate('the pass after its queue settlement')
-      const resume = queueGate('permission for the pass to reach the review settlement')
-      let pause = true
-      const stamp = ReadySince.prototype.stamp
-      t.mock.method(ReadySince.prototype, 'stamp', async function (this: ReadySince, ...args: Parameters<typeof stamp>) {
-        await stamp.apply(this, args)
-        if (!pause) return
-        pause = false
-        pass.open()
-        await resume.wait()
-      })
-      const { held, release } = holdWaitingRecordMove(t, ReviewWait.prototype, TASK_A_KEY)
-      let saving: Promise<unknown> | undefined
-      try {
+      await racePassWithRename(t, ReviewWait.prototype, TASK_A_KEY, (holdPass) => {
+        const stamp = ReadySince.prototype.stamp
+        t.mock.method(ReadySince.prototype, 'stamp', async function (this: ReadySince, ...args: Parameters<typeof stamp>) {
+          await stamp.apply(this, args)
+          await holdPass()
+        })
+      }, async ({ pass, resume, held, startRename }) => {
         await loadBoard(worker)
         await pass.wait()
-        saving = saveEngineerName(worker, 'Renamed Engineer')
+        startRename(saveEngineerName(worker, 'Renamed Engineer'))
         await held.wait()
         // A refresh lands: the board lists the cards under their new names.
         const during = await loadBoard(worker)
         assert.ok(during.items.some((item) => item.key === RENAMED_TASK_A_KEY))
         resume.open()
         await letPassReachRenameWait()
-      } finally {
-        resume.open()
-        release.open()
-        await saving
-      }
+      })
       await waitForBoardWork()
       // The wait kept the entry for the rename to move; the start the pass then tried was refused again.
       assert.deepEqual(waitingReviews(host, dir), { [RENAMED_TASK_A_KEY]: { round: 1, reviewer: AGENT_B.id } })
@@ -15024,35 +15039,23 @@ nodeTest('a cleanup waiting for the lead keeps its wait when an agent rename lan
 
       // Hold the pass past startReviews' wait for a rename, before its review settlement, so the cleanup settlement
       // it guards is reached while the rename is still moving the cleanup's own entry.
-      const pass = queueGate("the pass past startReviews' rename wait, before its review settlement")
-      const resume = queueGate('permission for the pass to reach the cleanup settlement')
-      let pause = true
-      const settleReviews = ReviewWait.prototype.settle
-      t.mock.method(ReviewWait.prototype, 'settle', async function (this: ReviewWait, ...args: Parameters<typeof settleReviews>) {
-        if (pause) {
-          pause = false
-          pass.open()
-          await resume.wait()
-        }
-        return settleReviews.apply(this, args)
-      })
-      const { held, release } = holdWaitingRecordMove(t, CleanupWait.prototype, TASK_A_KEY)
-      let saving: Promise<unknown> | undefined
-      try {
+      await racePassWithRename(t, CleanupWait.prototype, TASK_A_KEY, (holdPass) => {
+        const settleReviews = ReviewWait.prototype.settle
+        t.mock.method(ReviewWait.prototype, 'settle', async function (this: ReviewWait, ...args: Parameters<typeof settleReviews>) {
+          await holdPass()
+          return settleReviews.apply(this, args)
+        })
+      }, async ({ pass, resume, held, startRename }) => {
         await loadBoard(worker)
         await pass.wait()
-        saving = saveEngineerName(worker, 'Renamed Engineer')
+        startRename(saveEngineerName(worker, 'Renamed Engineer'))
         await held.wait()
         // A refresh lands: the board lists the cards under their new names.
         const during = await loadBoard(worker)
         assert.ok(during.items.some((item) => item.key === RENAMED_TASK_A_KEY))
         resume.open()
         await letPassReachRenameWait()
-      } finally {
-        resume.open()
-        release.open()
-        await saving
-      }
+      })
       await waitForBoardWork()
       assert.deepEqual(host.data().storage.cleanupWait, { [dir]: [RENAMED_TASK_A_KEY] })
       assert.ok(existsSync(wt), 'the worktree stays while the lead works')
