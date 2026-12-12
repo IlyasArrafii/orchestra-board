@@ -283,6 +283,23 @@ test('a rename with no state/steers/ folder completes without a steer log line',
     assert.deepEqual(logs.filter((line) => line.includes('state/steers/')), [])
   }, 'agent-a-fix.md'))
 
+test('a rename with a state/steers/ that cannot be listed logs it and completes', () =>
+  withFolder(async (dir) => {
+    mkdirSync(join(dir, 'state'))
+    writeFileSync(join(dir, 'state', 'steers'), 'not a folder\n')
+    const logs: string[] = []
+    const before = (await readConfig(dir)).agents[0]
+    const state = await saveAgent(dir, { ...before, name: 'Agent Z' }, '# Agent Z', false, new Set(), (line) => logs.push(line))
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'team.json'), 'utf8')).agents.map((entry: Agent) => entry.id), ['agent-z'], 'team.json names the new ID')
+    assert.deepEqual(state.config.agents.map((entry) => entry.id), ['agent-z'])
+    assert.ok(existsSync(join(dir, 'tasks', 'agent-z-fix.md')), 'the spec moved to its new name')
+    assert.ok(!existsSync(join(dir, 'tasks', 'agent-a-fix.md')), 'no spec stays under the old name')
+    assert.ok(!existsSync(join(dir, 'agents', 'agent-a.md')), 'the old prompt file is gone')
+    assert.equal(readFileSync(join(dir, 'state', 'steers'), 'utf8'), 'not a folder\n', 'the file state/steers stays as it is')
+    assert.equal(logs.length, 1, 'one log line for the listing error')
+    assert.match(logs[0], /^state\/steers\/ could not be listed \(ENOTDIR: not a directory, scandir .*\), so the steer files there keep their old names\.$/)
+  }, 'agent-a-fix.md'))
+
 test('an agent with specs cannot be deleted; one without goes, its prompt to .trash', () =>
   withFolder(async (dir) => {
     await assert.rejects(() => deleteAgent(dir, 'agent-a'), /Deactivate the agent/)

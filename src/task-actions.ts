@@ -838,23 +838,31 @@ export async function sendDispatchNote(env: NodeJS.ProcessEnv, home: BoardHome, 
 export const steerFile = (teamFolder: string, key: string, now: Date) =>
   join(teamFolder, 'state', 'steers', `${specPathOf(teamFolder, key).name}-${now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}.md`)
 
-const STEER_STAMP = /^\d{8}T\d{6}Z\.md$/
+const STEER_STAMP = /^(\d{8}T\d{6}Z)\.md$/
 
-/** The stamp in a steers/ file name kept for exactly `specName` (`<spec name>-<stamp>.md`), or null for another card's. */
+/**
+ * The stamp alone in a steers/ file name kept for exactly `specName` (`<spec name>-<stamp>.md`), such as
+ * `20261118T103000Z`, or null for another card's file.
+ */
 export function steerStampOf(specName: string, file: string): string | null {
   const prefix = `${specName}-`
   if (!file.startsWith(prefix)) return null
-  const stamp = file.slice(prefix.length)
-  return STEER_STAMP.test(stamp) ? stamp : null
+  const match = STEER_STAMP.exec(file.slice(prefix.length))
+  return match ? match[1] : null
+}
+
+/** The names in state/steers/: none when the folder is missing, and any other listing error to the caller. */
+async function steerFileNames(teamFolder: string): Promise<string[]> {
+  return readdir(join(teamFolder, 'state', 'steers')).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return []
+    throw error
+  })
 }
 
 /** List the long updates kept for exactly this card. The UTC stamp distinguishes longer spec names. */
 export async function steerFilesOf(teamFolder: string, key: string): Promise<string[]> {
   const name = specPathOf(teamFolder, key).name
-  const files = await readdir(join(teamFolder, 'state', 'steers')).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return []
-    throw error
-  })
+  const files = await steerFileNames(teamFolder)
   return files
     .filter((file) => steerStampOf(name, file) !== null)
     .sort()
@@ -864,18 +872,22 @@ export async function steerFilesOf(teamFolder: string, key: string): Promise<str
 /**
  * After an agent's new ID renamed its specs (`moves`, old spec name -> new): each moved spec's long steer updates
  * in state/steers/ follow. A file whose new name is taken already stays; one that does not move is logged and kept.
+ * A state/steers/ that cannot be listed is logged and the rename goes on, as its other steps have already happened.
  */
 export async function renameSteerFiles(teamFolder: string, moves: ReadonlyMap<string, string>, log: (message: string) => void): Promise<void> {
   const dir = join(teamFolder, 'state', 'steers')
-  const files = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return []
-    throw error
-  })
+  let files: string[]
+  try {
+    files = await steerFileNames(teamFolder)
+  } catch (error) {
+    log(`state/steers/ could not be listed (${errorText(error)}), so the steer files there keep their old names.`)
+    return
+  }
   for (const [name, next] of moves) {
     for (const file of files) {
       const stamp = steerStampOf(name, file)
       if (stamp === null) continue
-      const to = `${next}-${stamp}`
+      const to = `${next}-${stamp}.md`
       if (await stat(join(dir, to)).then(() => true, () => false)) {
         log(`state/steers/${file} stays: state/steers/${to} is there already.`)
         continue
