@@ -1419,12 +1419,30 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     if (!folder || stopped) return
     // Mail read at activation can arrive before the first board read, which names the cards and their agents.
     if (!cache?.ok) await load(false)
-    const reports: InboxMessage[] = []
     // Mail of a removed card's task (one sent while Remove card stopped it) is not news: the card is gone.
     const removed = await removedTaskIds(folder).catch(() => new Set<string>())
+    const isRemoved = (taskId: string | undefined) => taskId && (removed.has(taskId) || removing.taskIds.has(taskId))
+    const reports: InboxMessage[] = []
+    const kept = new Set<string>()
+    // An agent rename can move the report's history file before the last board read knows the new card key.
+    while (renaming) await renaming
+    if (fullItemsRenameVersion !== renameVersion) await load(true)
+    // Keep the batch's reports before any message's card job can read the board. A triage's first notice and log
+    // line count its saved items. Retry reports the last board read could not place after the final refresh.
+    for (const message of messages) {
+      if (stopped) break
+      if (message.type !== 'worker_done') continue
+      const { taskId } = messagePayload(message)
+      if (isRemoved(taskId)) continue
+      const saved = await keepFullReport(folder, message).catch((error: unknown) => {
+        orca.log(`A full report (${message.id}) was not kept: ${errorMessage(error)}`)
+        return false
+      })
+      if (saved) kept.add(String(taskId ?? ''))
+    }
     for (const message of messages) {
       const taskId = messagePayload(message).taskId
-      if (taskId && (removed.has(taskId) || removing.taskIds.has(taskId))) {
+      if (isRemoved(taskId)) {
         orca.log(`A ${message.type} message of a removed card's Orca task ${taskId} (${message.id}) was left alone.`)
         continue
       }
@@ -1443,17 +1461,6 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       }
     }
     if (!reports.length || stopped) return
-    // A report file is kept before the read that first tells of the task: a triage's notice and event log line count
-    // its saved report's items (handOverTriageReports). A report this pass cannot place yet is kept after the read.
-    const kept = new Set<string>()
-    for (const message of reports) {
-      if (stopped) return
-      const saved = await keepFullReport(folder, message).catch((error: unknown) => {
-        orca.log(`A full report (${message.id}) was not kept: ${errorMessage(error)}`)
-        return false
-      })
-      if (saved) kept.add(String(messagePayload(message).taskId ?? ''))
-    }
     // The report moved the card: read the board now, and the pass after it starts the review or the next card.
     await freshLoad()
     for (const message of reports) {
@@ -1596,9 +1603,15 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    */
   async function handOverTriageReports(folder: string, read: Map<string, BoardItem>, renamed: TeamConfig['renamed'], readRenameVersion: number | null): Promise<void> {
     const histories = new Map<string, { version: number; history: CardHistory | null }>()
+    // A save can invalidate the cache while this pass reads another card. Keep the texts this pass already saw.
+    const texts = new Map<string, string>()
     for (const item of read.values()) {
       if (!item.triages || item.status !== 'completed' || !item.taskId) continue
-      if (triageSavedText.has(item.taskId)) continue
+      const cached = triageSavedText.get(item.taskId)
+      if (cached !== undefined) {
+        if (cached !== null) texts.set(item.taskId, cached)
+        continue
+      }
       // Orca's report wins whatever the saved one holds: only a triage it lists no items for needs the saved text.
       if (triageReportItems({ report: item.report, rounds: item.rounds }).items.length) {
         triageSavedText.set(item.taskId, null)
@@ -1628,20 +1641,22 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           snapshot = { version, history }
           histories.set(card.key, snapshot)
         }
-        const text = savedReport(snapshot.history, item.taskId)?.text
-        triageSavedText.set(item.taskId, text == null ? null : triageReportLines(text))
+        const report = savedReport(snapshot.history, item.taskId)?.text
+        const text = report == null ? null : triageReportLines(report)
+        triageSavedText.set(item.taskId, text)
+        if (text !== null) texts.set(item.taskId, text)
         break
       }
     }
-    withTriageSavedTexts(read)
+    withTriageSavedTexts(read, texts)
     if (read !== fullItems) withTriageSavedTexts()
   }
 
   /** Apply each triage's saved report text, wherever the board handed one over. */
-  function withTriageSavedTexts(read = fullItems): void {
+  function withTriageSavedTexts(read = fullItems, texts: ReadonlyMap<string, string | null> = triageSavedText): void {
     for (const [key, item] of read) {
       if (!item.triages || !item.taskId) continue
-      const text = triageSavedText.get(item.taskId)
+      const text = texts.get(item.taskId)
       if (text == null || item.savedReportText === text) continue
       if (triageReportItems({ report: item.report, rounds: item.rounds }).items.length) continue
       read.set(key, { ...item, savedReportText: text })
