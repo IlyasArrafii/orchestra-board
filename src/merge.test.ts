@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { removeTempFolder, runWithCleanup } from './test-temp-folder'
+import { removeTempFolder, removeTempFolderWithRetry, runWithCleanup } from './test-temp-folder'
 import { testNodeCommand } from './test-node-command'
 import { endHolder, processAlive } from './test-holder'
 import { readCardHistory, saveCardHistory, writeLanding } from './card-detail'
@@ -437,7 +437,7 @@ test('a check past its time limit settles within two seconds when its shell has 
     async () => {
       setCheckTreeKill(null)
       await endHolder(dir)
-      removeTempFolder(dir)
+      await removeTempFolderWithRetry(dir)
     }
   )
 })
@@ -493,7 +493,7 @@ test('an aborted merge settles within two seconds when its check’s shell has e
       setCheckTreeKill(null)
       writeFileSync(join(dir, 'stop.txt'), '')
       await endHolder(dir)
-      removeTempFolder(dir)
+      await removeTempFolderWithRetry(dir)
     }
   )
 })
@@ -536,7 +536,7 @@ test('a stopped check settles even when a grandchild outside the stopped tree st
     setCheckTreeKill(null)
     writeFileSync(join(dir, 'stop.txt'), '')
     await endHolder(dir)
-    removeTempFolder(dir)
+    await removeTempFolderWithRetry(dir)
   })
 })
 
