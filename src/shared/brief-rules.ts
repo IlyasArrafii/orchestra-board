@@ -16,10 +16,11 @@ export const STOP_PROCESSES_RULE =
 
 /**
  * Every brief that ends in a worker_done carries this word for word: it says how the report reaches the board, so the
- * body Orca stores is always the one the agent wrote for its own task. A report written to a fixed name, or to a path
- * a shell and Orca resolve differently, can send as the task's report a file of that name another task left, with
- * nothing failing and neither the agent nor the board noticing.
+ * body Orca stores, and the full report file the board copies into the card, are always the ones the agent wrote for
+ * its own task. A report written to a fixed name, or to a path a shell and the program that reads it resolve
+ * differently, can send as the task's report, or be read as its full report, a file of that name another task left,
+ * with nothing failing and neither the agent nor the board noticing.
  */
 export const REPORT_FILE_RULE =
-  'Give worker_done its report with `--body`. If you pass it in a file instead (`--body-file`), write a new file for this report, with your task ID in its name, and give `--body-file` the same full path you wrote it to, in the form your operating system uses (on Windows, with its drive letter), never a `/tmp/…` path: ' +
-  'on Windows a shell and orca can read `/tmp` as two different folders, and orca then sends, as your report, a file of that name that another task left.'
+  'Give worker_done its report with `--body`. If you pass it in a file instead (`--body-file`) or name a full report file (`--report-path`), write a new file for this report, with your task ID in its name, and give the flag you use the same full path you wrote it to, in the form your operating system uses (on Windows, with its drive letter), never a `/tmp/…` path: ' +
+  'on Windows a shell and the program that reads the file can read `/tmp` as two different folders, and a file of that name that another task left is then sent, as your report, or read as your full report file.'
