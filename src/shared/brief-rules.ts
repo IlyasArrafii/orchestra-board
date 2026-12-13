@@ -1,6 +1,6 @@
-// A rule every brief the board writes, and ORCHESTRA.md, carries word for word: written once, so a change of wording
-// reaches every brief and a test pins it in one place. It lives here rather than with the specs (task-actions.ts)
-// because the guide's writer (inbox.ts) must not import that module, which imports inbox.ts itself. Pure.
+// Rules the board writes into its briefs word for word: written once, so a change of wording reaches every brief and a
+// test pins it in one place. They live here rather than with the specs (task-actions.ts) because the guide's writer
+// (inbox.ts) must not import that module, which imports inbox.ts itself. Pure.
 
 /**
  * Several agents work on one machine at once: a process stopped by its image name, by a match on its command line, or
@@ -13,3 +13,13 @@
 export const STOP_PROCESSES_RULE =
   'Stop only processes you started yourself, each by the process ID you got when you started it, in one stop that also ends its child processes, which keep running when only it stops. ' +
   "Never stop a process you found by name, by a match on its command line or in a list of running processes, even by its ID and even when it is a child of yours: such a list shows every session's processes on the machine, other agents' work runs there too, and such a stop ends it."
+
+/**
+ * Every brief that ends in a worker_done carries this word for word: it says how the report reaches the board, so the
+ * body Orca stores is always the one the agent wrote for its own task. A report written to a fixed name, or to a path
+ * a shell and Orca resolve differently, can send as the task's report a file of that name another task left, with
+ * nothing failing and neither the agent nor the board noticing.
+ */
+export const REPORT_FILE_RULE =
+  'Give worker_done its report with `--body`. If you pass it in a file instead (`--body-file`), write a new file for this report, with your task ID in its name, and give `--body-file` the same full path you wrote it to, in the form your operating system uses (on Windows, with its drive letter), never a `/tmp/…` path: ' +
+  'on Windows a shell and orca can read `/tmp` as two different folders, and orca then sends, as your report, a file of that name that another task left.'

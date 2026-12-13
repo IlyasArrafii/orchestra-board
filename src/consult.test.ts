@@ -55,7 +55,7 @@ import {
   writeWorkRules,
   type RecordedRun
 } from './task-actions'
-import { STOP_PROCESSES_RULE } from './shared/brief-rules'
+import { REPORT_FILE_RULE, STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { normalizeBoard } from './team-store'
 
 const agent = (id: string, name: string, patch: Partial<Agent> = {}): Agent => ({ id, name, role: 'Engineer', team: null, agent: 'claude', model: null, effort: null, active: true, color: '#000', note: '', ...patch })
@@ -135,6 +135,8 @@ test('the shared rule runs long checks to completion and requires reporting befo
   assert.match(LONG_CHECKS_RULE, /The one exception: right after you ask a question or a consult through the board \(`orca orchestration ask`\), end your turn, because that is how the answer arrives\./)
   assert.ok(workRulesSection('Consult A.').trimEnd().endsWith(STOP_PROCESSES_RULE))
   assert.ok(workRulesSection('No teammate can be consulted on this task: decide from the spec and your prompt.').includes(LONG_CHECKS_RULE))
+  assert.ok(workRulesSection('Consult A.').includes(REPORT_FILE_RULE))
+  assert.equal(workRulesSection('Consult A.').split(REPORT_FILE_RULE).length - 1, 1, 'the work spec carries the rule on the report file once')
   assert.equal(workRulesSection('Consult A.').split(STOP_PROCESSES_RULE).length - 1, 1, 'the work spec carries the rule on stopping processes once')
 })
 
@@ -145,6 +147,14 @@ test('the shared rule ends a started process with its children, only by the ID i
   assert.ok(!STOP_PROCESSES_RULE.includes('command printed') && !STOP_PROCESSES_RULE.includes('tool returned'), 'an ID a command printed is not one the agent holds')
   assert.ok(!/taskkill|pkill|Stop-Process|node\.exe|\.exe/.test(STOP_PROCESSES_RULE), 'it names no tool and no process, so it reads the same for every CLI and team')
   assert.ok(!STOP_PROCESSES_RULE.includes('\n'), 'it stays one line, because the board types a brief that carries it as one line')
+})
+
+test('the shared rule names the report file a worker_done takes, so no other task\'s file of that name is sent', () => {
+  assert.match(REPORT_FILE_RULE, /^Give worker_done its report with `--body`\./)
+  assert.match(REPORT_FILE_RULE, /If you pass it in a file instead \(`--body-file`\), write a new file for this report, with your task ID in its name,/)
+  assert.match(REPORT_FILE_RULE, /give `--body-file` the same full path you wrote it to, in the form your operating system uses \(on Windows, with its drive letter\), never a `\/tmp\/…` path:/)
+  assert.match(REPORT_FILE_RULE, /on Windows a shell and orca can read `\/tmp` as two different folders, and orca then sends, as your report, a file of that name that another task left\.$/)
+  assert.ok(!REPORT_FILE_RULE.includes('\n'), 'it stays one line, because the board types a brief that carries it as one line')
 })
 
 test('the commit paragraph keeps a task as one commit, amended in later rounds, and never a commit for a consult', () => {
@@ -332,6 +342,7 @@ test("in a temporary repository, a consult spec holds the worker's text and the 
       assert.match(text, /Read the diff itself there: `git diff main\.\.\.HEAD` for what is committed, `git diff` for what is not, and the new files/)
       assert.ok(!text.includes('Number(process.env.PORT'), 'the diff itself is not copied')
       assert.match(text, /\*\*Read-only:\*\* do not edit files, run commands that change anything, commit or push\./)
+      assert.equal(text.split(REPORT_FILE_RULE).length - 1, 1, 'the consult spec carries the rule on the report file once')
       assert.equal(text.split(STOP_PROCESSES_RULE).length - 1, 1, 'the consult spec carries the shared rule on stopping processes once')
       assert.match(text, /Answer with the verdict first, in the review's words:\n {2}- \*\*approve:\*\*.*\n {2}- \*\*approve with changes:\*\*.*\n {2}- \*\*request changes:\*\*/)
       assert.match(text, /Then the recommendation, the reasons, the risks, and what Agent A should check\./)
