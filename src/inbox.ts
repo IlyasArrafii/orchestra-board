@@ -399,6 +399,10 @@ Run exactly this one command. If the person typed an agent, put it last as they 
 
     ${cli} remove "<task>" "<agent>"
 
+A removal with a replacement is this form, with "<agent>" last as for the command above:
+
+    ${cli} remove "<task>" --replaced-by "<new task>" "<agent>"
+
 It removes the card as Remove card in its details does, and cannot be undone: the board stops the card's running work (its worker, review, consult, triage or conflict resolver), closes its sessions, deletes its worktree and its branch with any commits and uncommitted files on them, deletes its spec, its review, consult and triage specs and its history, and the card never shows on the board again. A removal with no replacement writes no History line, since the card's history goes with it. A Merged card cannot be removed. A card whose **Depends on:** names the removed one waits for a removed task until a person starts it or edits that line. A <task> here may also be the Orca task ID of a card that has no spec file. A name that is no agent of the team is refused with the team's agents, and nothing changes.
 
 ### Replacing a task
@@ -407,7 +411,7 @@ An agent that replaces a task it wrote (a rewritten brief: a wrong scope, or con
 
     ${cli} remove "<old task>" --replaced-by "<new task>" "<your id>"
 
-The links follow the replacement before anything is removed. Each card that waited for the old task and has not started waits for the new one instead (its **Depends on:** line names the new task's title, or its spec file when another card has the same title; its other entries stay). The new task, when it has not started, also waits for every task the old one waited for. A started or Done card's spec is never edited: a started dependent keeps its line, and a started replacement does not gain the old task's waits (the line the command prints names them). The replacement's History says "Replaces <old title>", and each moved card's says "Now waits for <new title> (replaced <old title>)": signed by the agent that removed it, when it named itself, else the person's. The board refuses a replacement that is the removed card itself, one that is Done, and one it cannot find, and then changes nothing; when a link cannot move, nothing is removed. The board also refuses if the moved links would make the replacement wait for itself. The refusal names the cards in order, from the replacement back to itself. Edit the **Depends on:** line of one of those cards, then try removing again. The command prints what moved.
+A removal with a replacement that the person typed runs as remove's section says above, with the agent they typed. The links follow the replacement before anything is removed. Each card that waited for the old task and has not started waits for the new one instead (its **Depends on:** line names the new task's title, or its spec file when another card has the same title; its other entries stay). The new task, when it has not started, also waits for every task the old one waited for. A started or Done card's spec is never edited: a started dependent keeps its line, and a started replacement does not gain the old task's waits (the line the command prints names them). The replacement's History says "Replaces <old title>", and each moved card's says "Now waits for <new title> (replaced <old title>)": signed by the agent that removed it, when it named itself, else the person's. The board refuses a replacement that is the removed card itself, one that is Done, and one it cannot find, and then changes nothing; when a link cannot move, nothing is removed. The board also refuses if the moved links would make the replacement wait for itself. The refusal names the cards in order, from the replacement back to itself. Edit the **Depends on:** line of one of those cards, then try removing again. The command prints what moved.
 
 ### How assign, start, review, steer, remove and answer run
 
