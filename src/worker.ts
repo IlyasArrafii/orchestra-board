@@ -5360,6 +5360,7 @@ ${section}` }
     const at = new Date().toISOString()
     // The lead whose run on this answer still acts when the person dismisses it: its report is then left alone.
     let acting: string | null = null
+    let action = false
     const refused = await questionsStore.change(folder, async (state) => {
       const drafts: LogDraft[] = []
       const mine = questionsOf(state, card.key)
@@ -5367,6 +5368,7 @@ ${section}` }
       if (refusal) return refusal
       const question = mine.find((entry) => entry.n === request.question) as QuestionRecord
       acting = answerRunning(question) && question.run ? agentNameOf(question.run.lead) : null
+      action = isAction(question)
       drafts.push(answeredDraft(question, input, at, agentNameOf))
       recordAnswer(question, input, at)
       if (input.kind === 'answer' && 'none' in lead) {
@@ -5384,7 +5386,7 @@ ${section}` }
     const what = `question ${request.question} of "${card.title}"`
     if (input.kind === 'dismiss' && acting) return { ok: true, message: `Dismissed ${what}: it is closed, and what ${acting}'s run on it still reports is left alone.` }
     if (input.kind === 'dismiss') return { ok: true, message: `Dismissed ${what}: it is closed, and no lead acts on it.` }
-    if (input.kind === 'done') return { ok: true, message: `Action ${request.question} of "${card.title}" is done.` }
+    if (input.kind === 'done') return { ok: true, message: `${action ? 'Action' : 'Question'} ${request.question} of "${card.title}" is done.` }
     const said = relay ? `Your answer (relayed by ${relay.name})` : 'Your answer'
     if ('none' in lead) return { ok: true, message: `${said} to ${what} is kept, with no lead to act on it (${lead.none}): act on it yourself.` }
     if ('inactive' in lead) return { ok: true, message: `${said} to ${what} is kept and waits for the lead: ${lead.inactive.name} is inactive, and acts on it once active again.` }

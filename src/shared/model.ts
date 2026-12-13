@@ -2076,10 +2076,14 @@ export function triageTaskTitles(items: TriageItem[]): string[] {
 /** An action for the person: the lead's `for-you` outcome on an answer, open until it is marked done or dismissed. */
 export const isAction = (question: Pick<QuestionRecord, 'acted'>): boolean => question.acted?.outcome === 'for-you'
 
-/** Whether a question or an action still waits for the person: a question not answered, or an action not done. */
+/** The person's answer was kept for them to act on. */
+export const isAnswerKept = (question: Pick<QuestionRecord, 'status' | 'acted'>): boolean =>
+  question.status === 'answered' && question.acted?.outcome === 'no-lead'
+
+/** Whether a question, an action or an answer kept with no lead still waits for the person. */
 export function questionOpen(question: Pick<QuestionRecord, 'status' | 'acted' | 'closed'>): boolean {
   if (question.closed) return false
-  return question.status === 'open' || (question.status === 'acted' && isAction(question))
+  return question.status === 'open' || (question.status === 'acted' && isAction(question)) || isAnswerKept(question)
 }
 
 /** How the command line names a card: its title, or its spec file when the title holds a character a shell acts on. */
@@ -2087,10 +2091,10 @@ export function commandCardName(question: Pick<QuestionRecord, 'title' | 'spec'>
   return question.spec && /["`$%!^&|<>\\]/.test(question.title) ? question.spec : question.title
 }
 
-/** The command that answers a question, or marks an action done. */
-export function answerCommand(question: Pick<QuestionRecord, 'title' | 'spec' | 'n' | 'acted'>): string {
+/** The command that answers a question, or marks an action or an answer kept with no lead done. */
+export function answerCommand(question: Pick<QuestionRecord, 'title' | 'spec' | 'n' | 'status' | 'acted'>): string {
   const card = `"${commandCardName(question)}" ${question.n}`
-  return isAction(question) ? `orchestra-board answer ${card} --done` : `orchestra-board answer ${card} "<answer>"`
+  return isAction(question) || isAnswerKept(question) ? `orchestra-board answer ${card} --done` : `orchestra-board answer ${card} "<answer>"`
 }
 
 /** The command that closes a question with no answer. */
@@ -3547,7 +3551,7 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
       by: lead,
       detail: detail.join('\n\n'),
       tone: open ? 'review' : question.status === 'acted' || question.closed ? 'done' : 'note',
-      // An open question, or one its lead did not act on, which may be answered again.
+      // A question that needs a response, or one its lead did not act on, which may be answered again.
       ...(open || question.acted?.outcome === 'not-acted' ? { command: answerCommand(question) } : {})
     })
   }

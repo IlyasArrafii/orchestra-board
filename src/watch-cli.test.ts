@@ -615,7 +615,7 @@ test("questions prints the open questions, --all the closed ones too, and <task>
     const md = [
       '# Questions for you',
       '',
-      "1 open: the lead's questions and the actions for you, each with the command that answers it.",
+      "1 open: the lead's questions, the actions for you and the answers kept with no lead, each with its command.",
       '',
       '## Ship it · question 1 of 2',
       '',

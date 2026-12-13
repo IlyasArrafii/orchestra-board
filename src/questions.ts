@@ -11,7 +11,7 @@ import type { BoardReport, ItemAttention, QuestionActed, QuestionRecord } from '
 import { clipLine, type LogDraft } from './event-log'
 import { STATE_DIR } from './board-cli'
 import { writeWhole } from './task-actions'
-import { answerAttentionText, answerCommand, answeredText, bracketedLine, commandCardName, DETAIL_SEPARATOR, folded, isAction, isQuestionOutcome, questionOpen, questionStatusText, questionTime, reportedFailureText, unquoteTitle, type TriageItem } from './shared/model'
+import { answerAttentionText, answerCommand, answeredText, bracketedLine, commandCardName, DETAIL_SEPARATOR, folded, isAction, isAnswerKept, isQuestionOutcome, questionOpen, questionStatusText, questionTime, reportedFailureText, unquoteTitle, type TriageItem } from './shared/model'
 
 export const QUESTIONS_FILE = 'questions.json'
 /** What `orchestra-board questions` prints: the CLI's contract. */
@@ -258,7 +258,7 @@ export function answerRefusal(card: { title: string }, questions: QuestionRecord
   if (question.closed?.by === 'card-removed') return `${what} was closed when its card was removed.`
   if (question.closed?.by === 'dismissed') return `${what} is already dismissed by you at ${questionTime(question.closed.at)}.`
   if (question.closed?.by === 'done') return `${what} is already done: you marked it done at ${questionTime(question.closed.at)}.`
-  if (input.kind === 'done') return isAction(question) ? null : `${what} is not an action for you: answer it, or close it with --dismiss.`
+  if (input.kind === 'done') return isAction(question) || isAnswerKept(question) ? null : `${what} cannot be marked done. Only actions for you and answers kept with no lead take --done.`
   if (input.kind === 'answer' && !input.text?.trim()) return 'The answer is empty: give the answer, or close the question with --dismiss.'
   if (isAction(question)) return input.kind === 'dismiss' ? null : `${what} is an action for you now: mark it done with --done, or close it with --dismiss.`
   if (question.status === 'open') return null
@@ -410,7 +410,7 @@ export function answeredDraft(question: QuestionRecord, input: AnswerInput, at: 
       ? `you answered question ${question.n}${relayed}: ${oneLine(input.text ?? '')}`
       : input.kind === 'dismiss'
         ? `you dismissed ${what} ${question.n}${relayed}`
-        : `you marked action ${question.n} done${relayed}`
+        : `you marked ${what} ${question.n} done${relayed}`
   return draft(question, 'answered', `answered:${question.card}:${question.n}:${at}`, text, { kind: input.kind, answer: input.kind === 'answer' ? input.text : null, relayedBy: input.relayedBy })
 }
 
@@ -482,7 +482,7 @@ export function questionsMarkdown(state: QuestionsState, name: (id: string) => s
     '# Questions for you',
     '',
     open.length
-      ? `${open.length} open: the lead's questions and the actions for you, each with the command that answers it. Answer with the person's own words only.`
+      ? `${open.length} open: the lead's questions, the actions for you and the answers kept with no lead, each with its command. Answer with the person's own words only.`
       : 'No open questions or actions.',
     ''
   ]
