@@ -14133,6 +14133,37 @@ test('a for-you answer tells one wait for the action and no result, and the same
     QUESTIONS_TEAM
   ))
 
+test('an action whose after card is removed after it opens gets a due line naming the task as gone, and the one due notification in its gone words', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A, 'agent-a-other.md': OTHER_SPEC },
+    async (ctx) => {
+      const { dir, fake, worker, host } = ctx
+      await triageAsked(ctx)
+      await seeded(host, dir)
+      assert.equal((await sendAnswer(ctx, 'a1.json', { question: 2, answer: '600 a minute.' })).ok, true)
+      const run = await answerRun(ctx, 1)
+      await leadActs(ctx, run, '- [for-you] Provider access — grant the team read access to the provider console — after: Other', 1)
+      const opened = 'Ship it: an action for you (question 2): grant the team read access to the provider console (after Other)'
+      assert.equal((await waitFor(() => shown(host).find((entry) => entry.body === opened))).title, 'Action for you')
+      const lines = () => eventLines(dir).filter((line) => line.type === 'needs-you' && line.reason === 'action')
+      const [open] = await refreshUntil(worker, () => (lines().length >= 1 ? lines() : undefined), 'the open line')
+      assert.deepEqual([open.question, open.due, open.text], [2, false, 'action for you (2): grant the team read access to the provider console (after Other)'])
+
+      // Other's card is removed from the board: the due line and its notification name it as gone, once each.
+      rmSync(join(dir, 'tasks', 'agent-a-other.md'))
+      const due = await refreshUntil(worker, () => lines().find((line) => line.due), 'the due line')
+      assert.equal(due.text, 'action 2 is due now that Other is gone: grant the team read access to the provider console (after Other)')
+      assert.deepEqual([due.reason, due.after, due.due, due.command, due.cardName], [open.reason, open.after, true, open.command, open.cardName])
+      assert.notEqual(due.id, open.id)
+      const gone = 'Ship it: the action for you from question 2 is due: Other is gone. grant the team read access to the provider console'
+      assert.equal((await refreshUntil(worker, () => shown(host).find((entry) => entry.body === gone))).title, 'Action due')
+      await settle(worker, 2)
+      assert.equal(lines().length, 2)
+      assert.equal(shown(host).filter((entry) => entry.body === gone).length, 1)
+    },
+    QUESTIONS_TEAM
+  ))
+
 /** The action's due words for Other Done, as the notification says them. */
 const ACTION_DUE = 'Ship it: the action for you from question 2 is due: Other is Done. grant the team read access to the provider console'
 const actionNoticeTitles = (host: ReturnType<typeof boardHost>) => shown(host).filter((entry) => entry.title === 'Action for you' || entry.title === 'Action due')
