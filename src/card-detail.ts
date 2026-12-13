@@ -367,9 +367,8 @@ type ReadHistoryFile = (file: string) => Promise<string>
 let readHistoryFileForTests: ReadHistoryFile | undefined
 
 /**
- * Makes the history read for a write, a cleanup's Merge section update, or a triage report hand-over fail as a
- * test needs, with the code the real read would answer. Pass nothing to restore the real read. The board's own
- * code never sets it.
+ * Makes the history read for a write, a cleanup's Merge section update, a refresh's merge check, or a triage report
+ * hand-over fail as a test needs, with the code the real read would answer. Pass nothing to restore the real read.
  */
 export function setReadHistoryFileForTests(readFileOf?: ReadHistoryFile): void {
   readHistoryFileForTests = readFileOf
