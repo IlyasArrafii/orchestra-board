@@ -402,7 +402,7 @@ test('ORCHESTRA.md always, and the Claude Code skill in the repository while com
     assert.match(manual, /Before the session ends[^\n]*run the same command again/)
     assert.match(manual, /## remove <task> \[agent\][\s\S]*cannot be undone[\s\S]*A Merged card cannot be removed\./)
     // Replacing a task it wrote: the new task first, then the removal naming it, so the links follow it.
-    assert.match(manual, /### Replacing a task\n\nAn agent that replaces a task it wrote \(a rewritten brief[^)]*\) writes the new task first, then removes the old card naming the new one\. When this session is an agent of the team, put that agent's ID last, so the History lines the removal writes name it:\n\n {4}\S+ remove "<old task>" --replaced-by "<new task>" "<your id>"\n/)
+    assert.match(manual, /### Replacing a task\n\nAn agent that replaces a task it wrote \(a rewritten brief[^)]*\) writes the new task first, then removes the old card naming the new one\. When this session is an agent of the team, put that agent's ID last, so the History lines the removal writes name it:\n\n {4}\S+ remove "<old task>" --replaced-by "<new task>" "<your id>"\n\nA removal with a replacement that the person typed runs as remove's section says above, with the agent they typed\./)
     assert.match(manual, /each moved card's says "Now waits for <new title> \(replaced <old title>\)": signed by the agent that removed it, when it named itself, else the person's\./)
     assert.ok(manual.includes('        --replaced-by <task>                     the card that replaces it: its links move to that card\n'), 'help lists --replaced-by')
     assert.ok(manual.includes('`--replaced-by` adds `"replacedBy": "<title or spec file>"`'), 'the request file names the replacement')
@@ -994,6 +994,9 @@ test('ORCHESTRA.md uses the agent the person typed before falling back to the se
     assert.match(section, /If the person typed an agent, put it last as they typed it, whatever this session is\./, heading)
     assert.match(section, /If the person named no agent, put this session's own ID last when it is an agent of the team \(`agent <name>`\), and leave out "<agent>" otherwise\./, heading)
   }
+  const removeSection = manual.split('\n## remove <task> [agent]\n')[1]?.split('\n### Replacing a task\n')[0]
+  assert.ok(removeSection, 'remove <task> [agent]')
+  assert.match(removeSection, /A removal with a replacement is this form, with "<agent>" last as for the command above:\n\n {4}\S+ remove "<task>" --replaced-by "<new task>" "<agent>"\n/, 'remove <task> [agent]')
 })
 
 for (const runtime of [null, 'runtime']) {
