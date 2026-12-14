@@ -40,13 +40,16 @@ const USAGE = `Usage: orchestra-board <command>
                                           rework, a review left with changes, a round reported as failed, a failed
                                           worker, review or merge problem), and the answered and acted lines
       --json                              print the event log's lines (JSON) as they are
-  questions [<task>]                      open questions and actions, each with the command that answers it,
-                                          and answer runs that are paused or need you. A task limits the list to its card.
+  questions [<task>]                      open questions, actions for you and answers kept with no lead, each
+                                          with its command, plus answer runs that are paused or need you.
+                                          A task limits the list to its card.
       --all                               also the answered, acted-on and dismissed ones
   answer <task> <n> "<answer>" [agent]    answer the lead's question n on a card, in the person's words; the lead acts
                                           on the answer once, read-only. [agent]: the agent whose session relays it
-      --dismiss                           close the question with no answer, and no lead run
-      --done                              mark action n for you done
+                                          With no lead the answer stays open until --done or --dismiss.
+      --dismiss                           close the question, action or kept answer with no lead run
+      --done                              close an action for you or an answer kept with no lead.
+                                          Other questions cannot be marked done.
   dev                                     for a board run from a runtime folder (README, "Developing the board"): move
                                           the runtime to the checkout's branch after each merge, and say what is live
   assign <task> <agent>                   put an agent on a card that has not started
@@ -317,7 +320,7 @@ async function answer(args) {
   return sendRequest({ action: 'answer', task: task.trim(), question: Number(number), ...(closing ? { [closing]: true } : { answer: text }), ...(agent ? { agent } : {}) }, timeout)
 }
 
-/** questions.md: the open questions and actions first, then under "# Answered and closed" the rest (--all). */
+/** questions.md: the open entries first, then under "# Answered and closed" the rest (--all). */
 const CLOSED_HEADING = /^# Answered and closed[ \t]*$/m
 
 /** questions [<task>] [--all]: the board's state/questions.md, its open and marked entries, or one card's blocks. */

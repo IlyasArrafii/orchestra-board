@@ -1024,9 +1024,10 @@ test("ORCHESTRA.md and the skill tell a session to show the lead's questions and
   const answer = manual.split('## answer <task> <n> "<answer>" [agent]\n')[1].split('\n## ')[0]
   assert.match(answer, /^\nAsk the person, never answer yourself\. Write the person's answer, in their words, to a text file/)
   assert.match(answer, /answer "<task>" <n> --text-file "<file>" "<agent>"/)
-  assert.match(answer, /--dismiss[^]*--done/)
+  assert.match(answer, /with no lead the board keeps the answer open[^.]*`--done` or `--dismiss`/)
+  assert.match(answer, /`--done` on a question that is neither an action for the person nor an answer kept with no lead/)
   assert.match(manual, /\n## questions \[<task>\]\n/)
-  assert.match(manual, /orchestra-board questions \[<task>\] {11}the lead's open questions/)
+  assert.match(manual, /orchestra-board questions \[<task>\] {11}open questions, actions, answers kept with no lead/)
   assert.match(manual, /"action": "answer", "task": "<title or spec file>", "question": <n>, "answer": "<text>"/)
   const skill = skillText('team')
   assert.match(skill, /watch, questions, answer, task/)

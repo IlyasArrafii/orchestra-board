@@ -158,7 +158,7 @@ test('each refusal of an answer names its reason', () => {
   assert.equal(answerRefusal(card, [], 1, answer('yes')), '"Ship it" has no question from the lead.')
   assert.equal(answerRefusal(card, mine, 3, answer('yes')), '"Ship it" has no question 3: "Ship it" has 2 questions.')
   assert.equal(answerRefusal(card, mine, 1, answer('  ')), 'The answer is empty: give the answer, or close the question with --dismiss.')
-  assert.equal(answerRefusal(card, mine, 1, { kind: 'done', text: null, relayedBy: null }), 'Question 1 of "Ship it" is not an action for you: answer it, or close it with --dismiss.')
+  assert.equal(answerRefusal(card, mine, 1, { kind: 'done', text: null, relayedBy: null }), 'Question 1 of "Ship it" cannot be marked done. Only actions for you and answers kept with no lead take --done.')
   assert.equal(answerRefusal(card, mine, 1, answer('three times')), null)
   recordAnswer(mine[0], { kind: 'answer', text: 'three times', relayedBy: '<reviewer>' }, '2026-11-18T13:05:00.000Z')
   assert.match(answerRefusal(card, mine, 1, answer('never'), name) ?? '', /^Question 1 of "Ship it" is already answered by you at \d{4}-\d\d-\d\d \d\d:\d\d, relayed by Reviewer: three times\.$/)
@@ -171,7 +171,7 @@ test('each refusal of an answer names its reason', () => {
   assert.equal(questionStatusText(mine[0], name), 'answered · Lead did not act on it')
 })
 
-test("an answer waits for one lead run; a dismiss closes it; an action stays open until it is done, and only an action takes --done", () => {
+test("an answer waits for one lead run; a dismiss closes it; an action stays open until it is done, and --done closes the action", () => {
   const state = seeded()
   const [first, second] = questionsOf(state, 'spec:<worker>-ship-it')
   recordAnswer(first, { kind: 'answer', text: 'three times', relayedBy: null }, '2026-11-18T13:05:00.000Z')
@@ -209,6 +209,19 @@ test("the lead's report on an answer reads as one of four outcomes, each with it
   assert.equal(parseAnswerReport('- [blocks] Not an answer outcome'), null)
   assert.equal(actedOf(null, 'Lead', at).outcome, 'not-acted')
   assert.match(noLead('no lead is set in Settings → Decisions', at).text, /act on it yourself\.$/)
+})
+
+test('--done refuses answered questions whose outcome is neither an action nor a kept answer', () => {
+  const [question] = questionsOf(seeded(), 'spec:<worker>-ship-it')
+  const at = '2026-11-18T13:20:00.000Z'
+  recordAnswer(question, { kind: 'answer', text: 'three times', relayedBy: null }, at)
+  for (const [status, outcome] of [['acted', 'none'], ['answered', 'not-acted']] as const) {
+    question.status = status
+    question.acted = { outcome, at, text: 'No action taken.' }
+    assert.equal(questionOpen(question), false)
+    assert.equal(answerRefusal({ title: 'Ship it' }, [question], question.n, { kind: 'done', text: null, relayedBy: null }),
+      'Question 1 of "Ship it" cannot be marked done. Only actions for you and answers kept with no lead take --done.')
+  }
 })
 
 test("the event log's lines: a question numbered of the card's count with its recommendation, an answer with who relayed it, and what the lead did", () => {

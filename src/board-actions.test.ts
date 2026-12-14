@@ -13583,7 +13583,7 @@ test('answer refusals give a reason; dismissals skip the lead, and a merged card
         [{ task: 'Other', question: 1, answer: 'yes' }, '"Other" has no question from the lead.'],
         [{ question: 3, answer: 'yes' }, '"Ship it" has no question 3: "Ship it" has 2 questions.'],
         [{ question: 1, answer: '   ' }, 'The answer is empty: give the answer, or close the question with --dismiss.'],
-        [{ question: 2, done: true }, 'Question 2 of "Ship it" is not an action for you: answer it, or close it with --dismiss.']
+        [{ question: 2, done: true }, 'Question 2 of "Ship it" cannot be marked done. Only actions for you and answers kept with no lead take --done.']
       ]
       for (const [index, [fields, message]] of refusals.entries()) assert.deepEqual(await sendAnswer(ctx, `refused-${index}.json`, fields), { ok: false, message })
       assert.deepEqual(await sendAnswer(ctx, 'dismiss.json', { question: 2, dismiss: true }), { ok: true, message: 'Dismissed question 2 of "Ship it": it is closed, and no lead acts on it.' })
@@ -13927,6 +13927,10 @@ test('the lead acts on answers one at a time per card: wontfix, an action for th
       const third = await answerRun(ctx, 3)
       const none = await leadActs(ctx, third, '- [none] Logs — the logs are kept a month already (src/logs.ts)', 3)
       assert.equal(none.text, 'Agent C found nothing to do with your answer: the logs are kept a month already (src/logs.ts)')
+      assert.equal((await taskACard(worker))?.openQuestions, 1)
+      const cli = await runBoardCli(worker, dir, ['questions'])
+      assert.equal(cli.exitCode, 0, cli.diagnostics)
+      assert.ok(cli.printed.includes('Command: orchestra-board answer "Ship it" 2 --done'), cli.printed)
 
       // Other is Done: the action is due again, once.
       decide(dir, 'agent-a-other.md', 'Closed')
@@ -13944,6 +13948,14 @@ test('the lead acts on answers one at a time per card: wontfix, an action for th
 const ANSWER_RESULT_TITLES = ['Task from your answer', 'Answer recorded as a wontfix', 'Nothing to do with your answer', 'Answer not acted on']
 const ANSWER_KEPT_TITLE = 'Answer kept for you'
 const NO_LEAD_SET = 'no lead is set in Settings → Decisions'
+
+async function assertKeptAnswerCounts({ worker, host }: { worker: MountedWorker; host: ReturnType<typeof boardHost> }) {
+  assert.equal((await taskACard(worker))?.openQuestions, 1)
+  await waitFor(() => {
+    const bar = (host.callsOf('statusBar.update') as Array<{ text: string; tooltip: string }>).at(-1)
+    return bar?.text === 'Orchestra · 1 need you' && bar.tooltip.includes('• Ship it:') || undefined
+  }, WAIT_MS, 'the kept answer in the status bar')
+}
 
 test('clearing an inactive lead tells the person once with Waits for you on and writes the same log with it off', async () => {
   const question: QuestionRecord = { ...answeredQuestion(SHIP_IT, 2), status: 'open', answer: null }
@@ -13967,6 +13979,7 @@ test('clearing an inactive lead tells the person once with Waits for you on and 
         const body = `Ship it: no lead acts on your answer to question 2 (${NO_LEAD_SET}). Act on it yourself.`
         await waitFor(() => warningNotices(worker).includes(body) || undefined)
         await settle(worker, 2)
+        await assertKeptAnswerCounts(ctx)
         const kept = () => shown(host).filter((entry) => entry.title === ANSWER_KEPT_TITLE)
         const expected = notifyWaits ? [{ title: ANSWER_KEPT_TITLE, body }] : []
         assert.deepEqual(kept(), expected)
@@ -13995,6 +14008,63 @@ test('clearing an inactive lead tells the person once with Waits for you on and 
     )
   }
   assert.deepEqual(logs[0], logs[1])
+})
+
+test('answers kept with no lead stay open on the board and in questions until done or dismissed', async () => {
+  for (const close of ['done', 'dismiss'] as const) {
+    const question: QuestionRecord = { ...answeredQuestion(SHIP_IT), status: 'open', answer: null }
+    await withBoard(
+      MANUAL_SHIP_IT,
+      async (ctx) => {
+        const { dir, worker, fake } = ctx
+        await settle(worker, 1)
+        assert.equal((await sendAnswer(ctx, 'answer.json', { question: 1, answer: 'Three times.' })).ok, true)
+        await assertKeptAnswerCounts(ctx)
+        const status = 'answered · no lead to act on it: act on it yourself'
+        const command = 'orchestra-board answer "Ship it" 1 --done'
+        const cli = await runBoardCli(worker, dir, ['questions'])
+        assert.equal(cli.exitCode, 0, cli.diagnostics)
+        assert.ok(cli.printed.includes(`Status: ${status}`), cli.printed)
+        assert.ok(cli.printed.includes(`Command: ${command}`), cli.printed)
+        const row = (await questionHistory(worker)).find((step) => step.title === 'Question 1 for you')
+        assert.deepEqual([row?.aside, row?.command, row?.tone], [status, command, 'review'])
+        const repeated = await sendAnswer(ctx, 'repeat.json', { question: 1, answer: 'Never.' })
+        assert.equal(repeated.ok, false)
+        assert.match(repeated.message, /is already answered by you at /)
+        assert.equal((await sendAnswer(ctx, 'close.json', { question: 1, [close]: true })).ok, true)
+        const closed = storedQuestions(dir)[0]
+        assert.equal(questionStatusText(closed), close === 'done' ? 'done' : 'dismissed by you')
+        assert.equal((await taskACard(worker))?.openQuestions ?? 0, 0)
+        assert.equal(eventLines(dir).filter((line) => line.type === 'answered').at(-1)?.text,
+          close === 'done' ? 'you marked question 1 done' : 'you dismissed question 1')
+        assert.equal(answerStarts(fake).length, 0)
+      },
+      {
+        board: { lead: null },
+        uncommitted: { '.orca-team/state/questions.json': JSON.stringify({ version: 1, seeded: true, triages: [], questions: [question] }) }
+      }
+    )
+  }
+})
+
+test('a stored answer already kept with no lead counts on read without an event or notice', () => {
+  const question = answeredQuestion(SHIP_IT)
+  question.acted = { outcome: 'no-lead', text: 'No lead to act on your answer: act on it yourself.', at: question.askedAt }
+  return withBoard(
+    MANUAL_SHIP_IT,
+    async (ctx) => {
+      const { dir, host, worker } = ctx
+      await settle(worker, 2)
+      await assertKeptAnswerCounts(ctx)
+      assert.deepEqual(storedQuestions(dir), [question])
+      assert.deepEqual(eventLines(dir), [])
+      assert.deepEqual(shown(host), [])
+    },
+    {
+      board: { lead: null },
+      uncommitted: { '.orca-team/state/questions.json': JSON.stringify({ version: 1, seeded: true, triages: [], questions: [question] }) }
+    }
+  )
 })
 
 test('an answer queued behind a running answer is kept and told once if the lead loses its agent CLI', () =>

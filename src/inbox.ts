@@ -224,7 +224,7 @@ Show this list, as it is:
         --agent <name or id>, --links            an agent's events; also the cards that follow up or depend on <task>
         --until done, --since <minutes>, --json  end when the cards are Done; earlier events first; JSON lines
         --needs-you                              only what waits for the person: questions, actions, and every marked wait (see below)
-    orchestra-board questions [<task>]           the lead's open questions, open actions, and answer runs that are paused or need you (--all: every one)
+    orchestra-board questions [<task>]           open questions, actions, answers kept with no lead, and paused or blocked answer runs (--all: every one)
     orchestra-board answer <task> <n> "<answer>" [agent]
                                                  send the person's answer to the lead's question n (--dismiss, --done)
                                                  [agent]: the agent of the team whose session relays the person's answer
@@ -343,7 +343,7 @@ Run this and show its output as it is:
 
     ${cli} questions
 
-It prints the lead's open questions and the open actions for the person, as the board wrote them after its last read. Each block has the card, the question's number, its status, the question, the lead's recommendation when there is one, and the command that answers it. The **Answer runs that are paused or need you** section shows questions the person already answered and what is holding each lead's run. A question stays open until the person answers or dismisses it, also after its card is merged. \`<task>\` keeps one card's entries. \`--all\` also lists the other answered, acted-on and dismissed questions.
+It prints the lead's open questions, the open actions for the person and the answers kept with no lead, as the board wrote them after its last read. Each block has the card, the question's number, its status, the question, the lead's recommendation when there is one, and its command. The **Answer runs that are paused or need you** section shows questions the person already answered and what is holding each lead's run. A question stays open until the person answers or dismisses it, also after its card is merged. \`<task>\` keeps one card's entries. \`--all\` also lists the other answered, acted-on and dismissed questions.
 
 ## answer <task> <n> "<answer>" [agent]
 
@@ -353,7 +353,7 @@ Ask the person, never answer yourself. Write the person's answer, in their words
 
 An answer of plain words only (letters, digits, spaces and . , : ; ? -) may go on the command line instead: \`${cli} answer "<task>" <n> "<answer>" "<agent>"\`.
 
-The board records the answer in the card's History and starts the team's lead once, read-only, to act on it: the lead writes a task (it waits in Backlog for the person's Start), records a wontfix, names an action only the person can take, or says there is nothing to do; each comes as a watch line. With the lead inactive the answer waits for the lead; with no lead it is kept for the person to act on. When the person wants no answer, \`${cli} answer "<task>" <n> --dismiss\` closes the question with no lead run. When the person has taken an action the lead named, \`${cli} answer "<task>" <n> --done\` closes it. The board refuses, and the line says why: no such card, a card with no question, no question <n> (it says how many the card has), a question already answered or dismissed, an empty answer, and \`--done\` on a question that is not an action.
+The board records the answer in the card's History and starts the team's lead once, read-only, to act on it: the lead writes a task (it waits in Backlog for the person's Start), records a wontfix, names an action only the person can take, or says there is nothing to do; each comes as a watch line. With the lead inactive the answer waits for the lead; with no lead the board keeps the answer open for the person to act on until they close it with \`--done\` or \`--dismiss\`. When the person wants no answer, \`${cli} answer "<task>" <n> --dismiss\` closes the question with no lead run. When the person has taken an action the lead named or acted on an answer kept with no lead, \`${cli} answer "<task>" <n> --done\` closes it. The board refuses, and the line says why: no such card, a card with no question, no question <n> (it says how many the card has), a question already answered or dismissed, an empty answer, and \`--done\` on a question that is neither an action for the person nor an answer kept with no lead.
 ${runtime ? devSection(cli, repo, runtime) : ''}
 ## assign <task> <agent>
 
