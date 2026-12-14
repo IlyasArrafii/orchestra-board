@@ -11500,6 +11500,11 @@ test('limit 3, an automatic review that Orca refuses to start: the card waits fo
     {},
     async ({ bin, fake, worker }) => {
       await waitFor(() => notices(worker).find((message) => message.endsWith('Assigned and queued (3 of 3 workers busy): "Task 4" for Agent A.')))
+      // The inbox import's pass began on a read from before its three started cards were cards, so its hold for the
+      // cards of that read does not cover them: a read with the report that lands in that pass frees its slot to a
+      // queued card before its review step sees it. Letting the import's work settle first makes every later pass
+      // begin on a read that lists them, so the review starts in that pass.
+      await settle(worker)
       reported(fake, bin, 'Task 1')
       await refreshUntil(worker, () => freedUp(worker, 'Task 4'))
       assert.ok(notices(worker).some((message) => message.startsWith('The review of "Task 1" did not start: ')))
