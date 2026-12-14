@@ -14199,7 +14199,11 @@ test('with Waits for you off, an action whose after task is already Done logs it
         await actionAfterDone(ctx)
         await refreshUntil(worker, () => (actionLines(dir).length >= 2 ? true : undefined), 'the open and due lines')
         await settle(worker, 1)
-        logs.push(eventLines(dir).map(({ id, time, ...line }) => line))
+        const log = eventLines(dir)
+        // Moves before the verdict depend on whether a read lands between the review's spec and task, regardless of the switch.
+        const verdict = log.findIndex((line) => line.type === 'reviewed' && line.card === TASK_A_KEY)
+        assert.ok(verdict >= 0, `the review verdict is logged with notifyWaits=${notifyWaits}`)
+        logs.push(log.slice(verdict).map(({ id, time, ...line }) => line))
         told.push(actionNoticeTitles(host).length)
       },
       { ...QUESTIONS_TEAM, settings: { notifyWaits } }
