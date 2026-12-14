@@ -151,9 +151,10 @@ test('the shared rule ends a started process with its children, only by the ID i
 
 test('the shared rule names the report file a worker_done takes, so no other task\'s file of that name is sent', () => {
   assert.match(REPORT_FILE_RULE, /^Give worker_done its report with `--body`\./)
-  assert.match(REPORT_FILE_RULE, /If you pass it in a file instead \(`--body-file`\), write a new file for this report, with your task ID in its name,/)
-  assert.match(REPORT_FILE_RULE, /give `--body-file` the same full path you wrote it to, in the form your operating system uses \(on Windows, with its drive letter\), never a `\/tmp\/…` path:/)
-  assert.match(REPORT_FILE_RULE, /on Windows a shell and orca can read `\/tmp` as two different folders, and orca then sends, as your report, a file of that name that another task left\.$/)
+  assert.match(REPORT_FILE_RULE, /If you pass it in a file instead \(`--body-file`\) or name a full report file \(`--report-path`\), write a new file for this report, with your task ID in its name,/)
+  assert.match(REPORT_FILE_RULE, /give the flag you use the same full path you wrote it to, in the form your operating system uses \(on Windows, with its drive letter\), never a `\/tmp\/…` path:/)
+  assert.match(REPORT_FILE_RULE, /on Windows a shell and the program that reads the file can read `\/tmp` as two different folders, and a file of that name that another task left is then sent, as your report, or read as your full report file\.$/)
+  assert.ok(!/a full report file is required/i.test(REPORT_FILE_RULE), 'the full report file stays optional')
   assert.ok(!REPORT_FILE_RULE.includes('\n'), 'it stays one line, because the board types a brief that carries it as one line')
 })
 
