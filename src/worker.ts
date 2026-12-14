@@ -867,12 +867,14 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         passRead = fullItems
         await step('sendBackReviews', sendBackReviews)
         await step('startReviews', startReviews)
-        await step('checkTriages', checkTriages)
+        const triageRead = fullItems
+        const triageReadRenameVersion = fullItemsRenameVersion
+        await step('checkTriages', (folder) => checkTriages(folder, triageRead, triageReadRenameVersion))
         if (cleanupPassGateForTests) await cleanupPassGateForTests('checkTriages')
-        // For known holds, cleanup uses this pass's comparison. checkTriages reads at least as new a board, so it can
-        // compare the ended triage with the task's worktree before cleanup removes it.
-        await step('finishWaitingCleanups', (folder) => finishWaitingCleanups(folder, cleanupReady))
-        await step('sendBackTriages', sendBackTriages)
+        // If a rename deferred the comparison, leave the worktree and its cleanup wait for the next pass.
+        if (triageReadRenameVersion === renameVersion) await step('finishWaitingCleanups', (folder) => finishWaitingCleanups(folder, cleanupReady))
+        // The rename's read may already be visible, but its pass still has to compare the triage's worktree.
+        if (triageReadRenameVersion === renameVersion) await step('sendBackTriages', sendBackTriages)
         await step('startTriages', startTriages)
         await step('startAnswers', (folder) => startAnswers(folder, firstRead))
         await step('importInbox', importInbox)
@@ -1561,9 +1563,11 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * After each load: a report the mail handler did not save (the board read failed, the history write failed, or Orca
    * restarted in between) is saved now, for every round, review and consult whose result names a report file and
    * whose entry in the card's history has none, while the file is still there. A file already gone is left to the
-   * mail handler's note: this pass never says a report was gone.
+   * mail handler's note: this pass never says a report was gone. A read overlapped by a rename leaves reports
+   * for the next pass, with the right history path.
    */
-  async function saveMissedReports(folder: string, all = [...fullItems.values()]): Promise<void> {
+  async function saveMissedReports(folder: string, all: BoardItem[], readRenameVersion: number | null): Promise<void> {
+    if (readRenameVersion !== renameVersion) return
     const histories = new Map<string, CardHistory | null>()
     for (const item of all) {
       const taskIds = [...new Set([...(item.rounds ?? []).map((round) => round.taskId), ...(item.taskId ? [item.taskId] : [])])]
@@ -1573,6 +1577,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         const target = reportTarget(taskId, all)
         if (!target) continue
         if (!histories.has(target.card.key)) histories.set(target.card.key, await readCardHistory(folder, target.card.key))
+        if (readRenameVersion !== renameVersion) return
         if (historyEntry(histories.get(target.card.key) ?? null, taskId)?.report) {
           reportsChecked.add(taskId)
           continue
@@ -1581,9 +1586,11 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           const worktree = await runWorktree(folder, taskId)
           const file = reportFilePath(target.path, worktree)
           if (!file || !existsSync(file)) continue
+          if (readRenameVersion !== renameVersion) return
           await saveFullReport(folder, target.card.key, target.task, target.path, worktree)
           reportSaveVersion += 1
           triageSavedText.delete(taskId)
+          if (readRenameVersion !== renameVersion) return
           reportsChecked.add(taskId)
         } catch (error) {
           if (reportFailuresLogged.has(taskId)) continue
@@ -4594,8 +4601,10 @@ ${section}` }
    * instead (refused, and so gone) is never repeated.
    */
   async function startReviews(folder: string): Promise<void> {
-    await saveReportedRounds(folder)
-    await saveMissedReports(folder)
+    const read = fullItems
+    const readRenameVersion = fullItemsRenameVersion
+    await saveReportedRounds(folder, read, readRenameVersion)
+    await saveMissedReports(folder, [...read.values()], readRenameVersion)
     // A refresh can see a renamed card before its review wait has moved. A settle that ran now would drop the entry
     // the rename is about to move, and the review the board cut off would never start with its reviewer.
     while (renaming) await renaming
@@ -4931,12 +4940,14 @@ ${section}` }
    * After each refresh: a triage that ended (reported, or stopped) is compared once with the task's worktree as the
    * lead found it, and the result is kept in the card's history, so History and the Merge section say when the lead
    * changed it, whatever its items. A triage that changed it is never acted on by itself (sendBackTriages).
+   * A read overlapped by a rename leaves the comparison for the next pass, with the right history path.
    */
-  async function checkTriages(folder: string): Promise<void> {
+  async function checkTriages(folder: string, read: ReadonlyMap<string, BoardItem>, readRenameVersion: number | null): Promise<void> {
+    if (readRenameVersion !== renameVersion) return
     const config = await readConfig(folder)
-    const all = [...fullItems.values()]
+    const all = [...read.values()]
     for (const triage of all) {
-      if (stopped) return
+      if (stopped || readRenameVersion !== renameVersion) return
       if (!triage.triages || !triage.taskId || triagesChecked.has(triage.taskId)) continue
       if (triage.status !== 'completed' && !countsAsFailed(triage)) continue
       const card = cardOwner(triage, all, config.renamed, { evenFailed: true })
@@ -4944,16 +4955,18 @@ ${section}` }
       const taskId = triage.taskId
       try {
         const history = await readCardHistory(folder, card.key)
+        if (readRenameVersion !== renameVersion) return
         const entry = history?.linked?.find((linked) => linked.taskId === taskId)
         if (entry?.worktree) {
           triagesChecked.add(taskId)
           continue
         }
         const found = await triageWorktree(folder, taskId)
+        if (readRenameVersion !== renameVersion) return
+        if (found) await recordTriageWorktree(folder, card.key, { key: triage.key, round: triage.triageRound ?? 1, taskId }, found.changed)
+        if (found?.changed) notice(`The lead's triage of "${card.title}" changed the task's worktree (${found.changed}). The review did not see this change; nothing goes back by itself.`, 'warning')
+        if (readRenameVersion !== renameVersion) return
         triagesChecked.add(taskId)
-        if (!found) continue
-        await recordTriageWorktree(folder, card.key, { key: triage.key, round: triage.triageRound ?? 1, taskId }, found.changed)
-        if (found.changed) notice(`The lead's triage of "${card.title}" changed the task's worktree (${found.changed}). The review did not see this change; nothing goes back by itself.`, 'warning')
       } catch (error) {
         orca.log(`The worktree after the triage of "${card.title}" was not checked: ${errorMessage(error)}`)
       }
@@ -5403,11 +5416,12 @@ ${section}` }
    * state/history/<spec>.json, keeping the rounds saved before: a later round amends the task's one commit, and the
    * Report tab then shows the commit saved for a round whose commit is no longer on the branch. A round is marked
    * saved only once its save succeeds, so a failed git read is tried again on the next pass. Done cards are left to
-   * the cleanup's save (cleanUpCard), which writes the same file before the branch goes.
+   * the cleanup's save (cleanUpCard), which writes the same file before the branch goes. A read overlapped by a
+   * rename leaves its rounds for the next pass, with the right history path.
    */
-  async function saveReportedRounds(folder: string): Promise<void> {
-    for (const item of fullItems.values()) {
-      if (stopped) return
+  async function saveReportedRounds(folder: string, read: ReadonlyMap<string, BoardItem>, readRenameVersion: number | null): Promise<void> {
+    for (const item of read.values()) {
+      if (stopped || readRenameVersion !== renameVersion) return
       if (item.column === 'Done' || !isTaskCard(item) || !item.taskId) continue
       if (item.status !== 'completed' && !countsAsFailed(item)) continue
       const branch = safeBranch(item.branch)
@@ -5416,6 +5430,7 @@ ${section}` }
       if (!branch || savedRounds.has(mark)) continue
       try {
         await saveCardHistory(folder, item, { repoRoot: dirname(folder), branch })
+        if (readRenameVersion !== renameVersion) return
         savedRounds.add(mark)
         roundSaveErrors.delete(mark)
       } catch (error) {
@@ -5845,7 +5860,7 @@ ${section}` }
     const readAt = fullItemsReadAt
     const readRenameVersion = fullItemsRenameVersion
     const removingAtRead = new Set(removing.keys)
-    await saveMissedReports(folder, [...read.values()]).catch((error) => orca.log(`The reports the mail missed were not kept: ${errorMessage(error)}`))
+    await saveMissedReports(folder, [...read.values()], readRenameVersion).catch((error) => orca.log(`The reports the mail missed were not kept: ${errorMessage(error)}`))
     await handOverTriageReports(folder, read, config.renamed, readRenameVersion)
     const pending = await reviewWait.entries(folder)
     const all = [...read.values()]

@@ -19,7 +19,7 @@ import * as workerModule from './worker'
 import { tasksOfSpec } from './start-guard'
 import { LONG_CHECKS_RULE, NO_COORDINATOR_REPLY, STEERS_HEADING, steerFile, steerOpening, STEER_NOTE_LIMIT, OrcaError, readBoardHome, readNoTerminalSessions, readRuns, removeCardSteps, setOrcaRunner, setRenameWholeFileForTests, withReviewLine, withReviewPair, reworkLine, type OrcaRunner, type OrcaTaskRow, type RecordedRun, type TerminalRow, type WorkerRow, type WorktreeRow } from './task-actions'
 import { REPORT_FILE_RULE, STOP_PROCESSES_RULE } from './shared/brief-rules'
-import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca, type OrcaCall } from './board-read'
+import { BoardReader, pathOrca, reviewLinesOf, setBoardOrca, SharedReads, type OrcaCall } from './board-read'
 import { BOARD_LOAD_BUDGET_BYTES, BOARD_LOAD_BUDGET_OBJECTS, panelCost } from './board-source'
 import { CardQueue, type CardLock, type CardRequest } from './card-queue'
 import { setWaitSpawner, setWatchTiming, type AttentionEntry, type WatchTiming } from './run-watch'
@@ -9167,6 +9167,293 @@ nodeTest('a saved triage report reaches the send-back and questions after rename
     } finally {
       release.open()
       try {
+        await waitForBoardWork()
+      } finally {
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
+      }
+    }
+  }, QUESTIONS_TEAM))
+
+const OLD_HISTORY_CARD = 'agent-a-ship-it'
+const RENAMED_HISTORY_CARD = 'renamed-agent-ship-it'
+const historyPath = (dir: string, card: string) => join(dir, 'state', 'history', `${card}.json`)
+
+function seedRenameHistory(dir: string): CardHistory {
+  const history: CardHistory = {
+    version: 1,
+    savedAt: new Date().toISOString(),
+    rounds: [{
+      round: 1, taskId: 'task_0', commits: [],
+      report: { path: join(dir, 'earlier.md'), text: 'Earlier work.', savedAt: new Date().toISOString(), missing: false, cut: false }
+    }]
+  }
+  mkdirSync(dirname(historyPath(dir, OLD_HISTORY_CARD)), { recursive: true })
+  writeFileSync(historyPath(dir, OLD_HISTORY_CARD), JSON.stringify(history))
+  return history
+}
+
+function assertRenamedHistory(dir: string, before: CardHistory): CardHistory {
+  const after = historyOf(dir, RENAMED_HISTORY_CARD)
+  assert.ok(after, 'the renamed card has a history file')
+  assert.deepEqual(after.rounds.filter((round) => round.taskId === 'task_0'), before.rounds, 'the renamed card kept its earlier round and report')
+  assert.ok(!existsSync(historyPath(dir, OLD_HISTORY_CARD)), 'the old history path is gone')
+  return after
+}
+
+function holdHistoryReadForRename(t: TestContext, path: string, step: 'saveMissedReports' | 'checkTriages') {
+  const held = queueGate(`${step} to read the old history`)
+  const release = queueGate(`permission for ${step} to continue`)
+  const read = fsPromises.readFile
+  t.mock.method(fsPromises, 'readFile', async (...args: Parameters<typeof read>) => {
+    if (args[0] === path && new Error().stack?.includes(`at ${step} `)) {
+      held.open()
+      await release.wait()
+    }
+    return read(...args)
+  })
+  syncBuiltinESMExports()
+  return { held, release }
+}
+
+for (const when of ['after the history moves', 'before the history moves'] as const) {
+  nodeTest(`rename history race: a worker report from a pass ${when}`, { timeout: 4 * WAIT_MS }, (t) =>
+    withBoard({ 'agent-a-ship-it.md': TASK_A }, async ({ dir, bin, fake, worker }) => {
+      const oldNameRead = when === 'after the history moves'
+      const task = { ...taskA('task_1'), status: 'running' }
+      // The rename refuses a running task of the renamed agent. In the new-name case Orca first lists the task
+      // during the hold, already finished.
+      if (oldNameRead) fake.tasks.push(task)
+      boardSees(bin, fake.tasks)
+      await settle(worker, 1)
+      const earlier = seedRenameHistory(dir)
+      const { held, release } = oldNameRead
+        ? holdHistoryReadForRename(t, historyPath(dir, OLD_HISTORY_CARD), 'saveMissedReports')
+        : holdWaitingRecordMove(t, StartQueue.prototype, TASK_A_KEY)
+      const notified = queueGate('the pass to finish looking for missed reports')
+      const observe = EventLog.prototype.observe
+      const newKey = `spec:${RENAMED_HISTORY_CARD}`
+      if (!oldNameRead) {
+        t.mock.method(EventLog.prototype, 'observe', async function (this: EventLog, ...args: Parameters<typeof observe>) {
+          if (args[1].some((item) => item.key === newKey && item.status === 'completed')) notified.open()
+          return observe.apply(this, args)
+        })
+      }
+      let renaming: Promise<unknown> | undefined
+      const rename = () => waitForAgentRename(() => renameAgent(worker, 'agent-a', 'Renamed Agent'), 'the agent rename')
+      try {
+        if (!oldNameRead) {
+          renaming = rename()
+          await Promise.race([held.wait(), renaming.then(() => assert.fail('the rename finished before the history move was held'))])
+          assert.ok(existsSync(historyPath(dir, OLD_HISTORY_CARD)), 'the history has yet to move')
+          fake.tasks.push(task)
+        }
+        const reportPath = join(dir, 'worker-report.md')
+        writeFileSync(reportPath, 'Full worker report.')
+        Object.assign(finish(task, 'Reported'), {
+          completed_at: orcaNow(),
+          result: JSON.stringify({ outcome: 'succeeded', subject: 'Reported', reportPath })
+        })
+        boardSees(bin, fake.tasks)
+        const board = await loadBoard(worker)
+        const key = oldNameRead ? TASK_A_KEY : newKey
+        assert.ok(board.items.some((item) => item.key === key && item.taskId === task.id && item.status === 'completed'))
+        if (oldNameRead) {
+          await held.wait()
+          renaming = rename()
+          await renaming
+          assert.ok(!existsSync(historyPath(dir, OLD_HISTORY_CARD)), 'the history moved before the pass resumed')
+        } else {
+          await notified.wait()
+        }
+        release.open()
+        await renaming
+        await waitForBoardWork()
+
+        const saved = historyOf(dir, RENAMED_HISTORY_CARD)
+        assert.equal(saved?.rounds.find((round) => round.taskId === task.id)?.report?.text, 'Full worker report.', 'the renamed card kept the worker report')
+        assertRenamedHistory(dir, earlier)
+        assert.ok(!worker.logs.some((line) => /state\/history\/.* stays:/.test(line)), 'the rename logged no history collision')
+      } finally {
+        release.open()
+        try {
+          await renaming
+          await waitForBoardWork()
+        } finally {
+          t.mock.restoreAll()
+          syncBuiltinESMExports()
+        }
+      }
+    }, QUESTIONS_TEAM))
+}
+
+nodeTest('rename history race: a merged card keeps its triage comparison before cleanup', { timeout: 4 * WAIT_MS }, (t) => {
+  let worktree = ''
+  return runWithCleanup(() => withBoard({ 'agent-a-ship-it.md': TASK_A }, async (ctx) => {
+    const { dir, fake, worker } = ctx
+    worktree = taskACommit(dirname(dir), fake)
+    const triage = await triageWorks(ctx)
+    keepSessions(ctx)
+    await worker.request('task.merge', { key: TASK_A_KEY })
+    const merged = await mergeEnd(worker)
+    assert.equal(merged.phase, 'merged', merged.message ?? undefined)
+    assert.equal(merged.cleanup, TRIAGE_WAITS)
+    assert.ok(existsSync(worktree))
+    await waitForBoardWork()
+
+    const { held, release } = holdHistoryReadForRename(t, historyPath(dir, OLD_HISTORY_CARD), 'checkTriages')
+    try {
+      triageReports(ctx, triage, ASKS)
+      await loadBoard(worker)
+      await held.wait()
+      await waitForAgentRename(() => renameAgent(worker, 'agent-a', 'Renamed Agent'), 'the agent rename')
+      assert.ok(!existsSync(historyPath(dir, OLD_HISTORY_CARD)), 'the history moved before the comparison resumed')
+      release.open()
+      await waitForBoardWork()
+
+      const comparison = historyOf(dir, RENAMED_HISTORY_CARD)?.linked?.find((entry) => entry.taskId === triage.id)?.worktree
+      assert.equal(comparison?.changed, null, 'the renamed card kept the comparison before cleanup removed the worktree')
+      assert.equal(worker.posts.filter((entry) => entry.event === 'cleanup.finished').length, 1)
+      assert.ok(!existsSync(worktree), 'the cleanup removed the worktree')
+      assert.ok(!existsSync(historyPath(dir, OLD_HISTORY_CARD)), 'the comparison did not recreate the old history')
+    } finally {
+      release.open()
+      try {
+        await waitForBoardWork()
+      } finally {
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
+      }
+    }
+  }, { ...QUESTIONS_TEAM, git: true }), () => removeTempFolder(worktree))
+})
+
+nodeTest('rename history race: a triage warns when its saved comparison moves before the save returns', { timeout: 4 * WAIT_MS }, () => {
+  let worktree = ''
+  return runWithCleanup(() => withBoard({ 'agent-a-ship-it.md': TASK_A }, async (ctx) => {
+    const { dir, fake, worker } = ctx
+    worktree = shipWorktree(dirname(dir), fake)
+    const triage = await prepareSavedTriage(ctx)
+    await waitForBoardWork()
+    writeFileSync(join(worktree, 'README.md'), '# Repo, tidied by the lead\n')
+    git(worktree, 'commit', '-q', '--amend', '-am', 'ship it, tidied')
+
+    const saved = queueGate('the triage comparison to be written')
+    const release = queueGate('the triage save to return')
+    const comparisonOf = (card: string) => historyOf(dir, card)?.linked?.find((entry) => entry.taskId === triage.id)?.worktree
+    setRenameWholeFileForTests(async (from, to) => {
+      await rename(from, to)
+      if (to !== historyPath(dir, OLD_HISTORY_CARD) || !comparisonOf(OLD_HISTORY_CARD)) return
+      saved.open()
+      await release.wait()
+    })
+    try {
+      triageReports(ctx, triage, ['- [blocks] Retry — bug: the upload hangs'])
+      await loadBoard(worker)
+      await saved.wait()
+      await waitForAgentRename(() => renameAgent(worker, 'agent-a', 'Renamed Agent'), 'the agent rename')
+      assert.match(comparisonOf(RENAMED_HISTORY_CARD)?.changed ?? '', /^HEAD moved from /)
+      release.open()
+      await waitForBoardWork()
+
+      assert.equal(notices(worker).filter((message) => message.includes("changed the task's worktree")).length, 1, 'the triage worktree change was announced once')
+      assert.equal(fake.tasks.length, 3, 'the blocking triage waited for the person')
+      assert.ok(!existsSync(historyPath(dir, OLD_HISTORY_CARD)), 'the save did not recreate the old history')
+    } finally {
+      release.open()
+      try {
+        await waitForBoardWork()
+      } finally {
+        setRenameWholeFileForTests()
+      }
+    }
+  }, { ...QUESTIONS_TEAM, git: true }), () => removeTempFolder(worktree))
+})
+
+nodeTest('rename history race: a blocking triage worktree comparison from the old card', { timeout: 4 * WAIT_MS }, (t) => {
+  let worktree = ''
+  return runWithCleanup(() => withBoard({ 'agent-a-ship-it.md': TASK_A }, async (ctx) => {
+    const { dir, bin, fake, worker } = ctx
+    worktree = shipWorktree(dirname(dir), fake)
+    const triage = await prepareSavedTriage(ctx)
+    writeFileSync(join(worktree, 'README.md'), '# Repo, tidied by the lead\n')
+    git(worktree, 'commit', '-q', '--amend', '-am', 'ship it, tidied')
+    const { held, release } = holdHistoryReadForRename(t, historyPath(dir, OLD_HISTORY_CARD), 'checkTriages')
+    try {
+      Object.assign(finish(triage, 'Triaged: 1 blocker', '- [blocks] Retry — bug: the upload hangs'), { completed_at: orcaNow() })
+      boardSees(bin, fake.tasks)
+      await loadBoard(worker)
+      await held.wait()
+      await waitForAgentRename(() => renameAgent(worker, 'agent-a', 'Renamed Agent'), 'the agent rename')
+      assert.ok(!existsSync(historyPath(dir, OLD_HISTORY_CARD)), 'the history moved before the comparison resumed')
+      release.open()
+      await waitForBoardWork()
+
+      const changed = historyOf(dir, RENAMED_HISTORY_CARD)?.linked?.find((entry) => entry.taskId === triage.id)?.worktree?.changed
+      assert.match(changed ?? '', /^HEAD moved from [0-9a-f]{7} to [0-9a-f]{7}$/, 'the renamed card kept the triage worktree change')
+      assert.equal(fake.tasks.length, 3, 'the blocking triage waited for the person')
+      assert.ok(!/^Changes requested/gm.test(readFileSync(join(dir, 'tasks', `${RENAMED_HISTORY_CARD}.md`), 'utf8')))
+      assert.ok(!existsSync(historyPath(dir, OLD_HISTORY_CARD)), 'the comparison did not recreate the old history')
+    } finally {
+      release.open()
+      try {
+        await waitForBoardWork()
+      } finally {
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
+      }
+    }
+  }, { ...QUESTIONS_TEAM, git: true }), () => removeTempFolder(worktree))
+})
+
+nodeTest('rename history race: a triage report mailed before the history moves', { timeout: 4 * WAIT_MS }, (t) =>
+  withBoard({ 'agent-a-ship-it.md': TASK_A }, async (ctx) => {
+    const { dir, bin, fake, worker } = ctx
+    const triage = await prepareSavedTriage(ctx)
+    boardSees(bin, fake.tasks)
+    await settle(worker, 1)
+    const earlier = seedRenameHistory(dir)
+    const reportPath = join(dir, 'triage-report.md')
+    writeFileSync(reportPath, FULL_TRIAGE)
+    const { held, release } = holdWaitingRecordMove(t, StartQueue.prototype, TASK_A_KEY)
+    const received = queueGate('the mail handler to receive the report during the rename')
+    const read = fsPromises.readFile
+    const removed = join(dir, 'state', 'removed-tasks.json')
+    t.mock.method(fsPromises, 'readFile', async (...args: Parameters<typeof read>) => {
+      if (args[0] !== removed || !new Error().stack?.includes('at handleMail ')) return read(...args)
+      try {
+        return await read(...args)
+      } finally {
+        setImmediate(received.open)
+      }
+    })
+    const get = SharedReads.prototype.get
+    let mailRead = false
+    t.mock.method(SharedReads.prototype, 'get', function <T>(this: SharedReads<T>, force: boolean) {
+      if (new Error().stack?.includes('at handleMail ')) mailRead = true
+      return get.call(this, force) as Promise<T>
+    })
+    syncBuiltinESMExports()
+    const renaming = waitForAgentRename(() => renameAgent(worker, 'agent-a', 'Renamed Agent'), 'the agent rename')
+    try {
+      await Promise.race([held.wait(), renaming.then(() => assert.fail('the rename finished before the history move was held'))])
+      assert.ok(existsSync(join(dir, 'tasks', `${RENAMED_HISTORY_CARD}.md`)))
+      assert.ok(existsSync(historyPath(dir, OLD_HISTORY_CARD)))
+      sendMail(bin, { type: 'worker_done', subject: 'Triaged', body: 'See the full report.', payload: { taskId: triage.id, dispatchId: 'ctx_task_3', outcome: 'succeeded', reportPath } })
+      await received.wait()
+      // If mail starts a read before waiting for the rename, let its first save finish while the move is held.
+      if (mailRead) await waitFor(() => historyOf(dir, RENAMED_HISTORY_CARD)?.linked?.find((entry) => entry.taskId === triage.id)?.report, WAIT_MS, 'the early mail save')
+      release.open()
+      await renaming
+      await waitForBoardWork()
+
+      const after = historyOf(dir, RENAMED_HISTORY_CARD)
+      assert.equal(after?.linked?.find((entry) => entry.taskId === triage.id)?.report?.text, FULL_TRIAGE, 'the renamed card kept the mailed triage report')
+      assertRenamedHistory(dir, earlier)
+    } finally {
+      release.open()
+      try {
+        await renaming
         await waitForBoardWork()
       } finally {
         t.mock.restoreAll()
