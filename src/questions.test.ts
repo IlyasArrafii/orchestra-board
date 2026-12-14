@@ -231,6 +231,12 @@ test("the event log's lines: a question numbered of the card's count with its re
   assert.deepEqual([open.type, open.reason, open.text], ['needs-you', 'action', 'action for you (1): grant read access (after Retry the upload)'])
   assert.deepEqual([due.reason, due.due, due.text], ['action', true, 'action 1 is due now that Retry the upload is Done: grant read access (after Retry the upload)'])
   assert.notEqual(open.id, due.id)
+  // The after card removed instead of Done: the due line names it as gone, with the same id and data fields.
+  const gone = actionDraft(first, true, true)
+  assert.equal(gone.text, 'action 1 is due now that Retry the upload is gone: grant read access (after Retry the upload)')
+  assert.equal(gone.id, due.id)
+  assert.deepEqual([gone.reason, gone.after, gone.due, gone.command, gone.cardName], [due.reason, due.after, due.due, due.command, due.cardName])
+
   // A pass whose record was not saved reads the same run again later: its lines keep their ids, so the log has each once.
   const later = actedOf(parseAnswerReport('- [for-you] Access — grant read access — after: Retry the upload'), 'Lead', '2026-11-18T13:21:00.000Z')
   assert.equal(actedDraft(first, later).id, actedDraft(first, first.acted).id)

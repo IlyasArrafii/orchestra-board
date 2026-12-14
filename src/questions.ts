@@ -426,10 +426,13 @@ export function actedDraft(question: QuestionRecord, acted: QuestionActed): LogD
   })
 }
 
-/** An action for the person: when it opens, and again (`due`) once the card it waits for is Done. */
-export function actionDraft(question: QuestionRecord, due: boolean): LogDraft {
+/**
+ * An action for the person: when it opens, and again (`due`) once the card it waits for is Done. `afterRemoved`:
+ * that card is gone from the board instead of Done, so the due line names it as gone, as `actionForYouEvent` does.
+ */
+export function actionDraft(question: QuestionRecord, due: boolean, afterRemoved = false): LogDraft {
   const action = question.acted ? answerDetail(question.acted) ?? question.acted.text : question.text
-  const text = due ? `action ${question.n} is due now that ${question.acted?.after ?? 'the task it waits for'} is Done: ${oneLine(action)}` : `action for you (${question.n}): ${oneLine(action)}`
+  const text = due ? `action ${question.n} is due now that ${question.acted?.after ?? 'the task it waits for'} is ${afterRemoved ? 'gone' : 'Done'}: ${oneLine(action)}` : `action for you (${question.n}): ${oneLine(action)}`
   return draft(question, 'needs-you', `action:${question.card}:${question.n}:${due ? 'due' : 'open'}:${question.run?.at ?? question.acted?.at ?? ''}`, text, {
     reason: 'action',
     after: question.acted?.after ?? null,

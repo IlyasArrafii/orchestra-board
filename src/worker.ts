@@ -5166,7 +5166,7 @@ ${section}` }
         const done = after ? after.column === 'Done' : Boolean(question.afterKey) && !read.has(question.afterKey as string)
         if (!done) continue
         question.afterDue = true
-        drafts.push(actionDraft(question, true))
+        drafts.push(actionDraft(question, true, !after))
         notices.push(actionForYouEvent(question, true, !after))
       }
       // The record is saved either way: the log only tells. A line the log could not take is kept in the worker's
