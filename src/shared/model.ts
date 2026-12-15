@@ -945,13 +945,41 @@ export function followUps(body: string | null | undefined): string[] {
 /** A review's tagged finding: `[spec] high · src/x.ts:42 · <scenario>` (REVIEW_FINDINGS), in a list or not, in backticks or not. */
 const FINDING = /^\s*(?:[-*+]|\d+[.)])?\s*`?\s*\[(?:spec|standards)\]/i
 
-/** The tagged findings of a review, one line each, as the review spec asks for them. */
+/**
+ * A tagged line that only says its axis found nothing: after the tag it starts with "none", "none new", "nothing",
+ * "nothing new", "n/a" or "no finding(s)", and those words end the line or a full stop, exclamation mark, colon,
+ * semicolon, middle dot or dash follows them. A line that also holds a severity (high, medium, low as a whole word)
+ * or a file with a line number is a finding all the same, as is one where the words continue as a sentence
+ * ("None of the new tests …"): one line too many is the safer error, and a file name without a line number does not
+ * keep the line, since such lines often list the documents looked for.
+ */
+const NOTHING_FINDING = /^\[(?:spec|standards)\]\s*(?:none(?:\s+new)?|nothing(?:\s+new)?|n\/a|no\s+findings?)(?:\s*(?:[.!:;·—–-])|$)/i
+const FINDING_SEVERITY = /\b(?:high|medium|low)\b/i
+const FINDING_FILE_LINE = /\S*[./\\]\S*:\d+\b/
+
+/** A finding's text without the backticks around its tag, also when only the tag is in backticks, and without a list mark. */
+function findingText(line: string): string {
+  return line
+    .replace(LIST_START, '')
+    .trim()
+    .replace(/^`\s*/, '')
+    .replace(/^(\[(?:spec|standards)\])`/i, '$1')
+    .replace(/`$/, '')
+    .trim()
+}
+
+/**
+ * The tagged findings of a review, one line each, as the review spec asks for them. A tagged line that says it
+ * found nothing (`[spec] None.`, `[standards] None. <what it looked at>`) is no finding and is left out, as
+ * decided in NOTHING_FINDING.
+ */
 export function reviewFindings(body: string | null | undefined): string[] {
   return (body ?? '')
     .replace(/\r\n/g, '\n')
     .split('\n')
     .filter((line) => FINDING.test(line))
-    .map((line) => line.replace(LIST_START, '').replace(/^`|`$/g, '').trim())
+    .map(findingText)
+    .filter((text) => !(NOTHING_FINDING.test(text) && !FINDING_SEVERITY.test(text) && !FINDING_FILE_LINE.test(text)))
 }
 
 /**

@@ -8281,6 +8281,35 @@ function noTriage(board: Record<string, unknown>, report: string, review = NO_FO
 
 test('an approving review with no follow-ups and no advisory findings starts no triage, and the card goes to the person', () => noTriage({ lead: 'agent-c' }, NO_FOLLOW_UPS))
 
+const NOTHING_FINDINGS = '[spec] None.\n[standards] None. The repository has no CONTRIBUTING.md.'
+
+/** One triage starts, and its items are the one line `item` alone: the nothing lines are no items. */
+function onlyTriageItem(report: string, reviewBody: string, item: RegExp): Promise<void> {
+  return withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      await approvedRound(ctx, report, 'Approve: clean', reviewBody)
+      const start = await refreshUntil(worker, () => (fake.tasks.length === 3 ? triageStarts(fake)[0] : undefined), 'the lead to start triage')
+      await startRecorded(dir, fake.tasks[2].id)
+      assert.equal(specArg(start), TRIAGE_SPEC)
+      const spec = readFileSync(join(dir, 'tasks', TRIAGE_SPEC), 'utf8')
+      assert.match(spec, item)
+      assert.ok(!/\n2\. \((?:Agent A|Agent B|Agent C), round 1,/.test(spec), 'no second triage item')
+    },
+    { agents: [AGENT_A, AGENT_B, AGENT_C], board: { picker: 'me', reviews: 'ask', reviewRounds: 1, lead: 'agent-c' }, runs: [ROUND_1_RUN] }
+  )
+}
+
+test('an approving review whose tagged lines say they found nothing starts no triage, and the card goes to the person', () =>
+  noTriage({ lead: 'agent-c' }, NO_FOLLOW_UPS, `Fine.\n\n${NOTHING_FINDINGS}`))
+
+test('with the same nothing lines and one real finding, the triage items are that finding alone', () =>
+  onlyTriageItem(NO_FOLLOW_UPS, `Fine.\n\n${NOTHING_FINDINGS}\n- [spec] low · src/x.ts:3 · a long name`, /\n1\. \(Agent B, round 1, advisory finding\) \[spec\] low · src\/x\.ts:3 · a long name\n/))
+
+test('with the same nothing lines and one follow-up, the triage items are that follow-up alone', () =>
+  onlyTriageItem('Shipped.\n\n## Follow-ups\n- Retry the upload on a timeout', `Fine.\n\n${NOTHING_FINDINGS}`, /\n1\. \(Agent A, round 1, follow-up\) Retry the upload on a timeout\n/))
+
 test('without a lead, or with the triage off, an approving review with follow-ups goes straight to the person', async () => {
   await noTriage({ lead: null }, TWO_FOLLOW_UPS)
   await noTriage({ lead: 'agent-c', leadTriage: false }, TWO_FOLLOW_UPS, 'Fine.\n\n- [standards] low · src/x.ts:1 · a name')

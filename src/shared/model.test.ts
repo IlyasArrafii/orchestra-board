@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
-import { bracketedLine, triageReportLines, checkMinutesOf, alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, reviewOfRound, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, specOwnerOf, specOwnerWithRenamed, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementCycle, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, indexByTask, resolveOwnLinks, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
+import { bracketedLine, triageReportLines, checkMinutesOf, alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, reviewOfRound, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewFindings, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, specOwnerOf, specOwnerWithRenamed, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementCycle, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, indexByTask, resolveOwnLinks, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
 import { parseMarkdown } from './markdown'
 import { answerCommand, isAction, questionOpen } from './model'
 import { lightDoneItem } from '../board-source'
@@ -1916,6 +1916,45 @@ test('what an approved round leaves over: follow-ups, advisory findings, and the
   assert.match(withChanges[0].text, /asked by the review .*review rounds are used up/)
   assert.match(leftOvers({ report: '', review: { subject: 'Approve with changes: rename it', body: 'Rename it.' }, ranOut: false })[0].text, /^The review approves with changes: /)
   assert.deepEqual(leftOvers({ report: 'Follow-ups: None.', review: { subject: 'Approve', body: 'Looks good.\n\nFollow-ups: None.' }, ranOut: false }), [])
+})
+
+test('a tagged review line that says it found nothing is no finding, with or without a list mark', () => {
+  const nothingLines = [
+    '[spec] None.',
+    '`[spec]` none.',
+    '[standards] None. The repository has no CLAUDE.md, AGENTS.md, CONTRIBUTING.md, CODING_STANDARDS.md or docs/. README.md\'s one-commit-per-task rule is followed. The baseline smell check found nothing: the change reuses the shared helper and adds no new logic.',
+    '[standards] none · No repo standards docs; the commit is one amended fix: commit naming no round, and the comment is in general terms.'
+  ]
+  for (const prefix of ['', '- ', '* ', '1. ']) {
+    assert.deepEqual(reviewFindings(nothingLines.map((line) => prefix + line).join('\n')), [], prefix || 'no list mark')
+  }
+  for (const line of ['[spec] Nothing new!', '[standards] N/A: checked the docs', '[spec] No findings — looked everywhere', '[standards] none new; nothing to add', '[spec] no finding']) {
+    assert.deepEqual(reviewFindings(line), [], line)
+  }
+})
+
+test('a tagged line that starts with a nothing word but holds a severity or a file, or continues as a sentence, stays a finding', () => {
+  const findings = [
+    '[spec] low · src/x.ts:3 · a long name',
+    '[spec] None of the new tests covers an empty list',
+    '[standards] None. One low note: the name is unclear',
+    '[spec] none · src/x.ts:4 · still reads the old name'
+  ]
+  assert.deepEqual(reviewFindings(findings.join('\n')), findings)
+})
+
+test('a finding whose tag only, or whole line, is in backticks reads without the backticks around its tag', () => {
+  const expected = '[standards] low · src/x.ts:3 · a long name'
+  assert.deepEqual(reviewFindings('`[standards]` low · src/x.ts:3 · a long name'), [expected])
+  assert.deepEqual(reviewFindings('`[standards] low · src/x.ts:3 · a long name`'), [expected])
+  assert.deepEqual(reviewFindings('- `[standards]` low · src/x.ts:3 · a long name'), [expected])
+})
+
+test('an approve with changes whose tagged lines all say nothing was found leaves the verdict as its one item', () => {
+  const body = '[spec] None.\n[standards] None. The repository has no CONTRIBUTING.md.'
+  const items = leftOvers({ report: 'Follow-ups: None.', review: { subject: 'Approve with changes: rename it', body }, ranOut: true })
+  assert.equal(items.length, 1)
+  assert.ok(items[0].text.startsWith('The review approves with changes:'), items[0].text)
 })
 
 test('a triage starts only with a lead, the setting on, an approving review of this round, no automatic round pending and something left over', () => {
