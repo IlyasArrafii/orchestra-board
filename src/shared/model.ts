@@ -329,11 +329,19 @@ export function botReplyVerdict(subject: string | null | undefined, body: string
 }
 
 /**
- * The card a bot's reply is about, among the bot's In Progress (`working`) cards: its only one, else the one whose
- * title the reply's subject or body names. A title counts where the reply names it as a whole word run and not only
- * inside a longer title it also names ("Add login" in "Add login endpoint"). `card` is null when the bot has no
- * working card, or when it has several and the reply names none or more than one of them: the board never guesses.
- * `candidates` are the bot's working cards, for the log.
+ * The states of a bot card that still waits for the bot's next reply: handed over (`working`), or after an Interim
+ * reply (`interim`, Under Review), since the handoff offers Interim and the final verdict follows it. Not
+ * `changes-requested`: the board's own send-back writes Changes requested with its Rework line in one write, so a bot
+ * card reads `working` again, and a bot's own Changes requested reply asks the board, which hands nothing back to it.
+ */
+const BOT_REPLY_STATES: ReadonlySet<ItemState> = new Set<ItemState>(['working', 'interim'])
+
+/**
+ * The card a bot's reply is about, among the bot's cards that wait for its reply (BOT_REPLY_STATES: In Progress, or
+ * Under Review after an Interim reply): its only one, else the one whose title the reply's subject or body names. A
+ * title counts where the reply names it as a whole word run and not only inside a longer title it also names ("Add
+ * login" in "Add login endpoint"). `card` is null when the bot has no such card, or when it has several and the reply
+ * names none or more than one of them: the board never guesses. `candidates` are those cards, for the log.
  */
 export function botReplyCard<T extends Pick<BoardItem, 'persona' | 'state' | 'title'>>(
   items: Iterable<T>,
@@ -341,7 +349,7 @@ export function botReplyCard<T extends Pick<BoardItem, 'persona' | 'state' | 'ti
   subject: string | null | undefined,
   body: string | null | undefined
 ): { card: T | null; candidates: T[] } {
-  const candidates = [...items].filter((item) => item.persona === from && item.state === 'working')
+  const candidates = [...items].filter((item) => item.persona === from && BOT_REPLY_STATES.has(item.state))
   if (candidates.length <= 1) return { card: candidates[0] ?? null, candidates }
   const plain = (text: string) => text.toLowerCase().replace(/\s+/g, ' ').trim()
   const reply = plain(`${subject ?? ''}\n${body ?? ''}`)

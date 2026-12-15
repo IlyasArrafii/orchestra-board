@@ -499,6 +499,7 @@ test("a handed-over bot card reads Changes requested and Interim as a completed 
       writeFileSync(join(team, 'tasks', `${name}.md`), `---\n\n# Task: Ship it\n\n**Priority:** P2\n\n**Assignee:** ${assignee}\n\n## Goal\nDo it.\n\n## Review\n${lines.join('\n')}\n`)
     write('bot-bot-one-changes', 'bot:Bot One', [started, 'Changes requested — 2026-11-09 10:00 UTC (Bot One). The header wraps.'])
     write('bot-bot-one-interim', 'bot:Bot One', [started, 'Interim — 2026-11-09 10:00 UTC (Bot One). Half of it is in.'])
+    write('bot-bot-one-final', 'bot:Bot One', [started, 'Interim — 2026-11-09 10:00 UTC (Bot One). Half of it is in.', 'Approved — 2026-11-09 11:00 UTC (Bot One).'])
     write('bot-bot-one-rework', 'bot:Bot One', [
       started,
       'Changes requested — 2026-11-09 10:00 UTC (user via Orchestra Board). The header wraps.',
@@ -514,6 +515,7 @@ test("a handed-over bot card reads Changes requested and Interim as a completed 
     }
     assert.deepEqual(place('bot-bot-one-changes'), ['In Progress', 'changes-requested'], 'Changes requested is the rework state, not working')
     assert.deepEqual(place('bot-bot-one-interim'), ['Under Review', 'interim'])
+    assert.deepEqual(place('bot-bot-one-final'), ['Done', 'approved'], "the bot's final verdict after its Interim moves the card to Done")
     assert.deepEqual(place('bot-bot-one-rework'), ['In Progress', 'working'], 'a Rework line and a new handoff put the card back to working')
     assert.deepEqual(place('unassigned-not-handed'), ['Backlog', 'not-started'])
   })

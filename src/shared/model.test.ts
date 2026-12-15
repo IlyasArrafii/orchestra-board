@@ -309,7 +309,7 @@ test('botReplyVerdict reads the verdict a bot reports from its first body line t
   assert.equal(botReplyVerdict('approved', null), 'Approved')
 })
 
-test("botReplyCard places a bot's reply on its one working card, else by title, and never guesses", () => {
+test("botReplyCard places a bot's reply on its one working or interim card, else by title, and never guesses", () => {
   const card = (key: string, title: string, persona = 'bot:Bot One', state: BoardItem['state'] = 'working') => ({ key, title, persona, state })
   const login = card('spec:bot-bot-one-add-login', 'Add login')
   const endpoint = card('spec:bot-bot-one-add-login-endpoint', 'Add login endpoint')
@@ -334,6 +334,17 @@ test("botReplyCard places a bot's reply on its one working card, else by title, 
   assert.equal(place([header, card('spec:bot-bot-one-fix-header-2', 'Fix header')], 'Fix header', 'Approved'), null, 'two cards with the named title')
   assert.equal(place([login, header], 'Re: Fix headers', 'Approved'), null, 'a title is named only as whole words')
   assert.equal(place([], 'Fix header', 'Approved'), null)
+
+  // After an Interim reply the card is Under Review (interim) and still waits for the bot's final verdict.
+  const interimHeader = card('spec:bot-bot-one-fix-header', 'Fix header', 'bot:Bot One', 'interim')
+  assert.equal(place([interimHeader, ...others], 'Re: handoff', 'Approved'), 'spec:bot-bot-one-fix-header', 'the final verdict lands on the interim card')
+  assert.equal(place([login, interimHeader], 'Re: Fix header', 'Merged'), 'spec:bot-bot-one-fix-header', 'an interim card is named by title like a working one')
+  const mixed = botReplyCard([login, interimHeader], 'bot:Bot One', 'Re: handoff', 'Approved')
+  assert.equal(mixed.card, null, 'a working and an interim card, neither named: never guessed')
+  assert.deepEqual(mixed.candidates.map((item) => item.state), ['working', 'interim'])
+  // A bot's own Changes requested reply asks the board, which hands nothing back to the bot: such a card is not waiting for it.
+  assert.equal(place([card('spec:bot-bot-one-cr', 'Fix header', 'bot:Bot One', 'changes-requested')], 'Fix header', 'Approved'), null)
+  assert.equal(place([login, card('spec:bot-bot-one-cr', 'Fix header', 'bot:Bot One', 'changes-requested')], 'Re: handoff', 'Approved'), 'spec:bot-bot-one-add-login', 'a changes-requested card does not make the working one ambiguous')
 })
 
 test('state tones', () => {

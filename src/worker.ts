@@ -1697,8 +1697,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   /**
    * A bot's reply to the board's handoff: no Orca task, so the verdict it reports (its first line's or subject's
    * Approved/Merged/Closed/Changes requested/Interim/Rework) is recorded under the card's `## Review`, which moves
-   * the card (board-read.ts). The card is the bot's In Progress card the reply is about (botReplyCard): its only
-   * one, else the one whose title the reply names. A reply the board cannot place is logged and left, never guessed.
+   * the card (board-read.ts). The card is the bot's card the reply is about among those that wait for its reply (In
+   * Progress, or Under Review after an Interim reply, botReplyCard): its only one, else the one whose title the reply
+   * names. A reply the board cannot place is logged and left, never guessed.
    */
   async function onBotReply(folder: string, message: InboxMessage): Promise<void> {
     const from = message.from ?? ''
@@ -1712,8 +1713,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     if (!card) {
       orca.log(
         candidates.length
-          ? `A reply from ${from} on the board's Run could be about several of its In Progress cards (${candidates.map((item) => `"${item.title}"`).join(', ')}) and names no one of them by title, so it changed nothing.`
-          : `A reply from ${from} on the board's Run named no In Progress card, so it changed nothing.`
+          ? `A reply from ${from} on the board's Run could be about several of its cards that wait for its reply (${candidates.map((item) => `"${item.title}"`).join(', ')}) and names no one of them by title, so it changed nothing.`
+          : `A reply from ${from} on the board's Run found none of its cards In Progress or Interim, so it changed nothing.`
       )
       return
     }
