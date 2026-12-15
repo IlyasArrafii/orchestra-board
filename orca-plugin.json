@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "orchestra-board",
   "name": "Orchestra Board",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "A Linear-style board for Orca agent teams: plan in a session with an agent and its tasks become cards; Jev, a lead agent or you pick the worker; each task runs on its own branch; Backlog, In Progress, Under Review and Done, a flow canvas, and team settings with JSON import and export.",
   "engines": {
     "orca": ">=1.4.248"
