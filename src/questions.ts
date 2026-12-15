@@ -11,7 +11,7 @@ import type { BoardReport, ItemAttention, QuestionActed, QuestionRecord } from '
 import { clipLine, type LogDraft } from './event-log'
 import { STATE_DIR } from './board-cli'
 import { writeWhole } from './task-actions'
-import { answerAttentionText, answerCommand, answeredText, bracketedLine, commandCardName, DETAIL_SEPARATOR, folded, isAction, isAnswerKept, isQuestionOutcome, questionOpen, questionStatusText, questionTime, reportedFailureText, unquoteTitle, type TriageItem } from './shared/model'
+import { ANSWER_AGAIN, answerAttentionText, answerCommand, answeredText, bracketedLine, commandCardName, DETAIL_SEPARATOR, folded, isAction, isAnswerKept, isQuestionOutcome, questionCommand, questionOpen, questionOutcomeText, questionStatusText, questionTime, reportedFailureText, unquoteTitle, type TriageItem } from './shared/model'
 
 export const QUESTIONS_FILE = 'questions.json'
 /** What `orchestra-board questions` prints: the CLI's contract. */
@@ -361,7 +361,7 @@ export function notActed(lead: string, at: string, report?: BoardReport | null):
     ? reportedFailureText(`${lead} reported the run on your answer as failed`, report.subject)
     : `${lead} did not act on your answer: the run stopped without a report`
   const end = /[.!?]$/.test(reason) ? '' : '.'
-  return { outcome: 'not-acted', text: `${reason}${end} Answer again to start it once more.`, at }
+  return { outcome: 'not-acted', text: `${reason}${end} ${ANSWER_AGAIN}`, at }
 }
 
 /** An answer no lead can act on: no lead is set, or it has no agent CLI. */
@@ -469,8 +469,9 @@ function block(question: QuestionRecord, of: number, name: (id: string) => strin
   if (question.recommends) lines.push(`${lead} recommends: ${oneLine(question.recommends)}`)
   const answered = answeredText(question, name)
   if (answered) lines.push(`Answer: ${oneLine(answered)}`)
-  if (question.acted) lines.push(`${action ? 'Action' : 'Lead'}: ${oneLine(question.acted.text)}`)
-  if (questionOpen(question) || question.acted?.outcome === 'not-acted') lines.push(`Command: ${answerCommand(question)}`)
+  if (question.acted) lines.push(`${action ? 'Action' : 'Lead'}: ${oneLine(questionOutcomeText(question))}`)
+  const command = questionCommand(question)
+  if (command) lines.push(`Command: ${command}`)
   return [...lines, '']
 }
 

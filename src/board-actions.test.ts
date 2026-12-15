@@ -16434,6 +16434,41 @@ test('a failed answer run records its report subject and the question can be ans
     QUESTIONS_TEAM
   ))
 
+test('a dismissed answer the lead did not act on has no command and no sentence asking to answer again in questions --all or in History', () =>
+  withBoard(
+    { 'agent-a-ship-it.md': TASK_A },
+    async (ctx) => {
+      const { dir, fake, worker } = ctx
+      await triageAsked(ctx)
+      await ensureCli(dir)
+      assert.equal((await sendAnswer(ctx, 'answer.json', { question: 1, answer: 'Three times.' })).ok, true)
+      const run = await answerRun(ctx, 1)
+      Object.assign(run, { status: 'failed' })
+      boardSees(ctx.bin, fake.tasks)
+      await refreshUntil(worker, () => storedQuestions(dir)[0]?.acted?.outcome === 'not-acted' || undefined)
+      assert.match(storedQuestions(dir)[0].acted?.text ?? '', /Answer again to start it once more\.$/, 'the stored outcome keeps its text')
+      const reply = await sendAnswer(ctx, 'dismiss.json', { question: 1, dismiss: true })
+      assert.equal(reply.ok, true, reply.message)
+      await refreshUntil(worker, () => storedQuestions(dir)[0]?.closed?.by === 'dismissed' || undefined)
+
+      const cli = await runBoardCli(worker, dir, ['questions', '--all'])
+      assert.equal(cli.exitCode, 0, cli.diagnostics)
+      const [open, closed] = cli.printed.split('# Answered and closed')
+      assert.match(open, /## Ship it · question 2 of 2\n[\s\S]*Command: orchestra-board answer "Ship it" 2 "<answer>"/, 'the open question keeps its command')
+      assert.match(closed, /Status: dismissed by you/)
+      assert.match(closed, /Lead: Agent C did not act on your answer: the run stopped without a report\./)
+      assert.ok(!closed.includes('Command:'), closed)
+      assert.ok(!closed.includes('Answer again to start it once more.'), closed)
+
+      const row = (await questionHistory(worker)).find((step) => step.title === 'Question 1 for you')
+      assert.equal(row?.aside, 'dismissed by you')
+      assert.equal(row?.command, undefined)
+      assert.match(row?.detail ?? '', /Agent C did not act on your answer: the run stopped without a report\./)
+      assert.ok(!(row?.detail ?? '').includes('Answer again to start it once more.'))
+    },
+    QUESTIONS_TEAM
+  ))
+
 test('a triage that stops without a report lets the held-back cleanup run, and so does an answer run that stops without one', async () => {
   await withBoard(
     { 'agent-a-ship-it.md': TASK_A },
