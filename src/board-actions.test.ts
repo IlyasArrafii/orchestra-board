@@ -16117,7 +16117,8 @@ for (const code of ['EBUSY', 'EIO'] as const) {
     let wt = ''
     return runWithCleanup(() => withBoard(
       { 'agent-a-ship-it.md': SHIP, 'agent-b-review-ship-it.md': SHIP_REVIEW_R1 },
-      async ({ dir, bin, fake, worker }) => {
+      async (ctx) => {
+        const { dir, bin, fake, worker } = ctx
         wt = shipCommits(dirname(dir), fake, 1)
         const tasks = approvedShip()
         fake.tasks.push(...tasks)
@@ -16145,10 +16146,15 @@ for (const code of ['EBUSY', 'EIO'] as const) {
 
         const read = fsPromises.readFile
         const error = Object.assign(new Error(`${code}: history read failed`), { code })
+        const startLog = worker.logs.length
         let failures = 0
         t.mock.method(fsPromises, 'readFile', async (...args: Parameters<typeof read>) => {
           if (args[0] === file && (code === 'EIO' || failures === 0)) {
             failures += 1
+            if (code === 'EIO' && failures === 1) {
+              // This read sees the card before the failing job settles, so the next pass gets a stale card.
+              await worker.request('board.load', { force: true })
+            }
             throw error
           }
           return read(...args)
@@ -16164,6 +16170,20 @@ for (const code of ['EBUSY', 'EIO'] as const) {
             assert.deepEqual(mergedLines(), [])
             assert.deepEqual(doneNotices(), [])
             assert.ok(existsSync(wt), 'cleanup did not remove the worktree')
+
+            const mergeFailures = () => worker.logs.slice(startLog).filter((line) => line.startsWith('The merge check of "Ship it" failed:'))
+            assert.equal(mergeFailures().length, 2, 'one failed check per forced refresh, including the overlapping refresh')
+            await observeAnswerPass(ctx, 1)
+            await observeAnswerPass(ctx, 2)
+            await waitForBoardWork()
+            assert.equal(mergeFailures().length, 2, 'ordinary passes did not retry the check')
+            const waiting = (await worker.request('board.item', { key: SHIP_KEY })) as { item: BoardItem }
+            assert.equal(waiting.item.column, 'Under Review')
+            assert.deepEqual(mergedLines(), [])
+            assert.ok(existsSync(wt), 'cleanup still waits')
+
+            await settle(worker, 1)
+            assert.equal(mergeFailures().length, 3, 'another forced refresh retried exactly once')
           } else {
             assert.equal(failures, 1)
             assert.equal(doneNotices().length, 1, 'the same refresh finished the card after retrying')
