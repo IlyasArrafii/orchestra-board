@@ -298,12 +298,15 @@ test('agents come in team.json order, unknown ids after, unassigned last', () =>
   assert.equal(personaName('bot:Senior Software Enginer', agents), 'Senior Software Enginer')
 })
 
-test('botReplyVerdict reads the verdict a bot reports from its subject then its first body line', () => {
+test('botReplyVerdict reads the verdict a bot reports from its first body line then its subject', () => {
   assert.equal(botReplyVerdict('Approved', ''), 'Approved')
   assert.equal(botReplyVerdict('', 'Merged at abc1234'), 'Merged')
   assert.equal(botReplyVerdict('Done', 'Changes requested: header wraps'), 'Changes requested')
   assert.equal(botReplyVerdict('Ship it', 'no verdict here'), null)
   assert.equal(botReplyVerdict(null, null), null)
+  assert.equal(botReplyVerdict('Merged reports view', 'Changes requested — the totals are off.'), 'Changes requested', "the bot's own first line wins over a subject that is a card title")
+  assert.equal(botReplyVerdict(null, 'changes REQUESTED: header wraps'), 'Changes requested', 'in the case the reader reads under ## Review')
+  assert.equal(botReplyVerdict('approved', null), 'Approved')
 })
 
 test("botReplyCard places a bot's reply on its one working card, else by title, and never guesses", () => {

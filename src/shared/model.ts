@@ -314,11 +314,16 @@ export function reviewVerdict(subject: string | null | undefined): ReviewVerdict
 export const CARD_VERDICTS = ['Approved', 'Merged', 'Closed', 'Changes requested', 'Interim', 'Rework'] as const
 const CARD_VERDICT = new RegExp(`^(${CARD_VERDICTS.join('|')})\\b`, 'i')
 
-/** The verdict a bot's reply reports, read from its subject then its first body line; null when it names none. */
+/**
+ * The verdict a bot's reply reports, read from its first body line (where the handoff asks for it, botHandoffBody),
+ * then its subject; null when it names none. The body goes first: `orchestration reply` takes no subject, so a
+ * reply's subject is not the bot's own words and can be a card title that starts with a verdict word. The verdict
+ * comes back in the case the reader reads, so "approved" is written as an Approved line the card moves on.
+ */
 export function botReplyVerdict(subject: string | null | undefined, body: string | null | undefined): string | null {
-  for (const raw of [subject, (body ?? '').trim().split('\n')[0]]) {
+  for (const raw of [(body ?? '').trim().split('\n')[0], subject]) {
     const found = CARD_VERDICT.exec((raw ?? '').trim())
-    if (found) return found[1]
+    if (found) return CARD_VERDICTS.find((verdict) => verdict.toLowerCase() === found[1].toLowerCase()) ?? null
   }
   return null
 }

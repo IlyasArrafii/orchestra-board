@@ -1695,7 +1695,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   }
 
   /**
-   * A bot's reply to the board's handoff: no Orca task, so the verdict it reports (its subject's or first line's
+   * A bot's reply to the board's handoff: no Orca task, so the verdict it reports (its first line's or subject's
    * Approved/Merged/Closed/Changes requested/Interim/Rework) is recorded under the card's `## Review`, which moves
    * the card (board-read.ts). The card is the bot's In Progress card the reply is about (botReplyCard): its only
    * one, else the one whose title the reply names. A reply the board cannot place is logged and left, never guessed.
