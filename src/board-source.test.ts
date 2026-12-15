@@ -44,7 +44,7 @@ test('counts and the status bar view', () => {
   assert.equal(statusBarView(ok).tone, 'warning')
   const busy: BoardResult = { ...ok, snapshot: { ...ok.snapshot, items: items(['In Progress']) } }
   assert.equal(statusBarView(busy).tone, 'accent')
-  const failed: BoardResult = { ok: false, error: 'pwsh hilang', teamFolder: null, loadedAt: 1 }
+  const failed: BoardResult = { ok: false, error: 'Orca CLI not found', teamFolder: null, loadedAt: 1 }
   assert.equal(statusBarView(failed).tone, 'danger')
 })
 
