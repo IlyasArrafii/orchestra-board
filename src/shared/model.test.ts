@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import type { Agent, BoardItem, CatalogModel, DetectedAgent } from '../protocol'
+import type { Agent, BoardItem, CatalogModel, DetectedAgent, QuestionRecord } from '../protocol'
 import { bracketedLine, triageReportLines, checkMinutesOf, alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, reviewOfRound, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewFindings, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, specOwnerOf, specOwnerWithRenamed, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementCycle, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, indexByTask, resolveOwnLinks, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
 import { parseMarkdown } from './markdown'
 import { answerCommand, isAction, questionOpen } from './model'
@@ -125,6 +125,30 @@ function item(patch: Partial<BoardItem> & { key: string }): BoardItem {
 }
 
 const agent = (id: string, name: string): Agent => ({ id, name, role: 'Engineer', team: 'core', agent: 'claude', model: 'm', effort: null, active: true, color: '#000000', note: '' })
+
+/** A question as the record holds it, for the words History shows. */
+const questionRecord = (n: number, patch: Partial<QuestionRecord> = {}): QuestionRecord => ({
+  card: 'spec:agent-a-x',
+  title: 'Ship it',
+  spec: 'tasks/agent-a-x.md',
+  n,
+  thing: 'Retry policy',
+  text: 'Retry a 5xx three times or never?',
+  recommends: null,
+  outcome: 'ready-for-human',
+  line: '- [ready-for-human] Retry policy — Retry a 5xx three times or never?',
+  triage: 'agent-c-triage-x-r1',
+  triageTask: null,
+  round: 1,
+  lead: 'agent-c',
+  askedAt: '2026-11-18T10:00:00.000Z',
+  status: 'open',
+  answer: null,
+  run: null,
+  acted: null,
+  closed: null,
+  ...patch
+})
 
 test('a card is closed without a merge only for the Closed verdict and a failed round given it', () => {
   assert.equal(closedWithoutMerge('closed'), true)
@@ -397,6 +421,43 @@ test('history of a card not started, and of one before board.item answers', () =
   const light = historySteps(item({ key: 'y', specFile: 'tasks/y.md', specModified: '2026-11-07T16:41:00Z', taskId: 't1', status: 'completed', createdAt: '2026-11-07T16:41:40Z', completedAt: '2026-11-07T17:00:00Z' }))
   assert.deepEqual(light.map((step) => step.title), ['Spec written', 'Started', 'Reported'])
   assert.equal(light[0].estimated, false)
+})
+
+test("history: a dismissed question whose answer the lead did not act on shows no command and drops the sentence asking to answer again", () => {
+  const stoppedAt = '2026-11-18T13:10:00.000Z'
+  const closeAt = '2026-11-18T13:15:00.000Z'
+  const text = 'Lead did not act on your answer: the run stopped without a report. Answer again to start it once more.'
+  const stopped = questionRecord(1, {
+    status: 'answered',
+    answer: { text: 'Three times.', relayedBy: null, at: '2026-11-18T13:05:00.000Z' },
+    acted: { outcome: 'not-acted', text, at: stoppedAt }
+  })
+  const lead = [agent('agent-c', 'Lead')]
+  const unresolved = historySteps(item({ key: 'spec:agent-a-x', questions: [stopped] }), lead).find((step) => step.title === 'Question 1 for you')
+  assert.deepEqual([unresolved?.aside, unresolved?.command], ['answered · Lead did not act on it', 'orchestra-board answer "Ship it" 1 "<answer>"'])
+  assert.match(unresolved?.detail ?? '', /Answer again to start it once more\.$/)
+  const dismissed = historySteps(item({ key: 'spec:agent-a-x', questions: [{ ...stopped, closed: { by: 'dismissed', relayedBy: null, at: closeAt } }] }), lead).find((step) => step.title === 'Question 1 for you')
+  assert.deepEqual([dismissed?.aside, dismissed?.command, dismissed?.tone], ['dismissed by you', undefined, 'done'])
+  assert.match(dismissed?.detail ?? '', /Lead did not act on your answer: the run stopped without a report\./)
+  assert.ok(!(dismissed?.detail ?? '').includes('Answer again to start it once more.'))
+})
+
+test('history: an open question, an action and an answer kept with no lead each show their command until closed', () => {
+  const at = '2026-11-18T13:10:00.000Z'
+  const answer = { text: 'Three times.', relayedBy: null, at }
+  const questions = [
+    questionRecord(1),
+    questionRecord(2, { status: 'acted', answer, acted: { outcome: 'for-you', text: 'Lead says this is for you to do: grant access', at } }),
+    questionRecord(3, { status: 'answered', answer, acted: { outcome: 'no-lead', text: 'No lead to act on your answer: act on it yourself.', at } })
+  ]
+  const lead = [agent('agent-c', 'Lead')]
+  assert.deepEqual(historySteps(item({ key: 'spec:agent-a-x', questions }), lead).map((step) => step.command), [
+    'orchestra-board answer "Ship it" 1 "<answer>"',
+    'orchestra-board answer "Ship it" 2 --done',
+    'orchestra-board answer "Ship it" 3 --done'
+  ])
+  const closed = questions.map((question) => ({ ...question, closed: { by: 'dismissed' as const, relayedBy: null, at } }))
+  assert.deepEqual(historySteps(item({ key: 'spec:agent-a-x', questions: closed }), lead).map((step) => step.command), [undefined, undefined, undefined])
 })
 
 test('time labels', () => {

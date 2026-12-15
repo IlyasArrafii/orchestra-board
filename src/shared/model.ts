@@ -2125,6 +2125,23 @@ export function answerCommand(question: Pick<QuestionRecord, 'title' | 'spec' | 
   return isAction(question) || isAnswerKept(question) ? `orchestra-board answer ${card} --done` : `orchestra-board answer ${card} "<answer>"`
 }
 
+/** The last sentence a stopped run's outcome ends with; a closed question shows the outcome without it. */
+export const ANSWER_AGAIN = 'Answer again to start it once more.'
+
+/** The command a question shows, or null for none: every answer, --done and --dismiss on a closed one is refused. */
+export function questionCommand(question: Pick<QuestionRecord, 'title' | 'spec' | 'n' | 'status' | 'acted' | 'closed'>): string | null {
+  if (question.closed) return null
+  return questionOpen(question) || question.acted?.outcome === 'not-acted' ? answerCommand(question) : null
+}
+
+/** What a question's outcome shows: a closed question's stopped-run text without the sentence that asks for a refused answer. */
+export function questionOutcomeText(question: Pick<QuestionRecord, 'acted' | 'closed'>): string {
+  const text = question.acted?.text ?? ''
+  if (!question.closed || question.acted?.outcome !== 'not-acted') return text
+  const sentence = ` ${ANSWER_AGAIN}`
+  return text.endsWith(sentence) ? text.slice(0, -sentence.length) : text
+}
+
 /** The command that closes a question with no answer. */
 export function dismissCommand(question: Pick<QuestionRecord, 'title' | 'spec' | 'n'>): string {
   return `orchestra-board answer "${commandCardName(question)}" ${question.n} --dismiss`
@@ -3563,13 +3580,15 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
     if (Number.isNaN(asked)) continue
     const action = isAction(question)
     const lead = question.lead ? agentName(question.lead) : 'The lead'
+    const outcome = question.acted ? `${questionOutcomeText(question)}${question.acted.changed ? ` (**the run changed the worktree:** ${question.acted.changed})` : ''}` : ''
     const detail = [
       question.text,
       question.recommends ? `${lead} recommends: ${question.recommends}` : '',
       answeredText(question, agentName) ?? '',
-      question.acted ? `${question.acted.text}${question.acted.changed ? ` (**the run changed the worktree:** ${question.acted.changed})` : ''}` : ''
+      outcome
     ].filter(Boolean)
     const open = questionOpen(question)
+    const command = questionCommand(question)
     timed.push({
       key: asked + 0.3,
       title: `${action ? 'Action' : 'Question'} ${question.n} for you`,
@@ -3579,8 +3598,7 @@ export function historySteps(item: BoardItem, agents: Agent[] = []): Step[] {
       by: lead,
       detail: detail.join('\n\n'),
       tone: open ? 'review' : question.status === 'acted' || question.closed ? 'done' : 'note',
-      // A question that needs a response, or one its lead did not act on, which may be answered again.
-      ...(open || question.acted?.outcome === 'not-acted' ? { command: answerCommand(question) } : {})
+      ...(command ? { command } : {})
     })
   }
   for (const round of rounds) {

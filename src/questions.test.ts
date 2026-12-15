@@ -65,6 +65,32 @@ function seeded(): QuestionsState {
   return state
 }
 
+/** A question as the record holds it, for the words the listing shows. */
+function questionRecord(n: number, patch: Partial<QuestionRecord> = {}): QuestionRecord {
+  return {
+    card: 'spec:<worker>-ship-it',
+    title: 'Ship it',
+    spec: 'tasks/<worker>-ship-it.md',
+    n,
+    thing: 'Retry policy',
+    text: 'Retry a 5xx three times or never?',
+    recommends: null,
+    outcome: 'ready-for-human',
+    line: '- [ready-for-human] Retry policy — Retry a 5xx three times or never?',
+    triage: 'spec:<lead>-triage-ship-it-task_3',
+    triageTask: null,
+    round: 1,
+    lead: '<lead>',
+    askedAt: '2026-11-18T10:00:00.000Z',
+    status: 'open',
+    answer: null,
+    run: null,
+    acted: null,
+    closed: null,
+    ...patch
+  }
+}
+
 test('a triage line with `— recommends:` gives a question with that recommendation; the same line without it has none', () => {
   const [withIt, without] = parseTriage(
     '- [ready-for-human] Retry policy (item 1) — Retry a 5xx three times or never? — recommends: three times\n- [ready-for-human] Retry policy (item 1) — Retry a 5xx three times or never?'
@@ -277,6 +303,65 @@ test('state/questions.md lists the open questions and actions first, the rest un
     assert.deepEqual((await readQuestions(dir)).questions, state.questions)
     assert.equal(readFileSync(join(dir, 'state', 'questions.md'), 'utf8'), questionsMarkdown(state, name))
   }, () => removeTempFolder(dir))
+})
+
+test('a question whose answer the lead did not act on shows no command once it is dismissed, and no sentence asks for the refused answer', () => {
+  const at = '2026-11-18T13:10:00.000Z'
+  const stopped = questionRecord(1, {
+    status: 'answered',
+    answer: { text: 'Three times.', relayedBy: null, at: '2026-11-18T13:05:00.000Z' },
+    acted: notActed('Lead', at)
+  })
+  const state: QuestionsState = { ...emptyQuestions(), questions: [stopped, questionRecord(2)] }
+  let text = questionsMarkdown(state, name)
+  assert.match(text, /Status: answered · Lead did not act on it/)
+  assert.ok(text.includes('Lead: Lead did not act on your answer: the run stopped without a report. Answer again to start it once more.'))
+  assert.ok(text.includes('Command: orchestra-board answer "Ship it" 1 "<answer>"'))
+  recordAnswer(stopped, { kind: 'dismiss', text: null, relayedBy: null }, '2026-11-18T13:15:00.000Z')
+  text = questionsMarkdown(state, name)
+  const [open, closed] = text.split(CLOSED_HEADING)
+  assert.match(open, /^# Questions for you\n\n1 open: /)
+  assert.match(closed, /Status: dismissed by you/)
+  assert.match(closed, /Lead: Lead did not act on your answer: the run stopped without a report\.\n/)
+  assert.ok(!closed.includes('Command:'), 'a closed question shows no command')
+  assert.ok(!closed.includes('Answer again to start it once more.'), 'no sentence asks for the refused answer')
+  assert.match(stopped.acted?.text ?? '', /Answer again to start it once more\.$/, 'the stored record keeps its text')
+})
+
+test('a question whose card was removed shows no command and no sentence asks for the refused answer', () => {
+  const stopped = questionRecord(1, {
+    status: 'answered',
+    answer: { text: 'Three times.', relayedBy: null, at: '2026-11-18T13:05:00.000Z' },
+    acted: notActed('Lead', '2026-11-18T13:10:00.000Z')
+  })
+  const state: QuestionsState = { ...emptyQuestions(), questions: [stopped] }
+  assert.equal(closeForRemoved(state, [stopped.card], '2026-11-18T15:00:00.000Z'), 1)
+  const text = questionsMarkdown(state, name)
+  assert.match(text, /Status: closed · card removed/)
+  assert.match(text, /Lead: Lead did not act on your answer: the run stopped without a report\./)
+  assert.ok(!text.includes('Command:'), 'a closed question shows no command')
+  assert.ok(!text.includes('Answer again to start it once more.'), 'no sentence asks for the refused answer')
+})
+
+test('an open question, an action for you and an answer kept with no lead each show their command until closed', () => {
+  const at = '2026-11-18T13:10:00.000Z'
+  const answer = { text: 'Three times.', relayedBy: null, at }
+  const state: QuestionsState = {
+    ...emptyQuestions(),
+    questions: [
+      questionRecord(1),
+      questionRecord(2, { status: 'acted', answer, acted: { outcome: 'for-you', text: 'Lead says this is for you to do: grant access', at } }),
+      questionRecord(3, { status: 'answered', answer, acted: { outcome: 'no-lead', text: 'No lead to act on your answer: act on it yourself.', at } })
+    ]
+  }
+  let text = questionsMarkdown(state, name)
+  assert.ok(text.includes('Command: orchestra-board answer "Ship it" 1 "<answer>"'))
+  assert.ok(text.includes('Command: orchestra-board answer "Ship it" 2 --done'))
+  assert.ok(text.includes('Command: orchestra-board answer "Ship it" 3 --done'))
+  for (const question of state.questions) question.closed = { by: 'dismissed', relayedBy: null, at: '2026-11-18T14:00:00.000Z' }
+  text = questionsMarkdown(state, name)
+  assert.ok(!text.includes('Command:'), text)
+  assert.equal((text.match(/Status: dismissed by you/g) ?? []).length, 3)
 })
 
 test('a dismiss is taken while the lead still acts on the answer, so a run that never ends leaves the person a way out', () => {
