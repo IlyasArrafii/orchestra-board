@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ListOrdered, MessagesSquare, Plus, RefreshCw, Search, Settings, SquareKanban } from 'lucide-react'
 import { toast } from 'sonner'
-import type { BoardItem, Column, JevStatus, Verdict } from '@protocol'
+import type { BoardItem, Bot, Column, JevStatus, Verdict } from '@protocol'
 import { boardCards, isEmptyTeam, ownerOf, personaName, personasOf, planMove, relativeTime, taskItems, type Point } from '@shared/model'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
@@ -65,6 +65,7 @@ export function App() {
   const [startingNext, setStartingNext] = useState(false)
   const [positions, setPositions] = useState<Record<string, Point>>({})
   const [jev, setJev] = useState<JevStatus | null>(null)
+  const [bots, setBots] = useState<Bot[]>([])
   const snapshot = board.snapshot
   const folder = snapshot?.teamFolder ?? null
   /** No agents and no cards yet: the board and Flow point to Settings instead of empty columns. */
@@ -74,6 +75,7 @@ export function App() {
   useEffect(() => {
     readStorage<Record<string, Point>>('flowPositions', {}).then(setPositions)
     request('jev.status').then(setJev).catch(() => undefined)
+    request('bots.detect', {}).then((result) => setBots(result.bots)).catch(() => undefined)
     const subscription = orca.plugin.on('jev.changed', (status) => setJev(status))
     // What the board did on its own: tasks from inbox/, a task whose dependencies are Done.
     const notices = orca.plugin.on('board.notice', (event) => (event.tone === 'warning' ? toast.warning : toast.success)(event.message, { duration: 12_000 }))
@@ -273,6 +275,7 @@ export function App() {
           detailError={detailError}
           snapshot={snapshot}
           jevConfigured={Boolean(jev?.configured)}
+          bots={bots}
           now={now}
           onClose={closeCard}
           onOpen={openCard}
@@ -310,6 +313,7 @@ export function App() {
       <NewTaskDialog
         open={creating}
         agents={snapshot?.agents ?? []}
+        bots={bots}
         items={snapshot?.items ?? []}
         board={snapshot?.board}
         jevReady={Boolean(jev?.configured)}

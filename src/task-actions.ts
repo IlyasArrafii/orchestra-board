@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { CHECKOUT_FILES_IN_LINE, checkoutFiles, checkoutFilesInLine, checkoutPathInLine } from './checkout-files'
 import { landingMerge, safeBranch, type GitRunner } from './git-history'
 import { launchFlags, type LaunchSettings } from './launch'
-import type { Agent, BoardItem, CheckoutFile, FollowUpWhy, CleanupLeft, CleanupPart, CleanupResult, Priority, TeamConfig } from './protocol'
+import { BOT_PREFIX, type Agent, type BoardItem, type Bot, type CheckoutFile, type FollowUpWhy, type CleanupLeft, type CleanupPart, type CleanupResult, type Priority, type TeamConfig } from './protocol'
 import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import { REPORT_FILE_RULE, STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { withSentenceStop } from './shared/sentence'
@@ -82,11 +82,15 @@ export async function createSpec(
   if (!title) fail('Title is required.')
   const slug = slugify(title)
   if (!slug) fail('The title needs at least one letter or digit.')
-  const agent = input.agentId ? findAgent(input.agentId, config.agents, config.renamed) : null
-  if (input.agentId && !agent) fail(`There is no agent "${input.agentId}".`)
+  const botName = input.agentId && isBotId(input.agentId) ? botNameOf(input.agentId) : null
+  const agent = input.agentId && !botName ? findAgent(input.agentId, config.agents, config.renamed) : null
+  if (input.agentId && !botName && !agent) fail(`There is no agent "${input.agentId}".`)
   const head = agent ? await promptHead(teamFolder, agent) : ''
-  const name = uniqueName(teamFolder, agent ? agent.id : UNASSIGNED, slug)
-  const body = `# Task: ${title}\n\n**Priority:** ${input.priority}\n\n${input.brief.replace(/\r\n/g, '\n').trim()}\n`
+  const prefix = agent ? agent.id : botName ? botSpecPrefix(botName) : UNASSIGNED
+  const name = uniqueName(teamFolder, prefix, slug)
+  // A bot's exact address goes in the Assignee line (the file-name prefix is only a slug of it).
+  const brief = botName ? withAssigneeLine(input.brief.replace(/\r\n/g, '\n').trim(), `${BOT_PREFIX}${botName}`) : input.brief.replace(/\r\n/g, '\n').trim()
+  const body = `# Task: ${title}\n\n**Priority:** ${input.priority}\n\n${brief}\n`
   // A team set up on the board has no tasks/ until its first task.
   await mkdir(join(teamFolder, 'tasks'), { recursive: true })
   await writeSpecWhole(join(teamFolder, 'tasks', `${name}.md`), joinSpec(head, body))
@@ -97,17 +101,21 @@ export async function createSpec(
 export async function assignSpec(teamFolder: string, config: TeamConfig, key: string, agentId: string | null): Promise<{ key: string }> {
   const { name, file } = specPathOf(teamFolder, key)
   if (!existsSync(file)) fail(`Spec not found: tasks/${name}.md`)
-  const agent = agentId ? findAgent(agentId, config.agents, config.renamed) : null
-  if (agentId && !agent) fail(`There is no agent "${agentId}".`)
+  const botName = agentId && isBotId(agentId) ? botNameOf(agentId) : null
+  const agent = agentId && !botName ? findAgent(agentId, config.agents, config.renamed) : null
+  if (agentId && !botName && !agent) fail(`There is no agent "${agentId}".`)
   // A failed agent rename can leave the spec under an old ID. The owner is read as the board reads it.
   const owner = specOwnerOf(name, [...config.agents.map((entry) => entry.id), UNASSIGNED], config.renamed)
   const rest = owner ? name.slice(owner.prefix.length + 1) : name
   const prefix = owner?.prefix ?? null
   const { body } = splitSpec(await readFile(file, 'utf8'))
   const head = agent ? await promptHead(teamFolder, agent) : ''
-  const nextName = agent?.id === prefix || (!agent && prefix === UNASSIGNED) ? name : uniqueName(teamFolder, agent ? agent.id : UNASSIGNED, rest)
+  // A bot's exact address goes in the Assignee line; an agent's assign leaves no such line (the file name is the assignee).
+  const brief = botName ? withAssigneeLine(body, `${BOT_PREFIX}${botName}`) : body
+  const nextPrefix = agent ? agent.id : botName ? botSpecPrefix(botName) : UNASSIGNED
+  const nextName = nextPrefix === prefix || (!agent && !botName && prefix === UNASSIGNED) ? name : uniqueName(teamFolder, nextPrefix, rest)
   const nextFile = join(teamFolder, 'tasks', `${nextName}.md`)
-  await writeSpecWhole(file, joinSpec(head, body))
+  await writeSpecWhole(file, joinSpec(head, brief))
   if (nextFile !== file) await rename(file, nextFile)
   return { key: `spec:${nextName}` }
 }
@@ -193,6 +201,18 @@ export function withDependsOn(spec: string, entries: string[]): string {
     else brief = brief.replace(/^\n*/, (found) => `${found}${line}\n\n`)
   }
   return `${text.slice(0, from)}${brief}${text.slice(to)}`
+}
+
+/** The brief text with its `**Assignee:**` line set to `value` (or removed with null), under the Priority line. */
+export function withAssigneeLine(body: string, value: string | null): string {
+  const text = body.replace(/\r\n/g, '\n')
+  const existing = /^\*\*Assignee:\*\*.*$/im
+  if (value === null) return existing.test(text) ? text.replace(/^\*\*Assignee:\*\*.*\n?/gim, '') : text
+  const line = `**Assignee:** ${value}`
+  if (existing.test(text)) return text.replace(existing, () => line)
+  if (PRIORITY_LINE.test(text)) return text.replace(PRIORITY_LINE, (found) => `${found}\n${line}`)
+  if (/^# Task:.*$/m.test(text)) return text.replace(/^(# Task:.*)$/m, (found) => `${found}\n\n${line}`)
+  return `${line}\n\n${text}`
 }
 
 /** One spec a removal with a replacement changes: `change` gives its new text from the current one; `done` says what it did. */
@@ -787,6 +807,89 @@ export async function startWorker(env: NodeJS.ProcessEnv, input: { agent: Agent;
   const result = (await runOrca(workerStartArgs(input), env, START_TIMEOUT_MS + 10_000)) as Partial<StartedWorker>
   if (!result?.taskId) throw new Error('Orca started no task.')
   return { runId: String(result.runId ?? input.home.runId), taskId: String(result.taskId), dispatchId: String(result.dispatchId ?? '') }
+}
+
+// ---- Bots ----
+
+/** Whether an assignee id names a bot (`bot:<name>`), not a team agent. */
+export function isBotId(id: string): boolean {
+  return id.startsWith(BOT_PREFIX)
+}
+
+/** The bot's exact name an id addresses (`bot:<name>` → `<name>`). */
+export function botNameOf(id: string): string {
+  return id.slice(BOT_PREFIX.length)
+}
+
+/** The spec file-name prefix of a bot card: `bot-<slug>`; the exact name lives in its `**Assignee:**` line. */
+export function botSpecPrefix(name: string): string {
+  return `bot-${slugify(name, 28)}`
+}
+
+/** Why a bot cannot be handed a card now, or null: unknown, unreachable, or paused. */
+export function botStartRefusal(bots: Bot[], unreachable: string[], botName: string): string | null {
+  const known = bots.find((bot) => bot.name === botName)
+  if (!known) return `There is no bot "${botName}".`
+  if (unreachable.includes(botName)) return `The bot "${botName}" is not reachable.`
+  if (known.paused) return `The bot "${botName}" is paused.`
+  return null
+}
+
+/** `orca bot list`: the bots the board can assign to, and the names Orca could not reach. */
+export async function listBots(env: NodeJS.ProcessEnv): Promise<{ bots: Bot[]; unreachable: string[] }> {
+  const result = (await runOrca(['bot', 'list'], env, 30_000)) as { bots?: unknown; unreachable?: unknown }
+  const bots = Array.isArray(result?.bots)
+    ? (result.bots as Array<Record<string, unknown>>).map((row) => ({
+        id: typeof row?.id === 'string' ? row.id : '',
+        name: typeof row?.name === 'string' ? row.name : '',
+        agent: typeof row?.agent === 'string' ? row.agent : null,
+        paused: Boolean(row?.paused)
+      }))
+    : []
+  return { bots, unreachable: Array.isArray(result?.unreachable) ? (result.unreachable as unknown[]).map(String) : [] }
+}
+
+/**
+ * The `orchestration send` arguments that hand a card's spec to a bot (`--to bot:<name> --type handoff`). A bot has
+ * no Orca Task, so this never runs `worker-start` and makes no task; the card's state comes from the bot's reply.
+ */
+export function botSendArgs(input: { botName: string; title: string; body: string; home: BoardHome }): string[] {
+  return [
+    'orchestration',
+    'send',
+    '--to',
+    `${BOT_PREFIX}${input.botName}`,
+    '--type',
+    'handoff',
+    '--subject',
+    input.title.slice(0, 120),
+    '--body',
+    input.body,
+    '--run',
+    input.home.runId,
+    '--from',
+    input.home.terminal
+  ]
+}
+
+/** Hands a card's spec to a bot (see botSendArgs). A bot makes no task, so the result has no taskId. */
+export async function startBot(env: NodeJS.ProcessEnv, input: { botName: string; title: string; body: string; home: BoardHome }): Promise<{ runId: string }> {
+  const result = (await runOrca(botSendArgs(input), env, START_TIMEOUT_MS + 10_000)) as { runId?: unknown } | null
+  return { runId: String(result?.runId ?? input.home.runId) }
+}
+
+/** The `Started` line a bot card's spec keeps while the bot works: not a verdict, so the card reads In Progress. */
+export const BOT_STARTED_MARK = 'Started'
+
+/**
+ * Appends the bot card's `Started` marker under `## Review` (adding the heading when missing), the one line the
+ * reader (board-read.ts) reads to show a task-less bot card In Progress. It is not a verdict line.
+ */
+export async function markBotStarted(teamFolder: string, key: string, botName: string): Promise<string> {
+  const { file } = specPathOf(teamFolder, key)
+  const { text, line } = withReviewLine(await readFile(file, 'utf8'), BOT_STARTED_MARK, `handed to ${botName}`, new Date(), 'Orchestra Board')
+  await writeSpecWhole(file, text)
+  return line
 }
 
 /**

@@ -183,6 +183,7 @@ export function personasOf(items: BoardItem[], agents: Agent[] = []): string[] {
 
 export function personaName(persona: string, agents: Agent[] = []): string {
   if (persona === '-') return 'Unassigned'
+  if (persona.startsWith('bot:')) return persona.slice(4)
   return agents.find((agent) => agent.id === persona)?.name ?? persona.charAt(0).toUpperCase() + persona.slice(1)
 }
 
@@ -307,6 +308,18 @@ export function reviewSubject(subject: string | null | undefined): { verdict: Re
 
 export function reviewVerdict(subject: string | null | undefined): ReviewVerdict | null {
   return reviewSubject(subject).verdict
+}
+
+/** The card verdicts the board reads under `## Review` (board-read.ts, VERDICT_LINE). */
+const CARD_VERDICT = /^(Approved|Merged|Closed|Changes requested|Interim|Rework)\b/i
+
+/** The verdict a bot's reply reports, read from its subject then its first body line; null when it names none. */
+export function botReplyVerdict(subject: string | null | undefined, body: string | null | undefined): string | null {
+  for (const raw of [subject, (body ?? '').trim().split('\n')[0]]) {
+    const found = CARD_VERDICT.exec((raw ?? '').trim())
+    if (found) return found[1]
+  }
+  return null
 }
 
 /** A branch the board made for a task (orchestra/<spec>), the only kind Approve & merge lands. */

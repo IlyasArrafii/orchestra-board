@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent, QuestionRecord } from '../protocol'
 import { bracketedLine, triageReportLines, checkMinutesOf, alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, reviewOfRound, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewFindings, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, specOwnerOf, specOwnerWithRenamed, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementCycle, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, indexByTask, resolveOwnLinks, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
 import { parseMarkdown } from './markdown'
-import { answerCommand, isAction, questionOpen } from './model'
+import { answerCommand, botReplyVerdict, isAction, questionOpen } from './model'
 import { lightDoneItem } from '../board-source'
 
 test('only an unclosed answered record with a no-lead outcome waits for the person to mark it done', () => {
@@ -295,6 +295,15 @@ test('agents come in team.json order, unknown ids after, unassigned last', () =>
   assert.deepEqual(order, ['agent-archive', 'agent-a', 'zed', '-'])
   assert.equal(personaName('-', agents), 'Unassigned')
   assert.equal(personaName('zed', agents), 'Zed')
+  assert.equal(personaName('bot:Senior Software Enginer', agents), 'Senior Software Enginer')
+})
+
+test('botReplyVerdict reads the verdict a bot reports from its subject then its first body line', () => {
+  assert.equal(botReplyVerdict('Approved', ''), 'Approved')
+  assert.equal(botReplyVerdict('', 'Merged at abc1234'), 'Merged')
+  assert.equal(botReplyVerdict('Done', 'Changes requested: header wraps'), 'Changes requested')
+  assert.equal(botReplyVerdict('Ship it', 'no verdict here'), null)
+  assert.equal(botReplyVerdict(null, null), null)
 })
 
 test('state tones', () => {

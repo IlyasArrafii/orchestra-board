@@ -475,6 +475,23 @@ test("the Node reader of a folder with no team yet is an empty board and asks Or
   }, () => removeTempFolder(root))
 })
 
+test('a bot card reads its assignee from the Assignee line and its state from ## Review, with no Orca task', () =>
+  withFolder(async ({ team }) => {
+    const write = (name: string, review: string) =>
+      writeFileSync(join(team, 'tasks', name), `---\n\n# Task: Ship it\n\n**Priority:** P2\n\n**Assignee:** bot:Senior Software Enginer\n\n## Goal\nDo it.\n${review}`)
+    write('bot-senior-software-enginer-idle.md', '')
+    write('bot-senior-software-enginer-working.md', '\n## Review\nStarted — 2026-11-09 09:00 UTC (Orchestra Board). handed to Senior Software Enginer\n')
+    write('bot-senior-software-enginer-done.md', '\n## Review\nApproved — 2026-11-09 09:00 UTC (user via Orchestra Board).\n')
+    const snapshot = await readBoard(team, async () => ({ runs: [] }))
+    const item = (suffix: string) => snapshot.items.find((entry) => entry.key === `spec:bot-senior-software-enginer-${suffix}`) as BoardItem
+    assert.equal(item('idle').persona, 'bot:Senior Software Enginer')
+    assert.equal(item('idle').taskId, null, 'no Orca task is fabricated for a bot card')
+    assert.deepEqual([item('idle').column, item('idle').state], ['Backlog', 'not-started'])
+    assert.deepEqual([item('working').column, item('working').state], ['In Progress', 'working'], 'a handed-over bot card reads In Progress, not stuck in Backlog')
+    assert.deepEqual([item('done').column, item('done').state], ['Done', 'approved'], "the bot's verdict moves the card to Done")
+  })
+)
+
 test('sortLikePowerShell leaves equal keys where Sort-Object (.NET introsort) leaves them', () => {
   const order = (keys: string[]) => sortLikePowerShell(keys.map((key, index) => ({ key, index })), (entry) => entry.key).map((entry) => `${entry.key}${entry.index}`).join(',')
   // Each expected order is what `Sort-Object { $_.k }` printed in PowerShell 7 for the same input.
