@@ -10,7 +10,6 @@ import { ColumnDot } from './icons'
 
 const DROP_HINT: Record<MovePlan['action'], string> = {
   start: 'Start the agent',
-  unstart: 'Back to Backlog',
   verdict: 'Mark as done',
   changes: 'Send back with changes',
   refuse: ''
@@ -68,7 +67,8 @@ function ColumnBox({
         <span className="text-xs text-muted-foreground">{total}</span>
         {hint && <span className="ml-auto truncate text-[11px] text-status-progress">{hint}</span>}
       </header>
-      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-0.5 pb-2">{children}</div>
+      {/* The right padding keeps the scrollbar off the cards. */}
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1.5 pb-2 pl-0.5">{children}</div>
     </section>
   )
 }
@@ -78,6 +78,7 @@ export function BoardView({
   snapshot,
   now,
   selectedKey,
+  filtered,
   showAllDone,
   onShowAllDone,
   onOpen,
@@ -87,6 +88,7 @@ export function BoardView({
   snapshot: BoardSnapshot
   now: number
   selectedKey: string | null
+  filtered: boolean
   showAllDone: boolean
   onShowAllDone: (value: boolean) => void
   onOpen: (key: string) => void
@@ -120,8 +122,14 @@ export function BoardView({
         {groups.map((group) => {
           const plan = active && active.column !== group.column ? planMove(active, group.column) : null
           const hint = plan && plan.action !== 'refuse' ? DROP_HINT[plan.action] : null
+          const omitted = group.column === 'Done' ? snapshot.omittedDone : 0
           return (
-            <ColumnBox key={group.column} column={group.column} total={group.total} hint={hint} dimmed={Boolean(plan && plan.action === 'refuse')}>
+            <ColumnBox key={group.column} column={group.column} total={group.total + (filtered ? 0 : omitted)} hint={hint} dimmed={Boolean(plan && plan.action === 'refuse')}>
+              {omitted > 0 && (
+                <p className="px-2 text-xs text-muted-foreground">
+                  {omitted.toLocaleString()} older {omitted === 1 ? 'card' : 'cards'} left out to fit the board load limit.
+                </p>
+              )}
               {group.items.length ? (
                 group.items.map((item) => <DraggableCard key={item.key} item={item} snapshot={snapshot} now={now} selected={item.key === selectedKey} onOpen={() => open(item.key)} />)
               ) : (

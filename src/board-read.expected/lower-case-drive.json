@@ -1,0 +1,11 @@
+{
+  "generatedAt": "<generatedAt>",
+  "teamFolder": "<team>",
+  "columns": [
+    "Backlog",
+    "In Progress",
+    "Under Review",
+    "Done"
+  ],
+  "items": []
+}

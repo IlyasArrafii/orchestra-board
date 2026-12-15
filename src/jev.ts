@@ -1,21 +1,25 @@
 // Jev (TypeSafe System One) decisions for one card, all in one request as the TypeSafe docs advise for
 // independent questions over the same state:
-// - assignee (Choice): which active worker should do it, or none;
+// - assignee (Choice): which active worker should do it;
+// - assignee_fits (Noul): whether any of them can do it at all, since a Choice always picks one option;
 // - fit:<id> (Score, one per worker): how well each worker fits, so the board can rank them;
 // - reviewer (Choice): who should review the work, never the implementer;
+// - reviewer_fits (Noul): whether any of them can review it;
 // - priority (Score): how urgent it is.
+// A worker's consult is a request of its own (buildConsultRequest): consultant (Choice) and consultant_fits (Noul).
+// A role with a single candidate gets no Choice: that candidate is the pick and the Noul decides alone.
+// See https://docs.typesafe.ai/patterns/companion-noul.
 // Node only (uses crypto).
 import { createHash } from 'node:crypto'
-import type { Agent, BoardItem, Decision, FitLevel, FitScore, Priority } from './protocol'
+import type { Agent, BoardItem, Decision, FitLevel, FitScore, JevPick, Priority } from './protocol'
 
 export const SYSTEM_ONE_URL = 'https://api.typesafe.ai/v1/systemone'
 export const MODELS_URL = 'https://api.typesafe.ai/v1/models'
 export const DEFAULT_MODEL = 'jev-latest'
 /** Bump when a question changes, so cached decisions are asked again. */
-export const QUESTIONS_VERSION = 2
+export const QUESTIONS_VERSION = 3
 const BRIEF_LIMIT = 12_000
 const PROMPT_SUMMARY_LIMIT = 900
-const NONE = 'none'
 const FIT_PREFIX = 'fit:'
 export const FIT_LEVELS: FitLevel[] = ['Poor fit', 'Partial fit', 'Good fit', 'Strong fit']
 
@@ -34,6 +38,7 @@ const PRIORITY_CRITERIA = [
 export type JevQuestion =
   | { type: 'choice'; instructions: string; criteria: Record<string, string> }
   | { type: 'score'; instructions: string; criteria: string[] }
+  | { type: 'noul'; instructions: string; criteria: { true: string; false: string } }
 
 export type JevRequest = { model: string; state: Record<string, unknown>; questions: Record<string, JevQuestion> }
 
@@ -43,6 +48,8 @@ export type JevAnswer = {
   score?: number
   confidence?: number | null
   probabilities?: Record<string, number>
+  /** A Noul's probability of yes. */
+  noul?: number
 }
 
 export type JevResponse = { model: string; answers: Record<string, JevAnswer>; usage?: { input_tokens: number; output_tokens: number } }
@@ -60,7 +67,6 @@ function summarize(prompt: string): string {
 function choices(agents: Agent[]): Record<string, string> {
   const criteria: Record<string, string> = {}
   for (const agent of agents) criteria[agent.id] = `${agent.name}: ${agent.role}`
-  criteria[NONE] = 'None of these agents fits.'
   return criteria
 }
 
@@ -77,14 +83,26 @@ export function buildRequest(item: BoardItem, agents: Agent[], prompts: Record<s
   }
   if (implementer) state.implementer = { id: implementer.id, name: implementer.name, role: implementer.role }
 
+  const reviewers = candidates.filter((agent) => agent.id !== implementer?.id)
   const questions: Record<string, JevQuestion> = {
-    assignee: {
+    assignee_fits: {
+      type: 'noul',
+      instructions:
+        "Can at least one agent in `agents` do the task in `task`? Judge by each agent's role and `prompt_summary`, including what an agent must never do (for example, a read-only agent cannot edit files).",
+      criteria: {
+        true: "At least one agent's role and instructions cover the work the task needs, and nothing in them forbids it.",
+        false: "No agent's role covers the work, or every agent that could do it is forbidden by its instructions (for example, the task needs files changed and every such agent is read-only)."
+      }
+    },
+    priority: { type: 'score', instructions: 'How urgent is the task in `task` for the team?', criteria: PRIORITY_CRITERIA }
+  }
+  if (candidates.length > 1) {
+    questions.assignee = {
       type: 'choice',
       instructions:
         "Which agent in `agents` should do the task in `task`? Judge by each agent's role and `prompt_summary`, including what an agent must never do (for example, a read-only agent cannot edit files).",
       criteria: choices(candidates)
-    },
-    priority: { type: 'score', instructions: 'How urgent is the task in `task` for the team?', criteria: PRIORITY_CRITERIA }
+    }
   }
   for (const agent of candidates) {
     questions[`${FIT_PREFIX}${agent.id}`] = {
@@ -93,8 +111,19 @@ export function buildRequest(item: BoardItem, agents: Agent[], prompts: Record<s
       criteria: FIT_CRITERIA
     }
   }
-  const reviewers = candidates.filter((agent) => agent.id !== implementer?.id)
   if (reviewers.length) {
+    questions.reviewer_fits = {
+      type: 'noul',
+      instructions: implementer
+        ? 'Can at least one agent in `agents`, other than `implementer`, review the work on the task in `task`? A read-only reviewer is fine.'
+        : 'Can at least one agent in `agents` review the work on the task in `task`? A read-only reviewer is fine.',
+      criteria: {
+        true: "At least one such agent's role reviews, audits or tests work of this kind, or its role and instructions let it judge this work well.",
+        false: 'No such agent has a role or instructions that let it judge this kind of work.'
+      }
+    }
+  }
+  if (reviewers.length > 1) {
     questions.reviewer = {
       type: 'choice',
       instructions: implementer
@@ -123,40 +152,107 @@ function fitFrom(answer: JevAnswer | undefined): FitScore | null {
   return { level: FIT_LEVELS[Math.min(FIT_LEVELS.length - 1, Math.max(0, Math.round(answer.score)))], score: answer.score, confidence: clamp01(answer.confidence) }
 }
 
+/**
+ * A role's pick: the Choice's answer, else the only candidate when the request asked no Choice (probability 1).
+ * Null when the Choice's answer is missing or names no candidate.
+ */
+function pickFrom(answer: JevAnswer | undefined, question: JevQuestion | undefined, candidates: string[]): { agent: string; probabilities: Record<string, number> } | null {
+  if (question?.type !== 'choice') return candidates.length === 1 ? { agent: candidates[0], probabilities: { [candidates[0]]: 1 } } : null
+  if (!answer || typeof answer.choice !== 'string' || !candidates.includes(answer.choice)) return null
+  return { agent: answer.choice, probabilities: Object.fromEntries(Object.entries(answer.probabilities ?? {}).map(([key, value]) => [key, clamp01(value)])) }
+}
+
+function noulFrom(answer: JevAnswer | undefined): number | null {
+  return answer && typeof answer.noul === 'number' && Number.isFinite(answer.noul) ? clamp01(answer.noul) : null
+}
+
 export function parseDecision(response: JevResponse, request: JevRequest, now = Date.now()): Decision {
   const answers = response.answers ?? {}
-  const assignee = answers.assignee
   const priority = answers.priority
-  if (!assignee || typeof assignee.choice !== 'string' || !priority || typeof priority.score !== 'number') {
-    throw new Error('Jev answered without the assignee or priority answer')
+  const candidates = ((request.state.agents as Array<{ id: string }> | undefined) ?? []).map((agent) => agent.id)
+  const implementer = (request.state.implementer as { id?: string } | undefined)?.id
+  const assignee = pickFrom(answers.assignee, request.questions.assignee, candidates)
+  const assigneeFits = noulFrom(answers.assignee_fits)
+  if (!assignee || assigneeFits === null || !priority || typeof priority.score !== 'number') {
+    throw new Error('Jev answered without the assignee, assignee_fits or priority answer')
   }
-  const probabilities = assignee.probabilities ?? {}
-  const chosen = assignee.choice
   const fits: Record<string, FitScore> = {}
   for (const [id, answer] of Object.entries(answers)) {
     if (!id.startsWith(FIT_PREFIX)) continue
     const fit = fitFrom(answer)
     if (fit) fits[id.slice(FIT_PREFIX.length)] = fit
   }
-  const implementer = (request.state.implementer as { id?: string } | undefined)?.id
-  const reviewer = answers.reviewer
+  const reviewer = pickFrom(answers.reviewer, request.questions.reviewer, candidates.filter((id) => id !== implementer))
+  const reviewerFits = noulFrom(answers.reviewer_fits)
   return {
     model: response.model,
     assessedAt: now,
-    suggested: {
-      agent: chosen === NONE ? null : chosen,
-      probability: clamp01(probabilities[chosen]),
-      confidence: clamp01(assignee.confidence),
-      probabilities: Object.fromEntries(Object.entries(probabilities).map(([key, value]) => [key, clamp01(value)]))
-    },
+    suggested: { agent: assignee.agent, probability: assignee.probabilities[assignee.agent] ?? 0, anyFits: assigneeFits, probabilities: assignee.probabilities },
     fits,
     fit: implementer && fits[implementer] ? { agent: implementer, ...fits[implementer] } : null,
-    reviewer:
-      reviewer && typeof reviewer.choice === 'string'
-        ? { agent: reviewer.choice === NONE ? null : reviewer.choice, probability: clamp01(reviewer.probabilities?.[reviewer.choice]), confidence: clamp01(reviewer.confidence) }
-        : null,
+    reviewer: reviewer && reviewerFits !== null ? { agent: reviewer.agent, probability: reviewer.probabilities[reviewer.agent] ?? 0, anyFits: reviewerFits } : null,
     priority: { suggested: priorityFrom(priority.score), score: priority.score, confidence: clamp01(priority.confidence) }
   }
+}
+
+/** What the board asks Jev about a worker's consult: its text, the asking task, the card's reviewer and the candidates. */
+export type ConsultInput = {
+  question: string
+  task: Pick<BoardItem, 'title' | 'brief'>
+  asker: Pick<Agent, 'id' | 'name' | 'role'> | null
+  reviewer: Pick<Agent, 'id' | 'name' | 'role'> | null
+  /** Active agents with a CLI, never the asker. */
+  candidates: Agent[]
+}
+
+const QUESTION_LIMIT = 6_000
+
+/**
+ * Which teammate should answer a worker's consult: a Choice among the candidates (none when there is only one), with
+ * a companion Noul that asks whether any of them can answer, as the reviewer's pick does. Null without a candidate.
+ */
+export function buildConsultRequest(input: ConsultInput, prompts: Record<string, string>, model: string): JevRequest | null {
+  const { candidates } = input
+  if (!candidates.length) return null
+  const clip = (text: string, limit: number) => (text.length > limit ? `${text.slice(0, limit)}…` : text)
+  const brief = (input.task.brief ?? '').trim()
+  const state: Record<string, unknown> = {
+    question: clip(input.question.trim(), QUESTION_LIMIT),
+    task: { title: input.task.title, brief: clip(brief, BRIEF_LIMIT) },
+    agents: candidates.map((agent) => ({ id: agent.id, name: agent.name, role: agent.role, prompt_summary: summarize(prompts[agent.id] ?? '') }))
+  }
+  if (input.asker) state.asker = { id: input.asker.id, name: input.asker.name, role: input.asker.role }
+  if (input.reviewer) state.reviewer = { id: input.reviewer.id, name: input.reviewer.name, role: input.reviewer.role }
+  const questions: Record<string, JevQuestion> = {
+    consultant_fits: {
+      type: 'noul',
+      instructions:
+        'The agent in `asker` is working on the task in `task` and asks the question in `question` about a decision it has to make. Can at least one of these teammates in `agents` answer this question? Judge by each agent\'s role and `prompt_summary`. The answer is advice only: the teammate reads and never edits.',
+      criteria: {
+        true: "At least one agent's role and instructions cover the kind of decision the question asks about, so it can judge the options well.",
+        false: "No agent's role or instructions let it judge this kind of decision better than the asker."
+      }
+    }
+  }
+  if (candidates.length > 1) {
+    questions.consultant = {
+      type: 'choice',
+      instructions:
+        "The agent in `asker` is working on the task in `task` and asks the question in `question` about a decision it has to make. Which teammate in `agents` fits the question best? Judge by each agent's role and `prompt_summary`; the teammate only reads and advises. When `reviewer` is one of `agents` and fits the question as well as another, prefer the reviewer, so the design is agreed with the agent who reviews the work.",
+      criteria: choices(candidates)
+    }
+  }
+  return { model, state, questions }
+}
+
+/** Jev's pick for a consult: the Choice (or the only candidate) and the Noul's yes. Throws when an answer is missing. */
+export function parseConsultPick(response: JevResponse, request: JevRequest): JevPick {
+  const answers = response.answers ?? {}
+  const candidates = ((request.state.agents as Array<{ id: string }> | undefined) ?? []).map((agent) => agent.id)
+  const pick = pickFrom(answers.consultant, request.questions.consultant, candidates)
+  const fits = noulFrom(answers.consultant_fits)
+  if (!pick || fits === null) throw new Error('Jev answered without the consultant or consultant_fits answer')
+  return { agent: pick.agent, probability: pick.probabilities[pick.agent] ?? 0, anyFits: fits }
 }
 
 export class JevError extends Error {

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Loader2, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { Agent, DetectedAgent, TeamState } from '@protocol'
-import { slugify } from '@shared/model'
+import { effortChoices, idForm, keepsEffort, nextAgentId, renamedFrom } from '@shared/model'
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -12,10 +12,24 @@ import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, Sele
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { messageOf, request } from '@/lib/orca'
+import { useNow } from '@/lib/use-board'
+import { Time } from '../card-history'
 import { Combobox } from '../combobox'
 
 const LEAD = '__lead'
 const DEFAULT = '__default'
+
+/** A CLI's default model: the one Orca marks default, else its first, else none. */
+function defaultModel(detected: DetectedAgent[], cli: string): string {
+  const models = detected.find((entry) => entry.id === cli)?.models ?? []
+  return models.find((entry) => entry.isDefault)?.id ?? models[0]?.id ?? ''
+}
+
+/** A new agent's CLI and model: Orca's default agent when it is installed and enabled, and that CLI's default model. */
+function startChoice(detected: DetectedAgent[]): { cli: string; model: string } {
+  const cli = detected.find((entry) => entry.installed && entry.enabled && entry.isDefault)?.id ?? 'claude'
+  return { cli, model: defaultModel(detected, cli) }
+}
 
 /** Add or edit an agent. The ID comes from the name (it names the agent's files); the colour is random. */
 export function AgentDialog({
@@ -24,6 +38,10 @@ export function AgentDialog({
   state,
   detected,
   detectError,
+  catalogError,
+  fallbackReason,
+  detectedAt,
+  detecting,
   onRedetect,
   onClose,
   onSaved
@@ -33,6 +51,14 @@ export function AgentDialog({
   state: TeamState
   detected: DetectedAgent[]
   detectError: string | null
+  /** Why Orca's model list could not be read: Model is then typed and Effort offers the CLI's known levels. */
+  catalogError: string | null
+  /** Why the agents were read from Orca's files instead of `orca agent installed` (null when it answered). */
+  fallbackReason: string | null
+  /** When the agents were read (null before the first result, or when it failed). */
+  detectedAt: number | null
+  /** A detection is running: Detect again waits for it. */
+  detecting: boolean
   onRedetect: () => void
   onClose: () => void
   onSaved: (state: TeamState) => void
@@ -46,17 +72,22 @@ export function AgentDialog({
   const [active, setActive] = useState(true)
   const [prompt, setPrompt] = useState('')
   const [busy, setBusy] = useState(false)
+  // A new agent opened before a successful detection: it takes the default CLI and model when one arrives,
+  // unless the person picks a CLI or model first.
+  const [awaitingStart, setAwaitingStart] = useState(false)
+  const now = useNow()
+  const read = detectedAt !== null
 
   useEffect(() => {
     if (!open) return
     setName(agent?.name ?? '')
     setRole(agent?.role ?? '')
     setTeam(agent?.team ?? state.config.teams[0]?.id ?? '')
-    const startCli = agent ? agent.agent ?? LEAD : detected.find((entry) => entry.installed && entry.enabled && entry.isDefault)?.id ?? 'claude'
-    const startModels = detected.find((entry) => entry.id === startCli)?.models ?? []
-    setCli(startCli)
     // A new agent starts on the CLI's default model, so Effort has levels to offer.
-    setModel(agent ? agent.model ?? '' : startModels.find((entry) => entry.isDefault)?.id ?? startModels[0]?.id ?? '')
+    const start = agent ? { cli: agent.agent ?? LEAD, model: agent.model ?? '' } : startChoice(detected)
+    setCli(start.cli)
+    setModel(start.model)
+    setAwaitingStart(!agent && !read)
     setEffort(agent?.effort ?? DEFAULT)
     setActive(agent?.active ?? true)
     setPrompt(agent ? state.prompts.agents[agent.id] ?? '' : '')
@@ -65,30 +96,55 @@ export function AgentDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, agent?.id])
 
+  useEffect(() => {
+    // The dialog stays mounted: a flag left from an earlier Add agent must not touch an agent being edited.
+    if (!open || agent || !awaitingStart || !read) return
+    const start = startChoice(detected)
+    setCli(start.cli)
+    setModel(start.model)
+    setAwaitingStart(false)
+  }, [open, agent, awaitingStart, read, detected])
+
   const available = detected.filter((entry) => entry.installed && entry.enabled)
   const chosen = detected.find((entry) => entry.id === cli)
   const takes = cli === LEAD ? 'none' : chosen?.takes ?? 'model+effort'
   const models = chosen?.models ?? []
   const pickedModel = models.find((entry) => entry.id === model)
-  const efforts = takes === 'model+effort' ? pickedModel?.efforts ?? [] : []
+  const efforts = takes === 'model+effort' ? effortChoices(models, cli, model, effort === DEFAULT ? null : effort) : []
 
   // A new CLI brings its own models: keep the model only if the new CLI lists it, else use its default.
   const changeCli = (next: string) => {
+    setAwaitingStart(false)
     setCli(next)
     const nextModels = detected.find((entry) => entry.id === next)?.models ?? []
-    if (!nextModels.some((entry) => entry.id === model)) setModel(nextModels.find((entry) => entry.isDefault)?.id ?? nextModels[0]?.id ?? '')
+    if (!nextModels.some((entry) => entry.id === model)) setModel(defaultModel(detected, next))
     setEffort(DEFAULT)
   }
   const changeModel = (next: string) => {
+    setAwaitingStart(false)
     setModel(next)
-    const nextEfforts = models.find((entry) => entry.id === next)?.efforts ?? []
-    if (!nextEfforts.some((entry) => entry.value === effort)) setEffort(DEFAULT)
+    if (effort !== DEFAULT && !keepsEffort(models, next, effort)) setEffort(DEFAULT)
   }
 
   const roleOptions = useMemo(() => [...new Set([...state.config.roles, ...(role ? [role] : [])])].map((value) => ({ value, label: value })), [state.config.roles, role])
   const modelOptions = models.map((entry) => ({ value: entry.id, label: entry.label, hint: entry.isDefault ? 'default' : entry.id !== entry.label ? entry.id : undefined }))
-  const id = agent?.id ?? slugify(name, 28)
+  // The ID follows the name and names the agent's files, so a rename moves them (team-store saveAgent).
+  const id = nextAgentId(
+    state.config.agents.map((entry) => entry.id),
+    agent?.id ?? null,
+    name,
+    state.config.renamed
+  )
+  const renaming = Boolean(agent && id && id !== agent.id)
   const specs = agent ? state.specCounts[agent.id] ?? 0 : 0
+  // Cards whose Assignee or Reviewer line names this agent: a rename rewrites the ones not started, a delete leaves them all.
+  const naming = agent ? state.namedOnCards?.[agent.id] : undefined
+  const namingTotal = naming ? naming.notStarted + naming.started : 0
+  const cards = (count: number) => `${count} card${count === 1 ? '' : 's'}`
+  const nameChanges = Boolean(agent && name.trim() && name.trim() !== agent.name)
+  // A started line keeps the old ID or name. The ID always leads here (kept, or in team.json `renamed`); the old name
+  // does while its ID form is one of this agent's IDs (resolveAgentRef tries a name's ID form).
+  const oldNameReaches = Boolean(agent && [agent.id, id, ...renamedFrom(agent.id, state.config.renamed)].includes(idForm(agent.name)))
 
   const save = async () => {
     setBusy(true)
@@ -138,6 +194,24 @@ export function AgentDialog({
           <div className="grid gap-1.5">
             <Label htmlFor="agent-name">Agent name</Label>
             <Input id="agent-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. Code Reviewer Bot" autoFocus />
+            {id && (
+              <p className={renaming ? 'text-[11px] text-status-review' : 'text-[11px] text-muted-foreground'} aria-live="polite">
+                {renaming
+                  ? `New ID "${id}" (was "${agent?.id}"): agents/${agent?.id}.md becomes agents/${id}.md${specs ? `, and its ${specs} spec file${specs === 1 ? '' : 's'} in tasks/ are renamed` : ''}. The old ID is removed.`
+                  : `ID "${id}": it names agents/${id}.md and this agent's specs, tasks/${id}-<task>.md.`}
+              </p>
+            )}
+            {agent && nameChanges && naming && namingTotal > 0 && (
+              <p className="text-[11px] text-status-review" role="status">
+                {cards(namingTotal)} {namingTotal === 1 ? 'names' : 'name'} {agent.name} on an Assignee or Reviewer line.
+                {naming.notStarted ? ` ${naming.notStarted} not started will name ${name.trim()}.` : ''}
+                {naming.started
+                  ? oldNameReaches
+                    ? ` ${naming.started} started keep${naming.started === 1 ? 's' : ''} the old name, which still reaches this agent.`
+                    : ` ${naming.started} started keep${naming.started === 1 ? 's' : ''} the old line: "${agent.id}" still reaches this agent, "${agent.name}" no longer does.`
+                  : ''}
+              </p>
+            )}
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="grid gap-1.5">
@@ -164,8 +238,8 @@ export function AgentDialog({
           <div className="grid gap-1.5">
             <div className="flex items-center justify-between">
               <Label>Agent CLI</Label>
-              <Button variant="ghost" size="xs" className="text-muted-foreground" onClick={onRedetect}>
-                <RefreshCw /> Detect again
+              <Button variant="ghost" size="xs" className="text-muted-foreground" onClick={onRedetect} disabled={detecting}>
+                {detecting ? <Loader2 className="animate-spin" /> : <RefreshCw />} {detecting ? 'Detecting…' : 'Detect again'}
               </Button>
             </div>
             <Select value={cli} onValueChange={changeCli}>
@@ -190,8 +264,17 @@ export function AgentDialog({
                 <SelectItem value={LEAD}>Lead · never started as a worker</SelectItem>
               </SelectContent>
             </Select>
-            <p className="text-[11px] text-muted-foreground">
-              {detectError ? `Could not read Orca's agents: ${detectError}` : `${available.length} agents detected in Orca (installed and enabled).`}
+            <p className="text-[11px] text-muted-foreground" aria-live="polite">
+              {detectError ? (
+                `Could not read Orca's agents: ${detectError}`
+              ) : detectedAt === null ? (
+                "Detecting Orca's agents…"
+              ) : (
+                <>
+                  {available.length} agent{available.length === 1 ? '' : 's'} detected in Orca (installed and enabled) · <Time ms={detectedAt} now={Math.max(now, detectedAt)} />
+                  {fallbackReason && ` · read from Orca's files: ${fallbackReason}`}
+                </>
+              )}
             </p>
           </div>
           {cli !== LEAD && (
@@ -203,7 +286,7 @@ export function AgentDialog({
                 ) : models.length ? (
                   <Combobox value={model} options={modelOptions} onChange={changeModel} placeholder="Select a model…" searchPlaceholder="Search models…" />
                 ) : (
-                  <Input value={model} onChange={(event) => setModel(event.target.value)} placeholder="Model id" />
+                  <Input value={model} onChange={(event) => changeModel(event.target.value)} placeholder="Model id" />
                 )}
               </div>
               <div className="grid gap-1.5">
@@ -224,10 +307,11 @@ export function AgentDialog({
                   </Select>
                 ) : (
                   <p className="flex h-9 items-center rounded-md border border-dashed px-3 text-xs text-muted-foreground">
-                    {takes === 'model+effort' ? 'Pick a model first' : `${chosen?.label ?? cli} takes no effort level`}
+                    {takes !== 'model+effort' ? `${chosen?.label ?? cli} takes no effort level` : !model.trim() ? (models.length ? 'Pick a model first' : 'Type a model first') : 'No effort levels known for this model'}
                   </p>
                 )}
               </div>
+              {catalogError && takes !== 'none' && <p className="text-[11px] text-status-review sm:col-span-2" role="status">Could not read Orca's model list: {catalogError}</p>}
             </div>
           )}
           <div className="flex items-center justify-between rounded-md border px-3 py-2">
@@ -261,7 +345,10 @@ export function AgentDialog({
               <AlertDialogContent>
                 <AlertDialogHeader>
                   <AlertDialogTitle>Delete {agent.name}?</AlertDialogTitle>
-                  <AlertDialogDescription>The agent leaves team.json and its prompt moves to agents/.trash/.</AlertDialogDescription>
+                  <AlertDialogDescription>
+                    The agent leaves team.json and its prompt moves to agents/.trash/.
+                    {namingTotal > 0 && ` ${cards(namingTotal)} ${namingTotal === 1 ? 'names' : 'name'} ${agent.name} on an Assignee or Reviewer line; they show in the decisions bar until you pick another agent.`}
+                  </AlertDialogDescription>
                 </AlertDialogHeader>
                 <AlertDialogFooter>
                   <AlertDialogCancel>Cancel</AlertDialogCancel>

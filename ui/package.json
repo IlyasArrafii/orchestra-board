@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "bun run build.ts",
+    "lint": "bun lint.ts",
     "typecheck": "tsc --noEmit -p ."
   },
   "dependencies": {
@@ -13,6 +14,7 @@
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
     "lucide-react": "^1.70.0",
+    "prismjs": "1.30.0",
     "radix-ui": "^1.8.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
@@ -22,6 +24,7 @@
   "devDependencies": {
     "@tailwindcss/cli": "4.3.5",
     "@types/bun": "1.4.4",
+    "@types/prismjs": "1.26.5",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "tailwindcss": "4.3.5",

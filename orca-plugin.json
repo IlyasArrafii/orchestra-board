@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "orchestra-board",
   "name": "Orchestra Board",
-  "version": "0.4.0",
-  "description": "A Linear-style board for Orca agent teams: Backlog, In Progress, Under Review and Done, a flow canvas, agents started straight from the board, Jev (TypeSafe) picks for assignee and reviewer, and team and prompt settings.",
+  "version": "0.5.0",
+  "description": "A Linear-style board for Orca agent teams: plan in a session with an agent and its tasks become cards; Jev, a lead agent or you pick the worker; each task runs on its own branch; Backlog, In Progress, Under Review and Done, a flow canvas, and team settings with JSON import and export.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -50,7 +50,7 @@
       {
         "key": "teamFolder",
         "title": "Team folder",
-        "description": "The folder with team.json, agents/, teams/ and tasks/, at the root of the repository the agents work in (for example <repo>/.orca-team). Leave empty to use the folder this plugin sits in.",
+        "description": "Optional. Where the board saves team.json, agents/, teams/ and tasks/; agents work in the folder that contains it. Empty: Open board uses .orca-team in the focused workspace. You can also change it in the board, under Settings → Board.",
         "type": "string",
         "default": "",
         "placeholder": "C:\\path\\to\\repo\\.orca-team"
@@ -65,16 +65,44 @@
         "maximum": 3600
       },
       {
-        "key": "jevAuto",
-        "title": "Assess cards with Jev automatically",
-        "description": "When a TypeSafe token is saved, ask Jev about each card whose brief or agents changed.",
+        "key": "notifications",
+        "title": "Desktop notifications",
+        "description": "Orca desktop notifications when work finishes, a review gives its verdict, a card waits for you, a card is Done, or a worker has a problem. Each kind has its own switch below and in the board's Settings → Board.",
         "type": "boolean",
         "default": true
       },
       {
-        "key": "autoReview",
-        "title": "Start a review automatically",
-        "description": "When an agent the board started reports, Jev picks a reviewer (never the implementer) and the board starts it. You still decide Done.",
+        "key": "notifyResults",
+        "title": "Notify: finished work and reviews",
+        "description": "A worker reported, or a review finished with its verdict.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyWaits",
+        "title": "Notify: waits for you",
+        "description": "A card waits for you to pick a reviewer or an assignee, or to start it.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyDone",
+        "title": "Notify: Done",
+        "description": "A card is Done (merged outside the board, or a verdict), with what the cleanup did.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyProblems",
+        "title": "Notify: problems",
+        "description": "A worker stopped, failed, asked a question, escalated, or hit a usage limit.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "jevAuto",
+        "title": "Assess cards with Jev automatically",
+        "description": "When a TypeSafe token is saved, ask Jev about each card whose brief or agents changed.",
         "type": "boolean",
         "default": true
       },
@@ -98,6 +126,9 @@
       "kind": "agent:read"
     },
     {
+      "kind": "agent:launch"
+    },
+    {
       "kind": "settings:own"
     },
     {
@@ -105,6 +136,9 @@
     },
     {
       "kind": "secrets:own"
+    },
+    {
+      "kind": "notifications:show"
     }
   ]
 }

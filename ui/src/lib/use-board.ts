@@ -61,23 +61,65 @@ export function useBoard(): BoardState {
   return { snapshot, error, loading, loadedAt, load }
 }
 
-/** One card with its brief and full report (board.load leaves those out). */
-export function useCardDetail(key: string | null, version: number): BoardItem | null {
+/** What changes on a card when its work moves on; the details reload when it does. */
+export function cardSignature(item: BoardItem | null): string {
+  if (!item) return ''
+  return [item.taskId, item.status, item.workerEnded, item.completedAt, item.specModified, item.review?.lines.length ?? 0, item.reviewer?.key, item.reviewer?.status, item.reviewer?.workerEnded].join('|')
+}
+
+export type CardDetail = {
+  item: BoardItem | null
+  /** The worker answered with no card for this key. */
+  missingKey: string | null
+  /** Why the details could not load (for example an answer too large for Orca), for the card `key`. */
+  error: { key: string; message: string } | null
+}
+
+/** One card with its brief, reports, rounds and reviews (board.load leaves those out). */
+export function useCardDetail(key: string | null, version: number | string): CardDetail {
   const [item, setItem] = useState<BoardItem | null>(null)
+  const [missingKey, setMissingKey] = useState<string | null>(null)
+  const [error, setError] = useState<CardDetail['error']>(null)
   useEffect(() => {
     let live = true
     setItem((current) => (current?.key === key ? current : null))
+    setMissingKey(null)
+    setError(null)
     if (!key) return
-    request('board.item', { key })
-      .then((result) => {
-        if (live) setItem(result.item)
-      })
-      .catch(() => undefined)
+    let read = 0
+    const load = () => {
+      const current = ++read
+      request('board.item', { key })
+        .then((result) => {
+          if (live && current === read) {
+            setItem(result.item)
+            setMissingKey(result.item ? null : key)
+            setError(null)
+          }
+        })
+        .catch((failure) => {
+          if (live && current === read) setError({ key, message: messageOf(failure) })
+        })
+    }
+    const subscription = orca.plugin.on('cleanup.finished', (event) => {
+      if (event.key === key) load()
+    })
+    // The runs a recorded cleanup wait held changed: this card's details stop naming a run that ended.
+    const runsSubscription = orca.plugin.on('cleanup.runsChanged', (event) => {
+      if (event.key === key) load()
+    })
+    const questionSubscription = orca.plugin.on('question.attentionChanged', (event) => {
+      if (event.key === key) load()
+    })
+    load()
     return () => {
       live = false
+      subscription.dispose()
+      runsSubscription.dispose()
+      questionSubscription.dispose()
     }
   }, [key, version])
-  return item
+  return { item, missingKey, error }
 }
 
 /** "5m ago" labels that stay current. */
