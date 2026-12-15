@@ -963,8 +963,8 @@ test('on macOS and Linux the board opens its terminal on board-terminal.sh, in t
   }))
 
 test('a board terminal left in the checkout is reused whatever program it runs, and nothing is written for a new one', () =>
-  withHomeOrca({ terminals: [boardTab('term_inbox_ps1')], runs: [{ id: 'run_board', coordinator_handle: 'term_inbox_ps1' }] }, async (dir, state) => {
-    assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_inbox_ps1', runId: 'run_board' })
+  withHomeOrca({ terminals: [boardTab('term_existing')], runs: [{ id: 'run_board', coordinator_handle: 'term_existing' }] }, async (dir, state) => {
+    assert.deepEqual(await ensureBoardHome({}, homeInput(dir)), { terminal: 'term_existing', runId: 'run_board' })
     assert.ok(!commands(state).includes('terminal create'), 'no new tab')
     assert.deepEqual(closed(state), [], 'and the old tab stays open')
     assert.ok(!existsSync(join(dir, 'board-terminal.mjs')), 'the program is written only when a tab opens on it')

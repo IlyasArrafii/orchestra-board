@@ -232,7 +232,9 @@ orchestra-board help                              this list
 
 In another CLI, start with `@.orca-team/ORCHESTRA.md` (or ask it to read that file), then the command. Agents are found by name or ID. `--new` asks the board for Start session (`session <agent> --new-tab` below), so the new tab opens as the board's own button opens it. The skill is never written over one that is not the board's, and turning the setting off removes it.
 
-**The board's command line.** Every command runs the board's Node CLI, which the board writes into the team folder as `orchestra-board.mjs` alongside its shared keyboard input module (`console-input.mjs`), its shared Windows command module (`windows-command.mjs`) and a launcher that runs it on the Node inside Orca's own executable (`ELECTRON_RUN_AS_NODE=1`), so it needs nothing else installed and runs no PowerShell: `orchestra-board.cmd` on Windows, `orchestra-board.sh` on macOS and Linux. The board writes Orca's path into the launcher and rewrites it when that changes; it removes the `tasks.ps1`, `request.ps1` and `session.ps1` earlier versions wrote there. From the repository root (on macOS and Linux, `sh .orca-team/orchestra-board.sh` in place of `.orca-team/orchestra-board.cmd`; in cmd, `.orca-team\orchestra-board.cmd` with a backslash; in PowerShell, put `&` before a quoted path):
+**The board's command line.** Every command runs on the Node.js runtime built into Orca (`ELECTRON_RUN_AS_NODE=1`), so it needs nothing else installed and runs no PowerShell. The board writes `orchestra-board.mjs`, `console-input.mjs`, `windows-command.mjs` and a launcher into the team folder. The launcher is `orchestra-board.cmd` on Windows and `orchestra-board.sh` on macOS and Linux. The board updates the launcher when Orca's path changes. The board removes any `tasks.ps1`, `request.ps1` and `session.ps1` an earlier version left there.
+
+Run the examples below from the repository root. On macOS and Linux, use `sh .orca-team/orchestra-board.sh` in place of `.orca-team/orchestra-board.cmd`. In cmd, use `.orca-team\orchestra-board.cmd` with a backslash. In PowerShell, put `&` before a quoted path.
 
 ```sh
 .orca-team/orchestra-board.cmd board                                   # the board's columns
@@ -644,10 +646,7 @@ scripts/board-terminal.mjs  what runs in the board's terminal, on Orca's own Nod
 scripts/console-input.mjs   opens the terminal's keyboard for both programs
 scripts/windows-command.mjs  finds the file Windows runs for a command and quotes a .cmd or .bat for cmd.exe
 scripts/dev-runtime.mjs  runs the board in Orca's dev mode from a runtime folder (Developing the board, below)
-scripts/board.ps1, inbox.ps1, scripts/dev-runtime.ps1  earlier PowerShell versions, kept as a record
 ```
-
-`scripts/board.ps1`, `inbox.ps1` and `scripts/dev-runtime.ps1` stay in the repository, but the board no longer runs them, no test runs them, and they are not kept up to date: they can differ from what the board does now. Nothing in the board, its setup or its tests needs PowerShell.
 
 Orca counts every file in a development folder, including `node_modules`, so keep the UI's dependencies outside the plugin folder. A bun workspace one level up does that:
 

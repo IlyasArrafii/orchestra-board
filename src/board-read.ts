@@ -3,10 +3,10 @@
 // worker-list, never `check` (which marks messages as read), and it writes nothing. BoardReader runs the worker's reads.
 // Node only: never imported by the editor.
 //
-// The rules were first written in PowerShell (scripts/board.ps1), and this module keeps PowerShell's behaviour where
-// they lean on it: string comparisons ignore case (-eq, -in, -match, switch), regexes use .NET's \s, \w and multiline
-// ^ and $, an `if` that yields one value unrolls lists (normalizeSnapshot reads those), and Sort-Object is .NET's
-// unstable introsort (sortLikePowerShell).
+// The rules come from the earlier PowerShell reader, which printed the saved snapshots (board-read.expected/), so the
+// reader keeps PowerShell's case-insensitive string comparisons and .NET's regex rules for \s, \w and multiline ^ and $.
+// A one-item list can appear as a single value (see normalizeSnapshot). Equal sort keys follow .NET's unstable
+// introsort (see sortLikePowerShell).
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
@@ -908,8 +908,8 @@ const runOrcaFile: OrcaFileRun = (file, env, args) =>
     const full = [...args, '--json']
     const script = /\.(cmd|bat)$/i.test(file)
     if (script && full.some((arg) => CMD_UNSAFE.test(arg))) return reject(new Error(`orca ${args.join(' ')}: an argument cmd.exe would change`))
-    // A .cmd stand-in (or launcher) only runs through cmd.exe. An argument is quoted only when cmd.exe needs it, as
-    // PowerShell passes them (kept from the PowerShell reader), so a stand-in that compares %2 sees plain words.
+    // A .cmd stand-in (or launcher) runs through cmd.exe. Quote only arguments that need it so a stand-in
+    // that compares %2 sees plain words.
     const quoted = (arg: string) => (CMD_PLAIN.test(arg) ? arg : `"${arg}"`)
     const [command, argv] = script ? [envValue(env, 'COMSPEC') || 'cmd.exe', ['/d', '/s', '/c', `"${[`"${file}"`, ...full.map(quoted)].join(' ')}"`]] : [file, full]
     execFile(

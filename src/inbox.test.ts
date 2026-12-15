@@ -437,11 +437,11 @@ test('the board stops writing tasks.ps1, request.ps1 and session.ps1 and removes
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-legacy-'))
   return runWithCleanup(async () => {
     for (const name of LEGACY_SCRIPTS) writeFileSync(join(dir, name), 'param()')
-    writeFileSync(join(dir, 'board.ps1'), 'not the board\'s')
+    writeFileSync(join(dir, 'custom.ps1'), 'user script')
     await ensureGuide(dir, jevTeam)
     assert.deepEqual(LEGACY_SCRIPTS, ['tasks.ps1', 'request.ps1', 'session.ps1'])
     for (const name of LEGACY_SCRIPTS) assert.ok(!existsSync(join(dir, name)), `${name} is removed`)
-    assert.ok(existsSync(join(dir, 'board.ps1')), 'a file the board never wrote stays')
+    assert.ok(existsSync(join(dir, 'custom.ps1')), 'a file the board never wrote stays')
     assert.equal(readdirSync(dir).filter((name) => name.endsWith('.ps1')).length, 1)
   }, () => removeTempFolder(dir))
 })
@@ -841,7 +841,7 @@ test('state/board.md and state/tasks.md hold what board and tasks print, rewritt
         '',
         ''
       ].join('\n'),
-      "the columns as board.ps1 printed them; Done keeps its five newest"
+      'the board prints all columns and the five newest Done cards'
     )
     assert.ok(boardText([]).startsWith('Backlog (0)\n  (empty)\n\nIn Progress (0)\n  (empty)\n'))
 

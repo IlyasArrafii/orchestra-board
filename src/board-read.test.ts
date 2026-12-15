@@ -1,7 +1,6 @@
-// The Node board reader against saved expectations: what board.ps1 -Json printed for each fixture team folder, read
-// through the same stand-in `orca` on PATH (pathOrca), with the values that change per run (the team folder, generatedAt,
-// times taken from the clock) as placeholders. Also: what the Node reader asks Orca (no `check`, no write, task-lists at
-// once), the orca CLI it runs, and the worker's reads (BoardReader, SharedReads).
+// Compare the Node reader's output with saved snapshots from the original reader. Each fixture uses a stand-in
+// `orca` on PATH (pathOrca) and placeholders for the team folder, generatedAt and other clock values.
+// Also check which commands the reader runs, which Orca CLI it uses and how the worker shares reads.
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
@@ -86,7 +85,7 @@ function withPlaceholders(snapshot: ScriptSnapshot): unknown {
   return { ...(clockFree(JSON.parse(JSON.stringify(snapshot))) as object), generatedAt: '<generatedAt>', teamFolder: '<team>' }
 }
 
-/** What board.ps1 -Json printed for a fixture, saved in board-read.expected/ with placeholders. */
+/** The saved snapshot for a fixture, with placeholders for values that change between runs. */
 const expected = (name: string): unknown => JSON.parse(readFileSync(new URL(`./board-read.expected/${name}.json`, import.meta.url), 'utf8'))
 
 /** The Node reader on a fixture folder and its Orca answers; its snapshot must be the saved one. */
@@ -95,7 +94,7 @@ async function assertExpected(name: string, team: string, bin: string, answers: 
   const node = await readBoard(team, pathOrca())
   assert.equal(node.teamFolder, printedFolder(resolve(team)))
   assert.match(node.generatedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/)
-  assert.deepEqual(withPlaceholders(node), expected(name), `the Node reader builds what board.ps1 printed for ${name}`)
+  assert.deepEqual(withPlaceholders(node), expected(name), `the board matches the saved snapshot for ${name}`)
   return node
 }
 
@@ -194,7 +193,8 @@ function mainFixture(team: string): Answers {
     { file: 'agent-a-tri.md', agent: 'Agent A', title: 'Tri', tasks: [completed('task_tri')] },
     { file: 'reviewer-b-review-tri.md', agent: 'Reviewer B', title: 'Review — Tri', lines: ['**Reviews:** tasks/agent-a-tri.md (round 1)'], tasks: [completed('task_rev_tri')] },
     { file: 'lead-triage-tri.md', agent: 'Lena', title: 'Triage — Tri', lines: ['**Triages:** tasks/agent-a-tri.md (round 1)'], tasks: [{ id: 'task_tri_tri', status: 'dispatched' }] },
-    // Three rounds, two started in the same second: board.ps1's Sort-Object put them in an order a stable sort would not.
+    // Two rounds started in the same second. The saved snapshot puts those two in reverse input order, as an unstable
+    // sort does (sortLikePowerShell).
     { file: 'agent-a-rounds.md', agent: 'Agent A', title: 'Rounds', tasks: [completed('task_r_x', 'X', { created: '2026-11-09 11:00:00' }), completed('task_r_y', 'Y', { created: '2026-11-09 11:00:00' }), completed('task_r_z', 'Z', { created: '2026-11-09 09:00:00' })] },
     { file: 'reviewer-b-review-rounds.md', agent: 'Reviewer B', title: 'Review — Rounds', lines: ['**Reviews:** tasks/agent-a-rounds.md (round 1)'], tasks: [completed('task_rev_r1')] },
     { file: 'reviewer-b-review-rounds-r3.md', agent: 'Reviewer B', title: 'Review — Rounds', lines: ['**Reviews:** tasks/agent-a-rounds.md (round 3)'], tasks: [completed('task_rev_r3')] },
@@ -250,7 +250,7 @@ function mainFixture(team: string): Answers {
   }
 }
 
-test('the Node reader builds the board board.ps1 built: every column and state, links, paging and blocked cases', () =>
+test('the board snapshot covers every column and state, links, paging and blocked cards', () =>
   withFolder(async ({ team, bin }) => {
     const answers = mainFixture(team)
     const snapshot = await assertExpected('main', team, bin, answers)
@@ -386,7 +386,7 @@ test('a card follows the review of its round started last, whatever its reviewer
   })
 )
 
-test('the Node reader builds the board board.ps1 built without a readable team.json, and with no runs at all', () =>
+test('the reader handles missing or invalid team.json and an empty run list', () =>
   withFolder(async ({ team, bin }) => {
     writeFileSync(join(team, 'agents', 'agent-a.md'), '# Agent A\n')
     writeFileSync(join(team, 'agents', 'Reviewer-B.md'), '# Reviewer B\n')
@@ -406,7 +406,7 @@ test('the Node reader builds the board board.ps1 built without a readable team.j
   })
 )
 
-test('the Node reader builds the board board.ps1 built when gate-list or worker-list fails: a blocked card keeps the gate label', () =>
+test('a blocked card keeps its gate label when gate-list or worker-list fails', () =>
   withFolder(async ({ team, bin }) => {
     for (const failing of ['gate-list', 'worker-list']) {
       const answers = mainFixture(team)
@@ -415,7 +415,7 @@ test('the Node reader builds the board board.ps1 built when gate-list or worker-
   })
 )
 
-nodeTest('the Node reader builds the board board.ps1 built on a team folder given with a lower-case drive letter', { skip: process.platform !== 'win32' && 'drive letters are a Windows matter: skipped' }, () =>
+nodeTest('the reader uppercases the drive letter of the team folder', { skip: process.platform !== 'win32' && 'drive letters are a Windows matter: skipped' }, () =>
   withFolder(async ({ team, bin }) => {
     const lower = `${team[0].toLowerCase()}${team.slice(1)}`
     assert.match(lower, /^[a-z]:\\/, 'the folder has a drive letter')
