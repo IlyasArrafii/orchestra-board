@@ -794,7 +794,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * trying them again on any refresh would retry a failing launch every few seconds.
    */
   const pickTried = new Set<string>()
-  /** Set by the timer and a person's refresh: the next pass retries failed automatic starts. */
+  const mergeCheckTried = new Set<string>()
+  /** Set by the timer and a person's refresh: the next pass retries failed automatic steps. */
   let retryTried = false
   let retryAnswers = false
   function afterLeadSave(): void {
@@ -846,6 +847,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           sendBackTried.clear()
           triageTried.clear()
           triageSendTried.clear()
+          mergeCheckTried.clear()
         }
         const folder = await teamFolder()
         if (!folder || stopped) return
@@ -861,7 +863,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         if (cleanupPassGateForTests) await cleanupPassGateForTests('announceCleanupHoldChanges')
         await step('settleQueue', settleQueue)
         await step('sweepChecks', sweepChecks)
-        await step('finishOutsideMerges', finishOutsideMerges)
+        await step('finishMergedCards', finishMergedCards)
         // A card's own next step takes the slot its agent freed before a new card's first start: each start counts
         // for its card from the moment it starts (whileStarting, linkedSinceRead), so the new cards see it.
         passRead = fullItems
@@ -2677,11 +2679,13 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
    * made from (outsideMerge) gets the Merged verdict, naming the merge commit, and the Merged cleanup, under its lock.
    * A card whose history already holds a landing is the board's own merge whose Merged mark failed. It gets the
    * board's Merged line, the updated Merge section and the same Done notice as Approve & merge.
+   * It never merges or pushes. A failed check is tried again on the next timed refresh or a person's refresh.
    */
-  async function finishOutsideMerges(folder: string): Promise<void> {
+  async function finishMergedCards(folder: string): Promise<void> {
     // A card whose Approve & merge runs now, cleanup included, is finished by that run: waiting for its lock would hold
     // every later step of the pass (other cards' starts and queued starts, the lead's runs, the inbox import) behind it.
-    const candidates = [...fullItems.values()].filter((item) => checksOutsideMerge(item) && !merging.has(`${folder}|${item.key}`))
+    const candidates = [...fullItems.values()].filter((item) =>
+      checksOutsideMerge(item) && !mergeCheckTried.has(item.key) && !merging.has(`${folder}|${item.key}`))
     if (!candidates.length) return
     const repoRoot = dirname(folder)
     // Orca's worktrees (for a branch's baseRef) are read once a pass, and only for a branch git shows in another one.
@@ -2716,6 +2720,7 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
         finished = true
         await notify(folder, { ...message, kind: 'done', title: 'Done · Merged', tone: 'success' })
       } catch (error) {
+        mergeCheckTried.add(seen.key)
         orca.log(`The merge check of "${seen.title}" failed: ${errorMessage(error)}`)
       }
     }
