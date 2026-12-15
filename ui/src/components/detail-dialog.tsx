@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ComponentProps, type Rea
 import { CheckCircle2, ChevronDown, ChevronRight, Ellipsis, ExternalLink, Eye, FileText, GitMerge, ListX, Loader2, MessageSquarePlus, Play, RotateCcw, Send, Sparkles, StepForward, Trash2, Undo2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { CopyButton } from './copy-button'
-import type { BoardItem, BoardSnapshot, Column, Priority, Verdict } from '@protocol'
+import type { BoardItem, BoardSnapshot, Bot, Column, Priority, Verdict } from '@protocol'
 import {
   COLUMNS,
   approveWithChanges,
@@ -54,7 +54,7 @@ import { Button } from '@/components/ui/button'
 import { ButtonGroup } from '@/components/ui/button-group'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
 import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -313,6 +313,7 @@ export function DetailDialog({
   detailError,
   snapshot,
   jevConfigured,
+  bots = [],
   now,
   onClose,
   onOpen,
@@ -328,6 +329,8 @@ export function DetailDialog({
   snapshot: BoardSnapshot
   /** Jev has a TypeSafe key (JevStatus.configured), so a card waiting on Jev's pick gets one. */
   jevConfigured: boolean
+  /** The Orca bots the card can be assigned to (`bot:<name>`). */
+  bots: Bot[]
   now: number
   onClose: () => void
   onOpen: (key: string) => void
@@ -914,6 +917,18 @@ export function DetailDialog({
                           </SelectItem>
                         )
                       })}
+                      {bots.length > 0 && <SelectSeparator />}
+                      {bots.map((bot) => (
+                        <SelectItem key={bot.id} value={`bot:${bot.name}`}>
+                          <AgentAvatar persona={`bot:${bot.name}`} agents={agents} className="size-4 text-[9px]" /> {bot.name}
+                          <span className="text-muted-foreground">· bot</span>
+                        </SelectItem>
+                      ))}
+                      {item.persona.startsWith('bot:') && !bots.some((bot) => `bot:${bot.name}` === item.persona) && (
+                        <SelectItem key={item.persona} value={item.persona}>
+                          <AgentAvatar persona={item.persona} agents={agents} className="size-4 text-[9px]" /> {personaName(item.persona, agents)}
+                        </SelectItem>
+                      )}
                     </SelectContent>
                   </Select>
                 </Locked>

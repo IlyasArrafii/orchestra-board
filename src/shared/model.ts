@@ -183,6 +183,7 @@ export function personasOf(items: BoardItem[], agents: Agent[] = []): string[] {
 
 export function personaName(persona: string, agents: Agent[] = []): string {
   if (persona === '-') return 'Unassigned'
+  if (persona.startsWith('bot:')) return persona.slice(4)
   return agents.find((agent) => agent.id === persona)?.name ?? persona.charAt(0).toUpperCase() + persona.slice(1)
 }
 
@@ -307,6 +308,64 @@ export function reviewSubject(subject: string | null | undefined): { verdict: Re
 
 export function reviewVerdict(subject: string | null | undefined): ReviewVerdict | null {
   return reviewSubject(subject).verdict
+}
+
+/** The card verdicts the board reads under `## Review` (board-read.ts, VERDICT_LINE), in the case it reads them. */
+export const CARD_VERDICTS = ['Approved', 'Merged', 'Closed', 'Changes requested', 'Interim', 'Rework'] as const
+const CARD_VERDICT = new RegExp(`^(${CARD_VERDICTS.join('|')})\\b`, 'i')
+
+/**
+ * The verdict a bot's reply reports, read from its first body line (where the handoff asks for it, botHandoffBody),
+ * then its subject; null when it names none. The body goes first: `orchestration reply` takes no subject, so a
+ * reply's subject is not the bot's own words and can be a card title that starts with a verdict word. The verdict
+ * comes back in the case the reader reads, so "approved" is written as an Approved line the card moves on.
+ */
+export function botReplyVerdict(subject: string | null | undefined, body: string | null | undefined): string | null {
+  for (const raw of [(body ?? '').trim().split('\n')[0], subject]) {
+    const found = CARD_VERDICT.exec((raw ?? '').trim())
+    if (found) return CARD_VERDICTS.find((verdict) => verdict.toLowerCase() === found[1].toLowerCase()) ?? null
+  }
+  return null
+}
+
+/**
+ * The states of a bot card that still waits for the bot's next reply: handed over (`working`), or after an Interim
+ * reply (`interim`, Under Review), since the handoff offers Interim and the final verdict follows it. Not
+ * `changes-requested`: the board's own send-back writes Changes requested with its Rework line in one write, so a bot
+ * card reads `working` again, and a bot's own Changes requested reply asks the board, which hands nothing back to it.
+ */
+const BOT_REPLY_STATES: ReadonlySet<ItemState> = new Set<ItemState>(['working', 'interim'])
+
+/**
+ * The card a bot's reply is about, among the bot's cards that wait for its reply (BOT_REPLY_STATES: In Progress, or
+ * Under Review after an Interim reply): its only one, else the one whose title the reply's subject or body names. A
+ * title counts where the reply names it as a whole word run and not only inside a longer title it also names ("Add
+ * login" in "Add login endpoint"). `card` is null when the bot has no such card, or when it has several and the reply
+ * names none or more than one of them: the board never guesses. `candidates` are those cards, for the log.
+ */
+export function botReplyCard<T extends Pick<BoardItem, 'persona' | 'state' | 'title'>>(
+  items: Iterable<T>,
+  from: string,
+  subject: string | null | undefined,
+  body: string | null | undefined
+): { card: T | null; candidates: T[] } {
+  const candidates = [...items].filter((item) => item.persona === from && BOT_REPLY_STATES.has(item.state))
+  if (candidates.length <= 1) return { card: candidates[0] ?? null, candidates }
+  const plain = (text: string) => text.toLowerCase().replace(/\s+/g, ' ').trim()
+  const reply = plain(`${subject ?? ''}\n${body ?? ''}`)
+  const wordAt = (at: number) => at >= 0 && at < reply.length && /[\p{L}\p{N}]/u.test(reply[at])
+  const spans = (title: string): Array<[number, number]> => {
+    const found: Array<[number, number]> = []
+    for (let at = title ? reply.indexOf(title) : -1; at !== -1; at = reply.indexOf(title, at + 1)) {
+      if (!wordAt(at - 1) && !wordAt(at + title.length)) found.push([at, at + title.length])
+    }
+    return found
+  }
+  const hits = candidates.map((card) => ({ card, title: plain(card.title), spans: spans(plain(card.title)) })).filter((hit) => hit.spans.length)
+  const named = hits.filter((hit) =>
+    hit.spans.some(([start, end]) => !hits.some((other) => other.title.length > hit.title.length && other.spans.some(([outerStart, outerEnd]) => outerStart <= start && end <= outerEnd)))
+  )
+  return { card: named.length === 1 ? named[0].card : null, candidates }
 }
 
 /** A branch the board made for a task (orchestra/<spec>), the only kind Approve & merge lands. */

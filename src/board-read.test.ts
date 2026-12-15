@@ -475,6 +475,52 @@ test("the Node reader of a folder with no team yet is an empty board and asks Or
   }, () => removeTempFolder(root))
 })
 
+test('a bot card reads its assignee from the Assignee line and its state from ## Review, with no Orca task', () =>
+  withFolder(async ({ team }) => {
+    const write = (name: string, review: string) =>
+      writeFileSync(join(team, 'tasks', name), `---\n\n# Task: Ship it\n\n**Priority:** P2\n\n**Assignee:** bot:Senior Software Enginer\n\n## Goal\nDo it.\n${review}`)
+    write('bot-senior-software-enginer-idle.md', '')
+    write('bot-senior-software-enginer-working.md', '\n## Review\nStarted — 2026-11-09 09:00 UTC (Orchestra Board). handed to Senior Software Enginer\n')
+    write('bot-senior-software-enginer-done.md', '\n## Review\nApproved — 2026-11-09 09:00 UTC (user via Orchestra Board).\n')
+    const snapshot = await readBoard(team, async () => ({ runs: [] }))
+    const item = (suffix: string) => snapshot.items.find((entry) => entry.key === `spec:bot-senior-software-enginer-${suffix}`) as BoardItem
+    assert.equal(item('idle').persona, 'bot:Senior Software Enginer')
+    assert.equal(item('idle').taskId, null, 'no Orca task is fabricated for a bot card')
+    assert.deepEqual([item('idle').column, item('idle').state], ['Backlog', 'not-started'])
+    assert.deepEqual([item('working').column, item('working').state], ['In Progress', 'working'], 'a handed-over bot card reads In Progress, not stuck in Backlog')
+    assert.deepEqual([item('done').column, item('done').state], ['Done', 'approved'], "the bot's verdict moves the card to Done")
+  })
+)
+
+test("a handed-over bot card reads Changes requested and Interim as a completed task's card does, and a Rework reopens it", () =>
+  withFolder(async ({ team }) => {
+    const started = 'Started — 2026-11-09 09:00 UTC (Orchestra Board). handed to Bot One'
+    const write = (name: string, assignee: string, lines: string[]) =>
+      writeFileSync(join(team, 'tasks', `${name}.md`), `---\n\n# Task: Ship it\n\n**Priority:** P2\n\n**Assignee:** ${assignee}\n\n## Goal\nDo it.\n\n## Review\n${lines.join('\n')}\n`)
+    write('bot-bot-one-changes', 'bot:Bot One', [started, 'Changes requested — 2026-11-09 10:00 UTC (Bot One). The header wraps.'])
+    write('bot-bot-one-interim', 'bot:Bot One', [started, 'Interim — 2026-11-09 10:00 UTC (Bot One). Half of it is in.'])
+    write('bot-bot-one-final', 'bot:Bot One', [started, 'Interim — 2026-11-09 10:00 UTC (Bot One). Half of it is in.', 'Approved — 2026-11-09 11:00 UTC (Bot One).'])
+    write('bot-bot-one-rework', 'bot:Bot One', [
+      started,
+      'Changes requested — 2026-11-09 10:00 UTC (user via Orchestra Board). The header wraps.',
+      'Rework — 2026-11-09 10:01 UTC (user via Orchestra Board).',
+      'Started — 2026-11-09 10:01 UTC (Orchestra Board). handed to Bot One'
+    ])
+    // A card the board never handed to a bot has no Started line: with no Orca task it stays in Backlog, as before.
+    write('unassigned-not-handed', '-', ['Changes requested — 2026-11-09 10:00 UTC (user via Orchestra Board). The header wraps.'])
+    const snapshot = await readBoard(team, async () => ({ runs: [] }))
+    const place = (name: string) => {
+      const item = snapshot.items.find((entry) => entry.key === `spec:${name}`) as BoardItem
+      return [item.column, item.state]
+    }
+    assert.deepEqual(place('bot-bot-one-changes'), ['In Progress', 'changes-requested'], 'Changes requested is the rework state, not working')
+    assert.deepEqual(place('bot-bot-one-interim'), ['Under Review', 'interim'])
+    assert.deepEqual(place('bot-bot-one-final'), ['Done', 'approved'], "the bot's final verdict after its Interim moves the card to Done")
+    assert.deepEqual(place('bot-bot-one-rework'), ['In Progress', 'working'], 'a Rework line and a new handoff put the card back to working')
+    assert.deepEqual(place('unassigned-not-handed'), ['Backlog', 'not-started'])
+  })
+)
+
 test('sortLikePowerShell leaves equal keys where Sort-Object (.NET introsort) leaves them', () => {
   const order = (keys: string[]) => sortLikePowerShell(keys.map((key, index) => ({ key, index })), (entry) => entry.key).map((entry) => `${entry.key}${entry.index}`).join(',')
   // Each expected order is what `Sort-Object { $_.k }` printed in PowerShell 7 for the same input.

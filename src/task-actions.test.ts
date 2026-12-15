@@ -87,7 +87,17 @@ import {
   worktreeSelector,
   writeSpecWhole,
   writeWorkRules,
-  writeWhole
+  writeWhole,
+  botSendArgs,
+  botHandoffBody,
+  botNameOf,
+  botSpecPrefix,
+  botStartRefusal,
+  isBotId,
+  listBots,
+  startBot,
+  markBotStarted,
+  withAssigneeLine
 } from './task-actions'
 import { launchFlags, launchSettings } from './launch'
 
@@ -706,6 +716,119 @@ test('a start in an open terminal names the terminal and its worktree, and no ag
   for (const name of ['--agent', '--model', '--effort']) assert.ok(!args.includes(name), name)
   assert.equal(flag('--spec-file'), 'C:\\team\\tasks\\agent-a-x.md')
   assert.ok(args.includes('--keep-open'))
+})
+
+test('a bot handoff sends the spec to bot:<name> as a handoff, never a worker-start', () => {
+  const args = botSendArgs({ botName: 'Senior Software Enginer', title: 'Add login', body: '# Task: Add login', home: { terminal: 'term_board', runId: 'run_board' } })
+  const flag = (name: string) => args[args.indexOf(name) + 1]
+  assert.deepEqual(args.slice(0, 4), ['orchestration', 'send', '--to', 'bot:Senior Software Enginer'])
+  assert.equal(flag('--type'), 'handoff')
+  assert.equal(flag('--subject'), 'Add login')
+  assert.equal(flag('--body'), '# Task: Add login')
+  assert.equal(flag('--run'), 'run_board')
+  assert.equal(flag('--from'), 'term_board')
+  assert.ok(!args.includes('worker-start'), 'a bot start never runs worker-start')
+})
+
+test("a bot's handoff body is the spec, then the caller's note, then how to reply with a verdict and the title", () => {
+  const spec = '---\r\n\r\n# Task: Add login\r\n\r\n**Priority:** P1\r\n\r\n## Goal\r\nShip it.\r\n\r\n'
+  const plain = botHandoffBody(spec, 'Add login')
+  assert.ok(plain.startsWith('---\n\n# Task: Add login\n\n**Priority:** P1\n\n## Goal\nShip it.\n\n## Reporting back to Orchestra Board\n'), 'the spec comes first, as the file holds it')
+  assert.ok(!plain.includes('## Note from Orchestra Board'), 'no note section without a note')
+  assert.ok(plain.includes("`orca orchestration reply --id <this message's id> --body <reply>`"), 'the bot replies to the handoff message itself')
+  assert.ok(plain.includes('first line starts with its verdict, one of: Approved, Merged, Closed, Changes requested, Interim, Rework.'), 'the verdicts botReplyVerdict reads')
+  assert.ok(plain.includes('names this card\'s title: "Add login".'), 'the reply names the card, so a bot with several cards can be placed')
+  assert.ok(plain.endsWith('leaves the card as it is.\n'))
+
+  const withNote = botHandoffBody(spec, 'Add login', { subject: 'Changes requested', body: 'The header wraps on narrow screens.\r\nFix it in this round.' })
+  const note = withNote.indexOf('## Note from Orchestra Board: Changes requested\n\nThe header wraps on narrow screens.\nFix it in this round.')
+  assert.ok(note > withNote.indexOf('Ship it.'), "a rework round's note reaches the bot, after the spec")
+  assert.ok(note < withNote.indexOf('## Reporting back to Orchestra Board'), 'the reply instruction stays last')
+  assert.equal(botHandoffBody(spec, 'Add login', { subject: 'Empty', body: '  \n ' }), plain, 'an empty note adds nothing')
+})
+
+test('bot id helpers tell a bot from an agent and make its file-name prefix', () => {
+  assert.ok(isBotId('bot:Name'))
+  assert.ok(!isBotId('agent-a'))
+  assert.equal(botNameOf('bot:Name'), 'Name')
+  assert.equal(botSpecPrefix('Senior Software Enginer'), 'bot-senior-software-enginer')
+})
+
+test('an unknown, unreachable or paused bot is refused, never silently replaced', () => {
+  const bots = [
+    { id: '1', name: 'Bot One', agent: 'claude', paused: false },
+    { id: '2', name: 'Paused Bot', agent: 'omp', paused: true }
+  ]
+  assert.equal(botStartRefusal(bots, [], 'Bot One'), null)
+  assert.equal(botStartRefusal(bots, [], 'Missing'), 'There is no bot "Missing".')
+  assert.equal(botStartRefusal(bots, ['Bot One'], 'Bot One'), 'The bot "Bot One" is not reachable.')
+  assert.equal(botStartRefusal(bots, [], 'Paused Bot'), 'The bot "Paused Bot" is paused.')
+})
+
+test('a bot assignee is written as bot:<name> with a slug file-name prefix and no prompt head', () =>
+  withFolder(async (dir) => {
+    const made = await createSpec(dir, config, { title: 'Add login endpoint', priority: 'P1', agentId: 'bot:Senior Software Enginer', brief: '## Goal\nShip it' })
+    assert.equal(made.key, 'spec:bot-senior-software-enginer-add-login-endpoint')
+    const text = readFileSync(join(dir, made.specFile), 'utf8')
+    assert.ok(text.includes('**Assignee:** bot:Senior Software Enginer'), 'the exact address is in the Assignee line')
+    assert.ok(text.startsWith('---\n'), 'a bot has no prompt head')
+    assert.ok(!text.includes('# Core rules'), 'no team or agent prompt for a bot')
+  }))
+
+test('assigning a bot renames the spec to its slug and writes the Assignee line', () =>
+  withFolder(async (dir) => {
+    const open = await createSpec(dir, config, { title: 'Pick a worker', priority: 'P2', agentId: null, brief: 'x' })
+    const made = await assignSpec(dir, config, open.key, 'bot:Senior Software Enginer')
+    assert.equal(made.key, 'spec:bot-senior-software-enginer-pick-a-worker')
+    const text = readFileSync(join(dir, 'tasks', 'bot-senior-software-enginer-pick-a-worker.md'), 'utf8')
+    assert.ok(text.includes('**Assignee:** bot:Senior Software Enginer'))
+  }))
+
+test('markBotStarted writes a Started line under ## Review, not a verdict', () =>
+  withFolder(async (dir) => {
+    const made = await createSpec(dir, config, { title: 'Add login', priority: 'P1', agentId: 'bot:Bot One', brief: 'x' })
+    await markBotStarted(dir, made.key, 'Bot One')
+    const text = readFileSync(join(dir, made.specFile), 'utf8')
+    assert.ok(/^## Review\nStarted — .*\(Orchestra Board\)\. handed to Bot One$/m.test(text), 'the Started marker names the bot and no verdict')
+  }))
+
+test('withAssigneeLine sets, replaces and removes the Assignee line', () => {
+  assert.equal(withAssigneeLine('# Task: x\n\n**Priority:** P1\n\nbody', 'bot:A'), '# Task: x\n\n**Priority:** P1\n**Assignee:** bot:A\n\nbody')
+  assert.equal(withAssigneeLine('**Assignee:** old\nbody', 'bot:A'), '**Assignee:** bot:A\nbody')
+  assert.equal(withAssigneeLine('**Assignee:** old\nbody', null), 'body')
+})
+
+test('bot list comes from orca bot list', async () => {
+  setOrcaRunner(async (args) => {
+    assert.deepEqual(args.slice(0, 2), ['bot', 'list'])
+    return { bots: [{ id: '1', name: 'Bot One', agent: 'claude', paused: false }], unreachable: ['Gone'] }
+  })
+  try {
+    const { bots, unreachable } = await listBots({})
+    assert.equal(bots.length, 1)
+    assert.equal(bots[0].name, 'Bot One')
+    assert.equal(bots[0].agent, 'claude')
+    assert.deepEqual(unreachable, ['Gone'])
+  } finally {
+    setOrcaRunner(null)
+  }
+})
+
+test('startBot sends the handoff and returns no taskId', async () => {
+  const sent: string[][] = []
+  setOrcaRunner(async (args) => {
+    sent.push(args)
+    return { runId: 'run_board' }
+  })
+  try {
+    const result = await startBot({}, { botName: 'Bot One', title: 'Add login', body: 'spec', home: { terminal: 'term_board', runId: 'run_board' } })
+    assert.equal(result.runId, 'run_board')
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0][sent[0].indexOf('--to') + 1], 'bot:Bot One')
+    assert.equal(sent[0][sent[0].indexOf('--type') + 1], 'handoff')
+  } finally {
+    setOrcaRunner(null)
+  }
 })
 
 test("a rework goes to the last work dispatch's terminal while it is open, and to a new agent when it is not", async () => {

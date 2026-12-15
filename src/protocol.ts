@@ -842,6 +842,18 @@ export type DetectedAgent = {
   models: CatalogModel[]
 }
 
+/** An Orca bot the board can assign a card to (`orca bot list`). Its address is `bot:<name>`. */
+export type Bot = {
+  id: string
+  name: string
+  /** The agent CLI the bot runs on, when Orca names one. */
+  agent: string | null
+  paused: boolean
+}
+
+/** The address the board mails a bot at (`orca orchestration send --to bot:<name>`). */
+export const BOT_PREFIX = 'bot:'
+
 /** A folder Setup offers: a workspace's .orca-team. `workspace` is the workspace folder's name. */
 export type FolderSuggestion = { path: string; workspace: string; branch: string | null; hasTeam: boolean; focused: boolean }
 
@@ -926,6 +938,8 @@ declare module 'orca' {
       input: { refresh?: boolean }
       output: { agents: DetectedAgent[]; error: string | null; catalogError: string | null; fallbackReason: string | null; detectedAt: number | null }
     }
+    /** Orca bots the board can assign a card to, from `orca bot list`. `unreachable` names bots it could not reach. */
+    'bots.detect': { input: { refresh?: boolean }; output: { bots: Bot[]; unreachable: string[]; error: string | null } }
     /** The brief template for a new task, without its title and priority lines. */
     'task.template': { output: { brief: string } }
     /** A new spec in tasks/. `assignee`: an agent id, 'jev' (Jev picks the best fit now) or 'later' (decided at start). */

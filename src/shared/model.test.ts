@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import type { Agent, BoardItem, CatalogModel, DetectedAgent, QuestionRecord } from '../protocol'
 import { bracketedLine, triageReportLines, checkMinutesOf, alsoLine, cardNamed, triageTaskRows, followUpWhy, isWorkCard, linkCount, linkGroups, offersNotNeeded, removableFollowUp, triageCounts, whyText, boardReviewerPick, leadSendBacks, reviewRoundsText, roundTriageFix, triageWaitText, cardsNeedingReviewer, cardsNeedingYou, cardsReviewChanges, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, reviewRoundsFlow, reviewRoundsOf, roundsHoldText, roundsUsedHold, currentTriage, triageRunning, followUpCards, followUpLabel, followUps, isTaskCard, leftOvers, linkOf, parseTriage, triageLeadProblem, triagePlan, triageSendBack, triageSummary, triageItemList, triageReportItems, triageUnplaced, triageVerdict, waitsForStart, automaticReviewerPick, automaticRounds, automaticSendBack, boardAuthor, PERSON_AUTHOR, lastRoundAutomatic, reviewHandbackNote, roundReviewerId, reviewOfRound, sendBackPending, personSendBackPending, filterDiffFiles, sessionCommands, jevVerdict, jevWhyNot, JEV_ASSIGNEE_BAR, JEV_CONSULT_BAR, countsAsFailed, effortChoices, keepsEffort, KNOWN_EFFORTS, boardCards, linkedSpecFile, renamedSpecFile, briefBody, cardsNaming, currentAgentId, dependencyCard, linkedCards, linkStatus, findAgent, nameFromId, renamedFrom, teamProblems, briefField, editableBeforeStart, ownerOf, planMove, slugify, edgePath, filterItems, formatDuration, formatRunDuration, groupColumns, historySteps, layoutFlow, needsReviewer, nextAgentId, parseReviewLine, personaName, personasOf, relativeTime, resolveAgentRef, reviewEntries, reviewFindings, reviewVerdict, roundLaunchLabel, roundStatus, roundsOf, specOwner, specOwnerOf, specOwnerWithRenamed, stateTone, suggestedAssignee, suggestedReviewer, taskItems, nextStep, mergeBlocker, roundSteers, steerAuthor, steerRefusal, firstTicks, readyPriority, slotLine, startNextPlan, fitsByLevel, roundTime, shortLabel, failureExcerpt, FAILURE_EXCERPT_LIMIT, replacementCycle, replacementMoves, removalBlocked, detectChange, watchStatusLine, cardReportBlocker, cardReviewStatus, cardWithDetail, closedWithoutMerge, dependencyResolver, indexByTask, resolveOwnLinks, mergeCheckRowsAfterSave, omittedLinksOf } from './model'
 import { parseMarkdown } from './markdown'
-import { answerCommand, isAction, questionOpen } from './model'
+import { answerCommand, botReplyCard, botReplyVerdict, isAction, questionOpen } from './model'
 import { lightDoneItem } from '../board-source'
 
 test('only an unclosed answered record with a no-lead outcome waits for the person to mark it done', () => {
@@ -295,6 +295,56 @@ test('agents come in team.json order, unknown ids after, unassigned last', () =>
   assert.deepEqual(order, ['agent-archive', 'agent-a', 'zed', '-'])
   assert.equal(personaName('-', agents), 'Unassigned')
   assert.equal(personaName('zed', agents), 'Zed')
+  assert.equal(personaName('bot:Senior Software Enginer', agents), 'Senior Software Enginer')
+})
+
+test('botReplyVerdict reads the verdict a bot reports from its first body line then its subject', () => {
+  assert.equal(botReplyVerdict('Approved', ''), 'Approved')
+  assert.equal(botReplyVerdict('', 'Merged at abc1234'), 'Merged')
+  assert.equal(botReplyVerdict('Done', 'Changes requested: header wraps'), 'Changes requested')
+  assert.equal(botReplyVerdict('Ship it', 'no verdict here'), null)
+  assert.equal(botReplyVerdict(null, null), null)
+  assert.equal(botReplyVerdict('Merged reports view', 'Changes requested — the totals are off.'), 'Changes requested', "the bot's own first line wins over a subject that is a card title")
+  assert.equal(botReplyVerdict(null, 'changes REQUESTED: header wraps'), 'Changes requested', 'in the case the reader reads under ## Review')
+  assert.equal(botReplyVerdict('approved', null), 'Approved')
+})
+
+test("botReplyCard places a bot's reply on its one working or interim card, else by title, and never guesses", () => {
+  const card = (key: string, title: string, persona = 'bot:Bot One', state: BoardItem['state'] = 'working') => ({ key, title, persona, state })
+  const login = card('spec:bot-bot-one-add-login', 'Add login')
+  const endpoint = card('spec:bot-bot-one-add-login-endpoint', 'Add login endpoint')
+  const header = card('spec:bot-bot-one-fix-header', 'Fix header')
+  const others = [card('spec:bot-two', 'Fix header', 'bot:Bot Two'), card('spec:done', 'Ship docs', 'bot:Bot One', 'approved'), card('spec:a-x', 'Fix header', 'agent-a')]
+  const place = (items: ReturnType<typeof card>[], subject: string | null, body: string | null) => botReplyCard(items, 'bot:Bot One', subject, body).card?.key ?? null
+
+  // One working card: the single-candidate fallback places any reply on it, its title named or not.
+  assert.equal(place([header, ...others], 'Done', 'Approved'), 'spec:bot-bot-one-fix-header')
+  assert.equal(place(others, 'Fix header', 'Approved'), null, "another bot's, an agent's or a finished card is never a candidate")
+
+  // Several working cards: the one the subject or body names by title.
+  assert.equal(place([login, header, ...others], 'Re: Fix header', 'Approved'), 'spec:bot-bot-one-fix-header')
+  assert.equal(place([login, header], 'Re: handoff', 'Changes requested — "add  LOGIN" still fails on Windows.'), 'spec:bot-bot-one-add-login', 'case and spacing do not matter')
+  assert.equal(place([login, endpoint, header], 'Re: Add login endpoint', 'Approved'), 'spec:bot-bot-one-add-login-endpoint', 'a title inside a longer named title is not named on its own')
+  assert.equal(place([login, endpoint], 'Re: Add login', 'Approved. Add login endpoint is next.'), null, 'both named on their own: ambiguous')
+
+  // Ambiguous: the reply names none of them, or two cards share the named title. Nothing changes.
+  const ambiguous = botReplyCard([login, header], 'bot:Bot One', 'Re: handoff', 'Approved')
+  assert.equal(ambiguous.card, null, 'a reply that names no card is never guessed onto the first one')
+  assert.deepEqual(ambiguous.candidates.map((item) => item.key), ['spec:bot-bot-one-add-login', 'spec:bot-bot-one-fix-header'])
+  assert.equal(place([header, card('spec:bot-bot-one-fix-header-2', 'Fix header')], 'Fix header', 'Approved'), null, 'two cards with the named title')
+  assert.equal(place([login, header], 'Re: Fix headers', 'Approved'), null, 'a title is named only as whole words')
+  assert.equal(place([], 'Fix header', 'Approved'), null)
+
+  // After an Interim reply the card is Under Review (interim) and still waits for the bot's final verdict.
+  const interimHeader = card('spec:bot-bot-one-fix-header', 'Fix header', 'bot:Bot One', 'interim')
+  assert.equal(place([interimHeader, ...others], 'Re: handoff', 'Approved'), 'spec:bot-bot-one-fix-header', 'the final verdict lands on the interim card')
+  assert.equal(place([login, interimHeader], 'Re: Fix header', 'Merged'), 'spec:bot-bot-one-fix-header', 'an interim card is named by title like a working one')
+  const mixed = botReplyCard([login, interimHeader], 'bot:Bot One', 'Re: handoff', 'Approved')
+  assert.equal(mixed.card, null, 'a working and an interim card, neither named: never guessed')
+  assert.deepEqual(mixed.candidates.map((item) => item.state), ['working', 'interim'])
+  // A bot's own Changes requested reply asks the board, which hands nothing back to the bot: such a card is not waiting for it.
+  assert.equal(place([card('spec:bot-bot-one-cr', 'Fix header', 'bot:Bot One', 'changes-requested')], 'Fix header', 'Approved'), null)
+  assert.equal(place([login, card('spec:bot-bot-one-cr', 'Fix header', 'bot:Bot One', 'changes-requested')], 'Re: handoff', 'Approved'), 'spec:bot-bot-one-add-login', 'a changes-requested card does not make the working one ambiguous')
 })
 
 test('state tones', () => {

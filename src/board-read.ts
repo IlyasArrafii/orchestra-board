@@ -12,9 +12,9 @@ import { existsSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join, resolve } from 'node:path'
-import type { BoardItem, BoardReport, Column, ItemState, Priority, TaskRound } from './protocol'
+import { BOT_PREFIX, type BoardItem, type BoardReport, type Column, type ItemState, type Priority, type TaskRound } from './protocol'
 import { childEnv, COLUMNS, emptySnapshot, isTeamFolder, normalizeSnapshot, type ScriptSnapshot } from './board-source'
-import { orcaCandidates, readRemovedCards, type RemovedCard } from './task-actions'
+import { botNameOf, botSpecPrefix, orcaCandidates, readRemovedCards, type RemovedCard } from './task-actions'
 import { cardNamed, renamedSpecFile as renamedDependencySpecFile, reviewStartOrder } from './shared/model'
 
 /** One orca CLI call (`--json` is added by the runner); resolves with the answer's `result`, rejects on a failed call. */
@@ -273,6 +273,8 @@ type Spec = {
   reviewer: string | null
   branch: string | null
   dependsOn: string[]
+  /** A bot card the board handed over: its `Started` review line names no verdict, so it reads In Progress. */
+  started: boolean
   modified: Date
 }
 
@@ -339,18 +341,28 @@ function readSpec(fileName: string, raw: string, modified: Date, team: Team): Sp
   const text = lf(raw)
   const baseName = fileName.slice(0, -'.md'.length)
   const owner = longestPrefix(baseName, team.agentIds) ?? longestPrefix(baseName, team.renamedIds.keys())
-  const persona = owner ? team.renamedIds.get(owner) ?? owner : '-'
-  const name = owner ? baseName.slice(owner.length + 1) : baseName.includes('-') ? baseName.slice(baseName.indexOf('-') + 1) : baseName
   const review = reviewText(text)
   const beforeReview = review !== null ? text.slice(0, text.length - review.length) : text
-  const reviewed = linkOf(beforeReview, REVIEWS_LINE)
-  const consulted = reviewed ? null : linkOf(beforeReview, CONSULTS_LINE)
-  const triaged = reviewed || consulted ? null : linkOf(beforeReview, TRIAGES_LINE)
-  const answered = reviewed || consulted || triaged ? null : linkOf(beforeReview, ANSWERS_LINE)
   // A line keeps its indent: an indented line continues the note above it and is never a verdict.
   const reviewLines = reviewLinesOf(text)
   const separator = SEPARATOR.exec(beforeReview)
   const briefPart = separator ? beforeReview.slice(separator.index + separator[0].length) : beforeReview
+  const assignee = specField(briefPart, 'Assignee')
+  // A bot card's exact address lives in its `**Assignee:**` line (`bot:<name>`); the file-name prefix is only a slug of it.
+  const botAssignee = assignee && assignee.startsWith(BOT_PREFIX) ? assignee : null
+  const persona = botAssignee ?? (owner ? team.renamedIds.get(owner) ?? owner : '-')
+  const botPrefix = botAssignee ? botSpecPrefix(botNameOf(botAssignee)) : null
+  const name = botPrefix && baseName.startsWith(`${botPrefix}-`)
+    ? baseName.slice(botPrefix.length + 1)
+    : owner
+      ? baseName.slice(owner.length + 1)
+      : baseName.includes('-')
+        ? baseName.slice(baseName.indexOf('-') + 1)
+        : baseName
+  const reviewed = linkOf(beforeReview, REVIEWS_LINE)
+  const consulted = reviewed ? null : linkOf(beforeReview, CONSULTS_LINE)
+  const triaged = reviewed || consulted ? null : linkOf(beforeReview, TRIAGES_LINE)
+  const answered = reviewed || consulted || triaged ? null : linkOf(beforeReview, ANSWERS_LINE)
   const dependsOn = [...briefPart.matchAll(DEPENDS_ON)]
     .flatMap((found) => found[1].split(new RegExp(`${S}*;${S}*`, 'u')))
     .filter((entry) => entry && !NO_DEPENDENCY.test(entry))
@@ -377,10 +389,11 @@ function readSpec(fileName: string, raw: string, modified: Date, team: Team): Sp
     followUpOf: specField(briefPart, 'Follow-up of'),
     from: specField(briefPart, 'From'),
     startManual: new RegExp(`^manual(?!${W})`, 'iu').test(specField(briefPart, 'Start') ?? ''),
-    assignee: specField(briefPart, 'Assignee'),
+    assignee,
     reviewer: specField(briefPart, 'Reviewer'),
     branch: specField(briefPart, 'Branch'),
     dependsOn,
+    started: reviewLines.some((line) => /^Started\b/.test(line)),
     modified
   }
 }
@@ -592,7 +605,15 @@ function placement(entry: OrcaTask | null, spec: Spec | null): [Column, ItemStat
   const doneVerdict = (verdict: string | null) => (verdict !== null && isIn(verdict, DONE_VERDICTS) ? (verdict.toLowerCase() as ItemState) : null)
   if (!entry) {
     const done = spec ? doneVerdict(spec.verdict) : null
-    return done ? ['Done', done] : ['Backlog', 'not-started']
+    if (done) return ['Done', done]
+    // A bot card has no Orca task: its `Started` line shows it handed over, so its verdicts read as a completed task's
+    // do (the rework flow keys off changes-requested), and with none it is In Progress, not stuck in Backlog.
+    if (spec?.started) {
+      if (spec.verdict === 'Changes requested') return ['In Progress', 'changes-requested']
+      if (spec.verdict === 'Interim') return ['Under Review', 'interim']
+      return ['In Progress', 'working']
+    }
+    return ['Backlog', 'not-started']
   }
   const { task } = entry
   const status = task.status

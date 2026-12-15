@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { CircleDashed, GitBranch, Loader2, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
-import type { Agent, BoardItem, BoardPolicy } from '@protocol'
+import type { Agent, BoardItem, BoardPolicy, Bot } from '@protocol'
 import { DEFAULT_BRIEF, templateBody } from '@shared/brief'
 import { isTaskCard, slugify } from '@shared/model'
 import { Button } from '@/components/ui/button'
@@ -21,6 +21,7 @@ const DEFAULT_BRANCH = '__default'
 export function NewTaskDialog({
   open,
   agents,
+  bots,
   items,
   board,
   jevReady,
@@ -29,6 +30,7 @@ export function NewTaskDialog({
 }: {
   open: boolean
   agents: Agent[]
+  bots: Bot[]
   items: BoardItem[]
   board: BoardPolicy | undefined
   jevReady: boolean
@@ -64,7 +66,7 @@ export function NewTaskDialog({
   }, [open, jevReady])
 
   const slug = slugify(title)
-  const prefix = assignee === 'jev' || assignee === 'later' ? 'unassigned' : assignee
+  const prefix = assignee === 'jev' || assignee === 'later' ? 'unassigned' : assignee.startsWith('bot:') ? `bot-${slugify(assignee.slice(4))}` : assignee
   const defaultLabel = board?.branch === 'current' ? 'the current checkout' : 'a new branch'
 
   const create = async () => {
@@ -126,6 +128,13 @@ export function NewTaskDialog({
                     <SelectItem key={agent.id} value={agent.id}>
                       <AgentAvatar persona={agent.id} agents={agents} className="size-4 text-[9px]" /> {agent.name}
                       <span className="text-muted-foreground">· {agent.role}</span>
+                    </SelectItem>
+                  ))}
+                  {bots.length > 0 && <SelectSeparator />}
+                  {bots.map((bot) => (
+                    <SelectItem key={bot.id} value={`bot:${bot.name}`}>
+                      <AgentAvatar persona={`bot:${bot.name}`} agents={agents} className="size-4 text-[9px]" /> {bot.name}
+                      <span className="text-muted-foreground">· bot</span>
                     </SelectItem>
                   ))}
                 </SelectContent>

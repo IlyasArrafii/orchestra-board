@@ -91,9 +91,9 @@ import { CHECKOUT_FILES_IN_LINE, checkoutFiles, checkoutFilesInLine, checkoutPat
 import { actionForYouEvent, answerOutcomeEvent, boardEvents, classifyEscalation, clock, CONTINUE_NOTE, noLeadAnswerEvent, notifyKinds, pauseTiming, reviewerWaits, roundNumber, SentLog, showsNotification, waitKey, type BoardEvent } from './notify'
 import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
-import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
+import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type Bot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { answerCommand, cardNamed, dismissCommand, isAction, latestReportOf, linkedSpecFile, parseUtc, personSendBackPending, questionOpen, reportedFailed, triageReportItems, triageReportLines } from './shared/model'
+import { answerCommand, botReplyCard, botReplyVerdict, cardNamed, dismissCommand, isAction, latestReportOf, linkedSpecFile, parseUtc, personSendBackPending, questionOpen, reportedFailed, triageReportItems, triageReportLines } from './shared/model'
 import { joinAnd, withSentenceStop } from './shared/sentence'
 import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, roundsHoldMergeText, reviewOfRound, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementCycle, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
@@ -181,6 +181,13 @@ import {
   specPathOf,
   startWorker,
   startsAfresh,
+  isBotId,
+  botHandoffBody,
+  botNameOf,
+  botStartRefusal,
+  listBots,
+  startBot,
+  markBotStarted,
   sweepWriteWholeTemps,
   dispatchTerminal,
   lastRun,
@@ -1323,6 +1330,18 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     }
   })
 
+  let botList: { at: number; bots: Bot[]; unreachable: string[] } | null = null
+  orca.panels.handle('bots.detect', async (input) => {
+    try {
+      if (!botList || input?.refresh || Date.now() - botList.at > DETECT_CACHE_MS) {
+        botList = { at: Date.now(), ...(await listBots(childEnv(process.env))) }
+      }
+      return { bots: botList.bots, unreachable: botList.unreachable, error: null }
+    } catch (error) {
+      return { bots: [], unreachable: [], error: errorMessage(error) }
+    }
+  })
+
   orca.panels.handle('task.branches', async () => {
     const folder = await teamFolder()
     if (!folder) return { current: null, branches: [] }
@@ -1455,6 +1474,9 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
           reports.push(message)
           await answerConsult(folder, home, message)
           await onReport(folder, message)
+        } else if (message.from && message.from.startsWith('bot:')) {
+          // A bot's reply to a handoff: no Orca task, so the card's state comes from the verdict it reports.
+          await onBotReply(folder, message)
         } else if (message.type === 'question') {
           await onQuestion(folder, home, message)
         } else if (message.type === 'escalation') {
@@ -1670,6 +1692,36 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       if (triageReportItems({ report: item.report, rounds: item.rounds }).items.length) continue
       read.set(key, { ...item, savedReportText: text })
     }
+  }
+
+  /**
+   * A bot's reply to the board's handoff: no Orca task, so the verdict it reports (its first line's or subject's
+   * Approved/Merged/Closed/Changes requested/Interim/Rework) is recorded under the card's `## Review`, which moves
+   * the card (board-read.ts). The card is the bot's card the reply is about among those that wait for its reply (In
+   * Progress, or Under Review after an Interim reply, botReplyCard): its only one, else the one whose title the reply
+   * names. A reply the board cannot place is logged and left, never guessed.
+   */
+  async function onBotReply(folder: string, message: InboxMessage): Promise<void> {
+    const from = message.from ?? ''
+    if (!from.startsWith('bot:')) return
+    const verdict = botReplyVerdict(message.subject, message.body)
+    if (!verdict) {
+      orca.log(`A reply from ${from} on the board's Run named no verdict, so no card changed.`)
+      return
+    }
+    const { card, candidates } = botReplyCard(fullItems.values(), from, message.subject, message.body)
+    if (!card) {
+      orca.log(
+        candidates.length
+          ? `A reply from ${from} on the board's Run could be about several of its cards that wait for its reply (${candidates.map((item) => `"${item.title}"`).join(', ')}) and names no one of them by title, so it changed nothing.`
+          : `A reply from ${from} on the board's Run found none of its cards In Progress or Interim, so it changed nothing.`
+      )
+      return
+    }
+    const botName = from.slice(4)
+    await onCard(card.key, 'report', card, async () => {
+      await appendReview(folder, card.key, verdict, (message.subject ?? '').trim(), new Date(), botName)
+    })
   }
 
   /** A report ends the task's escalation, under the card's lock; the caller then reads the board. */
@@ -3777,9 +3829,18 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
     // A rework goes to the session that did the last round when its terminal is still open, so the worker keeps its context.
     const terminal = kind === 'rework' ? await openSession(folder, 'work', lock.names, agentId) : null
     const started = await launch(folder, agentId, lock.key, 'work', item.title, { home, start: kind, picked, ...(note ? { note } : {}), ...(terminal ? { terminal } : {}) })
-    const text = `${started.name} ${kind === 'rework' ? 'works on' : 'starts'} round ${round}, started by ${by === 'person' ? 'you' : 'the board'}`
+    // A bot has no Orca task (launchBot), so its History line names the bot and no task.
+    const text = started.taskId
+      ? `${started.name} ${kind === 'rework' ? 'works on' : 'starts'} round ${round}, started by ${by === 'person' ? 'you' : 'the board'}`
+      : `Handed to ${started.name} (a bot), started by ${by === 'person' ? 'you' : 'the board'}`
     await events.write(folder, [
-      cardDraft({ ...item, key: lock.key, persona: agentId }, 'round-started', `round:${started.taskId}`, text, { round, column: 'In Progress', label: null, by, taskId: started.taskId })
+      cardDraft({ ...item, key: lock.key, persona: agentId }, 'round-started', `round:${started.taskId || started.name}`, text, {
+        round,
+        column: 'In Progress',
+        label: null,
+        by,
+        ...(started.taskId ? { taskId: started.taskId } : {})
+      })
     ])
     return started
   }
@@ -3924,6 +3985,7 @@ ${section}` }
     } = {}
   ): Promise<{ name: string; taskId: string; reused: boolean }> {
     refuseIfStopped(title)
+    if (isBotId(agentId)) return launchBot(folder, agentId, key, title, options)
     const config = await readConfig(folder)
     const agent = findAgent(agentId, config.agents, config.renamed)
     if (!agent) throw codedError('invalid_params', `There is no agent "${agentId}".`)
@@ -3966,6 +4028,35 @@ ${section}` }
     if (slotCard && slotCard !== key) linkedSinceRead.set(key, slotCard)
     await recordRun(folder, { ...started, key, agent: agent.id, kind, worktree: where, model, effort, ...(options.consult ?? {}), ...(options.before ? { before: options.before } : {}) })
     return { name: agent.name, taskId: started.taskId, reused }
+  }
+
+  /**
+   * Hands a card's spec to a bot (`orchestration send --to bot:<name> --type handoff`) instead of starting an agent,
+   * with the caller's note (a rework round's) and how to reply (botHandoffBody), the way a worker gets its note.
+   * A bot makes no Orca task, so nothing calls worker-start and the card's state comes from the bot's reply, recorded
+   * as verdict lines. An unknown or unreachable bot fails here, with no fallback to an agent or the lead. The card's
+   * `Started` marker keeps it In Progress and stops a second handoff.
+   */
+  async function launchBot(
+    folder: string,
+    agentId: string,
+    key: string,
+    title: string,
+    options: { home?: BoardHome; picked?: StartPick; note?: { subject: string; body: string } }
+  ): Promise<{ name: string; taskId: string; reused: boolean }> {
+    const botName = botNameOf(agentId)
+    if (!botName) throw codedError('invalid_params', `There is no bot "${agentId}".`)
+    // Discovery from Orca's own list, never a hard-coded name: an unknown or unreachable bot is an error here.
+    const { bots, unreachable } = await listBots(childEnv(process.env))
+    const refusal = botStartRefusal(bots, unreachable, botName)
+    if (refusal) throw codedError('invalid_params', refusal)
+    const home = options.home ?? (await boardHome(folder))
+    const { file } = specPathOf(folder, key)
+    // The caller's note and how to reply go in the sent body only (botHandoffBody); the spec file stays as it is.
+    const body = botHandoffBody(await readFile(file, 'utf8'), title, options.note)
+    await startBot(childEnv(process.env), { botName, title, body, home })
+    await markBotStarted(folder, key, botName)
+    return { name: botName, taskId: '', reused: false }
   }
 
   /**
