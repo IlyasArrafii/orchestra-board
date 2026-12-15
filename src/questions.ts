@@ -1,9 +1,10 @@
 // The lead's questions to the person: every ready-for-human or needs-info line of a card's triages, kept in
 // state/questions.json of the team folder (they outlive the card's worktree and its merge), numbered per card in the
 // order its triages asked them. The person answers one with `orchestra-board answer` (a request, worker.ts), the lead
-// acts on the answer once in a read-only run (an answer spec, task-actions.ts), and an action only the person can take
-// stays open until it is marked done. This module is the record and its words: what a read adds, the answer's
-// refusals, the lead's report, the event log's lines and state/questions.md. Node only.
+// acts on the answer once in a read-only run (an answer spec, task-actions.ts), and an action for the person or an
+// answer kept with no lead stays open until the person marks it done or dismisses it. This module is the record and
+// its words: what a read adds, the answer's refusals, the lead's report, the event log's lines and state/questions.md.
+// Node only.
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -87,11 +88,11 @@ export class QuestionStore {
   }
 }
 
-/** A card's questions and actions, by number. */
+/** A card's questions, actions and answers kept with no lead, by number. */
 export const questionsOf = (state: Pick<QuestionsState, 'questions'>, card: string): QuestionRecord[] =>
   state.questions.filter((question) => question.card === card).sort((a, b) => a.n - b.n)
 
-/** How many of a card's questions and actions are still open, by card key. */
+/** The count of open questions, actions and answers kept with no lead, by card key. */
 export function openCounts(state: Pick<QuestionsState, 'questions'>): Map<string, number> {
   const counts = new Map<string, number>()
   for (const question of state.questions) if (questionOpen(question)) counts.set(question.card, (counts.get(question.card) ?? 0) + 1)
@@ -242,7 +243,10 @@ export function moveCardQuestions(state: QuestionsState, from: string, to: strin
 
 // ---- the answer ----
 
-/** What the person sends: an answer's text, a dismiss, or an action marked done; `relayedBy`: the agent that relayed it. */
+/**
+ * The person answers a question, dismisses an entry, or marks an action or an answer kept with no lead done.
+ * `relayedBy` names the agent that relayed the request.
+ */
 export type AnswerInput = { kind: 'answer' | 'dismiss' | 'done'; text: string | null; relayedBy: string | null }
 
 /**
@@ -453,7 +457,7 @@ export function answerAttentionDraft(question: QuestionRecord, mark: ItemAttenti
 
 // ---- state/questions.md ----
 
-/** The open questions and actions first, then (under their own heading, for `--all`) the answered and closed ones. */
+/** Open questions, actions and answers kept with no lead come first. `--all` lists answered and closed entries under this heading. */
 export const CLOSED_HEADING = '# Answered and closed'
 
 function block(question: QuestionRecord, of: number, name: (id: string) => string): string[] {

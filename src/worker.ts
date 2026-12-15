@@ -5031,7 +5031,7 @@ ${section}` }
     return (teamState ? findAgent(id, teamState.config.agents, teamState.config.renamed)?.name : null) ?? id
   }
   const questionsStore = new QuestionStore(() => agentNameOf)
-  /** Open questions and actions by card key, for the card's badge and the decisions bar. */
+  /** Counts of open questions, actions and answers kept with no lead, by card key, for the card's badge and the decisions bar. */
   let openQuestionCounts = new Map<string, number>()
   /** The last reason a card's answer run did not start, so a start that keeps failing is said once. */
   const answerErrors = new Map<string, string>()
@@ -5207,7 +5207,7 @@ ${section}` }
     await republish()
   }
 
-  /** The cards with their open questions and actions counted (openQuestions). */
+  /** The cards with their open questions, actions and answers kept with no lead counted (openQuestions). */
   function withQuestionCounts(items: BoardItem[]): BoardItem[] {
     if (!openQuestionCounts.size) return items
     return items.map((item) => (openQuestionCounts.get(item.key) ? { ...item, openQuestions: openQuestionCounts.get(item.key) } : item))
@@ -5354,11 +5354,6 @@ ${section}` }
   }
 
   /**
-   * `orchestra-board answer`: the person's answer to a question of the lead's, a dismiss, or an action marked done.
-   * The answer is always the person's; an agent's session that passes it on is named as relaying it. A text answer
-   * goes to the lead (startAnswers), unless no lead can act on it.
-   */
-  /**
    * The card an answer names: of several cards with its title, the one with the lead's questions, so the command a merged
    * card printed reaches it even after a newer card took its title. Without such a card, the cards as any request finds them.
    */
@@ -5369,6 +5364,11 @@ ${section}` }
     return 'error' in found ? findRequestCard(task, items) : found
   }
 
+  /**
+   * `orchestra-board answer` records the person's answer or dismissal, or marks an action or an answer kept with
+   * no lead done. The reply names any agent that relayed the person's answer. A text answer goes to the lead
+   * (startAnswers) when one can act on it. Otherwise it stays open until the person marks it done or dismisses it.
+   */
   async function answerQuestionRequest(folder: string, request: AnswerRequest, card: BoardItem): Promise<RequestOutcome> {
     const config = await readConfig(folder)
     const relay = request.agent ? namedAgent(request.agent, config.agents, config.renamed) : null
@@ -5379,6 +5379,7 @@ ${section}` }
     // The lead whose run on this answer still acts when the person dismisses it: its report is then left alone.
     let acting: string | null = null
     let action = false
+    let keptCommand = ''
     const refused = await questionsStore.change(folder, async (state) => {
       const drafts: LogDraft[] = []
       const mine = questionsOf(state, card.key)
@@ -5391,6 +5392,7 @@ ${section}` }
       recordAnswer(question, input, at)
       if (input.kind === 'answer' && 'none' in lead) {
         question.acted = noLead(lead.none, at)
+        keptCommand = answerCommand(question)
         drafts.push(actedDraft(question, question.acted))
       } else if (input.kind === 'answer' && 'inactive' in lead) question.status = 'waits-for-lead'
       // The answer is recorded either way: the log only tells. A line the log could not take is kept in the worker's
@@ -5406,7 +5408,7 @@ ${section}` }
     if (input.kind === 'dismiss') return { ok: true, message: `Dismissed ${what}: it is closed, and no lead acts on it.` }
     if (input.kind === 'done') return { ok: true, message: `${action ? 'Action' : 'Question'} ${request.question} of "${card.title}" is done.` }
     const said = relay ? `Your answer (relayed by ${relay.name})` : 'Your answer'
-    if ('none' in lead) return { ok: true, message: `${said} to ${what} is kept, with no lead to act on it (${lead.none}): act on it yourself.` }
+    if ('none' in lead) return { ok: true, message: `${said} to ${what} is kept, with no lead to act on it (${lead.none}). Act on it yourself, then close it with ${keptCommand}.` }
     if ('inactive' in lead) return { ok: true, message: `${said} to ${what} is kept and waits for the lead: ${lead.inactive.name} is inactive, and acts on it once active again.` }
     return { ok: true, message: `${said} to ${what} is recorded. ${lead.lead.name} acts on it in a read-only run.` }
   }

@@ -47,7 +47,8 @@ const USAGE = `Usage: orchestra-board <command>
   answer <task> <n> "<answer>" [agent]    answer the lead's question n on a card, in the person's words; the lead acts
                                           on the answer once, read-only. [agent]: the agent whose session relays it
                                           With no lead the answer stays open until --done or --dismiss.
-      --dismiss                           close the question, action or kept answer with no lead run
+      --dismiss                           close a question without answering, or close an action or a kept answer
+                                          No lead runs on it.
       --done                              close an action for you or an answer kept with no lead.
                                           Other questions cannot be marked done.
   dev                                     for a board run from a runtime folder (README, "Developing the board"): move

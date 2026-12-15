@@ -14326,6 +14326,30 @@ test('clearing an inactive lead tells the person once with Waits for you on and 
   assert.deepEqual(logs[0], logs[1])
 })
 
+test('direct and relayed replies to answers kept with no lead give the close command by spec file for a title with a shell character', async () => {
+  const card = { ...SHIP_IT, title: 'Ship it & verify' }
+  const questions: QuestionRecord[] = [1, 2].map((n) => ({ ...answeredQuestion(card, n), status: 'open', answer: null }))
+  await withBoard(
+    { 'agent-a-ship-it.md': slotSpec(card.title, 'P2', '**Start:** manual\n') },
+    async (ctx) => {
+      await settle(ctx.worker, 1)
+      assert.deepEqual(await sendAnswer(ctx, 'direct.json', { task: card.spec, question: 1, answer: 'Three times.' }), {
+        ok: true,
+        message: 'Your answer to question 1 of "Ship it & verify" is kept, with no lead to act on it (no lead is set in Settings → Decisions). Act on it yourself, then close it with orchestra-board answer "tasks/agent-a-ship-it.md" 1 --done.'
+      })
+      assert.deepEqual(await sendAnswer(ctx, 'relayed.json', { task: card.spec, question: 2, answer: 'Three times.', agent: 'Agent B' }), {
+        ok: true,
+        message: 'Your answer (relayed by Agent B) to question 2 of "Ship it & verify" is kept, with no lead to act on it (no lead is set in Settings → Decisions). Act on it yourself, then close it with orchestra-board answer "tasks/agent-a-ship-it.md" 2 --done.'
+      })
+    },
+    {
+      agents: [AGENT_B],
+      board: { lead: null },
+      uncommitted: { '.orca-team/state/questions.json': JSON.stringify({ version: 1, seeded: true, triages: [], questions }) }
+    }
+  )
+})
+
 test('answers kept with no lead stay open on the board and in questions until done or dismissed', async () => {
   for (const close of ['done', 'dismiss'] as const) {
     const question: QuestionRecord = { ...answeredQuestion(SHIP_IT), status: 'open', answer: null }
@@ -14716,7 +14740,7 @@ test('with the lead inactive an answer waits for the lead and runs once it is ac
       setTeam((config) => (config.board.lead = null))
       assert.deepEqual(await sendAnswer(ctx, 'no-lead.json', { question: 2, answer: '600 a minute' }), {
         ok: true,
-        message: 'Your answer to question 2 of "Ship it" is kept, with no lead to act on it (no lead is set in Settings → Decisions): act on it yourself.'
+        message: 'Your answer to question 2 of "Ship it" is kept, with no lead to act on it (no lead is set in Settings → Decisions). Act on it yourself, then close it with orchestra-board answer "Ship it" 2 --done.'
       })
       assert.ok((await questionHistory(worker)).some((step) => step.title === 'Question 2 for you' && step.aside === 'answered · no lead to act on it: act on it yourself'))
       assert.equal(eventLines(dir).filter((line) => line.type === 'acted').at(-1)?.outcome, 'no-lead')

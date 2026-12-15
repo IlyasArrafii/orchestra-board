@@ -1027,7 +1027,12 @@ test("ORCHESTRA.md and the skill tell a session to show the lead's questions and
   assert.match(answer, /with no lead the board keeps the answer open[^.]*`--done` or `--dismiss`/)
   assert.match(answer, /`--done` on a question that is neither an action for the person nor an answer kept with no lead/)
   assert.match(manual, /\n## questions \[<task>\]\n/)
-  assert.match(manual, /orchestra-board questions \[<task>\] {11}open questions, actions, answers kept with no lead/)
+  const questions = manual.split('## questions [<task>]\n')[1].split('\n## ')[0]
+  assert.match(questions, /A question stays open until the person answers or dismisses it, also after its card is merged\./)
+  assert.match(questions, /An answer kept with no lead stays open until the person closes it with `--done` or `--dismiss`\. Do not ask the person to answer that question again\./)
+  assert.match(manual, /orchestra-board questions \[<task>\] {11}open questions, actions, answers kept with no lead, and answer runs that are paused or need you/)
+  const source = readFileSync(new URL('./inbox.ts', import.meta.url), 'utf8')
+  assert.ok(!source.includes('paused or blocked'))
   assert.match(manual, /"action": "answer", "task": "<title or spec file>", "question": <n>, "answer": "<text>"/)
   const skill = skillText('team')
   assert.match(skill, /watch, questions, answer, task/)

@@ -268,8 +268,8 @@ export type BoardItem = {
   answers?: string | null
   answerQuestion?: number | null
   /**
-   * The lead's questions and the actions for the person on this card that are still open (state/questions.json), on
-   * every card that has one, Done included; left out when there is none.
+   * The count of open questions, actions for the person and answers kept with no lead on this card
+   * (state/questions.json). Included on every card with an open entry, even in Done.
    */
   openQuestions?: number
   /** Only `board.item`: every question of this card's triages, and every action for the person, by number. */
@@ -1067,7 +1067,8 @@ declare module 'orca' {
 /**
  * A question the lead's triage asked the person (a ready-for-human or needs-info line), as the board keeps it in
  * state/questions.json, numbered per card in the order the card's triages asked them. After an answer the lead acts on
- * it once; an action for the person (`for-you`) stays open on the same number until the person marks it done.
+ * it once. An action for the person (`for-you`) or an answer kept with no lead (`no-lead`, status `answered`)
+ * stays open on the same number until the person marks it done or dismisses it.
  */
 export type QuestionStatus = 'open' | 'answered' | 'waits-for-lead' | 'acted' | 'dismissed'
 
@@ -1112,7 +1113,7 @@ export type QuestionRecord = {
   /** The lead's run on the answer: its spec key and Orca task (null while it starts). */
   run: { key: string; taskId: string | null; lead: string; at: string; attention?: ItemAttention } | null
   acted: QuestionActed | null
-  /** Closed: dismissed by the person, an action marked done, or its card removed. */
+  /** Closed by dismissal, by marking an action or an answer kept with no lead as done, or by card removal. */
   closed: { by: 'dismissed' | 'done' | 'card-removed'; relayedBy: string | null; at: string } | null
   /** An action with `after`: the after card's key once seen, and whether the board said again that it is due. */
   afterKey?: string | null

@@ -2195,7 +2195,7 @@ export function questionStatusText(question: QuestionRecord, name: (id: string) 
   }
 }
 
-/** The cards with open questions or actions for the person, the one asked longest ago first (by its card's time). */
+/** Cards with open questions, actions for the person or answers kept with no lead, ordered by card time, oldest first. */
 export function cardsWithQuestions(items: BoardItem[]): BoardItem[] {
   return items.filter((item) => (item.openQuestions ?? 0) > 0).sort((a, b) => (a.time ?? '').localeCompare(b.time ?? '') || a.key.localeCompare(b.key))
 }
