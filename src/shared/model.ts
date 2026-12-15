@@ -322,6 +322,38 @@ export function botReplyVerdict(subject: string | null | undefined, body: string
   return null
 }
 
+/**
+ * The card a bot's reply is about, among the bot's In Progress (`working`) cards: its only one, else the one whose
+ * title the reply's subject or body names. A title counts where the reply names it as a whole word run and not only
+ * inside a longer title it also names ("Add login" in "Add login endpoint"). `card` is null when the bot has no
+ * working card, or when it has several and the reply names none or more than one of them: the board never guesses.
+ * `candidates` are the bot's working cards, for the log.
+ */
+export function botReplyCard<T extends Pick<BoardItem, 'persona' | 'state' | 'title'>>(
+  items: Iterable<T>,
+  from: string,
+  subject: string | null | undefined,
+  body: string | null | undefined
+): { card: T | null; candidates: T[] } {
+  const candidates = [...items].filter((item) => item.persona === from && item.state === 'working')
+  if (candidates.length <= 1) return { card: candidates[0] ?? null, candidates }
+  const plain = (text: string) => text.toLowerCase().replace(/\s+/g, ' ').trim()
+  const reply = plain(`${subject ?? ''}\n${body ?? ''}`)
+  const wordAt = (at: number) => at >= 0 && at < reply.length && /[\p{L}\p{N}]/u.test(reply[at])
+  const spans = (title: string): Array<[number, number]> => {
+    const found: Array<[number, number]> = []
+    for (let at = title ? reply.indexOf(title) : -1; at !== -1; at = reply.indexOf(title, at + 1)) {
+      if (!wordAt(at - 1) && !wordAt(at + title.length)) found.push([at, at + title.length])
+    }
+    return found
+  }
+  const hits = candidates.map((card) => ({ card, title: plain(card.title), spans: spans(plain(card.title)) })).filter((hit) => hit.spans.length)
+  const named = hits.filter((hit) =>
+    hit.spans.some(([start, end]) => !hits.some((other) => other.title.length > hit.title.length && other.spans.some(([outerStart, outerEnd]) => outerStart <= start && end <= outerEnd)))
+  )
+  return { card: named.length === 1 ? named[0].card : null, candidates }
+}
+
 /** A branch the board made for a task (orchestra/<spec>), the only kind Approve & merge lands. */
 export const isTaskBranch = (branch: string | null | undefined): boolean => /^orchestra\/[a-z0-9][a-z0-9-]*$/.test(branch ?? '')
 

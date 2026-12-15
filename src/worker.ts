@@ -93,7 +93,7 @@ import { earlierStart, orcaTime, tasksOfSpec } from './start-guard'
 import { stepTimer } from './timing'
 import { NOTIFY_SETTINGS, type QuestionRecord, type NextPick, type ReadyList, type StartNextResult, type WorkerSlot, type Agent, type BoardItem, type BoardResult, type BoardSnapshot, type Bot, type CleanupResult, type RemovalPlan, type RemovalWork, type Column, type Decision, type DetectedAgent, type MergeView, type PickHow, type RoundPick, type TeamConfig, type TeamState, type Verdict } from './protocol'
 import { boardFileTarget, checkTeamFolder, defaultTeamFolder, focusedWorkspace, folderSuggestions, ownerOf, pluginFolderWarning, TEAM_DIR, type WorkspaceEntry } from './setup'
-import { answerCommand, botReplyVerdict, cardNamed, dismissCommand, isAction, latestReportOf, linkedSpecFile, parseUtc, personSendBackPending, questionOpen, reportedFailed, triageReportItems, triageReportLines } from './shared/model'
+import { answerCommand, botReplyCard, botReplyVerdict, cardNamed, dismissCommand, isAction, latestReportOf, linkedSpecFile, parseUtc, personSendBackPending, questionOpen, reportedFailed, triageReportItems, triageReportLines } from './shared/model'
 import { joinAnd, withSentenceStop } from './shared/sentence'
 import { assigneeChoice, leadOf, roundTriageFix, automaticReviewerPick, boardReviewerPick, dependencyCard, removalBlocked, REMOVAL_WORK_LABEL, briefSection, currentTriage, isTaskCard, linkOf, triageItemList, triageLead, triagePlan, triageSendBack, type TriageEntry, cardReviewer, consultDisagreement, consultPickHow, consultPickLabel, NO_CONSULTANT, pickConsultant, reviewVerdict, type ConsultPick, type ReviewerChoice, cardsNaming, recordedMerge, countsAsFailed, currentAgentId, editableBeforeStart, findAgent, jevNobodyFits, jevVerdict, jevWhyNot, needsReviewer, ownerOf as cardOwner, planMove, rankedFits, resolveAgentRef, suggestedAssigneePick, suggestedReviewerPick, teamProblems, cardsNeedingReviewer, automaticSendBack, lastRoundAutomatic, sendBackPending, PERSON_AUTHOR, roundReviewerId, cardReportBlocker, mergeBlocker, VERDICT_LABEL, suggestedReviewer, boardAuthor, namedAgent, roundSteers, steerAuthor, steerRefusal, STEER_HEAD, roundsUsedHold, roundsHoldMergeText, reviewOfRound, maxWorkersOf, ordinal, slotLine, waitsOnlyForRemoved, replacementCycle, replacementMoves, replacementRefused, reviewEntries, REPLACES_HEAD, NOW_WAITS_HEAD, nowWaitsNote, type ReplacementMoves } from './shared/model'
 import {
@@ -1696,8 +1696,8 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
   /**
    * A bot's reply to the board's handoff: no Orca task, so the verdict it reports (its subject's or first line's
    * Approved/Merged/Closed/Changes requested/Interim/Rework) is recorded under the card's `## Review`, which moves
-   * the card (board-read.ts). The card is the one the bot was handed that is still In Progress; a reply the board
-   * cannot place is logged and left.
+   * the card (board-read.ts). The card is the bot's In Progress card the reply is about (botReplyCard): its only
+   * one, else the one whose title the reply names. A reply the board cannot place is logged and left, never guessed.
    */
   async function onBotReply(folder: string, message: InboxMessage): Promise<void> {
     const from = message.from ?? ''
@@ -1707,9 +1707,13 @@ ${JSON.stringify(result.snapshot.items.map((item) => item.openQuestions ?? 0))}`
       orca.log(`A reply from ${from} on the board's Run named no verdict, so no card changed.`)
       return
     }
-    const card = [...fullItems.values()].find((item) => item.persona === from && item.state === 'working')
+    const { card, candidates } = botReplyCard(fullItems.values(), from, message.subject, message.body)
     if (!card) {
-      orca.log(`A reply from ${from} on the board's Run named no In Progress card, so it changed nothing.`)
+      orca.log(
+        candidates.length
+          ? `A reply from ${from} on the board's Run could be about several of its In Progress cards (${candidates.map((item) => `"${item.title}"`).join(', ')}) and names no one of them by title, so it changed nothing.`
+          : `A reply from ${from} on the board's Run named no In Progress card, so it changed nothing.`
+      )
       return
     }
     const botName = from.slice(4)
