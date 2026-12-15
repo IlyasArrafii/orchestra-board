@@ -606,8 +606,13 @@ function placement(entry: OrcaTask | null, spec: Spec | null): [Column, ItemStat
   if (!entry) {
     const done = spec ? doneVerdict(spec.verdict) : null
     if (done) return ['Done', done]
-    // A bot card has no Orca task: its `Started` line shows it In Progress, not stuck in Backlog.
-    if (spec?.started) return ['In Progress', 'working']
+    // A bot card has no Orca task: its `Started` line shows it handed over, so its verdicts read as a completed task's
+    // do (the rework flow keys off changes-requested), and with none it is In Progress, not stuck in Backlog.
+    if (spec?.started) {
+      if (spec.verdict === 'Changes requested') return ['In Progress', 'changes-requested']
+      if (spec.verdict === 'Interim') return ['Under Review', 'interim']
+      return ['In Progress', 'working']
+    }
     return ['Backlog', 'not-started']
   }
   const { task } = entry
