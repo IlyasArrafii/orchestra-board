@@ -14,7 +14,7 @@ import { DEFAULT_BRIEF, templateBody } from './shared/brief'
 import { REPORT_FILE_RULE, STOP_PROCESSES_RULE } from './shared/brief-rules'
 import { withSentenceStop } from './shared/sentence'
 import type { WorkspaceEntry } from './setup'
-import { briefSection, whyText, isTaskCard, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwnerOf, type ConsultLink, type LeftOver, type LeftOverSource, type TriageEntry, type RenameMap, type ReviewVerdict } from './shared/model'
+import { briefSection, CARD_VERDICTS, whyText, isTaskCard, PERSON_AUTHOR, findAgent, linkedSpecFile, slugify, specOwnerOf, type ConsultLink, type LeftOver, type LeftOverSource, type TriageEntry, type RenameMap, type ReviewVerdict } from './shared/model'
 import { GUIDE_FILE, INBOX_DIR } from './inbox'
 import { BOARD_TERMINAL_TITLE, boardTerminalCreateArgs, ensureBoardTerminal } from './board-terminal'
 import type { LauncherPlatform } from './node-launcher'
@@ -870,6 +870,29 @@ export function botSendArgs(input: { botName: string; title: string; body: strin
     '--from',
     input.home.terminal
   ]
+}
+
+/**
+ * The body of a bot's handoff: the card's spec as the file holds it, the caller's note (a rework round's, which a
+ * worker gets as a dispatch note) when there is one, and how to report back. A bot makes no Orca task, so the board
+ * reads the card's state only from the bot's reply to this message (onBotReply): its first line's verdict, on the
+ * card the reply names by title. Only the sent body has these parts: the spec file is not changed.
+ */
+export function botHandoffBody(spec: string, title: string, note?: { subject: string; body: string }): string {
+  const parts = [spec.replace(/\r\n/g, '\n').trimEnd()]
+  const noteBody = note?.body.replace(/\r\n/g, '\n').trim()
+  if (note && noteBody) parts.push(`## Note from Orchestra Board: ${note.subject.trim() || 'this round'}\n\n${noteBody}`)
+  parts.push(
+    [
+      '## Reporting back to Orchestra Board',
+      '',
+      `Orchestra Board reads this card's state only from your reply to this handoff. When you finish, reply to this message itself (\`orca orchestration reply --id <this message's id> --body <reply>\`), not with a new message.`,
+      `- The reply's first line starts with its verdict, one of: ${CARD_VERDICTS.join(', ')}.`,
+      `- The reply names this card's title: "${title}".`,
+      'A reply with no verdict at the start of its first line leaves the card as it is.'
+    ].join('\n')
+  )
+  return `${parts.join('\n\n')}\n`
 }
 
 /** Hands a card's spec to a bot (see botSendArgs). A bot makes no task, so the result has no taskId. */

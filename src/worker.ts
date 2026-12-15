@@ -182,6 +182,7 @@ import {
   startWorker,
   startsAfresh,
   isBotId,
+  botHandoffBody,
   botNameOf,
   botStartRefusal,
   listBots,
@@ -4029,7 +4030,8 @@ ${section}` }
   }
 
   /**
-   * Hands a card's spec to a bot (`orchestration send --to bot:<name> --type handoff`) instead of starting an agent.
+   * Hands a card's spec to a bot (`orchestration send --to bot:<name> --type handoff`) instead of starting an agent,
+   * with the caller's note (a rework round's) and how to reply (botHandoffBody), the way a worker gets its note.
    * A bot makes no Orca task, so nothing calls worker-start and the card's state comes from the bot's reply, recorded
    * as verdict lines. An unknown or unreachable bot fails here, with no fallback to an agent or the lead. The card's
    * `Started` marker keeps it In Progress and stops a second handoff.
@@ -4039,7 +4041,7 @@ ${section}` }
     agentId: string,
     key: string,
     title: string,
-    options: { home?: BoardHome; picked?: StartPick }
+    options: { home?: BoardHome; picked?: StartPick; note?: { subject: string; body: string } }
   ): Promise<{ name: string; taskId: string; reused: boolean }> {
     const botName = botNameOf(agentId)
     if (!botName) throw codedError('invalid_params', `There is no bot "${agentId}".`)
@@ -4049,11 +4051,17 @@ ${section}` }
     if (refusal) throw codedError('invalid_params', refusal)
     const home = options.home ?? (await boardHome(folder))
     const { file } = specPathOf(folder, key)
-    const body = await readFile(file, 'utf8')
+    // The caller's note and how to reply go in the sent body only (botHandoffBody); the spec file stays as it is.
+    const body = botHandoffBody(await readFile(file, 'utf8'), title, options.note)
     await startBot(childEnv(process.env), { botName, title, body, home })
     await markBotStarted(folder, key, botName)
     return { name: botName, taskId: '', reused: false }
   }
+
+  /**
+   * Keeps who was picked for a start and how in the card's history, with the task Orca just started. The worker runs
+   * already: a pick that is not kept is logged, not a failed start.
+   */
   async function recordStartPick(folder: string, agent: Agent, taskId: string, start: StartPick): Promise<void> {
     const task: HistoryTask = start.task.kind === 'work' ? { kind: 'work', round: start.task.round, taskId } : { ...start.task, taskId }
     await recordPick(folder, start.card, task, pickNow(agent.id, start.how)).catch((error: unknown) => orca.log(`How ${agent.name} was picked was not kept in the card's history: ${errorMessage(error)}`))

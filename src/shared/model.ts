@@ -310,8 +310,9 @@ export function reviewVerdict(subject: string | null | undefined): ReviewVerdict
   return reviewSubject(subject).verdict
 }
 
-/** The card verdicts the board reads under `## Review` (board-read.ts, VERDICT_LINE). */
-const CARD_VERDICT = /^(Approved|Merged|Closed|Changes requested|Interim|Rework)\b/i
+/** The card verdicts the board reads under `## Review` (board-read.ts, VERDICT_LINE), in the case it reads them. */
+export const CARD_VERDICTS = ['Approved', 'Merged', 'Closed', 'Changes requested', 'Interim', 'Rework'] as const
+const CARD_VERDICT = new RegExp(`^(${CARD_VERDICTS.join('|')})\\b`, 'i')
 
 /** The verdict a bot's reply reports, read from its subject then its first body line; null when it names none. */
 export function botReplyVerdict(subject: string | null | undefined, body: string | null | undefined): string | null {

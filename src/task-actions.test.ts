@@ -89,6 +89,7 @@ import {
   writeWorkRules,
   writeWhole,
   botSendArgs,
+  botHandoffBody,
   botNameOf,
   botSpecPrefix,
   botStartRefusal,
@@ -727,6 +728,23 @@ test('a bot handoff sends the spec to bot:<name> as a handoff, never a worker-st
   assert.equal(flag('--run'), 'run_board')
   assert.equal(flag('--from'), 'term_board')
   assert.ok(!args.includes('worker-start'), 'a bot start never runs worker-start')
+})
+
+test("a bot's handoff body is the spec, then the caller's note, then how to reply with a verdict and the title", () => {
+  const spec = '---\r\n\r\n# Task: Add login\r\n\r\n**Priority:** P1\r\n\r\n## Goal\r\nShip it.\r\n\r\n'
+  const plain = botHandoffBody(spec, 'Add login')
+  assert.ok(plain.startsWith('---\n\n# Task: Add login\n\n**Priority:** P1\n\n## Goal\nShip it.\n\n## Reporting back to Orchestra Board\n'), 'the spec comes first, as the file holds it')
+  assert.ok(!plain.includes('## Note from Orchestra Board'), 'no note section without a note')
+  assert.ok(plain.includes("`orca orchestration reply --id <this message's id> --body <reply>`"), 'the bot replies to the handoff message itself')
+  assert.ok(plain.includes('first line starts with its verdict, one of: Approved, Merged, Closed, Changes requested, Interim, Rework.'), 'the verdicts botReplyVerdict reads')
+  assert.ok(plain.includes('names this card\'s title: "Add login".'), 'the reply names the card, so a bot with several cards can be placed')
+  assert.ok(plain.endsWith('leaves the card as it is.\n'))
+
+  const withNote = botHandoffBody(spec, 'Add login', { subject: 'Changes requested', body: 'The header wraps on narrow screens.\r\nFix it in this round.' })
+  const note = withNote.indexOf('## Note from Orchestra Board: Changes requested\n\nThe header wraps on narrow screens.\nFix it in this round.')
+  assert.ok(note > withNote.indexOf('Ship it.'), "a rework round's note reaches the bot, after the spec")
+  assert.ok(note < withNote.indexOf('## Reporting back to Orchestra Board'), 'the reply instruction stays last')
+  assert.equal(botHandoffBody(spec, 'Add login', { subject: 'Empty', body: '  \n ' }), plain, 'an empty note adds nothing')
 })
 
 test('bot id helpers tell a bot from an agent and make its file-name prefix', () => {
